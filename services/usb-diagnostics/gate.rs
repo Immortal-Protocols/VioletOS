@@ -28,6 +28,23 @@ pub fn may(bm: u8, b: u8, word: u32) -> bool {
     }
 }
 
+/// The bytes the install window holds.
+pub const WINDOW: usize = 65536;
+
+/// Where in the install window the next `n` bytes of a bulk transfer (request 0x4b, then
+/// endpoint 1) go, if they may land at all. No request comes with them, so the endpoint asks
+/// here for every packet. `at` is how far the transfer has got; once a packet is refused the
+/// rest of it is too, until 0x4b starts another, so no block is left with a hole in it.
+pub fn land(at: &mut usize, n: usize, word: u32) -> Option<usize> {
+    let to = *at;
+    if n > WINDOW.saturating_sub(to) || !may(0x40, 0x4a, word) {
+        *at = WINDOW;
+        return None;
+    }
+    *at = to + n;
+    Some(to)
+}
+
 /// Word `index` of Display's status pages (request 0x46, 16 to a page) as a computer reads it.
 /// Each tap on the passcode pad draws frames, so the counters are zeros unless it may see the
 /// screen; Display's own word, which says what to turn on, and the supervisor's record of the

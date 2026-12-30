@@ -183,6 +183,39 @@ fn only_finding_checking_and_restarting_the_phone_are_open() {
     }
 }
 
+/// The Pure takes install data on an endpoint of its own, where no request comes with it.
+#[test]
+fn install_data_lands_on_a_moto_g_pure_only_while_an_install_may() {
+    use moto_g_pure::{land, may, WINDOW};
+    let on = USB_TAG | USB_ON | USB_UNLOCKED;
+    for word in [0, u32::MAX, ALL, USB_TAG, USB_TAG | USB_ON, USB_TAG | USB_ON | USB_CLEAR, USB_TAG | USB_UNLOCKED, USB_TAG | USB_SETUP, on, USB_TAG | USB_UNLOCKED | USB_SETUP] {
+        assert_eq!(land(&mut 0, 512, word).is_some(), may(0x40, 0x4a, word), "{word:#x}");
+    }
+    // a whole block, and not a byte past the window
+    let mut at = 0;
+    for packet in 0..WINDOW / 512 {
+        assert_eq!(land(&mut at, 512, on), Some(packet * 512));
+    }
+    assert_eq!(land(&mut at, 1, on), None);
+    assert_eq!(land(&mut (WINDOW - 511), 512, on), None);
+    // locked half-way: the rest is dropped, also once it is unlocked again, until the next 0x4b
+    let mut at = 0;
+    assert_eq!(land(&mut at, 512, on), Some(0));
+    assert_eq!(land(&mut at, 512, USB_TAG | USB_ON), None);
+    assert_eq!(land(&mut at, 512, on), None);
+    at = 0;
+    assert_eq!(land(&mut at, 512, on), Some(0));
+
+    // And with the phone's own switch, as the person turns it on and the phone locks.
+    let mut w = phone(Some("2580"));
+    assert_eq!(land(&mut 0, 512, word()), None, "USB access is off");
+    turn_on(&mut w, Some("2580"));
+    assert_eq!(land(&mut 0, 512, word()), Some(0));
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("lock"), "ok");
+    assert_eq!(land(&mut 0, 512, word()), None, "{}", w.log());
+}
+
 #[test]
 fn the_moto_g_pure_keeps_to_the_same_switch() {
     let open = |bm: u8, b: u8| match bm {
