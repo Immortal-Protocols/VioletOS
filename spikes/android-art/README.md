@@ -8,61 +8,91 @@ December 30, 2026. Measured in the AArch64 QEMU image, not on a handset.
 VioletOS app.** Do not pursue a virtual machine or wasmdroid in Ladybird for the
 phones we support.
 
-ART already runs. An unmodified Android 10-era ART executed a `.dex` file inside
-a sealed VioletOS bundle, with no permissions, no change to the OS and Violet
-Shield on. What is missing is the Android *framework* (activities, views,
-Binder services), and that is most of the work. **No APK and no Android
-screen has run yet.**
+ART already runs. An unmodified Android 10-era ART executes a `.dex` file inside
+a sealed VioletOS bundle, with no permissions and Violet Shield on. Java written
+against Android's API (`Activity`, `Button`, `Canvas`, `MotionEvent`) draws on
+the screen and takes touch. That API is a small part of the Android *framework*,
+written here for one demo. The rest of the framework is most of the work.
+**No APK has run yet.**
 
 The realistic goal is selected apps that don't need Google services. It is not
 "Android on VioletOS". Stop after milestone 2 if its limits are not met.
 
 | Milestone | Done when |
 | --- | --- |
-| 1. Fast start, on a handset | On a Moto G Play, the bundle here passes its checks and reaches `Main` in under 2 s. This needs ART and `dex2oat` built from source with 64 KiB-separated code, so the libraries can be compiled ahead of time. The JIT stays off. |
+| 1. Fast start, on a handset | On a Moto G Play, the bundle here passes its checks and shows its first frame in under 2 s. In QEMU it takes 9–10 s, and 3–4 s when opened again. The JIT stays off. |
 | 2. One real APK with a screen | A simple open-source APK, unmodified, opens an Activity, draws text and a button, takes a tap, and pauses and resumes. It uses under 200 MB. Packing turns the APK into a sealed bundle and maps its Android permissions to VioletOS capabilities. |
 | 3. A measured set of apps | 20 APKs from F-Droid, chosen beforehand, each recorded as works, partly works or fails, with the missing API. The result decides whether to offer this to users. |
 
 ## What the experiment showed
 
-`build.py` packs ART, its core libraries and a 7 KB `.dex` into a 34.8 MiB
-bundle. `run.py` boots the image, installs the bundle the way a phone does and
-taps its Home tile.
+<img src="screenshot.png" width="240" alt="The demo activity after three taps and one stroke">
 
-All 12 checks passed: collections and lambdas, a null pointer caught (a real
-fault turned into a Java exception), four threads on one lock, garbage
-collection, ICU formatting, and a file written and read back. The phone's rules
-also held: Java code was refused the microphone, the network, and writing to its
-own code.
+`build.py` packs ART, its core libraries, the demo and 29 KB of `.dex` into an
+87 MiB bundle (41 MiB without compiled code). `run.py` boots the image, installs
+the bundle the way a phone does, taps its Home tile, then taps the demo's button
+three times and draws a stroke.
 
-| | VioletOS in QEMU | Same bundle on Linux, `qemu-user` |
-| --- | --- | --- |
-| Load `libart.so` | 8–11 s | 0.03 s |
-| Start ART | 18–22 s | 0.9 s |
-| `fib(27)`, interpreted | 0.23–0.36 s | 0.17–0.18 s |
-| App memory at the end | 20 MB | not measured |
+Everything passed: the taps and the stroke, collections and lambdas, a null
+pointer caught (a real fault turned into a Java exception), four threads on one
+lock, garbage collection, ICU formatting, and a file written and read back. The
+phone's rules also held: Java code was refused the microphone, the network, and
+writing to its own code.
 
-**Plain computing is near the comparison run; starting is far slower.** A probe
-in the guest suggests why: 0.66 ms per system call, 2.5 ms for each 4 KiB file
-page touched for the first time (0.34 ms once cached), and 1.7 MB/s for reading
-bundle files. One thread serves all of this for every app. QEMU emulates the
-processor, so these are not handset figures, and the handset may be much
-quicker. Milestone 1 measures it.
+### Speed
 
-**Ahead-of-time compiling helps, but VioletOS refuses the result today.**
-Compiling the core libraries with Alpine's `dex2oat` cut ART's start on Linux
-from 0.94 s to 0.31 s. In VioletOS, mapping `boot.oat` returned `EACCES`,
-and ART went back to interpreting. Its code shares a 64 KiB window with data,
-which the W^X rule forbids. The fix belongs in `dex2oat`'s alignment, not in
-the rule. The compiled files also add about 45 MB.
+All in QEMU, which emulates the processor. None of these are handset figures.
 
-Workarounds in the launcher, none of which touches the OS:
+| | First version | Now | Opened again |
+| --- | --- | --- | --- |
+| Load `libart.so` | 8–11 s | 2.3–2.7 s | 0.7–0.8 s |
+| Start ART | 18–22 s | 5.8–6.2 s | 1.8–2.7 s |
+| First frame, from the start | no screen yet | 9.2–10.1 s | 3.3–4.3 s |
+| `fib(27)` | 0.23–0.36 s | 0.005–0.007 s | |
+
+An earlier version of this page blamed the cost of each system call and page. A
+profile showed that most of the time went to waiting for the bundle to be read:
+
+- **A runtime bug, on every board.** While an app waits for a page, the runtime's
+  loop looks for the answer every 200 µs, counted from the *start* of its pass.
+  When a pass takes longer than that it never sleeps, and since it outranks
+  Storage it holds up the read it waits for. It now leaves time in proportion to
+  the pass (`runtime/open/cores.rs`, `look_again`).
+- **Two costs of the emulator only.** Its storage used software AES and read one
+  512-byte sector a request. It now uses the processor's AES instructions and
+  reads seven. The Moto G Play already did better on both.
+- **Interpreting.** The libraries and the app are now compiled ahead of time.
+- **Parsing fonts.** musl's allocator makes about 600 system calls for each font.
+  The demo's drawing library uses one that keeps its memory, which saved about
+  2 s. VioletOS's own Rust apps parse fonts with musl's allocator and may gain too.
+
+What is left on a first start is mostly 490 reads of 64 KiB (about 5 s).
+
+### Compiled code under the W^X rule
+
+VioletOS lets a bundle's code be mapped only if it shares no 64 KiB window with
+anything else. The rule is unchanged. `dex2oat.patch` makes ART's compiler lay its
+output out that way. It also fixes a crash in ART: for a Cortex-A53 erratum the
+compiler read the instruction before a method's first one.
+
+**One protection is lost, for this app only:** the compiled libraries load at a fixed
+address. ART would move them by a multiple of 4 KiB, off the windows. An
+ART built from source could move them by 64 KiB steps instead.
+
+### Workarounds in the launcher
+
+None of these touches the OS.
 
 - ART keeps its heap below 4 GiB and asks with an address hint, which the Open
   Runtime ignores there. The launcher asks for the fixed address instead, already
   allowed. This app loses the protection that a pointer cut to 32 bits always faults.
 - VioletOS has no `/etc/passwd`; the launcher answers `getpwuid_r` itself.
-- ART forks once to look for a compiler, fails, and carries on.
+- VioletOS has no `process_vm_readv`, with which ART inspects a fault in compiled
+  code. The launcher answers it for the app's own memory, through a pipe.
+- VioletOS has no `membarrier`. Without it, loading a library that has
+  thread-local variables hung once ART's threads were running. The launcher
+  loads the drawing library first. **A real app's native libraries would hang
+  the same way, so milestone 2 needs `membarrier` in the OS.**
 
 One thing to look into: Violet Shield's scorer logged `warn` for the app in two
 early boots, both before the bundle worked. It took no action, and the
@@ -119,19 +149,27 @@ for missing pieces, so expect gaps.
   for newer versions may need newer core libraries.
 - The packages are pinned by SHA-256, but Alpine edge deletes old versions. A real
   effort must build ART from source.
-- Most stock apps were left out of the test image. `make test-local` was not
-  run, since nothing the OS ships changed.
+- The framework here covers what the demo uses: one activity, one line per text
+  view, one finger, pixel sizes, no resources, no scrolling, no animation.
+- Memory was measured only before the compiled code and the screen (20 MB).
+- `dex2oat` failed once more after the crash fix, with no log
+  kept. It did not recur in 137 repeats.
+- Most stock apps were left out of the test image.
 
 ## Run it
 
 Needs the AArch64 build tools ([README](../../README.md)), a JDK and the NDK.
 
-    python3 spikes/android-art/build.py   # the bundle, then the stock image with musl's loader
+    spikes/android-art/dex2oat.sh          # ART's compiler from source, about 10 minutes, once; x86-64 Linux
+    python3 spikes/android-art/build.py --dex2oat build/android-art/dex2oat/art_standalone/out/host/linux-x86/bin/dex2oat
     python3 spikes/android-art/run.py     # about 90 s; the log and screenshots go to build/android-art
 
-`launcher/` is C because ART's entry point is a C interface, and because the
-program must itself supply the `mmap` that ART's libraries link to. The
-launcher also uses `boot/arm64/boot.{art,oat,vdex}` if the bundle has them. To repeat the
-compiling test, make them with `dex2oat --image=… --base=0x70000000
---instruction-set=arm64 --compiler-filter=speed --host` from the same Alpine
-package, naming the two core jars by their paths under `/apps/dexhello`.
+Without `--dex2oat` the bundle is interpreted.
+
+| | |
+| --- | --- |
+| `launcher/` | Starts ART. C, because ART's entry point is a C interface and the program must itself supply calls ART's libraries link to |
+| `screen/` | The native half of the screen: a thin Rust layer over `apps/lib/violet` |
+| `framework/` | The part of Android's API the demo uses, and `violet.Host`, which runs an activity |
+| `demo/` | The demo activity. It uses only Android's API |
+| `java/` | The checks |
