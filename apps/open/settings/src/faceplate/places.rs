@@ -484,12 +484,12 @@ fn agent(st: &Status) -> Vec<P> {
     let calls = || [label("Call her"), calls("Use the side key", "agentHold"), calls("Swipe in from the right edge", "agentEdge")];
     if !st.agent_paired {
         // (the one thing to do here)
-        return [key("Pair a Mac", Front::None, Fill::Full, Act::AgentAt("pair")), note("Violet works on your Mac.")].into_iter().chain(calls()).collect();
+        return [key("Pair a Mac", Front::None, Fill::Full, Act::AgentAt("pair")), label("She may"), Piece::Row(Row::new("See the screen").end(End::Switch(st.screen_access)).act(Act::ScreenAccess(!st.screen_access)))].into_iter().chain(calls()).collect();
     }
     let mut out = vec![
         Piece::Row(Row::new("Your Mac").key("mac").value("Paired").leads(Act::Open(Page::Mac))),
         label("She may"),
-        Piece::Row(Row::new("See the screen").end(End::Switch(st.screen_access)).off(!st.screen_pair_ready).act(Act::ScreenAccess(!st.screen_access))),
+        Piece::Row(Row::new("See the screen").end(End::Switch(st.screen_access)).act(Act::ScreenAccess(!st.screen_access))),
     ];
     for (cap, words) in [("mic", "Listen through the microphone"), ("camera", "Look through the camera"), ("location", "Know where you are")] {
         if let Some(p) = st.powers.iter().flatten().find(|p| p.app == "agent" && p.cap == cap) {

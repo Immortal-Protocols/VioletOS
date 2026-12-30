@@ -89,7 +89,9 @@ fn new_pairing_is_on_by_default_and_captures_whole_display_across_surfaces() {
     assert_eq!(w.app(settings).sys("auto-internet off"), "ok");
     w.present(settings, GREEN);
     assert_eq!(w.app(settings).sys("screen-access status"), "paired=0 on=0 save_failed=0");
-    assert_eq!(w.app(settings).sys("screen-access on"), "error pair first");
+    assert_eq!(w.app(settings).sys("screen-access on"), "pending");
+    answer_display(&mut w, false);
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=0 on=0 save_failed=0");
     assert_eq!(w.app(agent).sys("screenshot display"), "error denied");
     assert_eq!(w.mode(), Mode::App, "unpaired display capture denies without prompting");
 
@@ -334,7 +336,8 @@ fn only_status_reports_reuse_the_pairing_and_only_one_that_was_read() {
     // Unpaired during the commit: the report is behind, a decision is not.
     w.app(agent).write_file("/data/agent", b"").unwrap();
     assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
-    assert_eq!(w.app(settings).sys("screen-access on"), "error pair first");
+    assert_eq!(w.app(settings).sys("screen-access on"), "pending");
+    answer_display(&mut w, false);
     crate::open::data::set_commit_in_flight(false);
     assert_eq!(w.app(settings).sys("screen-access status"), "paired=0 on=0 save_failed=0");
 
@@ -422,4 +425,41 @@ fn who_may_know_whether_the_agent_sees_the_screen() {
     assert_eq!(w.app(calc).sys("screen-access status"), "error not allowed");
     w.rt.set_foreground(Some(settings));
     assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+}
+
+#[test]
+fn phone_agent_uses_the_same_grant_and_release_with_or_without_mac() {
+    let (mut w, agent) = phone();
+    let settings = w.open_app("settings");
+    w.present(settings, GREEN);
+    assert_eq!(w.app(agent).sys("screenshot display phone"), "error denied");
+    assert_eq!(w.app(settings).sys("screen-access on"), "pending");
+    answer_display(&mut w, true);
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=0 on=1 save_failed=0");
+    w.present(settings, GREEN);
+    let r = w.app(agent).sys("screenshot display phone");
+    let id = r.strip_prefix("pending ").unwrap();
+    assert!(w.app(agent).sys(&format!("screenshot display {id}")).starts_with("ok "));
+    assert_eq!(w.app(settings).sys("screen-access off"), "ok");
+    assert_eq!(w.app(agent).sys(&format!("screen-access release {id}")), "error revoked");
+    assert_eq!(w.app(agent).sys("screenshot display phone"), "error denied");
+    let pairing = write_pairing(&mut w, agent, 'a', '1');
+    enable_screen_access(&mut w, settings);
+    assert!(w.app(agent).sys("screenshot display phone").starts_with("pending "));
+    assert_eq!(w.app(settings).sys("screen-access off"), "ok");
+    assert_eq!(w.app(agent).sys(&format!("screenshot display paired {pairing}")), "error denied");
+    assert_eq!(w.app(agent).sys("screenshot display phone"), "error denied");
+}
+
+#[test]
+fn agent_waits_for_home_to_present_before_warming_voice() {
+    let (mut w, agent) = phone();
+    let home = w.open_app("home");
+    assert_eq!(w.app(agent).sys("front home-ready"), "pending");
+    w.present(home, BLUE);
+    assert_eq!(w.app(home).write_file("/tmp/.home-tiles", b"ground 0xff000000\n"), Ok(()));
+    assert_eq!(w.app(agent).sys("front home-ready"), "ok ready");
+    assert_eq!(w.app(agent).sys("front"), "ok home");
+    w.open_app("calc");
+    assert_eq!(w.app(agent).sys("front home-ready"), "pending");
 }

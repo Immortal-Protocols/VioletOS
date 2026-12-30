@@ -84,6 +84,8 @@ impl Turn {
 // this lock. A cancelled turn and the next turn share any load in progress,
 // and a missing or damaged model can be replaced without restarting Agent.
 static MODELS: OnceLock<tinyasr::Models> = OnceLock::new();
+#[cfg(feature="phone-live")]
+pub(super) fn warm() -> Result<()> { models().map(|_| ()) }
 fn models() -> Result<&'static tinyasr::Models> {
     static LOAD: Mutex<()> = Mutex::new(());
     if let Some(models) = MODELS.get() {

@@ -118,7 +118,11 @@ impl Runtime {
     /// slots.rs `alloc`): the apps that may run, and `FRONT` for the app in
     /// front and its other processes, which take what the others do not need.
     fn net_apps(&self, i: usize) -> usize {
-        let front = self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner));
+        // Agent serves voice over other apps. Only its built-in executable
+        // gets foreground socket allocation, without changing Shield focus.
+        let front = self.apps[i].as_ref().is_some_and(|a| {
+            (!a.new_hash && a.path == super::appstore::INSTALLER) || self.shield_front(&a.owner)
+        });
         super::QUOTA_APPS | if front { super::slots::FRONT } else { 0 }
     }
     /// The app (App::owner) app `i` is part of; forked children share it.
