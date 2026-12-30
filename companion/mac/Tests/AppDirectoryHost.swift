@@ -233,6 +233,36 @@ enum AppDirectoryHost {
         defer { try? FileManager.default.removeItem(at: cache) }
         let file = cache.appendingPathComponent("apps.json")
         let snapshot = try signed(1, 1)
+        let delegate = Curve25519.Signing.PrivateKey()
+        func granting(_ source: DirectoryRank.Snapshot, tamper: Bool = false) throws -> DirectoryRank {
+            var doc = try JSONSerialization.jsonObject(with: source.body) as! [String: Any]
+            let encoded = (doc["verdicts"] as! [String: String])["body"]!
+            let raw = Array(encoded.utf8)
+            let bytes = Data(stride(from: 0, to: raw.count, by: 2).map {
+                UInt8(String(decoding: raw[$0..<$0+2], as: UTF8.self), radix: 16)!
+            })
+            let parent = Data(SHA256.hash(data: bytes))
+            let key = delegate.publicKey.rawRepresentation
+            let cert = try offline.signature(for: Data("VDA1".utf8) + parent + key)
+            let digest = Data(repeating: 8, count: 32)
+            var payload = Data("VRA1".utf8) + parent
+            payload.append(repoID)
+            payload.append(digest)
+            let approval: [String: Any] = ["repo_id": tamper ? 12 : 11, "sha256": hex(digest), "tag": "v2"]
+            doc["delegated"] = ["key": hex(key), "certificate": hex(cert.derRepresentation),
+                                "signature": hex(try delegate.signature(for: payload)), "reviews": [approval]] as [String: Any]
+            let body = try JSONSerialization.data(withJSONObject: doc)
+            return try DirectoryRank(.init(body: body, signature: index.signature(for: body)), keys: keys)
+        }
+        let approved = try granting(signed(1, 1, newer: true))
+        precondition(approved.apps.first?.release?.store?.reviewed == true)
+        let proof = StoreDownload(owner: 21, repo: 11, digest: hex(Data(repeating: 8, count: 32)), tag: "v2", reviewed: false)
+        precondition(approved.installedLabel(proof, now: now) == "v2 · Reviewed")
+        let withdrawn = try granting(signed(2, 2, block: repoID + Data(count: 32)))
+        precondition(withdrawn.installedLabel(proof, now: now) == "v2 · Revoked")
+        let dropped = try DirectoryRank(signed(2, 1), keys: keys)
+        precondition(!dropped.accepts(after: approved, now: now))
+        precondition((try? granting(snapshot, tamper: true)) == nil)
         var next = snapshot
         let store = AppDirectoryStore(cache: file, keys: keys, bundled: nil) { _ in next }
         await store.refresh(now: now)

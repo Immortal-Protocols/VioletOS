@@ -42,7 +42,7 @@ def public(kind, directory=STORE):
     return key
 
 
-def openssl(kind, body, *, signature=None, private=None, directory=STORE):
+def openssl(kind, body, *, signature=None, private=None, directory=STORE, verify_key=None):
     """Use the runner's OpenSSL 3+. Private input is never a command argument."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -53,7 +53,7 @@ def openssl(kind, body, *, signature=None, private=None, directory=STORE):
         if signing:
             key.write_bytes(private)
         else:
-            key.write_bytes(bytes.fromhex(DER[kind]) + public(kind, directory))
+            key.write_bytes(bytes.fromhex(DER[kind]) + (public(kind, directory) if verify_key is None else verify_key))
             (root / "sig").write_bytes(signature)
         args = ["openssl", "pkeyutl", "-rawin", "-in", str(data), "-inkey", str(key)]
         if kind == "verdict":
@@ -101,6 +101,49 @@ def check_verdicts(value, directory=STORE):
     return seq, data, {data[i:i + 40] for i in range(16 + nr * 40, len(data), 40)}
 
 
+def authority_payload(verdicts, key):
+    require(len(key) == 32, "Invalid review authority")
+    return b"VDA1" + hashlib.sha256(bytes.fromhex(verdicts["body"])).digest() + key
+
+
+def grant_payload(verdicts, rows):
+    require(0 < len(rows) <= 512, "Invalid review count")
+    records = set()
+    for row in rows:
+        digest = row["sha256"]
+        require(set(row) == {"repo_id", "sha256", "tag"} and HEX.fullmatch(digest) and int(digest, 16)
+                and re.fullmatch(r"[\w-][\w.-]{0,127}", row["tag"], re.ASCII), "Invalid review")
+        records.add(struct.pack("<Q", identity(row["repo_id"])) + bytes.fromhex(digest))
+    require(len(records) == len(rows), "Duplicate review")
+    # Tags only guide discovery. Only exact numeric IDs and digests confer a badge.
+    return b"VRA1" + hashlib.sha256(bytes.fromhex(verdicts["body"])).digest() + b"".join(sorted(records))
+
+
+def check_grants(doc, directory=STORE):
+    value = doc.get("delegated")
+    if value is None:
+        return []
+    require(set(value) == {"key", "certificate", "reviews", "signature"}, "Invalid review envelope")
+    key = bytes.fromhex(value["key"])
+    require(key != public("index", directory), "Reuse of publication key")
+    openssl("verdict", authority_payload(doc["verdicts"], key),
+            signature=bytes.fromhex(value["certificate"]), directory=directory)
+    openssl("index", grant_payload(doc["verdicts"], value["reviews"]),
+            signature=bytes.fromhex(value["signature"]), verify_key=key)
+    return value["reviews"]
+
+
+def carry_grants(old, verdicts, incoming, directory=STORE):
+    # Advancing the offline decisions invalidates outstanding delegations.
+    prior = old.get("delegated") if old and old["verdicts"]["body"] == verdicts["body"] else None
+    value = incoming if incoming is not None else prior
+    rows = check_grants(dict(verdicts=verdicts, delegated=value), directory)
+    if prior and incoming is not None:
+        require(prior["key"] == incoming["key"] and all(r in rows for r in prior["reviews"]),
+                "Delegated review rollback")
+    return value, [dict(row, docker=dict(tag=row["tag"])) for row in rows]
+
+
 def bounded(url, size):
     with urlopen(Request(url, headers={"User-Agent": "VioletOS-Store", "Cache-Control": "no-cache"}), timeout=20) as resp:
         data = resp.read(size + 1)
@@ -121,6 +164,7 @@ def signed_snapshot(bootstrap=False, directory=STORE):
     require(doc["schema_version"] == 1, "Unknown catalogue schema")
     identity(doc["sequence"])
     check_verdicts(doc["verdicts"], directory)
+    check_grants(doc, directory)
     return doc, body, signature
 
 
@@ -466,20 +510,29 @@ def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_ran
                 expires=now + 48 * 3600, apps=apps, names=names, verdicts=verdicts)
 
 
-def build(directory, bootstrap, *, verdicts_only=False, keys=STORE):
+def build(directory, bootstrap, *, verdicts_only=False, keys=STORE, incoming=None):
     require((directory / "missions.json").is_file(), "Missing Missions feed")
     decisions = json.loads((keys / "verdicts.json").read_text())
     body = verdict_bytes(decisions)
     verdicts = dict(body=body.hex(), signature=(keys / "verdicts.sig").read_text().strip())
     old = previous(bootstrap, keys)
     now = int(time.time())
+    delegated, extra = carry_grants(old, verdicts, incoming, keys)
     if verdicts_only:
         require_fresh(old, now)
         verify_transition(old, verdicts, keys)
         # A verdict update cannot extend the lifetime of the underlying release metadata.
         result = dict(old, sequence=identity(old["sequence"] + 1), verdicts=verdicts)
     else:
-        result = generate(old, now, verdicts, directory=keys, reviewed=decisions["reviewed"])
+        result = generate(old, now, verdicts, directory=keys, reviewed=decisions["reviewed"] + extra)
+    result.pop("delegated", None)
+    if delegated:
+        result["delegated"] = delegated
+    if incoming is not None:
+        latest = incoming["reviews"][-1]
+        require(any(app["repo_id"] == latest["repo_id"] and r["sha256"] == latest["sha256"]
+                    and r["tag"] == latest["tag"] for app in result["apps"] for r in app["releases"]),
+                "Reviewed asset missing from fresh catalogue")
     data = json.dumps(result, separators=(",", ":"), sort_keys=True).encode() + b"\n"
     require(len(data) <= LIMIT, "Catalogue too large")
     (directory / "store-index.json").write_bytes(data)
@@ -489,6 +542,7 @@ def sign(directory, private, keys=STORE):
     data = (directory / "store-index.json").read_bytes()
     require((directory / "missions.json").is_file() and len(data) <= LIMIT, "Invalid site")
     check_verdicts(json.loads(data)["verdicts"], keys)
+    check_grants(json.loads(data), keys)
     signature = openssl("index", data, private=private)
     openssl("index", data, signature=signature, directory=keys)
     (directory / "store-index.json.sig").write_bytes(signature)
@@ -501,7 +555,8 @@ if __name__ == "__main__":
     parser.add_argument("--bootstrap", action="store_true")
     args = parser.parse_args()
     if args.command == "build":
-        build(args.path, args.bootstrap)
+        grant = os.environ.get("STORE_GRANT")
+        build(args.path, args.bootstrap, incoming=json.loads(grant) if grant else None)
     elif args.command == "reuse-store":
         reuse_store(args.path, int(time.time()))
     elif args.command == "reuse-missions":
