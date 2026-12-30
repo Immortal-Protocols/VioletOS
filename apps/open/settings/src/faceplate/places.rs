@@ -511,6 +511,21 @@ fn agent(st: &Status) -> Vec<P> {
         let now = if !st.model.is_empty() { &st.model } else if st.phone_selected { "ChatGPT" } else { "On your Mac" };
         out.extend([label("Brain"), leads(title(Page::Model), now, if st.models.is_empty() || st.phone_selected { Act::AgentAt("model") } else { Act::Open(Page::Model) })]);
     }
+    if st.phone_available {
+        let voices = fp::look::PHONE_VOICES;
+        let saved = fp::look().settings.get("agentVoice");
+        out.push(label("Voice on this phone"));
+        out.push(Piece::Choice {
+            key: "agentVoice",
+            words: voices.iter().map(|v| {
+                let mut name = v.to_string();
+                name[..1].make_ascii_uppercase();
+                name
+            }).collect(),
+            chosen: voices.iter().position(|&name| name == saved).unwrap_or(0),
+            acts: voices.iter().map(|&name| Act::Set("agentVoice", name.into())).collect(),
+        });
+    }
     out.extend([label("Talk to Violet"), calls("Use the side button", "agentHold"), calls("Swipe in from the right edge", "agentEdge"),
                 label("Permissions"), switch("See the screen", st.screen_access, Act::ScreenAccess(!st.screen_access))]);
     for (cap, words) in [("mic", "Use the microphone"), ("camera", "Use the camera"), ("location", "Use your location")] {

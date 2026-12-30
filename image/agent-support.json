@@ -13,14 +13,11 @@
     {
       "name": "agent-zoey",
       "title": "Violet Voice",
-      "bytes": 176488448,
-      "sha256": "b2c10d7da3200ba2bb0ea40d68093acbba3303109c469acb083dd53b2997ec6c",
-      "metadata_sha256": "105f2cbea49038b4633ecf6c0f43963d174d35ce6394c7b30d34d6ad432b350b",
-      "compatible_metadata_sha256": [
-        "4296ad3b2676d6d32c3bf211028e217cd634f0c3796cffcf7701cfad9786b1be"
-      ],
-      "package": "vvob2c10d7da",
-      "file": "objects/b2c10d7da3200ba2bb0ea40d68093acbba3303109c469acb083dd53b2997ec6c/agent-zoey.vbdl"
+      "bytes": 177274880,
+      "sha256": "7c6156034acb7e38a07cc1480c04a659dc1f085beb85294c267a9514cefb8fe3",
+      "metadata_sha256": "4e3349bb940f3135417bc3c945cc976181fbeb8743d343e79fe3969f62e9063e",
+      "package": "vvo7c6156034",
+      "file": "objects/7c6156034acb7e38a07cc1480c04a659dc1f085beb85294c267a9514cefb8fe3/agent-zoey.vbdl"
     },
     {
       "name": "native-tools",

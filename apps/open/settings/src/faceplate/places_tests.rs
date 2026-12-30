@@ -372,6 +372,8 @@ fn phone_account_and_mac_pairing_are_independent() {
                 let st = Status { phone_available: true, phone_signed_in: phone,
                     phone_selected: local, agent_paired: mac, mac_name: "Mac Studio".into(), ..full() };
                 let screen = agent(&st);
+                assert!(screen.iter().any(|piece| matches!(piece, Piece::Choice { key: "agentVoice", words, chosen: 0, acts }
+                    if words == &["Bryony", "Zoey", "Spencer", "Easton"] && acts.len() == 4)));
                 let lines = words(&screen);
                 let has = |s: &str| lines.iter().any(|line| line == s);
                 assert_eq!(has("ChatGPT: Signed in"), phone);
