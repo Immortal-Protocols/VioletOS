@@ -1161,7 +1161,8 @@ impl Agent {
             if self.glass.in_flight() > 0 || self.glass.recently_active(SHIELD_GLASS_QUIET) {
                 return false;
             }
-            if self.link.as_ref().is_some_and(|l| l.queued() >= 1) {
+            // What is held for a resume does not show in the queue.
+            if self.held() || self.link.as_ref().is_some_and(|l| l.queued() >= 1) {
                 return false;
             }
         }
@@ -4331,7 +4332,11 @@ pub(crate) mod tests {
     #[test]
     fn a_conversation_ends_when_the_mac_does_not_come_back() {
         let (mut a, rx, ..) = talking();
+        a.shield_requested = true;
+        a.shield_on = true;
+        assert!(a.should_poll_shield());
         a.on_net(link::Net::PeerDown);
+        assert!(!a.should_poll_shield(), "its telemetry would crowd out the conversation");
         a.check_resume(Instant::now() + super::RESUME_WITHIN + Duration::from_secs(1));
         assert!(a.session.is_none() && !a.home_session && a.muted && !a.listening.load(Ordering::Relaxed));
         // and the Mac's return does not wake the microphone
