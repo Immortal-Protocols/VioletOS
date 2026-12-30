@@ -13,28 +13,48 @@ use std::{
 };
 const FAILED: &str = "Couldn’t play the reply. It’s in the chat.";
 const ROOT: &str = "/apps/agent-zoey";
-// Deltas can be replaced by the final response or followed by a tool call.
-// Only speculate on a short, plain sentence. The exact same boundary must
-// survive confirmation; numerals, abbreviations and markup fall back.
+// Keep the original byte boundary for matching later deltas and slicing the
+// confirmed suffix. Only strip presentation markers at the voice model boundary.
+fn spoken(text: &str) -> String {
+    text.replace("**", "").replace("__", "")
+}
+
 fn sentence(text: &str) -> Option<&str> {
-    let end = text.find(['.', '?', '!'])?;
-    let body = &text[..end];
-    if !(8..=180).contains(&end)
-        || !body
-            .chars()
-            .all(|c| c.is_alphabetic() || " ,’'-".contains(c))
-        || body.split_whitespace().last()?.len() < 4
-    {
-        return None;
+    for (end, mark) in text.match_indices(['.', '?', '!']) {
+        if end > 180 {
+            return None;
+        }
+        let body = &text[..end];
+        let tail = &text[end + 1..];
+        if mark == "." && body.ends_with(|c: char| c.is_ascii_digit()) {
+            // A delta ending in "59." might be the start of "59.5".
+            if tail.is_empty() {
+                return None;
+            }
+            if tail.starts_with(|c: char| c.is_ascii_digit()) {
+                continue;
+            }
+        }
+        if end < 8 || body.contains('`') {
+            return None;
+        }
+        let word = body.split_whitespace().last()?.trim_matches(['*', '_']);
+        if mark == "." && word.len() < 4 && word.chars().all(char::is_alphabetic) {
+            return None;
+        }
+        let mut boundary = end + 1;
+        for marker in ["**", "__"] {
+            if body.matches(marker).count() % 2 == 1 {
+                if !tail.starts_with(marker) {
+                    return None;
+                }
+                boundary += marker.len();
+            }
+        }
+        let (line, rest) = text.split_at_checked(boundary)?;
+        return (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(line);
     }
-    let (line, tail) = text.split_at(end + 1);
-    if tail.is_empty()
-        || (tail.starts_with(' ') && tail.trim_start().starts_with(char::is_uppercase))
-    {
-        Some(line)
-    } else {
-        None
-    }
+    None
 }
 
 // Opening the first output and withdrawing permission race on different threads.
@@ -72,7 +92,7 @@ fn speculate<W: Write>(
     }
     super::timing::mark("spec_start", candidate.len());
     super::timing::mark("synth_start", candidate.len());
-    let mut stream = synth.stream(&candidate).map_err(|_| FAILED)?;
+    let mut stream = synth.stream(&spoken(&candidate)).map_err(|_| FAILED)?;
     if stream.sample_rate() != 24_000 {
         return Err(FAILED);
     }
@@ -99,7 +119,7 @@ fn speculate<W: Write>(
         if tail.is_empty() || stopped.load(Ordering::Acquire) {
             return None;
         }
-        match synth.stream(&tail) {
+        match synth.stream(&spoken(&tail)) {
             Ok(next) if next.sample_rate() == 24_000 => stream = next,
             _ => return Some(Err(FAILED)),
         }
@@ -488,7 +508,7 @@ fn speak<W: Write>(
         return Ok(());
     }
     super::timing::mark("synth_start", text.len());
-    let stream = synth.stream(text).map_err(|_| FAILED)?;
+    let stream = synth.stream(&spoken(text)).map_err(|_| FAILED)?;
     if stream.sample_rate() != 24_000 {
         return Err(FAILED);
     }
@@ -559,7 +579,7 @@ mod tests {
         .is_err());
     }
     #[test]
-    fn candidate_requires_a_plain_sentence_and_exact_boundary() {
+    fn candidate_requires_an_exact_boundary() {
         let line = "Hello from Violet.";
         assert_eq!(sentence(line), Some(line));
         assert_eq!(sentence("Hello from Violet. Second sentence."), Some(line));
@@ -568,12 +588,38 @@ mod tests {
             "Hello from Violet.com",
             "Hello from Violet...",
             "Hello from Dr. Smith.",
-            "Check 3.14.",
+            "Temperature is 59.",
             "Hello from `Violet`.",
         ] {
             assert_eq!(sentence(s), None);
         }
     }
+    #[test]
+    fn weather_can_start_before_the_rest_of_the_reply() {
+        for line in [
+            "It’s **59°F (15°C) and mostly cloudy** in Venice, California.",
+            "It’s **56°F (13°C) and raining** in San Francisco.",
+            "It’s **59.5°F** outside.",
+            "The temperature is **59.5 degrees.**",
+        ] {
+            for (end, _) in line.char_indices() {
+                assert_eq!(sentence(&line[..end]), None);
+            }
+            assert_eq!(sentence(line), Some(line));
+            assert_eq!(sentence(&format!("{line} More rain tomorrow.")), Some(line));
+        }
+        assert_eq!(sentence("Check 3.14. More."), Some("Check 3.14."));
+        assert_eq!(spoken("It’s **59°F**."), "It’s 59°F.");
+    }
+
+    #[test]
+    fn formatted_confirmation_keeps_original_byte_offsets() {
+        let (mut p, rx, _) = pending(EARLY);
+        p.pending.as_mut().unwrap().candidate = "It’s **59°F** outside.".into();
+        p.play("It’s **59°F** outside. More rain.".into(), true).unwrap();
+        assert_eq!(rx.recv().unwrap(), "More rain.");
+    }
+
     fn pending(gate: u8) -> (Playback, mpsc::Receiver<String>, Arc<AtomicBool>) {
         let (confirm, rx) = mpsc::channel();
         let (_, result) = mpsc::channel();
