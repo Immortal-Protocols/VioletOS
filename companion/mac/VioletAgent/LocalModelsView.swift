@@ -670,6 +670,7 @@ struct LocalModelsListView: View {
     /// the section's name, standing on one line with Refresh ("On this Mac" in Settings)
     var heading: String? = nil
 
+    var recoveryHost: HostModel? = nil
     @State private var width: CGFloat = 640
 
     private var compact: Bool { width < ModelsLayout.compactBelow }
@@ -708,6 +709,14 @@ struct LocalModelsListView: View {
                 .accessibilityHint("Checks what is installed and running")
             }
 
+            if let host = recoveryHost, host.voiceNeedsAttention {
+                HStack {
+                    Text("Voice unavailable").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Retry") { host.retryVoice() }
+                    Button("Repair Voice") { host.repairVoice() }
+                }
+            }
             if let message {
                 Text(message)
                     .font(Violet.text(12.5))
@@ -847,7 +856,7 @@ struct AgentModelDetailsView: View {
                 onRemovePart: model.removePart,
                 canRemovePart: model.canRemovePart,
                 partRemovalExplanation: model.partRemovalExplanation
-            )
+            ), recoveryHost: model.host
         )
         .onAppear {
             model.setModelsViewVisible(true)
@@ -894,7 +903,7 @@ struct HostLocalModelsView: View {
                 partRemovalExplanation: host.partRemovalExplanation
             ),
             scrolls: scrolls,
-            heading: heading
+            heading: heading, recoveryHost: host
         )
         .onAppear {
             host.setModelsViewVisible(true)

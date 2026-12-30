@@ -176,7 +176,7 @@ struct ModelAssetRemover {
     let speechModelList: URL
 
     static let inklingFolders = [InklingAssetProbe.runtimeDirectoryName, "checkpoint", ".checkpoint-download", "draft"]
-    static let speechMarker = ".violet-voice-models-ready"
+    static let speechMarker = AgentIsolation.speechMarker
     /// where the build before this one put the weights (inside the environment)
     static let managedModels = "violet-models"
     /// In the support folder: this app started a speech download, or a removal of one, on this Mac. With
@@ -1843,6 +1843,9 @@ final class ModelInstallCoordinator {
     private let executor: any ModelInstallExecutor
     private let dispatchToMain: (@escaping () -> Void) -> Void
     private var runtime = ModelInstallRuntimeState()
+    // A stale marker must not turn an unsuccessful repair back into "Installed"
+    // when the next snapshot arrives. A working worker or verified install clears it.
+    private var repairingSpeech = false
     private var units: [ModelInstallUnit: UnitState] = [
         .speechStack: UnitState(),
         .inkling: UnitState(),
@@ -1886,6 +1889,7 @@ final class ModelInstallCoordinator {
             runtime.inklingStarting = false
             runtime.inklingHasPartialDownload = partial
         case .speechStack:
+            repairingSpeech = false
             runtime.speechInstalled = stillInstalled
             runtime.speechReady = false
             runtime.speechStarting = false
@@ -1997,6 +2001,8 @@ final class ModelInstallCoordinator {
 
     func reconcileRuntime(_ newRuntime: ModelInstallRuntimeState) {
         runtime = newRuntime
+        if runtime.speechReady { repairingSpeech = false }
+        if repairingSpeech { runtime.speechInstalled = false }
         // Clear stale failed/cancelled states if the user imported or installed assets externally.
         if runtime.inklingInstalled && activeUnit != .inkling && !queuedUnits.contains(.inkling) {
             units[.inkling] = UnitState(phase: runtime.inklingReady ? .readyToUse : .readyToStart)
@@ -2096,6 +2102,14 @@ final class ModelInstallCoordinator {
     }
 
     // MARK: - Internal Queue & Execution
+
+    func repairSpeech() {
+        guard runtime.modelSetupEnabled, runtime.speechEnabled, !runtime.voiceBackendIsBro,
+              !runtime.speechStarting, !runtime.speechReady else { return }
+        repairingSpeech = true
+        runtime.speechInstalled = false
+        enqueue(units: [.speechStack])
+    }
 
     private func enqueue(units requested: [ModelInstallUnit]) {
         var addedAny = false
@@ -2210,7 +2224,9 @@ final class ModelInstallCoordinator {
             if verified {
                 switch unit {
                 case .inkling: runtime.inklingInstalled = true
-                case .speechStack: runtime.speechInstalled = true
+                case .speechStack:
+                    repairingSpeech = false
+                    runtime.speechInstalled = true
                 }
                 let readyPhase: ModelInstallPhase = {
                     switch unit {
