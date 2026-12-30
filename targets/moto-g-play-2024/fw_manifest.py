@@ -159,11 +159,22 @@ def pack_manifest(entries: Iterable[FirmwareDigestSet], *, allow_any_signed: boo
 
 
 def build_manifest(wlan_tar: Optional[Path] = None, adsp_tar: Optional[Path] = None,
-                   *, allow_any_signed: bool = False) -> bytes:
-    """Build FGFW1 manifest containing pinned RETUS builds plus optional local TAR entry."""
+                   *, allow_any_signed: bool = False, pinned_only: bool = False) -> bytes:
+    """Build FGFW1 manifest containing pinned RETUS builds plus optional local TAR entry.
+
+    With `pinned_only` (a release) nothing else may start: the local TARs must
+    hold one of the pinned builds, and "any signed" is refused.
+    """
     extra = []
     if wlan_tar is not None and adsp_tar is not None:
         extra.append(entry_from_tars(wlan_tar, adsp_tar, label="local-tar"))
+    if pinned_only:
+        if allow_any_signed:
+            raise SystemExit("A release cannot allow unpinned modem firmware.")
+        pinned = {entry.key() for entry in PINNED_BUILDS}
+        if not extra or extra[0].key() not in pinned:
+            raise SystemExit("The modem and audio DSP firmware given to this release is not a build pinned in "
+                             "targets/moto-g-play-2024/fw_manifest.py (PINNED_BUILDS). Review it and add it there first.")
     entries = merge_entries(PINNED_BUILDS, extra)
     return pack_manifest(entries, allow_any_signed=allow_any_signed)
 

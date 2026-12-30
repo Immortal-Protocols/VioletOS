@@ -411,6 +411,7 @@ def refuse_release_options(
     skip_initfs=False,
     no_radio=False,
     no_gpu=False,
+    allow_any_signed_modem=False,
 ):
     """Refuse board-level test, bench, and incomplete-input options in a VIOLET_RELEASE=1 build."""
     if environ.get("VIOLET_RELEASE") != "1":
@@ -427,6 +428,8 @@ def refuse_release_options(
         raise SystemExit("--no-radio is for bare bring-up images. A release requires radio firmware.")
     if no_gpu:
         raise SystemExit("--no-gpu omits Adreno 610 GPU bring-up. A release requires GPU firmware.")
+    if allow_any_signed_modem:
+        raise SystemExit("--allow-any-signed-modem starts modem firmware nobody reviewed. A release takes only the builds pinned in fw_manifest.py.")
     if environ.get("VIOLET_OPEN_SKIP", "").strip():
         raise SystemExit("VIOLET_OPEN_SKIP is for developer/CI builds. A release uses the canonical app lineup.")
     if environ.get("VIOLET_OPEN_NO_PYTHON", "0") not in ("", "0"):
@@ -448,7 +451,7 @@ def usb_test_defines(environ):
     return ["-DFOGONA_USB_TEST_PROMPTS"]
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=True, initfs_layout="auto", bt_firmware=None, volatile_storage=False):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=None, initfs_layout="auto", bt_firmware=None, volatile_storage=False):
     pkg = packages_build()
     pkg.refuse_diagnostics(os.environ)
     refuse_release_options(
@@ -457,7 +460,10 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         audio_bench=audio_bench,
         fp_probe=fp_probe,
         skip_initfs=skip_initfs,
+        allow_any_signed_modem=allow_any_signed_modem,
     )
+    if allow_any_signed_modem is None:  # not asked for either way
+        allow_any_signed_modem = os.environ.get("VIOLET_RELEASE") != "1"
     if volatile_storage and (timeout_sec <= 0 or os.environ.get("VIOLET_RELEASE") != "0"
                              or wlan_firmware is not None or gpu_firmware is not None or fp_service):
         raise SystemExit("--volatile-storage requires a timed, no-radio, no-GPU development image without fingerprint.")
@@ -777,7 +783,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     if fw_mod is not None:
         manifest_path = out / "fw-manifest.bin"
         manifest_path.write_bytes(fw_mod.build_manifest(
-            wlan_firmware, audio_firmware, allow_any_signed=allow_any_signed_modem
+            wlan_firmware, audio_firmware, allow_any_signed=allow_any_signed_modem,
+            pinned_only=os.environ.get("VIOLET_RELEASE") == "1",
         ))
         manifest_inc = (
             '.balign 16\n.global fg_fw_manifest_blob,fg_fw_manifest_blob_end\n'
@@ -1292,8 +1299,8 @@ def main():
     p.add_argument("--gpu-zap-dir", type=Path, help="optional directory containing Motorola-signed a610_zap.{mdt,b02} (defaults to --gpu-firmware)")
     p.add_argument("--firmware-source", choices=("ufs", "embed"), default="ufs",
                    help="load modem/adsp/wlanmdsp verified from UFS modem_{a,b} (default: ufs) or embed FGZ4 blobs")
-    p.add_argument("--strict-fw-manifest", dest="allow_any_signed_modem", action="store_false", default=True,
-                   help="require UFS modem/adsp/wlanmdsp to match a pinned FGFW1 SHA-256 entry (default: allow any Qualcomm TrustZone PAS-signed factory build, checking pinned entries first)")
+    p.add_argument("--strict-fw-manifest", dest="allow_any_signed_modem", action="store_false", default=None,
+                   help="require UFS modem/adsp/wlanmdsp to match a pinned FGFW1 SHA-256 entry (always so in a release; a developer build otherwise allows any Qualcomm TrustZone PAS-signed factory build, checking pinned entries first)")
     p.add_argument("--allow-any-signed-modem", dest="allow_any_signed_modem", action="store_true",
                    help=argparse.SUPPRESS)
     p.add_argument("--initfs-layout", choices=("auto", "image", "ramdisk"), default="auto",
@@ -1313,6 +1320,7 @@ def main():
         skip_initfs=args.skip_initfs,
         no_radio=args.no_radio,
         no_gpu=args.no_gpu,
+        allow_any_signed_modem=args.allow_any_signed_modem,
     )
     if os.environ.get("VIOLET_RELEASE") == "1":
         pkg.companion_key_path(REPO, os.environ)
