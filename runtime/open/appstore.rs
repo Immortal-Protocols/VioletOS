@@ -148,6 +148,8 @@ enum BundleSource {
 /// In-flight incremental upload of a VBDL1 bundle (64 KiB chunks from USB/IPC).
 struct BundleUpload {
     preview: bool,
+    // A retry belongs to the original prompt, even if Display has since dismissed it.
+    review_until: Option<u64>,
     name: String,
     title: String,
     first: u32,
@@ -1531,7 +1533,40 @@ impl Store {
         }
     }
 
+    /// Only the paired sender can withdraw its own complete, reviewed upload.
+    /// An ordinary abort (including a standalone install) leaves the prompt alone.
+    pub fn withdraw_bundle_review(&mut self, name: &str, digest: [u8; 32]) {
+        if self.upload.as_ref().is_some_and(|u| !u.preview && u.name == name
+            && u.review_until.is_some() && u.sha.clone().finish() == digest) {
+            self.cancel_upload();
+        }
+    }
+
+    pub fn expire_review(&mut self) -> Option<Review> {
+        let r = self.review.take()?;
+        if self.upload.as_ref().is_some_and(|u| u.review_until == Some(r.until) && u.name == r.name) {
+            self.upload = None;
+        }
+        Some(r)
+    }
+
     pub fn abort_preview_upload(&mut self) {
+        if self.upload.as_ref().is_some_and(|u| u.preview) {
+            self.cancel_upload();
+        }
+    }
+
+    fn cancel_upload(&mut self) {
+        if let (Some(u), Some(r)) = (self.upload.take(), &mut self.review) {
+            if u.review_until == Some(r.until) && u.name == r.name {
+                // Let install_prompt dismiss the matching question on Display.
+                r.until = 0;
+            }
+        }
+    }
+
+    /// Older Preview hosts must send the bytes again after Allow.
+    pub(super) fn discard_preview_upload(&mut self) {
         if self.upload.as_ref().is_some_and(|u| u.preview) {
             self.upload = None;
         }
@@ -1573,21 +1608,35 @@ impl Store {
             if u.name != name || u.written != u.total_len || offset != u.total_len {
                 return Err("bundle length mismatch");
             }
-            if !m.flush() {
-                return Err("write failed");
-            }
             let whole = u.sha.clone().finish();
             if expected_sha256.is_some_and(|expected| whole != expected) {
                 return Err("download changed");
             }
-            let u = self.upload.take().unwrap();
+            if let Some(until) = u.review_until {
+                let Some(review) = self.review.as_ref().filter(|r| r.until == until && r.name == name) else {
+                    return Err("install approval expired");
+                };
+                if self.review_stale(super::sys::now_ns()) {
+                    return Err("install approval expired");
+                }
+                // Avoid flushing and re-reading the staged app on every poll.
+                // Once answered, revalidate the full update before committing.
+                if review.answer.is_none() { return Err(REVIEW_PENDING); }
+            }
+            if !m.flush() {
+                return Err("write failed");
+            }
+            let mut u = self.upload.take().unwrap();
             let (origin, artifact) = match source {
                 BundleSource::Github { owner, repo, artifact } => (Origin::Github { owner, repo }, artifact),
                 BundleSource::Local | BundleSource::Preview { .. } => (Origin::Local, whole),
             };
             let result = self.finish_bundle_install(fs, m, &u.name, u.title.clone(), u.first, u.total_len, !u.crc,
                 time, whole, &u.meta_prefix, None, origin, artifact);
-            if result == Err(REVIEW_PENDING) { self.upload = Some(u); }
+            if result == Err(REVIEW_PENDING) {
+                u.review_until = self.review.as_ref().map(|r| r.until);
+                self.upload = Some(u);
+            }
             result?;
             return Ok(true);
         }
@@ -1604,6 +1653,7 @@ impl Store {
             let clean_title = clean_title(title);
             self.upload = Some(BundleUpload {
                 preview,
+                review_until: None,
                 name: String::from(name),
                 title: clean_title,
                 first,

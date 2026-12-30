@@ -524,6 +524,15 @@ fn sys_command_table() {
     assert!(may("install-app", None, &app).is_err());
     assert!(may("install-app", None, &Caller { locked: true, ..system }).is_err());
     assert!(may("install-app", None, &Caller { covered: true, ..front }).is_err());
+    let waiting = Caller { covered: true, ..opener };
+    assert!(may("install-app", Some(".bundle-withdraw"), &waiting).is_ok());
+    assert!(may("install-app", Some(".bundle-withdraw"), &Caller { locked: true, ..waiting }).is_ok());
+    for op in [".bundle-chunk", ".bundle-end", ".bundle-abort"] {
+        assert!(may("install-app", Some(op), &waiting).is_err());
+    }
+    for c in [app, front, system, home, settings, usb, Caller { edge: true, ..opener }] {
+        assert!(may("install-app", Some(".bundle-withdraw"), &Caller { covered: true, ..c }).is_err());
+    }
 
     assert!(may("open", None, &app).is_err());
     assert!(may("launch", None, &app).is_err());

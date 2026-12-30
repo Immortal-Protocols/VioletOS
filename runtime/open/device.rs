@@ -4549,6 +4549,13 @@ impl Runtime {
         if first.is_some_and(|w| w.starts_with('.')) && !self.is_trusted_installer(i) {
             return Err("not allowed");
         }
+        if first == Some(".bundle-withdraw") {
+            if !self.is_image_installer(i) { return Err("not allowed"); }
+            let name = words.next().ok_or("missing app name")?;
+            let digest = words.next().and_then(super::appstore::parse_hex32).ok_or("bad download digest")?;
+            self.store.withdraw_bundle_review(name, digest);
+            return Ok(());
+        }
         let owner = self.apps[i].as_ref().map_or(String::new(), |a| a.owner.clone());
         if first == Some(".bundle-abort") {
             if let Some(name) = words.next() {
