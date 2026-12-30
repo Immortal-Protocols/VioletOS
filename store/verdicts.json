@@ -1,5 +1,5 @@
 {
-  "sequence": 3,
+  "sequence": 4,
   "reviewed": [
     {
       "date": "2026-12-29",
@@ -12,6 +12,18 @@
       },
       "repo_id": 1515757698,
       "sha256": "f41f733cf0462e6831f0bd0a3e5084730548b9eb685f687453ac08ec99d0f9ab"
+    },
+    {
+      "date": "2026-12-30",
+      "docker": {
+        "builder_sha256": "d70fef080c37ed86c663ce88ce95757db06ad6dccfd2e8ced1ccc4a6468cee57",
+        "owner_id": 1668967,
+        "rebuild_sha256": "d17a751cd5c52a39a1ec6b68a750004f59223b215b306520ee829bbaa50537b3",
+        "source_commit": "5bed2953a6b58d47517099054e01f93869089413",
+        "tag": "v0.5.0"
+      },
+      "repo_id": 1515757698,
+      "sha256": "d17a751cd5c52a39a1ec6b68a750004f59223b215b306520ee829bbaa50537b3"
     },
     {
       "date": "2026-12-29",
