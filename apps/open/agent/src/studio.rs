@@ -4,8 +4,8 @@
 //! phone; the ring above the text"): a black page set as ChatGPT sets a conversation. Empty, the
 //! ring over "What should we make?" in the middle, suggestions in tiles that scroll sideways,
 //! the composer at the foot ("Ask Violet", +, the microphone, the white round key). Talking, your
-//! words in a tile at the right, its words as the page's text with the ring above the newest and
-//! three small keys under it (copy, hear, again); while it thinks, "Thinking" beside the ring.
+//! words in a tile at the right, its words as the page's text with the ring above the newest;
+//! while it thinks, "Thinking" beside the ring.
 //!
 //! Measured on handoff/screens/owner-agent.json, owner-agent-typing.json, studio-agent-talk,
 //! studio-agent-thinking and studio-agent-talking. Lengths are logical points (360 × 800). The
@@ -70,9 +70,6 @@ const YOU_MAX: f32 = 0.82 * 336.;
 const YOU_PAD: (f32, f32) = (12., 18.);
 const YOU_R: f32 = 22.;
 /// The three keys under the newest answer: 36 across, 2 apart, from 24; their pictures 20.
-const ACT: f32 = 36.;
-const ACTS: [&str; 3] = ["copy", "volume", "refresh"];
-const ACTS_X: f32 = 24.;
 const GAP: f32 = 24.;
 
 /// The suggestions as Studio sets them (agent.js TIP2): what to do, then a soft second line.
@@ -369,11 +366,9 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
         Some(i) => Some(i),
         None => newest,
     };
-    let acts = if thinking || speaking { None } else { newest };
     struct Item<'a> {
         you: bool,
         ring: bool,
-        acts: bool,
         rows: Vec<String>,
         /// A mission's brief, shown as its card (faceplate.rs `MissionCard`).
         card: Option<MissionCard<'a>>,
@@ -384,9 +379,9 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
         .map(|(i, &(you, text))| {
             let card = if you { MissionCard::from_brief(text) } else { None };
             let rows = if card.is_some() { Vec::new() } else { wrap(f, body, text, if you { YOU_MAX - 2. * YOU_PAD.1 } else { WORDS_W }) };
-            Item { you, ring: ringed == Some(i), acts: acts == Some(i), rows, card }
+            Item { you, ring: ringed == Some(i), rows, card }
         })
-        .chain(std::iter::once(Item { you: false, ring: true, acts: false, rows: Vec::new(), card: None }).filter(|_| ringed == Some(said.len())))
+        .chain(std::iter::once(Item { you: false, ring: true, rows: Vec::new(), card: None }).filter(|_| ringed == Some(said.len())))
         .collect();
     let high = |it: &Item| {
         if it.card.is_some() {
@@ -399,9 +394,6 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
             let mut h = words;
             if it.ring {
                 h += RING + if it.rows.is_empty() { 0. } else { 10. };
-            }
-            if it.acts {
-                h += 10. + ACT;
             }
             h
         }
@@ -477,12 +469,6 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
                         crate::standalone::timing::visible();
                     }
                     f.label(cv, body, row, WORDS_X, words + body.line * i as f32, INK);
-                }
-                if it.acts {
-                    let ay = words + body.line * it.rows.len() as f32 + 10.;
-                    for (k, icon) in ACTS.iter().enumerate() {
-                        fp::icon(cv, icon, ACTS_X + k as f32 * (ACT + 2.) + 8., ay + 8., 20., DIM);
-                    }
                 }
             }
         }
