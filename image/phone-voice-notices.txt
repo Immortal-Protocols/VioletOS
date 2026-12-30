@@ -14,14 +14,10 @@ Phonon 31M English
 https://huggingface.co/gradium/phonon-31m-en/tree/a924866d9e6e2ad91fc3c797d3ef28587f021026
 Apache License 2.0. See LICENSE-APACHE.txt.
 
-Zoey, Spencer, Bryony and Easton voice embeddings
+Zoey voice embedding
 https://huggingface.co/gradium/phonon-voices/tree/0ee17205f254b5abc43b266c8a0f215565c352f7
 Apache License 2.0. See LICENSE-APACHE.txt.
-Voice IDs from the pinned Violet voice catalog
-Zoey NbpkqMVS3CJeq2j8
-Spencer JOW0vchyswkQUMDS
-Bryony gfP44RlHwr2kEwk7
-Easton LMDIYE0Oa377Qh6Z
+Voice ID NbpkqMVS3CJeq2j8 from the pinned Violet voice catalog.
 
 Smart Turn v3
 https://huggingface.co/mlx-community/smart-turn-v3/tree/74af1538ebace37b0fcc667a6a8a3d902d73eee0

@@ -958,6 +958,14 @@ def stamp_source(files, pin):
         files["etc/violet-commit"] = (f"{base_commit}\n".encode(), 0o100444)
 
 
+def add_voice_extras(files):
+    # Keep the sealed Zoey package identical across OS upgrades and rollbacks.
+    for name in ("bryony.safetensors", "easton.safetensors", "spencer.safetensors", "NOTICE.txt"):
+        files[f"etc/voice-extras/{name}"] = ((ROOT / "image/voice-extras" / name).read_bytes(), 0o100444)
+    files["etc/voice-extras/LICENSE-APACHE.txt"] = (
+        (ROOT / "image/phone-voice-licenses/LICENSE-APACHE.txt").read_bytes(), 0o100444)
+
+
 def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=False, board=None):
     """compress=True writes a VLZ1 ramdisk on AArch64 Pure and VGZ1 elsewhere.
     `arch` is the programs' architecture: VIOLET_ARCH (aarch64) unless given.
@@ -984,6 +992,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     from agent_support import configure
     support = configure(os.environ, arch, board, skip)
     if support:
+        add_voice_extras(files)
         support_bytes = json.dumps(support, sort_keys=True).encode()
         files["etc/agent-support.json"] = (support_bytes, 0o100444)
         (out.parent / "agent-support.json").write_bytes(support_bytes)

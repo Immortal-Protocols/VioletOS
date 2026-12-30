@@ -449,8 +449,14 @@ fn load_with_decoder(root: &Path, inline: bool) -> Result<Synth> {
     let voices = violet::faceplate::look::PHONE_VOICES;
     let mut builder = Synth::builder(cfg, root.join("model.safetensors"), Lang::En)
         .tokenizer_file(root.join("tokenizer.json"));
+    // The sealed factory pack already contains Zoey and the shared models.
+    #[cfg(not(test))]
+    let extras = Path::new("/etc/voice-extras");
+    #[cfg(test)]
+    let extras = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../image/voice-extras");
     for &name in voices {
-        builder = builder.add_voice(name, root.join(format!("{name}.safetensors")));
+        let dir: &Path = if name == "zoey" { root } else { &extras };
+        builder = builder.add_voice(name, dir.join(format!("{name}.safetensors")));
     }
     builder.voice(voices[0])
         .quant(ptts::synth::Quant::Q80)

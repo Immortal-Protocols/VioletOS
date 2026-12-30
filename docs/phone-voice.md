@@ -16,7 +16,7 @@ The factory installer preinstalls the sign-in browser, voice pack, Native Tools 
 
 Immutable versioned IDs let a prior OS select its existing support bytes during rollback. An ordinary OS update with unchanged support reuses the installed packages and carries no model payload. Changed-model delivery through Settings is deferred. The installer can stage different versions locally without deleting the prior ones, but this does not claim a shipped changed-model OTA flow.
 
-The voice pack contains Silero, Smart Turn, TinyASR and Phonon with four voice embeddings. Its read-only model files do not occupy the boot image. The four-voice build needs its matching voice bundle staged on existing phones. Older Zoey-only bundles remain available to earlier OS slots but do not satisfy this manifest. New factory setup installs the complete canonical voice pack. It requires no later model transfer.
+The factory voice pack contains Silero, Smart Turn, TinyASR, Phonon and Zoey. Both handset images carry Bryony, Spencer and Easton under `/etc/voice-extras` (768,408 bytes of embeddings before compression). A normal OS update brings these choices to phones with the existing factory pack. The base pack stays unchanged for rollback. Phones without a factory pack still need provisioning.
 
 Factory preparation uses the local kit's files through the existing sealed USB installer. It checks actual installed metadata, installs missing versions only, and retains earlier IDs. An interrupted transfer can resume without repeating completed packages. No account, pairing, chat or app-save data belongs in the kit.
 
