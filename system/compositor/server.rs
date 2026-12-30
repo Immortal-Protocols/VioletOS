@@ -813,7 +813,7 @@ pub struct Display {
     pub comp: Compositor,
     pub ui: Ui,
     band: Band,
-    tip_start: Option<u64>,
+    tip_start: Option<core::num::NonZeroU64>,
     /// What the band showed when it was last drawn (None: draw it).
     drawn_band: Option<(Mode, Band)>,
     /// The band is drawn over the app's own pixels (a board without a hardware layer, or one with
@@ -1929,7 +1929,7 @@ impl Display {
             if self.ask_retire != AskRetire::Idle {
                 at(ISLAND_ANIM_MS);
             }
-        } else if self.tip_start.is_some_and(|start| ui::tip_moving(now.saturating_sub(start), self.voice.reduced)) {
+        } else if self.tip_start.is_some_and(|start| ui::tip_moving(now.saturating_sub(start.get()), self.voice.reduced)) {
             at(ISLAND_ANIM_MS);
         } else if self.focused && !self.off && self.voice.animating() {
             at(VOICE_ANIM_MS);
@@ -2079,7 +2079,7 @@ impl Display {
         }
         let text = m.text();
         if m.tail[4] & LOCK_TIP != 0 && !asleep {
-            self.tip_start.get_or_insert(now);
+            self.tip_start.get_or_insert(core::num::NonZeroU64::new(now.max(1)).unwrap());
         } else {
             self.tip_start = None;
         }
@@ -3149,7 +3149,7 @@ impl Display {
             self.tip_start = None;
         }
         self.band.tip = self.tip_start.map_or(0, |start| {
-            ui::tip_frame(now.saturating_sub(start), self.voice.reduced, self.voice.active)
+            ui::tip_frame(now.saturating_sub(start.get()), self.voice.reduced, self.voice.active)
         });
         self.comp.top_rows = if self.over_app && self.voice.active && !self.edge_here && self.voice.style == ui::VoiceStyle::Edge {
             ui::CORNER_ROWS
