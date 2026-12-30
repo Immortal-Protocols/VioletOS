@@ -2657,6 +2657,35 @@ fn with_the_top_edge_the_agent_still_has_its_droplet_at_the_power_key() {
 }
 
 #[test]
+fn lock_tip_repaints_and_restores_the_app() {
+    let (mut d, mut p) = phone(None);
+    if cfg!(band_over_app) {
+        p.surface.fill(ui::HOME_BAND_BG);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    }
+    let flags = SYNC_FOCUSED | SYNC_APP;
+    let y = if cfg!(band_over_app) { 88 } else { 12 };
+    sync_voice(&mut d, &mut p, flags, "Home", 0, 0, 0);
+    let before = p.pixel(360, y);
+    sync_voice(&mut d, &mut p, flags, "Home", LOCK_TIP, 0, 0);
+    p.now += 1_000_000_000;
+    sync_voice(&mut d, &mut p, flags, "Home", LOCK_TIP, 0, 0);
+    assert_eq!(p.pixel(360, y), 0xff211b2c);
+    if !cfg!(band_over_app) {
+        // A standalone band has no room beside a privacy lamp.
+        sync_voice(&mut d, &mut p, flags | SYNC_MIC, "Home", LOCK_TIP, 0, 0);
+        assert_eq!(p.pixel(360, y), before);
+        assert_ne!(p.pixel(190, 32), before);
+        sync_voice(&mut d, &mut p, flags, "Home", LOCK_TIP, 0, 0);
+    }
+    assert_eq!(ui::tip_frame(100_000_000, true), 255);
+    assert_ne!(ui::tip_frame(100_000_000, false), 255);
+    p.now += 3_100_000_000;
+    sync_voice(&mut d, &mut p, flags, "Home", 0, 0, 0);
+    assert_eq!(p.pixel(360, y), before);
+}
+
+#[test]
 fn faceplate_band_shows_live_voice_bars_and_routes_short_taps() {
     let (mut d, mut p) = phone(None);
     if cfg!(band_over_app) {

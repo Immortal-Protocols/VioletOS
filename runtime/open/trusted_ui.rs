@@ -909,6 +909,9 @@ impl Runtime {
             let state = if st().agent_paired == Some(true) { "1|idle|0" } else { "0|unpaired|0" };
             self.ephemeral_settings.insert(String::from("agent.ui"), String::from(state));
         }
+        if self.power.lock_tip.visible(now) {
+            v_flags |= LOCK_TIP;
+        }
         let voice_word = (v_flags as u32) | ((v_out as u32) << 8) | ((v_in as u32) << 16);
         if st().battery_checked.is_none_or(|t| now.saturating_sub(t) >= 30_000_000_000) {
             let battery = super::request(GET, POWER, 0);

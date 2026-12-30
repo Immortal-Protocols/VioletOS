@@ -1444,3 +1444,58 @@ mod night_light {
         }
     }
 }
+
+/// On the overlay the tip floats below the camera. On a separate band it
+/// fits inside the band's own rows. Neither path takes any input.
+pub const TIP_ROWS: u32 = 148;
+const TIP_TEXT: &[u8] = include_bytes!("lock-tip.alpha");
+
+pub fn tip_moving(ns: u64, reduced: bool) -> bool {
+    !reduced && (ns < 800_000_000 || (3_700_000_000..4_000_000_000).contains(&ns))
+}
+
+/// Keep the resting frame identical so a still page needs no repaints.
+/// The low byte is opacity, the high byte lights the lock twice.
+pub fn tip_frame(ns: u64, reduced: bool) -> u16 {
+    if ns >= 4_000_000_000 { return 0; }
+    if reduced { return 255; }
+    let ms = (ns / 1_000_000) as u16;
+    let t = ms.min(4000 - ms).min(260) as f32 / 260.;
+    let opacity = (255. * t * t * (3. - 2. * t)) as u16;
+    let beat = ms.abs_diff(350).min(ms.abs_diff(620));
+    opacity | (125u16.saturating_sub(beat) * 2) << 8
+}
+
+pub fn lock_tip(p: &mut Pen<impl Hardware>, frame: u16, overlay: bool) {
+    if frame == 0 { return; }
+    const TEXT_W: u32 = TIP_TEXT.len() as u32 / 40;
+    const WIDTH: u32 = TEXT_W + 92;
+    const LEFT: u32 = (W - WIDTH) / 2;
+    let alpha = frame as u8 as u32;
+    let top = if overlay { TIP_ROWS - 68 - (255 - alpha) / 32 } else { 4 };
+    let violet = blend(0xffcb_afff, 0xffff_ffff, (frame >> 8) as u32);
+    for y in top.max(p.clip.y0)..(top + 64).min(p.clip.y1) {
+        let Some((start, row)) = p.span(y, LEFT, LEFT + WIDTH) else { continue };
+        let dy = y - top;
+        for (i, px) in row.iter_mut().enumerate() {
+            let dx = start + i as u32 - LEFT;
+            let shape = |x, y, w, h, r| round_cover(x, y, w, h, r, r, dx as f32 + 0.5, dy as f32 + 0.5);
+            let mut ink = 0xff211b2c;
+            let mut a = alpha;
+            if dx < 32 || dx >= WIDTH - 32 || dy == 0 || dy == 63 {
+                a = (alpha as f32 * shape(0., 0., WIDTH as f32, 64., 32.)) as u32;
+                let inner = shape(1., 1., WIDTH as f32 - 2., 62., 31.);
+                ink = blend(0xff79688f, ink, (inner * 255.) as u32);
+            }
+            if (22..51).contains(&dx) {
+                let shackle = shape(27., 16., 18., 23., 9.) - shape(30., 19., 12., 20., 6.);
+                let body = shape(23., 29., 26., 19., 5.) - shape(34., 35., 4., 7., 2.);
+                ink = blend(ink, violet, (shackle.max(body) * 255.) as u32);
+            } else if (66..66 + TEXT_W).contains(&dx) && (12..52).contains(&dy) {
+                let mask = TIP_TEXT[((dy - 12) * TEXT_W + dx - 66) as usize];
+                ink = blend(ink, 0xfffaf7ff, mask as u32);
+            }
+            *px = source_over(*px, ink, a);
+        }
+    }
+}

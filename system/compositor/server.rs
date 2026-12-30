@@ -518,6 +518,7 @@ fn job_buf() -> &'static mut Job {
 /// The band's content as the Open Runtime gave it last.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Band {
+    tip: u16,
     status: u32,
     /// In Studio's print (the Open Runtime's SYNC: the look's `form`, tail[7] bit 1).
     studio: bool,
@@ -812,6 +813,7 @@ pub struct Display {
     pub comp: Compositor,
     pub ui: Ui,
     band: Band,
+    tip_start: Option<u64>,
     /// What the band showed when it was last drawn (None: draw it).
     drawn_band: Option<(Mode, Band)>,
     /// The band is drawn over the app's own pixels (a board without a hardware layer, or one with
@@ -1043,11 +1045,12 @@ pub struct Display {
 impl Display {
     pub fn new() -> Display {
         *printed() = [ui::Droplet::new(); 2];
-        let band = Band { status: 0, studio: false, ground: None, title: [0; TITLE], len: 0, app: false, installed: false, indicators: 0 };
+        let band = Band { tip: 0, status: 0, studio: false, ground: None, title: [0; TITLE], len: 0, app: false, installed: false, indicators: 0 };
         Display {
             comp: Compositor::new(),
             ui: Ui::new(),
             band,
+            tip_start: None,
             drawn_band: None,
             over_app: false,
             alpha_band_live: false,
@@ -1926,6 +1929,8 @@ impl Display {
             if self.ask_retire != AskRetire::Idle {
                 at(ISLAND_ANIM_MS);
             }
+        } else if self.tip_start.is_some_and(|start| ui::tip_moving(now.saturating_sub(start), self.voice.reduced)) {
+            at(ISLAND_ANIM_MS);
         } else if self.focused && !self.off && self.voice.animating() {
             at(VOICE_ANIM_MS);
         }
@@ -2073,7 +2078,12 @@ impl Display {
             self.revoke_screen_share(true);
         }
         let text = m.text();
-        let mut band = Band { status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), studio: m.tail[7] & 2 != 0, ground: crate::protocol::sync_ground(m.value), title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
+        if m.tail[4] & LOCK_TIP != 0 && !asleep {
+            self.tip_start.get_or_insert(now);
+        } else {
+            self.tip_start = None;
+        }
+        let mut band = Band { tip: 0, status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), studio: m.tail[7] & 2 != 0, ground: crate::protocol::sync_ground(m.value), title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
         band.indicators = (m.value & SYNC_MIC != 0) as u32 | ((m.value & SYNC_CAM != 0) as u32) << 1 | self.own_lamps();
         for &b in text[..TITLE].iter().take_while(|&&b| b != 0) {
             band.title[band.len] = trusted::clean(b);
@@ -3135,7 +3145,15 @@ impl Display {
             && mode == Mode::App && (!hw.has_open_layer() || hw.open_layer_alpha());
         self.comp.scene.set_band(BAND_H);
         self.comp.scene.set_under(self.over_app);
-        self.comp.top_rows = if self.over_app && self.voice.active && !self.edge_here && self.voice.style == ui::VoiceStyle::Edge {
+        if mode != Mode::App || self.off || !self.focused {
+            self.tip_start = None;
+        }
+        self.band.tip = self.tip_start.map_or(0, |start| {
+            ui::tip_frame(now.saturating_sub(start), self.voice.reduced)
+        });
+        self.comp.top_rows = if self.over_app && self.band.tip != 0 {
+            ui::TIP_ROWS
+        } else if self.over_app && self.voice.active && !self.edge_here && self.voice.style == ui::VoiceStyle::Edge {
             ui::CORNER_ROWS
         } else {
             0
@@ -4113,6 +4131,7 @@ impl Display {
         }
         if band_row {
             self.print_header(pen, y, self.shown_status(), &j.voice, j.palette);
+            ui::lock_tip(pen, self.band.tip, true);
         }
         if band_row {
             self.says_seen(pen);
@@ -4634,6 +4653,9 @@ impl Display {
                     ui::band_system_on(&mut pen, mode, self.band.indicators, self.band.status, self.ui.studio, self.band.ground);
                 } else {
                     ui::band_app_on(&mut pen, self.band.status, self.band.indicators, &self.band_voice(), self.band.studio, self.band.ground);
+                    if self.band.indicators == 0 {
+                        ui::lock_tip(&mut pen, self.band.tip, false);
+                    }
                     self.says_seen(&mut pen);
                 }
             }
