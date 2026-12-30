@@ -46,7 +46,7 @@ $(VENV)/.deps: tools/requirements-sel4.txt
 ok = next((c for c in cands if c and os.path.exists(c) and subprocess.run([c,"-c","import sys; raise SystemExit(0 if sys.version_info >= (3,10) else 1)"]).returncode == 0), ""); \
 print(ok)' ); \
 	test -n "$$PY" || { echo "Error: Python >= 3.10 is required for tools/requirements-sel4.txt (zopfli>=0.4.0)" >&2; exit 1; }; \
-	if ! $(VENV)/bin/python -c 'import sys, zopfli, yaml, jinja2, jsonschema, lxml, pyfdt; raise SystemExit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then \
+	if ! $(VENV)/bin/python -c 'import sys, zopfli, yaml, jinja2, jsonschema, lxml.etree, pyfdt; raise SystemExit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then \
 		rm -rf $(VENV); \
 		"$$PY" -m venv $(VENV); \
 		$(VENV)/bin/python -m pip install -q -r $<; \

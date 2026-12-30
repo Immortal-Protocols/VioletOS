@@ -1175,7 +1175,7 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
                 if package.range(of: "^mod[0-9a-f]{9}$", options: .regularExpression) != nil { throw Failure.unregisteredWorkspace }
                 return nil
             }
-            guard fresh.folder.path == folder.path, fresh.package == package, !catalog.isReserved(package),
+            guard fresh.folder.standardizedFileURL.path == folder.path, fresh.package == package, !catalog.isReserved(package),
                   BuildCardSource.existing(package, in: folder) == fresh.language,
                   let language = ProjectCatalog.Language(rawValue: fresh.language.rawValue) else { throw Failure.unregisteredWorkspace }
             let canonical = try canonicalToolRoot(folder, package: package)
