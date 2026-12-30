@@ -102,7 +102,7 @@ fn everything_is_found_by_the_words_it_had_before() {
         ("dark appearance", "Dark"), ("theme", "Dark"), ("touch signals", "Vibration"), ("sound and touch", "Sound"),
         ("gap between tiles everywhere", "Spacing in apps"), ("layout", "Tiles or a list"), ("search bar", "Search field"),
         ("privacy", MAY_USE), ("app permissions", MAY_USE), ("position", MAY_USE), ("violet shield", WATCHES), ("strict", BREAKS), ("agent", "Violet"),
-        ("screen access", "See the screen"), ("summon", "Use the side key"), ("power key", "Use the side key"), ("agent's button", "Violet\u{2019}s key"), ("model", "Model"), ("who answers", "Model"), ("how long she thinks", THINKING),
+        ("screen access", "See the screen"), ("summon", "Use the side button"), ("power key", "Use the side button"), ("agent's button", "Violet\u{2019}s key"), ("model", "Model"), ("who answers", "Model"), ("how long she thinks", THINKING),
         ("update", "Software update"), ("power", "Power off"), ("reboot", "Restart"), ("device", "System"), ("about", "System"), ("version", "Software update"),
         ("round trip", "Test the connection"), ("meter", "Stop at 100 MB a day"), ("carrier", "Mobile data"), ("ip version", "IP version"), ("access point", "Access point"),
         ("usb access", "A computer may use this phone"), ("time zone", "Date and time"), ("turn off", "Passcode"), ("fingerprint", "Fingers"), ("kernel", "For developers"), ("temperature", "For developers"),
@@ -277,8 +277,8 @@ fn a_page_is_rows() {
     studio(false);
     let st = full();
     let on = |p: Page| words(&page(p, &st, &Seen::default()));
-    assert_eq!(on(Page::Agent), ["Your Mac: Paired", "[She may]", "See the screen", "Listen through the microphone", "Look through the camera", "Install apps when they are ready", "Speak replies to Mac messages", "[Call her]", "Use the side key", "Swipe in from the right edge", "Model: GPT-6.2 Sol"]);
-    assert_eq!((heading(Page::Mac, &st, &Seen::default()).as_str(), on(Page::Mac)), ("Your Mac", vec!["Pair another Mac".to_string(), "Unpair this Mac".into()]));
+    assert_eq!(on(Page::Agent), ["Your Mac: Paired", "[Brain]", "Model: GPT-6.2 Sol", "[Talk to Violet]", "Use the side button", "Swipe in from the right edge", "[Permissions]", "See the screen", "Use the microphone", "Use the camera", "[Apps and replies]", "Install apps when ready", "Speak replies to Mac messages"]);
+    assert_eq!((heading(Page::Mac, &st, &Seen::default()).as_str(), on(Page::Mac)), ("Your Mac", vec!["Unpair this Mac".to_string()]));
     assert_eq!(on(Page::Model), ["Violet", "GPT-6.2 Sol", "GPT-6.1 Terra", "Thinking"]);
     assert_eq!(on(Page::Cellular), ["Mobile data", "[Connected]", "Violet Mobile", "Test the connection", CALLS]);
     assert_eq!(on(Page::Display), ["Brightness", "Night light", "Reduce motion", "[Text size]"]);
@@ -358,6 +358,40 @@ fn the_keyboard_and_its_languages_have_their_pages() {
     // and a search finds them, by what they are called in English too
     for (asked, first) in [("keyboard", "Keyboard"), ("languages", "Languages"), ("german", "Deutsch"), ("french", "Français"), ("qwertz", "Deutsch")] {
         assert!(names(asked, &st).iter().any(|n| n == first), "{asked}: {:?}", names(asked, &st));
+    }
+    look::wear(look::Settings::default());
+}
+
+#[test]
+fn phone_account_and_mac_pairing_are_independent() {
+    let _held = look::hold_worn();
+    studio(false);
+    for phone in [false, true] {
+        for mac in [false, true] {
+            for local in [false, true] {
+                let st = Status { phone_available: true, phone_signed_in: phone,
+                    phone_selected: local, agent_paired: mac, mac_name: "Mac Studio".into(), ..full() };
+                let screen = agent(&st);
+                let lines = words(&screen);
+                let has = |s: &str| lines.iter().any(|line| line == s);
+                assert_eq!(has("ChatGPT: Signed in"), phone);
+                assert_eq!(has("(Sign in with ChatGPT)"), !phone);
+                assert_eq!(has("Mac Studio: Paired"), mac);
+                assert_eq!(has("(Pair a Mac)"), !mac);
+                assert_eq!(has("[Brain]"), mac || phone);
+                assert!(has("See the screen"));
+                let route = screen.iter().find_map(|p| match p {
+                    Piece::Choice { key: "violetRoute", chosen, acts, .. } => {
+                        assert_eq!(acts, &[Act::AgentAt("phone"), Act::AgentAt("mac")]);
+                        Some(*chosen)
+                    }
+                    _ => None,
+                });
+                assert_eq!(route, (phone && mac).then_some(usize::from(!local)));
+                let manage = words(&page(Page::Mac, &st, &Seen::default()));
+                assert_eq!(manage, [if mac { "Unpair this Mac" } else { "Pair a Mac" }]);
+            }
+        }
     }
     look::wear(look::Settings::default());
 }

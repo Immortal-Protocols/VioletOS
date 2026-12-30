@@ -503,6 +503,7 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
     let rule = match (verb, arg) {
         // Where the agent connects: the developer or a system app only.
         ("set", Some("relay" | "stun")) => SYSTEM | USB,
+        ("set", Some("agent.prefs")) => return if (c.settings && c.front && !c.locked && !c.covered) || (c.opener && !c.home && !c.edge && !c.usb) { Ok(()) } else { Err("error not allowed\n") },
         ("set", Some("agent.offer")) => return if c.opener && !c.home && !c.usb { Ok(()) } else { Err("error not allowed\n") },
         ("set", Some(key)) if key.starts_with("fp.night") => {
             let manual = matches!(key, "fp.nightLight" | "fp.nightWarm");

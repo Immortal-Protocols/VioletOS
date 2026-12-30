@@ -2890,6 +2890,22 @@ fn top_edge_prioritizes_live_voice_and_never_reports_a_build_percentage() {
 
 // Existing paired phones keep Mac on their first upgrade. New, unpaired phones
 // can sign in and use Phone immediately; an explicit Phone selection persists.
+fn settings_model(view: &Agent) -> String {
+    let id = view.models.selected.as_deref().unwrap_or("");
+    let choice = view.models.options.iter().find(|o| o.id == id);
+    let name = choice.and_then(|o| {
+        let selected = o.model.as_deref()?;
+        o.models.iter().find(|m| m.id == selected).map(|m| m.name.as_str()).or(Some(selected))
+    }).unwrap_or_else(|| match id {
+        "" => "On your Mac",
+        "phone" => "ChatGPT",
+        _ => models::label(id),
+    });
+    let mut value = name.split_whitespace().collect::<Vec<_>>().join("~");
+    while value.len() > 64 { value.pop(); }
+    value
+}
+
 fn start_in_phone(paired: bool, saved: Option<&str>) -> bool {
     !paired || saved == Some("phone")
 }
@@ -3140,6 +3156,8 @@ fn main() {
     let mut last_voice_active = false;
     let mut mic_glow_level: f32 = 0.0;
     let mut last_cmd = String::new();
+    let mut settings_snapshot = None;
+    let mut settings_target: Option<String> = None;
     let mut voice_command_token = String::from("-");
     let mut last_voice_command_token = String::new();
     let mut last_voice_muted = true;
@@ -3433,6 +3451,46 @@ fn main() {
                     warmed=true;
                 }
             }
+            // Settings owns the request. Switch through the regular route change so
+            // each conversation keeps its draft, model service and voice lifecycle.
+            if !setup.active() {
+                let pref = violet::sys("get agent.prefs");
+                let dest = pref.trim();
+                if matches!(dest, "phone" | "mac" | "account" | "signin" | "model" | "pair") {
+                    if violet::sys("set agent.prefs -").trim() == "ok" {
+                        settings_target = Some(dest.to_owned());
+                    }
+                }
+                if let Some(target) = settings_target.as_deref() {
+                    let phone = enabled && match target {
+                        "phone" | "account" | "signin" => true,
+                        "mac" | "pair" => false,
+                        _ => on_phone,
+                    };
+                    let current = if on_phone { local.as_deref_mut().unwrap() } else { &mut a };
+                    if phone != on_phone {
+                        current.change_route = true;
+                    } else if matches!(target, "phone" | "mac") || current.focused {
+                        match target {
+                            "signin" | "account" if phone => {
+                                current.models.open = false;
+                                current.phone_menu("account");
+                                if target == "signin" && current.phone_settings() {
+                                    current.start_setup_login();
+                                }
+                            }
+                            "model" => {
+                                current.retry_phone_models();
+                                current.models.open = true;
+                                current.composer.attachment_menu = false;
+                            }
+                            _ => {}
+                        }
+                        current.dirty = true;
+                        settings_target = None;
+                    }
+                }
+            }
             if !on_phone { a.receive_send(); }
             let cmd_raw = violet::sys("get agent.cmd");
             let cmd_s = cmd_raw.trim();
@@ -3449,7 +3507,16 @@ fn main() {
                         #[cfg(not(feature="phone-live"))]
                         if matches!(verb,"end"|"mute"|"barge"){local.as_deref_mut().unwrap().cancel_phone_mic();}
                     }
-                    if !on_phone && a.handle_agent_cmd(verb) {
+                    // Settings revokes the saved Mac peer even when Phone is active.
+                    if verb == "unpair" {
+                        a.unpair(true);
+                        if !a.paired() {
+                            if let Some(view) = local.as_deref_mut() {
+                                view.set_phone_paired(false);
+                                if !on_phone { a.change_route = true; }
+                            }
+                        }
+                    } else if !on_phone && a.handle_agent_cmd(verb) {
                         while mic_rx.try_recv().is_ok() {}
                     }
                 }
@@ -3463,6 +3530,21 @@ fn main() {
             }
             let phone_phase = local.as_deref().map_or("idle", |v|v.phone_voice_phase());
             let phone_ready = local.as_deref().is_some_and(|v|v.phone_voice_ready());
+            let active_view = if on_phone { local.as_deref().unwrap() } else { &a };
+            let mac = if a.paired() {
+                let name = a.mac_name().replace(['|', '~'], " ").split_whitespace().collect::<Vec<_>>().join("~");
+                let mut name = name;
+                while name.len() > 62 { name.pop(); }
+                format!("{}|{}", name, u8::from(a.session.is_some()))
+            } else { "-".into() };
+            let snapshot = (phone_ready, on_phone, settings_model(active_view), mac);
+            if settings_snapshot.as_ref() != Some(&snapshot) {
+                let state = if !enabled { "off" } else if phone_ready { "signed" } else { "out" };
+                violet::sys(&format!("set agent.account {state}"));
+                violet::sys(&format!("set agent.model {}", snapshot.2));
+                violet::sys(&format!("set agent.mac {}", snapshot.3));
+                settings_snapshot = Some(snapshot);
+            }
             if on_phone && cfg!(feature="phone-voice") {
                 let voice_mode = if phone_ready { if cfg!(feature="phone-live"){"phone-live"}else{"ptt"} } else { "text" };
                 if violet::sys("get agent.voice").trim() != voice_mode {

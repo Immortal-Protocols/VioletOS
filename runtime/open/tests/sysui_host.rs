@@ -1052,3 +1052,17 @@ fn phone_voice_settings_belong_to_system_controls_and_cancellation_survives_cove
     assert!(phone_voice_value_allowed("agent.voice","phone-live",false));
     assert!(!phone_voice_value_allowed("agent.voice","whatever",false));
 }
+
+#[test]
+fn settings_requests_are_sent_by_settings_and_consumed_by_agent() {
+    let settings = Caller { settings: true, system: true, front: true, ..Default::default() };
+    let agent = Caller { system: true, opener: true, ..Default::default() };
+    let allowed = |c: &Caller| may("set", Some("agent.prefs"), c).is_ok();
+    assert!(allowed(&settings) && allowed(&agent));
+    assert!(!allowed(&Caller { locked: true, ..settings }));
+    assert!(!allowed(&Caller { front: false, ..settings }));
+    assert!(!allowed(&Caller { covered: true, ..settings }));
+    assert!(!allowed(&Caller { home: true, ..agent }));
+    assert!(!allowed(&Caller { edge: true, ..agent }));
+    assert!(!allowed(&Caller { front: true, ..Default::default() }));
+}
