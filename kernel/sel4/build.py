@@ -54,6 +54,15 @@ def source(package, destination):
             subprocess.run(["tar", "xf", archive, "-C", tmp], check=True)
             (Path(tmp) / name).rename(destination)
 
+def fetch_moto_radio():
+    """Both Moto G Pure architectures compile these into Radio."""
+    supplicant = ("wpa_supplicant-2.11", "https://w1.fi/releases/wpa_supplicant-2.11.tar.gz",
+                  "912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a")
+    source(supplicant, BUILD/supplicant[0])
+    lwip = ("lwip-STABLE-2_2_1_RELEASE", "https://codeload.github.com/lwip-tcpip/lwip/tar.gz/refs/tags/STABLE-2_2_1_RELEASE",
+            "ce0b7461c0ad9602c376f0bf07c5eb7253b48c7bf66f011c6bf3e2a96731c539")
+    source(lwip, BUILD/lwip[0])
+
 def fetch_shared():
     """The pinned sources every target compiles against (dtc's libfdt, BearSSL),
     for the AArch64 builds, which do not run build_target."""
@@ -117,12 +126,7 @@ def build_target(target,out):
     bear=BEARSSL
     source(bear,BUILD/bear[0])
     if target == "moto":
-        supplicant = ("wpa_supplicant-2.11", "https://w1.fi/releases/wpa_supplicant-2.11.tar.gz",
-                      "912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a")
-        source(supplicant, BUILD/supplicant[0])
-        lwip = ("lwip-STABLE-2_2_1_RELEASE", "https://codeload.github.com/lwip-tcpip/lwip/tar.gz/refs/tags/STABLE-2_2_1_RELEASE",
-                "ce0b7461c0ad9602c376f0bf07c5eb7253b48c7bf66f011c6bf3e2a96731c539")
-        source(lwip, BUILD/lwip[0])
+        fetch_moto_radio()
     board=PORT/"board"
     plat=src/"src/plat/ellis"
     plat.mkdir(exist_ok=True)

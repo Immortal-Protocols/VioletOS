@@ -479,6 +479,22 @@ fn battery_details_are_only_for_settings_while_visible() {
 }
 
 #[test]
+fn only_the_uncovered_top_edge_may_switch_radios() {
+    let edge = Caller { system: true, edge: true, ..Default::default() };
+    for arg in [None, Some("wifi"), Some("bluetooth")] {
+        assert!(may("radios", arg, &edge).is_ok());
+        for caller in [
+            Caller { edge: false, front: true, ..edge },
+            Caller { usb: true, ..edge },
+            Caller { locked: true, ..edge },
+            Caller { covered: true, ..edge },
+        ] {
+            assert!(may("radios", arg, &caller).is_err());
+        }
+    }
+}
+
+#[test]
 fn sys_command_table() {
     let app = Caller::default();
     let front = Caller { front: true, ..app };
@@ -1014,4 +1030,25 @@ fn night_light_controls() {
         assert!(!allowed(Caller { front: false, ..settings }));
         assert!(!allowed(Caller { front: true, ..Caller::default() }));
     }
+}
+
+#[test]
+fn phone_voice_settings_belong_to_system_controls_and_cancellation_survives_covering() {
+    for owner in ["/apps/home", "/apps/agent", "/apps/topedge"] {
+        assert_eq!(phone_voice_setting_allowed(owner,"agent.voice","ptt",false),owner == "/apps/agent");
+        assert_eq!(phone_voice_setting_allowed(owner,"agent.voice","phone-live",false),owner == "/apps/agent");
+        assert!(phone_voice_setting_allowed(owner,"agent.hold","home-1:down",false));
+        assert!(!phone_voice_setting_allowed(owner,"agent.hold","home-1:down",true));
+        assert!(phone_voice_setting_allowed(owner,"agent.hold","home-1:cancel",true));
+        assert!(phone_voice_setting_allowed(owner,"agent.hold","home-1:send",true));
+    }
+    for owner in ["/apps/game", "/apps/agent-copy", ""] {
+        assert!(!phone_voice_setting_allowed(owner,"agent.hold","game:down",false));
+        assert!(!phone_voice_setting_allowed(owner,"agent.voice","ptt",false));
+        assert!(phone_voice_setting_allowed(owner,"weather.city","Paris",false));
+    }
+    assert!(phone_voice_value_allowed("agent.hold","-",true));
+    assert!(!phone_voice_value_allowed("agent.hold",":down",false));
+    assert!(phone_voice_value_allowed("agent.voice","phone-live",false));
+    assert!(!phone_voice_value_allowed("agent.voice","whatever",false));
 }

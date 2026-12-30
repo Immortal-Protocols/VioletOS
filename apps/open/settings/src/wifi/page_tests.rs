@@ -419,3 +419,39 @@ fn films() {
     }
     look::wear(look::Settings::default());
 }
+
+/// The keyboard has its fingers itself here too: letters are written as they lift, the key at the foot joins, its menu comes and goes, and a held space bar leads the caret.
+#[test]
+fn the_keyboard_of_a_password_is_the_one_of_every_page() {
+    let _look = look::hold_worn();
+    look::wear(look::settings_from(look::PHONE_BASE));
+    let mut app = lab();
+    let net = at(7, "VIOLET HOME", -50, Security::Wpa2);
+    app.ask_password(net, "blue lamp".into(), None);
+    rest(&mut app);
+    let text = |app: &App| if let Page::Password { text, .. } = &app.page { text.clone() } else { panic!("the password page") };
+    let mut poll = Instant::now() + Duration::from_secs(60);
+    let mut goes = |app: &mut App, ms: u64| { let end = Instant::now() + Duration::from_millis(ms); while Instant::now() < end { app.tick(&mut poll); std::thread::sleep(Duration::from_millis(8)); } };
+    let px = |v: f32| (v * fp::SCALE) as i32;
+    let top = keyboard::TOP as f32 / fp::SCALE;
+    app.touch(TOUCH_DOWN, px(22.0), px(top + 65.0), 0);
+    app.touch(TOUCH_UP, px(22.0), px(top + 65.0), 0);
+    assert_eq!(text(&app), "blue lampq");
+    app.touch(TOUCH_DOWN, px(322.0), px(764.0), 0);
+    app.touch(TOUCH_UP, px(322.0), px(764.0), 0);
+    goes(&mut app, 700);
+    assert!(app.keyboard.reaches_over());
+    app.touch(TOUCH_DOWN, px(60.0), px(200.0 + keyboard::BELOW), 0);
+    app.touch(TOUCH_UP, px(60.0), px(200.0 + keyboard::BELOW), 0);
+    goes(&mut app, 700);
+    drawn(&app);
+    assert!(!app.keyboard.reaches_over());
+    app.touch(TOUCH_DOWN, px(180.0), px(top + 211.0), 0);
+    goes(&mut app, 650);
+    app.touch(TOUCH_MOVE, px(130.0), px(top + 211.0), 0);
+    goes(&mut app, 60);
+    app.touch(TOUCH_UP, px(130.0), px(top + 211.0), 0);
+    goes(&mut app, 300);
+    assert!(app.field.at(&text(&app)) < 8 && text(&app) == "blue lampq", "{}", app.field.at(&text(&app)));
+    look::wear(look::Settings::default());
+}

@@ -30,6 +30,11 @@ impl Drop for Turn {
     }
 }
 impl Turn {
+    #[cfg(test)]
+    pub(super) fn held_for_test() -> Self {
+        let (_,rx)=mpsc::channel();
+        Self {state: Arc::new(AtomicU8::new(HELD)), rx}
+    }
     pub(super) fn start() -> Result<Self> {
         let state = Arc::new(AtomicU8::new(HELD));
         let capture = state.clone();
@@ -49,6 +54,19 @@ impl Turn {
             .map_err(|_| "Could not start voice input.")?;
         Ok(Self { state, rx })
     }
+    #[cfg(feature="phone-live")]
+    pub(super) fn transcribe(pcm:Vec<f32>)->Result<Self>{
+        let state=Arc::new(AtomicU8::new(RELEASED));let cancel=state.clone();let(tx,rx)=mpsc::channel();
+        std::thread::Builder::new().name("phone-asr".into()).spawn(move||{
+            let result=models().and_then(|m|{
+                if cancel.load(Ordering::Acquire)!=RELEASED {return Err("Cancelled");}
+                recognize(m,&pcm)
+            });
+            let _=tx.send(result);
+        }).map_err(|_|"Could not start transcription.")?;
+        Ok(Self{state,rx})
+    }
+    pub(super) fn recording(&self) -> bool { self.state.load(Ordering::Acquire) == HELD }
     pub(super) fn release(&self) -> bool {
         self.state
             .compare_exchange(HELD, RELEASED, Ordering::AcqRel, Ordering::Relaxed)
@@ -66,6 +84,8 @@ impl Turn {
 // this lock. A cancelled turn and the next turn share any load in progress,
 // and a missing or damaged model can be replaced without restarting Agent.
 static MODELS: OnceLock<tinyasr::Models> = OnceLock::new();
+#[cfg(feature="phone-live")]
+pub(super) fn warm() -> Result<()> { models().map(|_| ()) }
 fn models() -> Result<&'static tinyasr::Models> {
     static LOAD: Mutex<()> = Mutex::new(());
     if let Some(models) = MODELS.get() {
@@ -74,8 +94,11 @@ fn models() -> Result<&'static tinyasr::Models> {
     let _guard = LOAD.lock().map_err(|_| MODEL)?;
     if MODELS.get().is_none() {
         let t = Instant::now();
-        let models = load(Path::new("/data"))?;
+        super::support::ensure("agent-zoey").map_err(|_| "Couldn’t prepare voice. Check Wi-Fi and retry.")?;
+        let root = if Path::new("/apps/agent-zoey/agent.ptt-c2e03f26-vad").exists() { "/apps/agent-zoey" } else { "/data" };
+        let models = load(Path::new(root))?;
         let _ = MODELS.set(models);
+        #[cfg(feature="phone-timing")]
         println!(
             "agent: speech models loaded in {} ms",
             t.elapsed().as_millis()
@@ -204,6 +227,7 @@ fn recognize(models: &tinyasr::Models, pcm: &[f32]) -> Result<String> {
         }
         line.push_str(&w.text);
     }
+    #[cfg(feature="phone-timing")]
     println!(
         "agent: {} ms speech decoded in {} ms",
         pcm.len() / 16,

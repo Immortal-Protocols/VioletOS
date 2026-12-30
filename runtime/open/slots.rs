@@ -34,7 +34,7 @@ pub const APP_MAX: usize = 15;
 pub const APP_FLOOR: usize = 2;
 /// Apps not holding slots yet whose floors the app in front leaves free.
 pub const HEADROOM: usize = 2;
-/// Set in `alloc`'s `apps`: the owner is (part of) the app in front.
+/// Foreground socket budget for the visible app or the built-in Agent.
 pub const FRONT: usize = 1 << 16;
 /// This app has its share.
 pub const EMFILE: i32 = -24;
@@ -144,6 +144,23 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_can_start_a_reply_behind_another_app() {
+        let mut t = Table::new();
+        let apps = 12;
+        let agent = 101;
+        for _ in 0..4 { t.alloc(agent, SLOTS, apps | FRONT).unwrap(); }
+        for _ in 0..6 { t.alloc(200, SLOTS, apps | FRONT).unwrap(); }
+        // With 22 slots free, the ordinary background budget denies a fifth.
+        assert_eq!(t.alloc(agent, SLOTS, apps), Err(EMFILE));
+        t.alloc(agent, SLOTS, apps | FRONT).unwrap();
+        while t.alloc(agent, SLOTS, apps | FRONT).is_ok() {}
+        for _ in 0..RESERVED { t.alloc(SYSTEM, SLOTS, apps).unwrap(); }
+        for id in 201..201 + HEADROOM as u32 {
+            for _ in 0..APP_FLOOR { t.alloc(id, SLOTS, apps).unwrap(); }
+        }
+    }
 
     #[test]
     fn one_app_cannot_take_everything() {

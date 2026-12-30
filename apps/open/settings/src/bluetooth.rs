@@ -7,7 +7,7 @@ use std::time::Instant;
 use violet::faceplate::{feel, scroll::{self, Scroller}, spring::Glide};
 mod output;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 
 use super::faceplate::{self as fpage, Dialog, Lamp, Notice};
 use super::{stack::Stack, studio};
@@ -44,6 +44,7 @@ pub struct Nearby {
 pub struct Model {
     pub ready: bool,
     pub down: bool,
+    open_error: Option<io::ErrorKind>,
     le_scan: bool,
     inquiry: bool,
     unavailable: bool,
@@ -331,6 +332,9 @@ impl App {
     /// The page opens: the device, the bonds, a scan.
     pub fn enter(&mut self) {
         use std::os::unix::fs::OpenOptionsExt;
+        self.enter_with(std::fs::OpenOptions::new().read(true).write(true).custom_flags(0o4000).open(DEVICE));
+    }
+    fn enter_with(&mut self, device: io::Result<File>) {
         self.exit = false;
         self.scroll.set(0.0);
         self.down_y = None;
@@ -347,7 +351,7 @@ impl App {
         self.presses.clear();
         self.model = Model::default();
         self.checked_jack = None;
-        self.dev = std::fs::OpenOptions::new().read(true).write(true).custom_flags(0o4000).open(DEVICE).ok();
+        self.dev = device.inspect_err(|e| self.model.open_error = Some(e.kind())).ok();
         if self.dev.is_none() {
             self.model.note = "Bluetooth is not available".into();
             self.model.note_bad = true;

@@ -80,6 +80,19 @@ class FogonaHost(unittest.TestCase):
         self.assertEqual((done.returncode, done.said), (say.REFUSED, [sentence]), args)
         return done
 
+    def test_bundle_digest_is_read_only_and_requires_supported_owner_usb_access(self):
+        pin="ab"*32
+        got=Phone(ON,bundle_digest=pin).run(FOGONA,"bundle-digest","vvo123456789")
+        self.assertEqual(got.returncode,0,got.said)
+        self.assertEqual(got.stdout.strip(),("ok "+pin).encode())
+        self.assertFalse(any("data/" in row or "bundle/" in row for row in got.requests))
+        got=Phone(ON,bundle_digest="missing").run(FOGONA,"bundle-digest","agent-zoey")
+        self.assertEqual(got.stdout.strip(),b"error bundle not installed")
+        got=Phone(ON,old="1").run(FOGONA,"bundle-digest","agent-zoey")
+        self.assertNotEqual(got.returncode,0)
+        self.assertNotIn(b"error bundle not installed",got.stdout)
+        self.assertNotEqual(Phone(OFF).run(FOGONA,"bundle-digest","agent-zoey").returncode,0)
+
     def test_finding_and_restarting_the_phone_never_need_it(self):
         for phone in (Phone(OFF), Phone(STARTING, 0), Phone(LOCKED)):
             for command in ("list", "reboot", "reboot-bootloader"):

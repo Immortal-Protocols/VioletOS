@@ -201,10 +201,10 @@ fn it_is_never_cut_off() {
     s.tap(Stage::sign(Key::Next));
     assert_eq!(s.words().len(), 13);
     let [left, top, wide, high] = s.k.choose.as_ref().unwrap().menu.card();
-    assert!(top >= 40.0 && left >= 8.0 && left + wide <= 352.0 && top + high < 760.0, "{left} {top} {wide} {high}");
+    assert!(top >= 40.0 && left >= SIDE && left + wide <= 360.0 - SIDE && top + high < 760.0, "{left} {top} {wide} {high}");
 }
 
-/// For the eye: KEYBOARD_MENU=DIR writes both menus, half open and open, by day and in the dark, as PNG-ready grey maps are not worth it: one PPM, small.
+/// For the eye: KEYBOARD_MENU=FILE (and KEYBOARD_EMOJI=1: over the emoji) writes both menus, half open and open, by day and in the dark, as PNG-ready grey maps are not worth it: one PPM, small.
 #[test]
 fn pictures_of_both_menus() {
     let Ok(file) = std::env::var("KEYBOARD_MENU") else { return };
@@ -215,6 +215,7 @@ fn pictures_of_both_menus() {
     let mut out = vec![0u32; w * h];
     for (n, (of, dark, at, pictures)) in [(Key::Mod, false, Some("Round keys"), 60), (Key::Next, false, Some("Deutsch"), 60), (Key::Next, false, None, 60), (Key::Mod, false, None, 4), (Key::Mod, true, Some("Round keys"), 60), (Key::Next, true, Some("Deutsch"), 60), (Key::Next, true, None, 60), (Key::Next, true, None, 5)].into_iter().enumerate() {
         let mut s = Stage::new(Keyboard::with_action("send"));
+        if std::env::var_os("KEYBOARD_EMOJI").is_some() { s.k.page = Page::Emoji }
         s.goes(20);
         s.touch(TOUCH_DOWN, Stage::sign(of));
         s.goes(pictures);
@@ -241,6 +242,146 @@ fn home_launches_both_settings_pages_directly_and_clears_failed_requests() {
             s.tap(s.row(row));
             assert_eq!(phone.0.lock().unwrap()["ui.settings"], if ok { page } else { "-" });
             assert_eq!(s.text, "hello");
+        }
+    }
+}
+
+/// For the eye: KEYBOARD_FILM=DIR writes how the menu of either sign comes, goes (closed beside it, and by choosing) and is turned round half way, 60 pictures a second, by day and in the dark: raw, grey, 720 by 640 from y 480 on. (tools: the sheets of 12 are
+/// made of these.)
+#[test]
+fn films_of_both_menus() {
+    let Ok(dir) = std::env::var("KEYBOARD_FILM") else { return };
+    let (_held, _phone) = held();
+    boards::got("keyboard", "round");
+    boards::got("words", "liquid");
+    for (name, of) in [("keys", Key::Mod), ("globe", Key::Next)] {
+        for dark in [false, true] {
+            for way in ["comes", "goes", "chosen", "turned"] {
+                let mut s = Stage::new(Keyboard::with_action("send"));
+                // (its words are there before)
+                s.touch(TOUCH_DOWN, (180.0, 640.0));
+                s.touch(TOUCH_UP, (180.0, 640.0));
+                s.goes(90);
+                let sign = Stage::sign(of);
+                let mut film: Vec<u8> = Vec::new();
+                let mut takes = |s: &mut Stage, n: usize| for _ in 0..n { s.goes(1); film.extend(s.picture(dark)[960 * 720..].iter().map(|p| (p >> 8) as u8)); };
+                s.touch(TOUCH_DOWN, sign);
+                match way {
+                    "comes" => takes(&mut s, 40),
+                    "goes" => { s.touch(TOUCH_UP, sign); s.goes(60); s.touch(TOUCH_DOWN, (180.0, 200.0)); s.touch(TOUCH_UP, (180.0, 200.0)); takes(&mut s, 40) }
+                    "chosen" => { s.touch(TOUCH_UP, sign); s.goes(60); let at = s.row(if of == Key::Mod { "Round keys" } else { "Deutsch" }); s.touch(TOUCH_DOWN, at); s.touch(TOUCH_UP, at); takes(&mut s, 40); boards::KEYS[0].turns(); tongue::choose("both") }
+                    _ => { takes(&mut s, 6); s.touch(TOUCH_MOVE, (60.0, 300.0)); s.touch(TOUCH_UP, (60.0, 300.0)); takes(&mut s, 34) }
+                }
+                std::fs::write(format!("{dir}/{name}-{way}-{}.raw", if dark { "dark" } else { "light" }), &film).unwrap();
+            }
+        }
+    }
+}
+
+/// (The owner, 28 December: "no glitches also when closing right now; the icon glitches".) The sign a menu came out of stands where it is and as it is, to the bit, from the picture before to the one after: while the card comes, stands, goes, is chosen from and is turned
+/// round; by day and in the dark. And once the card is gone the keyboard is the one it was.
+#[test]
+fn the_sign_is_the_same_in_every_picture() {
+    let (_held, _phone) = held();
+    for of in [Key::Mod, Key::Next] {
+        for dark in [false, true] {
+            let mut s = Stage::new(Keyboard::with_action("send").without_words());
+            s.goes(30);
+            let (x, y) = Stage::sign(of);
+            let part = |px: &[u32]| (-26..26).flat_map(|j| (-26..26).map(move |i| (i, j))).filter(|(i, j)| i * i + j * j < 26 * 26).map(|(i, j)| px[(((y * 2.0) as i32 + j) * 720 + (x * 2.0) as i32 + i) as usize]).collect::<Vec<_>>();
+            let before = s.picture(dark);
+            let sign = part(&before);
+            let mut same = |s: &mut Stage, n: usize, what: &str| for k in 0..n { s.goes(1); assert!(part(&s.picture(dark)) == sign, "{of:?} dark {dark}: {what}, picture {k}"); };
+            s.touch(TOUCH_DOWN, (x, y));
+            same(&mut s, 5, "it comes");
+            s.touch(TOUCH_UP, (x, y));
+            same(&mut s, 40, "it comes and stands");
+            s.touch(TOUCH_DOWN, (180.0, 200.0));
+            s.touch(TOUCH_UP, (180.0, 200.0));
+            same(&mut s, 40, "it goes");
+            assert!(s.k.choose.is_none() && s.picture(dark) == before);
+            // turned round on its way: a finger that has hardly come down
+            s.touch(TOUCH_DOWN, (x, y));
+            same(&mut s, 7, "it comes again");
+            s.touch(TOUCH_MOVE, (180.0, 200.0));
+            s.touch(TOUCH_UP, (180.0, 200.0));
+            same(&mut s, 40, "and is turned round");
+            assert!(s.picture(dark) == before);
+        }
+    }
+}
+
+/// (28 December, seen on the phone: beside the card stood slivers of the keys under it, in its round corners too, and a black "send" was a dark wedge there.) The card ends where the keys do. Of a key that would look out by less than a letter's width nothing is
+/// to be seen beside it (the space bar beside the keyboards' menu looks out by more, and stays), whatever keys are worn and whichever are up, by day and in the dark; on its way such a key goes only under the card, never before that is over it; and when all is closed every one of them is back.
+#[test]
+fn nothing_of_a_covered_key_sticks_out_beside_the_card() {
+    let (_held, _phone) = held();
+    let pages = [Page::Letters, Page::Numbers, Page::Symbols];
+    for board in boards::KEYS.map(|b| b.value) {
+        wear(settings_from(&[PHONE_BASE, &[("keyboard", board)][..]].concat()));
+        for (page, of) in pages.into_iter().flat_map(|p| [(p, Key::Next), (p, Key::Mod)]) {
+            let mut s = Stage::new(Keyboard::with_action("send"));
+            s.k.page = page;
+            // (once open and shut: then it knows what is written, and its words stand)
+            s.tap(Stage::sign(of));
+            s.tap((180.0, 300.0));
+            s.goes(80);
+            let before = [false, true].map(|dark| s.picture(dark));
+            s.touch(TOUCH_DOWN, Stage::sign(of));
+            s.touch(TOUCH_UP, Stage::sign(of));
+            let all: Vec<_> = s.k.all(page).into_iter().filter(|k| !is_sign(k.0)).collect();
+            let turns = |s: &mut Stage, to: usize| for n in 0..to {
+                s.goes(1);
+                let m = &s.k.choose.as_ref().expect("it stands").menu;
+                for k in &all {
+                    let place = [k.1, k.2, k.3, k.4];
+                    assert!(m.pour().body().covers(place) > 0.0 || m.spares(place) == 1.0, "{board} {:?}, picture {n}: it goes before the card is there", k.0);
+                }
+            };
+            turns(&mut s, 45);
+            let m = &s.k.choose.as_ref().unwrap().menu;
+            let (card, edge) = (m.pour().card, if of == Key::Next { m.card()[0] } else { m.card()[0] + m.card()[2] });
+            let keys_end = if of == Key::Next { all.iter().map(|k| k.1).fold(360.0, f32::min) } else { all.iter().map(|k| k.1 + k.3).fold(0.0, f32::max) };
+            assert!((edge - keys_end).abs() < 0.3, "{board}: its edge is at {edge}, theirs at {keys_end}");
+            let out = |k: &(Key, f32, f32, f32, f32)| { let [l, t, w, h] = card.at; (l - k.1).max(k.1 + k.3 - l - w).max(t - k.2).max(k.2 + k.4 - t - h) };
+            let mut hidden = 0;
+            for dark in [false, true] {
+                let (is, ground) = (s.picture(dark), tray(dark).back(1.0, dark).tone);
+                // (what looks out by more is there, in the tone of every other key)
+                for k in all.iter().filter(|k| card.covers([k.1, k.2, k.3, k.4]) > 0.0 && out(k) >= 30.0) {
+                    assert!(k.0 == Key::Space && of == Key::Mod, "{board} {page:?} {of:?}: {:?}", k.0);
+                    assert_eq!(is[fp::px(k.2 + k.4 / 2.0) as usize * 720 + fp::px(k.1 + 8.0) as usize], tray(dark).back(1.0, dark).key);
+                }
+                for k in all.iter().filter(|k| card.covers([k.1, k.2, k.3, k.4]) > 0.0 && out(k) < 30.0) {
+                    hidden += 1;
+                    let r = fp::bounds(k.1, k.2, k.3, k.4);
+                    for (x, y) in (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))) {
+                        let beside = card.away((x as f32 + 0.5) / fp::SCALE, (y as f32 + 0.5) / fp::SCALE) > 1.5;
+                        assert!(!beside || is[y as usize * 720 + x as usize] == ground, "{board} {page:?} {of:?} dark {dark}: {:?} at {x}, {y}: {:08x}", k.0, is[y as usize * 720 + x as usize]);
+                    }
+                }
+            }
+            assert!(hidden > 8, "{hidden}");
+            s.touch(TOUCH_DOWN, (180.0, 300.0));
+            s.touch(TOUCH_UP, (180.0, 300.0));
+            s.goes(60);
+            assert!(s.k.choose.is_none());
+            for (dark, was) in [false, true].into_iter().zip(before) {
+                let far = s.picture(dark).iter().zip(&was).enumerate().find(|(_, (a, b))| a != b).map(|(n, (a, b))| format!("{:08x} for {:08x} at {}, {}", a, b, n % 720, n / 720));
+                assert_eq!(far, None, "{board} {page:?} {of:?} dark {dark}: all of them are back");
+            }
+        }
+    }
+    wear(settings_from(PHONE_BASE));
+    // (the keys at the foot of the emoji, the same: in the card's two lower corners is the tray and nothing else)
+    for (of, dark) in [(Key::Next, false), (Key::Next, true), (Key::Mod, false), (Key::Mod, true)] {
+        let mut s = Stage::new(Keyboard::with_action("send"));
+        s.k.page = Page::Emoji;
+        s.tap(Stage::sign(of));
+        let ([l, t, w, h], is) = (s.k.choose.as_ref().unwrap().menu.card(), s.picture(dark));
+        let (x, ground) = (if of == Key::Next { l + 2.0 } else { l + w - 2.0 }, if dark { &DARK } else { &LIGHT }.back(1.0, dark).tone);
+        for up in 2..9 {
+            assert_eq!(is[((t + h) as usize * 2 - 2 * up) * 720 + fp::px(x) as usize], ground, "{of:?} dark {dark}: {up} over its foot");
         }
     }
 }

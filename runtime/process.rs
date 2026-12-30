@@ -407,12 +407,23 @@ mod tests {
                 assert_eq!(lane_of(&mut rt, who, GET, POWER, value), Some(8), "GET POWER {value:#x} by {who}");
             }
             // Wi-Fi: scanning and profiles through the Open Runtime only;
-            // the radio switch for the launcher, and "on" for the Open Runtime.
+            // Control Center's switches require the unlocked, focused Open Runtime.
             for (op, key) in [(GET, SCAN), (GET, PROFILE), (EXECUTE, PROFILE), (EXECUTE, WIFI_SECRET)] {
                 assert_eq!(lane_of(&mut rt, who, op, key, 0) == Some(7), who == OPEN_APPS, "op {op} key {key} by {who}");
             }
             assert_eq!(lane_of(&mut rt, who, EXECUTE, RADIO, 1) == Some(7), who == LAUNCHER || who == OPEN_APPS);
-            assert_eq!(lane_of(&mut rt, who, EXECUTE, RADIO, 0) == Some(7), who == LAUNCHER);
+            assert_eq!(lane_of(&mut rt, who, EXECUTE, RADIO, 0) == Some(7), who == LAUNCHER || who == OPEN_APPS);
+            for value in 0..=2 {
+                assert_eq!(lane_of(&mut rt, who, EXECUTE, BLUETOOTH_POWER, value) == Some(7), who == OPEN_APPS && value <= 1);
+            }
+            for (focus, locked, asleep) in [(LAUNCHER, false, false), (OPEN_APPS, true, false), (OPEN_APPS, false, true)] {
+                let mut blocked = runtime(ALL, focus);
+                blocked.locked = locked;
+                blocked.asleep = asleep;
+                for key in [RADIO, BLUETOOTH_POWER] {
+                    assert!(denied(&mut blocked, OPEN_APPS, EXECUTE, key, 0));
+                }
+            }
             for op in [GET, EXECUTE] {
                 assert_eq!(lane_of(&mut rt, who, op, RELAY, 0) == Some(7), who == LAUNCHER || who == OPEN_APPS);
                 // Storage's lane is the file bridge's while it runs (every

@@ -1014,6 +1014,9 @@ impl Runtime {
                     return String::from("error unavailable\n");
                 }
                 let front = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str());
+                if words.next() == Some("home-ready") {
+                    return String::from(if front == "home" && self.fs.with("/tmp/.home-tiles", |d| !d.is_empty()) == Some(true) { "ok ready\n" } else { "pending\n" });
+                }
                 alloc::format!("ok {}\n", front)
             }
             // device.rs `system` ("ui-tree") + `sys_ui_tree`.

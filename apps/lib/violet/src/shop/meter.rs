@@ -33,9 +33,33 @@ pub fn part<R>(name: &'static str, what: impl FnOnce() -> R) -> R {
     out
 }
 
+static KEPT: std::sync::Mutex<Option<Vec<Duration>>> = std::sync::Mutex::new(None);
+/// How long each turn took since this was asked last, for a test whose loop is another thread; `on`: they are kept from now on.
+pub fn kept(on: bool) -> Vec<Duration> {
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::replace(&mut *kept, on.then(Vec::new)).unwrap_or_default()
+}
+
+/// The first line of a test in which a whole loop runs: `if meter::alone() { return }`. True: it ran in a process of its own, and all was well; there it is false, and the test goes on. (The frames' grid, the look and this meter are one
+/// for a process: a loop beside other tests moves their clock.)
+#[doc(hidden)]
+pub fn alone() -> bool {
+    const THERE: &str = "VIOLET_LOOP_ALONE";
+    let name = std::thread::current().name().filter(|n| *n != "main").map(String::from);
+    let (None, Some(name)) = (std::env::var_os(THERE), name) else { return false };
+    let out = std::process::Command::new(std::env::current_exe().unwrap()).args([&name, "--exact", "--nocapture"]).env(THERE, "1").output().expect("a process of its own");
+    let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    print!("{said}");
+    assert!(out.status.success() && said.contains("1 passed"), "{name}, in a process of its own");
+    true
+}
+
 /// A turn of the loop of `who` that began then is over (the time it waited for something to happen is none of it).
 pub fn turn(who: &str, begin: Instant) {
     let took = begin.elapsed();
+    if let Some(kept) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        kept.push(took);
+    }
     PARTS.with(|p| {
         let parts = std::mem::take(&mut *p.borrow_mut());
         if took >= LONG {

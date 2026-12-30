@@ -944,13 +944,30 @@ impl Runtime {
         let paired = agent && self.agent_paired();
         let standalone = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
         let running = (0..MAX_APPS).any(|n| self.started_from(n, super::appstore::INSTALLER));
-        if super::lifecycle::start_agent(agent, paired, standalone, running)
-            && self.fs.stat(super::appstore::INSTALLER).is_some() {
-            match self.launch(super::appstore::INSTALLER, &[], None) {
-                Ok(_) => crate::log!("started the agent in the background"),
-                Err(e) => crate::log!("could not start the agent: {}", e),
+        if super::lifecycle::start_agent(agent, paired, standalone, running) {
+            // Only the first handset boot or an unfinished setup goes straight to Agent.
+            let setup = standalone && cfg!(any(moto_board, fogona_board)) && !paired
+                && self.fs.stat("/data/agent.openai-session").is_none()
+                && (self.fs.stat("/data/agent").is_none()
+                    || self.fs.with("/data/agent.setup", |d| d == b"pending").unwrap_or(false));
+            if self.agent_behind() && setup {
+                if let Some(i) = (0..MAX_APPS).find(|&n| self.started_from(n, super::appstore::INSTALLER)) {
+                    self.set_foreground(Some(i));
+                }
             }
         }
+    }
+    /// The agent runs, behind whatever is in front: it is started if it did not. False: it cannot be.
+    pub fn agent_behind(&mut self) -> bool {
+        const AGENT: &str = super::appstore::INSTALLER;
+        if self.apps.iter().flatten().any(|a| a.path == AGENT) || self.fs.stat(AGENT).is_none() {
+            return true;
+        }
+        let started = self.launch(AGENT, &[], None);
+        if let Err(e) = &started {
+            crate::log!("could not start the agent: {}", e);
+        }
+        started.is_ok()
     }
     /// Show the Home app when nothing else is in front (or the list without one).
     pub fn show_home(&mut self) {
@@ -2754,8 +2771,8 @@ impl Runtime {
                     (" open=", super::hci::is_open() as u64),
                     (" host=", ready as u64),
                     (" bonds=", bonds as u64),
-                    // (whether this board's Radio drives a controller at all: off is not the same as not there)
-                    (" here=", cfg!(any(moto_board, fogona_board)) as u64),
+                    // An off controller is present. A bring-up image can omit the service.
+                    (" here=", cfg!(all(any(moto_board, fogona_board), not(no_bluetooth))) as u64),
                 ]);
                 s.push('\n');
                 s
@@ -2849,7 +2866,13 @@ impl Runtime {
                 }
                 // (`front before`: what one came from, so that the agent can step aside to it when a person wants it
                 // looked at; the picture itself is the paired agent's look at the glass: `screenshot display paired`)
-                let front = if words.next() == Some("before") {
+                let mode = words.next();
+                // Home publishes its tiles after presenting the first frame.
+                if mode == Some("home-ready") {
+                    let home = self.foreground.and_then(|f| self.apps[f].as_ref()).is_some_and(|a| a.name == "home");
+                    return String::from(if home && self.fs.with(HOME_TILES, |d| !d.is_empty()) == Some(true) { "ok ready\n" } else { "pending\n" });
+                }
+                let front = if mode == Some("before") {
                     let was = self.shell.before.and_then(|(n, pid)| self.apps[n].as_ref().filter(|a| a.pid == pid && Some(n) != self.foreground));
                     match was {
                         Some(a) => a.name.as_str(),
@@ -2968,6 +2991,14 @@ impl Runtime {
                 } else if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
                     String::from("error the open apps are not on screen\n")
                 } else {
+                    if words.clone().next() == Some("phone") {
+                        words.next();
+                        let target = words.next();
+                        if !self.phone_screen_allowed() || !self.foreground.and_then(|f| self.apps[f].as_ref())
+                            .is_some_and(|a| Some(a.name.as_str()) == target) {
+                            return String::from("error revoked\n");
+                        }
+                    }
                     self.sys_gesture(words)
                 }
             }
@@ -3020,6 +3051,18 @@ impl Runtime {
                 }
             }
             Some("installed") => self.store.list(),
+            Some("bundle-digest") => {
+                if !self.is_image_installer(i) { return String::from("error only the agent may query bundle identities"); }
+                let Some(name) = words.next() else { return String::from("error missing package"); };
+                if words.next().is_some() || !super::appstore::valid_name(name) { return String::from("error invalid package"); }
+                self.store.bundle_digest(name)
+            }
+            Some("support-package") => {
+                if !self.is_image_installer(i) { return String::from("error only the agent may query support packages"); }
+                let Some(name) = words.next() else { return String::from("error missing package"); };
+                if words.next().is_some() { return String::from("error extra arguments"); }
+                self.store.support_package(name)
+            }
             // My Violet, on the page of an app somebody put here: how much that keeps in its files. (For the same ones as the next, and for the same reason.)
             #[cfg(not(small_catalog))]
             Some("storage") if words.clone().count() == 1 => self.sys_keeps(i, words.next().unwrap_or("")),
@@ -3226,6 +3269,13 @@ impl Runtime {
                 }
             }
             Some("set") => {
+                let mut fields=words.clone();
+                let key=fields.next().unwrap_or("");
+                let value=fields.next().unwrap_or("");
+                let owner=self.apps[i].as_ref().map_or("", |app|app.path.as_str());
+                if !super::sysui::phone_voice_setting_allowed(owner, key, value, super::trusted_ui::covers()) {
+                    return String::from("error not allowed\n");
+                }
                 let looks = words.clone().next() == Some("fp.rev");
                 // A manual switch in Settings or Control Center ends Pause.
                 // Internal schedule changes use sys_set and leave it intact.
@@ -3294,6 +3344,18 @@ impl Runtime {
                         }
                     }
                     _ => String::from("error not allowed\n"),
+                }
+            }
+            Some("radios") => {
+                let set = match (words.next(), words.next(), words.next()) {
+                    (None, None, None) => None,
+                    (Some(name @ ("wifi" | "bluetooth")), Some(state @ ("on" | "off")), None) => Some((name, state == "on")),
+                    _ => return String::from("error usage: radios [wifi|bluetooth on|off]\n"),
+                };
+                let bt = cfg!(any(moto_board, fogona_board)).then(super::hci::up);
+                match self.wifi.switches(set, bt) {
+                    Some((wifi, bluetooth)) => alloc::format!("wifi={wifi} bluetooth={bluetooth}\n"),
+                    None => String::from("error radio unavailable or busy\n"),
                 }
             }
             Some("wifi") => {
@@ -3903,8 +3965,7 @@ impl Runtime {
             let requester = self.apps[i].as_ref().unwrap().pid;
             return self.screenshot_display(requester, words);
         }
-        // Per-app and one-shot Agent screen approvals are retired: screen capture is governed
-        // solely by Settings > Agent > Allow screen access via `screenshot display paired <key>`.
+        // Both routes use Settings > Agent > Allow screen access.
         let _ = self.fs.unlink("/tmp/.agent-screen", false);
         super::trusted_ui::screen_share_revoke();
         String::from("error denied\n")
@@ -4011,12 +4072,15 @@ impl Runtime {
         if key == "agent.cmd" && !super::sysui::agent_command_setting_allowed(value) {
             return String::from("error use agent-unpair\n");
         }
+        if !super::sysui::phone_voice_value_allowed(key, value, super::trusted_ui::covers()) {
+            return String::from("error voice control unavailable\n");
+        }
         if is_ephemeral_setting(key) {
             self.ephemeral_settings.insert(String::from(key), String::from(value));
             if key == "agent.cmd" {
                 super::trusted_ui::on_voice_cmd(value, sys::now_ns());
             }
-            if key == "agent.ui" {
+            if key == "agent.ui" && self.setting("agent.voice").as_deref() != Some("ptt") {
                 super::trusted_ui::voice_agent_ui(value);
             }
             return String::from("ok\n");

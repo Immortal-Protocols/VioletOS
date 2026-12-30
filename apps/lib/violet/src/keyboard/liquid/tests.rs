@@ -29,7 +29,7 @@ impl Shows {
             }
         }
         self.c.soft_rect(Rect::new(0, TOP, 720, 600), TRAY_ROUND * SCALE, self.tones.0);
-        self.l.draw(&mut self.c, TOP, self.tones, None, 0.0);
+        self.l.draw(&mut self.c, TOP, self.tones, 0.0);
         self.c.px[((TOP + 40) * 720 + 360) as usize]
     }
 }

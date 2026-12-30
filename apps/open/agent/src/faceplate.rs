@@ -161,6 +161,7 @@ pub struct Touch {
 pub struct Composer {
     /// The ring over the first words of an empty conversation (round 25: the grille and the
     /// chosen figure are gone from the agent's own screen).
+    captions: RefCell<Option<fp::words::Words>>,
     pub first_ring: std::cell::RefCell<Ring>,
     /// The ring where the answer will stand, while the agent thinks and speaks.
     pub pending_ring: std::cell::RefCell<Ring>,
@@ -280,6 +281,7 @@ impl PairView {
 impl Composer {
     pub fn new() -> Self {
         Self {
+            captions: RefCell::new(None),
             first_ring: std::cell::RefCell::new(Ring::with_glow(dust::FIRST_POINTS, fp::ring::FIRST_POINTS)),
             pending_ring: std::cell::RefCell::new(Ring::new(dust::PENDING_POINTS)),
             log: std::cell::RefCell::new(Log { scroll: fp::scroll::Scroller::new(1., 0.), height: 0., view: 0., at_end: true }),
@@ -851,6 +853,7 @@ fn pending_state(a: &Agent) -> (dust::Mode, f32) {
 /// or line over the window: whole.
 fn conversation_motion(a: &Agent) -> Motion {
     let edit = &a.composer;
+    if edit.captions.borrow().as_ref().is_some_and(|words| words.moving()) { return Motion::Whole; }
     if !edit.lively() {
         return Motion::Still;
     }
@@ -1732,6 +1735,35 @@ fn large_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32)
     }
 }
 /// The conversation as it stands at `now` (the frame's time).
+/// While live speech plays, follow the same word positions as the island. Leave
+/// the chat history, composer and model picker alone.
+fn live_caption(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant, top: f32) -> bool {
+    let edit = &a.composer;
+    let mut captions = edit.captions.borrow_mut();
+    if !a.header_voice_active() || !(a.speaking || a.activity == Activity::Speaking)
+        || a.phone_overlay() || edit.entering() || top < 400. || a.models.open {
+        *captions = None;
+        return false;
+    }
+    let (text, count) = a.said.told();
+    if count == 0 { *captions = None; return false; }
+    let ink = if studio::on() { studio::INK } else { fp::look().opposite.ink_1 };
+    let words = captions.get_or_insert_with(|| fp::words::Words::new(fp::t().readout_md, 312.).window(3));
+    words.set_centred(if fp::look().is("talk", "column") { 0 } else { 3 });
+    words.say(f, &text, now);
+    words.until(count);
+    words.step(now);
+    let y = (top - FIRST_SIDE - words.line_height() * 3.) * 0.5;
+    let x = (tokens::device::HANDSET.width - FIRST_SIDE) * 0.5;
+    let mut ring = edit.first_ring.borrow_mut();
+    ring.step(dust::Mode::Speak, a.out_level, now);
+    ring.paint(cv, x, y, FIRST_SIDE, ink);
+    edit.first_drawn.set(Some(RingDrawn { x, y, side: FIRST_SIDE, window: (0., 0., 360., top), corners: false, word: false }));
+    edit.pending_ring.borrow_mut().hide();
+    words.draw(cv, f, 24., y + FIRST_SIDE + 24., ink, 1.);
+    true
+}
+
 fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) {
     if studio::on() {
         return studio::draw(a, cv, f, fonts, now);
@@ -1749,7 +1781,9 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
     let dress = &fp::look().opposite;
     let tone = |p: Press| if edit.press == Some(p) { dress.key_pressed } else { dress.key };
     let _ = tone;
-    if !has_talk(a) {
+    if live_caption(a, cv, f, now, top) {
+        // Keep the normal controls below the caption.
+    } else if !has_talk(a) {
         // the first screen: the agent's figure at rest, the heading, four suggestions
         let first = edit.first(f);
         let style = fp::t().readout_md;
@@ -2232,9 +2266,13 @@ impl Agent {
         });
         edit.touch = Some(Touch { x: lx, y: ly, scrolling, caught, moved: caught, tips, sideways: false, keys, send });
         #[cfg(feature = "phone-voice")]
-        if self.phone.is_some() && edit.press == Some(Press::Send) && !self.models.open
-            && edit.draft.trim().is_empty() && edit.attachments.is_empty() {
-            self.press_phone_mic();
+        if self.phone.is_some() && !self.models.open {
+            let hold = if in_studio && cfg!(feature = "phone-live") {
+                edit.press == Some(Press::Mic)
+            } else {
+                edit.press == Some(Press::Send) && edit.draft.trim().is_empty() && edit.attachments.is_empty()
+            };
+            if hold { self.press_phone_mic(); }
         }
         for key in typed {
             self.typed_key(key);
@@ -2293,6 +2331,9 @@ impl Agent {
         let t_us = fp::scroll::stamp(t_us, std::time::Instant::now());
         let mut log = edit.log.borrow_mut();
         if touch.moved {
+            // Stop following the newest reply as soon as the reader drags.
+            // Waiting for inertia to finish misses a tap that stops it early.
+            log.at_end = false;
             log.scroll.moved(ly, t_us);
             self.dirty = true;
         } else {
@@ -2659,7 +2700,11 @@ impl Agent {
     pub(crate) fn receive_timeline_live(&mut self, packet: &serde_json::Value) {
         if self.chat.timeline.is_none() || packet["id"].as_str() != Some(&self.chat.conversation) { return }
         match packet["state"].as_str() {
-            Some("writing") => { self.partial = packet["text"].as_str().map(str::to_string); self.activity = Activity::Thinking; },
+            Some("writing") => {
+                self.partial = packet["text"].as_str().map(str::to_string);
+                if self.header_voice_active() { self.said.text(self.partial.as_deref().unwrap_or_default()); }
+                self.activity = Activity::Thinking;
+            },
             Some("thinking") => self.activity = Activity::Thinking,
             Some("idle") => { self.partial = None; if self.activity == Activity::Thinking { self.activity = Activity::Listening; } },
             _ => return,
@@ -2898,13 +2943,19 @@ impl Agent {
                 } else if key == Some(Press::Send) && (!edit.draft.trim().is_empty() || !edit.attachments.is_empty()) {
                     self.send_draft()
                 } else if key == Some(Press::Send) && edit.dictation.is_none() {
-                    if self.phone.is_some() { if !cfg!(feature = "phone-voice") { self.composer.typing=true; } self.dirty=true; return; }
+                    if self.phone.is_some() {
+                        #[cfg(feature = "phone-live")]
+                        self.phone_live_command(if self.phone_voice_phase() == "idle" { "talk" } else { "end" });
+                        if !cfg!(feature = "phone-voice") { self.composer.typing = true; }
+                        self.dirty = true;
+                        return;
+                    }
                     self.toggle_voice();
                     if self.home_session {
                         violet::home();
                     }
-                } else if key == Some(Press::Mic) && self.phone.is_none() {
-                    self.dictate()
+                } else if key == Some(Press::Mic) {
+                    if self.phone.is_none() { self.dictate(); }
                 } else if key == Some(Press::Plus) {
                     edit.attachment_menu = true
                 } else {
@@ -3500,6 +3551,32 @@ mod tests {
     }
 
     #[test]
+    fn mac_voice_captions_follow_playback_and_leave_the_draft_alone() {
+        let _look = classic();
+        let (mut a, _rx, ..) = crate::tests::connected_agent();
+        a.home_session = true;
+        a.muted = false;
+        a.speaking = true;
+        a.composer.draft = "still typing".into();
+        let f = Typography::load();
+        let mut cv = screen();
+        let now = Instant::now();
+        let text = "The first sentence goes here. Here is a longer response to check that the words never spill past three lines and the rest waits its turn.";
+        a.on_json(serde_json::json!({"t":"transcript","who":"agent","text":text,"final":false}));
+        assert!(!live_caption(&a, &mut cv, &f, now, 650.));
+        a.said.sound(123, 48000);
+        let mut clock = crate::voice::Timeline::default();
+        clock.push(123, 0, 48000, now, now + Duration::from_secs(2));
+        a.said.step(&clock, now + Duration::from_secs(1));
+        assert!(live_caption(&a, &mut cv, &f, now + Duration::from_secs(1), 650.));
+        assert_eq!(a.composer.captions.borrow().as_ref().unwrap().lines(), 3);
+        assert!(a.said.told().1 < text.split_whitespace().count());
+        a.handle_agent_cmd("end");
+        assert!(!live_caption(&a, &mut cv, &f, now + Duration::from_secs(2), 650.));
+        assert_eq!(a.composer.draft, "still typing");
+    }
+
+    #[test]
     fn the_ring_of_dust_stays_while_the_keyboard_is_up() {
         let _look = classic();
         // agent-app-typing: the ring at 16, 64, 128 across over "Ask," with the keyboard up
@@ -3633,6 +3710,32 @@ mod tests {
         a.let_go();
         assert!(a.composer.touch.is_none());
         assert!(!a.composer.log.borrow().scroll.tracking(), "not held when it comes back");
+    }
+
+    #[test]
+    fn catching_a_coasting_chat_keeps_the_visible_position() {
+        let _look = classic();
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let mut cv = screen();
+        let mut a = crate::test_agent();
+        a.saved.peer = Some([9; 32]);
+        a.lines = (0..60).map(|i| (i % 2 == 0, format!("line {i} of a long conversation"))).collect();
+        frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+        let bottom = a.composer.log.borrow().scroll.offset();
+        let (x, y) = (fp::px(180.), fp::px(300.));
+        a.touch_down(x, y, 1_000, &f);
+        for i in 1..6 {
+            a.touch_move(x, y + fp::px(12. * i as f32), 1_000 + 8_000 * i as u64);
+        }
+        a.touch_up(43_000);
+        assert!(a.composer.log.borrow().scroll.moving());
+        let stopped = a.composer.log.borrow().scroll.offset();
+        assert!(stopped < bottom);
+        a.touch_down(x, y, 52_000, &f);
+        a.touch_up(64_000);
+        frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+        assert_eq!(a.composer.log.borrow().scroll.offset(), stopped);
     }
 
     /// (#181, PR #353 review) Delete held in the composer goes through the shared keyboard:

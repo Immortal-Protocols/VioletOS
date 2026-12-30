@@ -26,8 +26,12 @@ const UP: f32 = 0.26;
 const AFTER_IT: f32 = 0.16;
 /// The word goes to its new place, its closing mark to its end (that is as fast as letters are typed, or it would lie on the last one all the time), and its ink to its new strength.
 const GLIDES: Spring = spring(0.30, 1.0);
-const CLOSES: Spring = spring(0.17, 1.0);
+const CLOSES: Spring = spring(0.12, 1.0);
 const INKS: Spring = spring(0.24, 1.0);
+
+/// The closing mark has made way for a letter once it is past so much of that one's width: what is left of its way it goes while that is still pale. And of one that goes so much may still be seen.
+const CLEAR: f32 = 0.6;
+const STILL: f32 = 0.1;
 
 struct Letter {
     mask: Mask,
@@ -182,19 +186,15 @@ impl Said {
                 self.gone.push(Gone { mask: l.mask, about: l.about, by, had, size, ink: 1.0, goes: now, up: true });
             }
         }
+        self.waits(now);
+    }
+    /// What is said here next waits for a word that goes up over it.
+    pub fn waits(&mut self, now: Instant) {
         self.until = Some(now + Duration::from_secs_f32(AFTER_IT));
     }
     /// Its middle and half as wide as it is, as it will stand here (points).
     pub fn stands(&self, f: &Typography) -> Option<(f32, f32)> {
         self.what.as_ref().map(|w| (w.middle, f.width(w.style, &w.text) / 2.0))
-    }
-    /// Where it begins and ends by now (points).
-    pub fn ends(&self) -> Option<[f32; 2]> {
-        let (what, shift) = (self.what.as_ref()?, self.shift.as_ref().map_or(0.0, |m| m.value));
-        let own = if what.quoted { self.close.as_ref().map_or(0.0, |m| m.value) } else { 0.0 };
-        // (the room of a letter has two points more at each side)
-        let (a, b) = (self.letters.first()?.mask.room(), self.letters.last()?.mask.room());
-        Some([(a.x0 as f32 + shift) / SCALE + 2.0, (b.x1 as f32 + shift + own) / SCALE - 2.0])
     }
     /// They get pale where they are, the last one first.
     fn leave(&mut self, all: Vec<(Letter, f32)>, now: Instant) {
@@ -216,11 +216,54 @@ impl Said {
             }
         }
         self.gone.retain(|g| since(g.goes, now) < g.lasts() || g.goes > now);
+        self.keeps_clear(now, dt);
         moves
+    }
+    /// A letter begins only where there is room: not while the closing mark still stands on its place (one types on, and it has yet to make way), nor on one that goes and is still to be read. Those after it wait with it.
+    /// (Until 28 December they came under each other.)
+    fn keeps_clear(&mut self, now: Instant, dt: f32) {
+        let value = |m: &Option<Motion>| m.as_ref().map_or(0.0, |m| m.value);
+        let (shift, close, n) = (value(&self.shift), value(&self.close), self.letters.len());
+        let quoted = self.what.as_ref().is_some_and(|w| w.quoted);
+        // (the room of a letter has two points more at each side)
+        let side = |r: crate::Rect, by: f32| [r.x0 as f32 + 2.0 * SCALE + by, r.x1 as f32 - 2.0 * SCALE + by];
+        let mark = self.letters.last().filter(|_| quoted).map(|l| side(l.mask.room(), shift + close)[0]);
+        let mut later = None;
+        for (i, l) in self.letters.iter_mut().enumerate() {
+            // (one that has just begun is not seen yet)
+            if since(l.came, now) > dt * 1.2 {
+                continue;
+            }
+            let [a, b] = side(l.mask.room(), shift);
+            let marked = mark.is_some_and(|m| i + 1 < n && m < a + (b - a) * CLEAR);
+            let taken = || self.gone.iter().any(|g| {
+                let [c, d] = side(g.mask.room(), g.by);
+                !g.up && b.min(d) - a.max(c) > SCALE && g.had * (1.0 - smoothstep(0.0, GOES, since(g.goes, now))) > STILL
+            });
+            if later.is_none() && l.came <= now + Duration::from_secs_f32(dt) && (marked || taken()) {
+                later = Some(now + Duration::from_secs_f32(dt) - l.came.min(now));
+            }
+            if let Some(by) = later {
+                l.came += by;
+            }
+        }
     }
     /// Something of it is on its way, or was one picture (`dt` seconds) ago.
     pub fn moves(&self, now: Instant, dt: f32) -> bool {
         !self.gone.is_empty() || [&self.shift, &self.close, &self.ink].into_iter().flatten().any(|m| m.moving()) || self.letters.iter().any(|l| since(l.came, now) < COMES + dt)
+    }
+    /// Two of them could be read at one place: the closing mark on a letter, or one that comes on one that goes.
+    #[cfg(test)]
+    pub fn over_each_other(&self, now: Instant) -> bool {
+        let value = |m: &Option<Motion>| m.as_ref().map_or(0.0, |m| m.value);
+        let (shift, close, n) = (value(&self.shift), value(&self.close), self.letters.len());
+        let side = |r: crate::Rect, by: f32| (r.x0 as f32 + 2.0 * SCALE + by, r.x1 as f32 - 2.0 * SCALE + by);
+        let quoted = self.what.as_ref().is_some_and(|w| w.quoted);
+        let all: Vec<_> = self.letters.iter().enumerate().filter(|(_, l)| l.came <= now).map(|(i, l)| (side(l.mask.room(), shift + if quoted && i + 1 == n { close } else { 0.0 }), there(since(l.came, now)).0)).collect();
+        let goes: Vec<_> = self.gone.iter().filter(|g| !g.up).map(|g| (side(g.mask.room(), g.by), g.had * (1.0 - smoothstep(0.0, GOES, since(g.goes, now))))).collect();
+        // (a mark has air on both sides of it: two rooms may share a little of the narrower one)
+        let hit = |a: &((f32, f32), f32), b: &((f32, f32), f32)| a.0 .1.min(b.0 .1) - a.0 .0.max(b.0 .0) > 0.45 * (a.0 .1 - a.0 .0).min(b.0 .1 - b.0 .0) && a.1.min(b.1) > 0.2;
+        all.iter().enumerate().any(|(i, a)| all[i + 1..].iter().chain(&goes).any(|b| hit(a, b)))
     }
     /// It, in `ink` on `tone`, or in so much of that ink as `k` says; `gone` of it is not to be seen.
     #[allow(clippy::too_many_arguments)]

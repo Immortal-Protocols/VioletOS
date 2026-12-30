@@ -161,6 +161,9 @@ const SSPP_SW_PIX_EXT_C3_REQ: usize = 0x128;
 const SSPP_CDP_CNTL: usize = 0x134;
 const SSPP_UBWC_ERR: usize = 0x138;
 const VIG0_QSEED3_OP_MODE: usize = 0xa00;
+/// What lies under all planes (12 bits a colour: green or blue above, and the alpha with the last).
+const LM_BORDER_COLOR_0: usize = 0x008;
+const LM_BORDER_COLOR_1: usize = 0x010;
 const LM_BLEND0_OP: usize = 0x020;
 const LM_BLEND0_CONST_ALPHA: usize = 0x024;
 const LM_BLEND1_OP: usize = 0x038;
@@ -327,6 +330,9 @@ struct Board {
     zc_pending: Option<(usize, u32, u32)>,
     zc_dma_want_h: u32,
     zc_dma_hw_h: u32,
+    /// How much of its light the application's plane keeps, and how much white it gets (`page_keeps`): asked for, and as the mixer has it.
+    page_want: (u8, u8),
+    page_hw: (u8, u8),
     #[cfg(fogona_gpu_rate_diag)]
     meter: flip_meter::FlipMeter,
     zc_flips: u32,
@@ -515,8 +521,15 @@ fn fg_program_pipe(base: usize, w: u32, h: u32, out_y: u32, addr: u32) {
     mdss_w32(base + SSPP_SW_PIX_EXT_C3_REQ, sz);
 }
 
-fn fg_setup_lm(stage1_alpha: bool) {
-    mdss_w32(FG_LM_0 + LM_BLEND0_CONST_ALPHA, LM_BLEND_OPAQUE_ALPHA);
+/// The first stage of the mixer, the application's plane over the border: what the plane keeps of its light, and what of the border, which is white, comes to it. (Each by a constant, as
+/// `LM_BLEND_OPAQUE_OP` says; the foreground's in bits 16 to 23. All of the one and nothing of the other is the plane as it is.)
+fn fg_page_alpha((keep, white): (u8, u8)) {
+    mdss_w32(FG_LM_0 + LM_BLEND0_CONST_ALPHA, (keep as u32) << 16 | white as u32);
+}
+fn fg_setup_lm(stage1_alpha: bool, page: (u8, u8)) {
+    mdss_w32(FG_LM_0 + LM_BORDER_COLOR_0, 0x0fff_0fff);
+    mdss_w32(FG_LM_0 + LM_BORDER_COLOR_1, 0x0fff_0fff);
+    fg_page_alpha(page);
     mdss_w32(FG_LM_0 + LM_BLEND0_OP, LM_BLEND_OPAQUE_OP);
     mdss_w32(FG_LM_0 + LM_BLEND1_CONST_ALPHA, LM_BLEND_OPAQUE_ALPHA);
     mdss_w32(
@@ -901,7 +914,7 @@ impl Board {
         let pipe_act = mdss_r32(FG_CTL_0 + CTL_FETCH_PIPE_ACTIVE);
         if cur_addr != FG_SCANOUT_PA[0] || (pipe_act & CTL_FETCH_DMA0) != 0 {
             fg_program_pipe(FG_VIG0, W, scene::H, 0, FG_SCANOUT_PA[0]);
-            fg_setup_lm(false);
+            fg_setup_lm(false, (255, 0));
             mdss_w32(FG_CTL_0 + CTL_LAYER_0, single_layer0);
             fg_clear_layer_ext();
             mdss_w32(FG_CTL_0 + CTL_FETCH_PIPE_ACTIVE, CTL_FETCH_VIG0);
@@ -1416,6 +1429,9 @@ impl Hardware for Board {
     fn set_overlay_height(&mut self, h: u32) {
         self.zc_dma_want_h = h.clamp(trusted::BAND_H, scene::H);
     }
+    fn page_keeps(&mut self, keep: u8, white: u8) {
+        self.page_want = (keep, white);
+    }
     fn overlay_height(&self) -> u32 {
         if FLIPS && self.zc_hw_active { self.zc_dma_hw_h } else { 0 }
     }
@@ -1722,7 +1738,8 @@ impl Hardware for Board {
             return;
         }
         let _ = self.retire_fb_flip(false);
-        if !self.fb_dirty && !self.zc_dirty && self.zc_dma_want_h == self.zc_dma_hw_h {
+        let page = self.zc_hw_active && self.zc_target.is_some() && self.page_want != self.page_hw;
+        if !self.fb_dirty && !self.zc_dirty && self.zc_dma_want_h == self.zc_dma_hw_h && !page {
             return;
         }
         let now = self.ticks();
@@ -1754,7 +1771,8 @@ impl Hardware for Board {
                 let fc_arm = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
                 fg_program_pipe(FG_VIG0, W, scene::H, 0, vig0_addr);
                 fg_program_pipe(FG_DMA0, W, dma_h, 0, FG_SCANOUT_PA[dma0_fb]);
-                fg_setup_lm(true);
+                fg_setup_lm(true, self.page_want);
+                self.page_hw = self.page_want;
                 mdss_w32(FG_CTL_0 + CTL_LAYER_0, CTL_LAYER0_DUAL);
                 fg_clear_layer_ext();
                 mdss_w32(FG_CTL_0 + CTL_FETCH_PIPE_ACTIVE, CTL_FETCH_VIG0 | CTL_FETCH_DMA0);
@@ -1775,10 +1793,17 @@ impl Hardware for Board {
             let dma_resize = dma_h != self.zc_dma_hw_h;
             let do_zc = self.zc_dirty && self.zc_pending.is_none();
             let do_fb = (self.fb_dirty || dma_resize) && self.fb_pending.is_none();
-            if !do_zc && !do_fb {
+            // (how dark the page is belongs to the picture over it: the two go together)
+            let do_page = page && (do_fb || !self.fb_dirty && self.fb_pending.is_none());
+            if !do_zc && !do_fb && !do_page {
                 return;
             }
             let mut flush = CTL_FLUSH_CTL;
+            if do_page {
+                fg_page_alpha(self.page_want);
+                self.page_hw = self.page_want;
+                flush |= CTL_FLUSH_LM0;
+            }
             if do_zc {
                 self.zc_dirty = false;
                 mdss_w32(FG_VIG0 + SSPP_SRC0_ADDR, vig0_addr);
@@ -1831,7 +1856,7 @@ impl Hardware for Board {
             self.zc_dirty = false;
             let fc_arm = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
             fg_program_pipe(FG_VIG0, W, scene::H, 0, FG_SCANOUT_PA[target_fb]);
-            fg_setup_lm(false);
+            fg_setup_lm(false, (255, 0));
             mdss_w32(FG_CTL_0 + CTL_LAYER_0, self.fg_boot_layer0);
             fg_clear_layer_ext();
             mdss_w32(FG_CTL_0 + CTL_FETCH_PIPE_ACTIVE, CTL_FETCH_VIG0);
@@ -2174,6 +2199,8 @@ pub fn run() -> ! {
         fb_stale: [Damage::new(), Damage::new()],
         alpha_clean_h: [0; 2],
         presync: Presync::No,
+        page_want: (255, 0),
+        page_hw: (255, 0),
         zc_ready: false,
         zc_hw_active: false,
         zc_target: None,

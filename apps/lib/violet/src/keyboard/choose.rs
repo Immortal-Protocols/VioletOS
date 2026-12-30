@@ -1,7 +1,7 @@
 //! What the two signs under the keys open (../faceplate/menu.rs): the keyboard at the right the keyboards that are on this phone, the globe at the left the languages that are switched on, and the emoji. What is chosen is seen at once, in the
 //! keyboard behind it.
 use super::*;
-use crate::faceplate::menu::{Did, Menu, Row, Tones};
+use crate::faceplate::{menu::{Did, Menu, Row, Tones}, pours::Shape};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Act {
@@ -18,8 +18,11 @@ pub(super) struct Choose {
     pub of: Key,
     at: Instant,
 }
-/// So far over the sign's middle the card ends.
-const OVER_SIGN: f32 = 27.0;
+/// The key it comes out of is what the sign stands on: as round as that, in the tray's own grey. While the keyboard steps back it stays as it was, with its sign, so one sees where all this came from. (28 December, the owner: "the icon
+/// glitches". The sign got larger under the finger and was small again in one picture, and it went pale with the letters.)
+const SPOT: f32 = 34.0;
+/// So far over the sign's middle the card ends: as far from that as it stands from the side of the glass.
+const OVER_SIGN: f32 = SPOT / 2.0 + 10.0;
 /// While it only stands it says so often that it still does (`device::over`).
 const STANDS: Duration = Duration::from_millis(350);
 
@@ -45,7 +48,9 @@ impl Choose {
         let (rows, acts): (Vec<Row>, Vec<Act>) = rows(of, emoji, page).into_iter().unzip();
         let (_, x, y, w, h) = *signs().iter().find(|s| s.0 == of).unwrap_or(&signs()[0]);
         glass::over::claims();
-        let menu = Menu::open(f, rows, [x, y, w, h], y + h / 2.0 - OVER_SIGN, fp::look().is("reduce", "on"));
+        // (its tone is said as it is drawn: that may be another page's)
+        let key = Shape::round([x + (w - SPOT) / 2.0, y + (h - SPOT) / 2.0, SPOT, SPOT], 0);
+        let menu = Menu::open(f, rows, key, [x, y, w, h], y + h / 2.0 - OVER_SIGN);
         Choose { menu, acts, of, at: now }
     }
     /// Nobody has asked for this keyboard for so long: its page is another one, or uses it no more. What stood there then has gone, and takes no touch.
@@ -56,13 +61,14 @@ impl Choose {
     pub fn touch(&mut self, kind: u16, x: f32, y: f32) -> Option<Act> {
         match self.menu.touch(kind, x, y) {
             Did::Nothing => None,
-            Did::Left => { self.closes(); None }
-            Did::Chose(n) => { self.closes(); self.acts.get(n).copied() }
+            Did::Left => { self.menu.closes(); glass::over::ends(); None }
+            // (it stays for a moment, so that one sees what one chose)
+            Did::Chose(n) => { glass::over::ends(); self.acts.get(n).copied() }
         }
     }
-    pub fn closes(&mut self) {
-        self.menu.closes(fp::look().is("reduce", "on"));
-        glass::over::ends();
+    /// Another one is in use now: the check is there before the card goes.
+    pub fn says(&mut self, emoji: bool, page: Page) {
+        self.menu.says(rows(self.of, emoji, page).into_iter().map(|r| r.0).collect());
     }
     /// True: it is another picture. (Somebody else has the glass, or nobody asked for this keyboard for a while: then it is gone.)
     pub fn tick(&mut self, now: Instant) -> bool {
@@ -70,7 +76,7 @@ impl Choose {
         self.at = now;
         if !self.menu.goes() {
             if !glass::over::stands() {
-                self.menu.closes(true);
+                self.menu.leaves();
                 return true;
             }
             glass::over::claims();
@@ -88,10 +94,11 @@ impl Drop for Choose {
         glass::over::ends();
     }
 }
-/// The grey of all that floats: the tray's own. So that the card is seen on that, the keyboard steps back meanwhile (`Tray::back`).
+/// By day the grey of all that floats, the tray's own; so that the card is seen on that, the keyboard steps back meanwhile (`Tray::back`). In the dark a keyboard that has stepped back is hardly darker than the tray: there the card is as light
+/// as the App Store's bar, and so is what is chosen in it (shop/bar.rs). It comes out of the tray's tone all the same.
 pub(super) const fn tones(dark: bool) -> Tones {
-    let [card, row, ink] = floats(dark);
-    Tones { card, row, ink }
+    let [tray, row, ink] = floats(dark);
+    if dark { Tones { key: tray, card: 0xFF2E_2E2E, row: 0xFF54_5454, ink } } else { Tones { key: tray, card: tray, row, ink } }
 }
 
 #[cfg(test)]

@@ -481,15 +481,15 @@ fn home(st: &Status) -> Vec<P> {
 /// Her Mac; what she may do; how one calls her; who answers.
 fn agent(st: &Status) -> Vec<P> {
     let calls = |name: &str, key: &'static str| switch(name, !fp::look().is(key, "off"), Act::Switch { key, on: "on", off: "off" });
-    let calls = || [label("Call her"), calls("Hold the side key", "agentHold"), calls("Swipe in from the right edge", "agentEdge")];
+    let calls = || [label("Call her"), calls("Use the side key", "agentHold"), calls("Swipe in from the right edge", "agentEdge")];
     if !st.agent_paired {
         // (the one thing to do here)
-        return [key("Pair a Mac", Front::None, Fill::Full, Act::AgentAt("pair")), note("Violet works on your Mac.")].into_iter().chain(calls()).collect();
+        return [key("Pair a Mac", Front::None, Fill::Full, Act::AgentAt("pair")), label("She may"), Piece::Row(Row::new("See the screen").end(End::Switch(st.screen_access)).act(Act::ScreenAccess(!st.screen_access)))].into_iter().chain(calls()).collect();
     }
     let mut out = vec![
         Piece::Row(Row::new("Your Mac").key("mac").value("Paired").leads(Act::Open(Page::Mac))),
         label("She may"),
-        Piece::Row(Row::new("See the screen").end(End::Switch(st.screen_access)).off(!st.screen_pair_ready).act(Act::ScreenAccess(!st.screen_access))),
+        Piece::Row(Row::new("See the screen").end(End::Switch(st.screen_access)).act(Act::ScreenAccess(!st.screen_access))),
     ];
     for (cap, words) in [("mic", "Listen through the microphone"), ("camera", "Look through the camera"), ("location", "Know where you are")] {
         if let Some(p) = st.powers.iter().flatten().find(|p| p.app == "agent" && p.cap == cap) {
@@ -925,7 +925,7 @@ const WORDS: &[(&str, &str)] = &[
     ("Listen through the microphone", "violet hear voice talk"),
     ("Look through the camera", "violet see"),
     ("Install apps when they are ready", "agent build automatic by itself new app"),
-    ("Hold the side key", "power agent summon talk"),
+    ("Use the side key", "power agent summon talk"),
     ("Swipe in from the right edge", "agent summon open"),
     ("Lock", "passcode finger security privacy screen"),
     ("Passcode", "code pin password lock screen turn off set"),

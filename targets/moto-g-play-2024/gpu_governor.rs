@@ -3,7 +3,7 @@
 //! the supervisor's ceiling (gpu_ceiling.rs), and gpu_clock.rs makes it so.
 //! Between jobs only, by the one thread that submits them.
 use super::gpu_ceiling::{ceiling, HZ};
-use super::gpu_clock::{at, At, Clock};
+use super::gpu_clock::{at, feed, At, Clock};
 use super::governor::{Governor, Level, BASE, TOP};
 use super::{ceiling_page, counter, dram_w32, dram_w32_raw, dsb_sy, loader_root_verified, proto, Gpu, HANDOFF_PA};
 
@@ -43,6 +43,19 @@ fn us(ticks: u64) -> u64 { ticks * 10 / 192 }
 impl Gpu {
     /// Nothing runs, nothing is broken, and the root is the loader's own.
     pub(super) fn clock_idle(&mut self) -> bool { self.mesh_idle() && loader_root_verified() }
+    /// Before the service sleeps: an idle GPU at the base step has its clock
+    /// closed until the next wake. A game keeps it, and so does anything
+    /// unfinished, unwell or being mended.
+    pub fn rest(&mut self) {
+        #[cfg(fogona_vulkan)]
+        if self.flight.is_some() || self.recovery.active { return; }
+        if self.ready && self.governor.level == BASE && at() == At::Step(BASE) && self.err_masked == 0
+            && self.at_rest() {
+            feed(false);
+        }
+    }
+    /// The first thing after any wake, and in any new service.
+    pub fn wake() { feed(true); }
     /// First thing in a new service, before the GPU itself is looked at: a
     /// predecessor may have died with the clock up.
     pub fn governor_start(&mut self) {

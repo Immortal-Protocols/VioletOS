@@ -186,6 +186,12 @@ impl MotionMeter {
     }
 }
 
+/// How a movement of Display's own went, a question, the lock or the pad, as it says so itself (protocol.rs `SYNC_MOVED`).
+pub fn of_display(d: &[u8]) {
+    let word = |i: usize| d[i] as u64 | (d[i + 1] as u64) << 8;
+    crate::log!("display: movement {} frames in {} ms, gap avg {} max {} ms, over 20 ms {}, draw avg {} max {} ms", d[0], word(2), Tenths(word(4)), Tenths(word(6)), d[1], Tenths(word(8)), Tenths(word(10)));
+}
+
 /// A count of tenths written as "16.7", with integers alone: printing a float links core's
 /// float formatting (12 KiB) into the Open Runtime, whose catalog has a fixed window on the
 /// handset (image/packages/package_format.py HANDSET_LIMIT). The movement lines read as before

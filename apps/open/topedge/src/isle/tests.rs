@@ -15,7 +15,7 @@ fn it_is_one_shape_from_the_word_to_the_card() {
     let mut isle = opened(4);
     assert_eq!(isle.shape(WORD), WORD);
     let way = isle.way();
-    let mut was = WORD;
+    let (mut was, mut was_size) = (WORD, 0.0);
     let mut down = Vec::new();
     for i in 1..=way as i32 {
         isle.follows(0.0, i as f32);
@@ -25,7 +25,14 @@ fn it_is_one_shape_from_the_word_to_the_card() {
         assert!(s.w > was.w && s.w - was.w < 0.6 && s.h > was.h, "{i}: from {was:?} to {s:?}");
         let (wide, low) = ((s.w - WORD.w) / (CARD.w - WORD.w), i as f32 / way);
         assert!((wide - low).abs() < 0.04, "{i}: {wide} of its width at {low} of its depth");
-        assert!((isle.off(WORD)[0] - (s.x - s.w - 28.0)).abs() < 0.01, "what stands in it goes along with its edge");
+        // what stands in it goes with the black: as large as the room for it, about its middle, and never beside it
+        if let Some(by) = isle.by(&s) {
+            assert!(by.size >= was_size, "{i}: {by:?}");
+            assert!(by.size < 0.02 || by.to(IN, 0) > s.x - s.w && by.to(isle.full.value - UNDER, 1) < s.h && by.to(FIRST, 1) >= 43.7, "{i}: {by:?}");
+            was_size = by.size;
+        } else {
+            assert!(i as f32 > 0.97 * way, "{i}");
+        }
         was = s;
         down.push(s);
     }
@@ -35,7 +42,7 @@ fn it_is_one_shape_from_the_word_to_the_card() {
     }
     isle.goes(true, 0.0, true);
     let s = isle.shape(WORD);
-    assert_eq!((s, isle.off(WORD)), (Shape { h: isle.full.value, ..CARD }, [0.0, 0.0]));
+    assert_eq!((s, isle.by(&s)), (Shape { h: isle.full.value, ..CARD }, None));
 }
 
 /// A step has as many lines as it needs, and nothing of it is left out; those under it stand so much lower, and there is as much under the last line whatever that is. (Only what is longer than any step is ends with an ellipsis, on

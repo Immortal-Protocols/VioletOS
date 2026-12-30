@@ -27,6 +27,8 @@ pub const ROAD: [f32; 6] = [0.9, 1.5, 2.6, 3.6, 4.6, 5.6];
 
 #[derive(Default)]
 pub struct Ground {
+    // MVT geometry can extend beyond a tile. Only its owner paints each pixel.
+    pub parts: Vec<([f64; 4], std::sync::Arc<Ground>)>,
     pub land: Vec<Feature>,
     pub water: Vec<Feature>,
     pub streams: Vec<Feature>,
@@ -97,7 +99,8 @@ impl Ground {
         ground
     }
     pub fn is_empty(&self) -> bool {
-        self.land.is_empty() && self.water.is_empty() && self.roads.is_empty() && self.buildings.is_empty()
+        self.parts.is_empty() && self.land.is_empty() && self.water.is_empty() && self.roads.is_empty()
+            && self.buildings.is_empty() && self.streams.is_empty() && self.rail.is_empty()
     }
 }
 
@@ -214,6 +217,19 @@ pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tone
     let before = cv.clip();
     cv.set_clip(area);
     cv.fill(area, tones.land);
+    if !ground.parts.is_empty() {
+        let edge = |v: f32| (v * fp::SCALE).round() as i32;
+        for &([w, s, e, n], ref part) in &ground.parts {
+            let (l, t) = cam.to_px(w, n);
+            let (r, b) = cam.to_px(e, s);
+            let clip = Rect::new(edge(l), edge(t), edge(r), edge(b)).intersect(area);
+            if !clip.is_empty() {
+                paint_masked(cv, part, cam, tones, clip, mask);
+            }
+        }
+        cv.set_clip(before);
+        return;
+    }
     let sheet = tones.sheet;
     let z = cam.z as f32;
     // Include the widest road casing and, on a sheet, the outermost shore line.

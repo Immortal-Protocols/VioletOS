@@ -460,7 +460,7 @@ impl App {
 
     /// The keyboard of a page one types on: in Studio it stands there as the page comes, and its last key joins.
     fn keys() -> Keyboard {
-        if studio::on() { Keyboard::with_action("join").without_emoji().without_words() } else { Keyboard::default().without_emoji().without_words() }
+        if studio::on() { Keyboard::with_action("join").without_emoji().without_words().leading() } else { Keyboard::default().without_emoji().without_words() }
     }
 
     /// The Enterprise page, filled in from `form` (a failed attempt) or empty.
@@ -794,6 +794,17 @@ impl App {
         }
     }
 
+    /// Something is written on this page now.
+    pub(super) fn types(&self) -> bool {
+        matches!(self.page, Page::Password { .. }) || matches!(&self.page, Page::Enterprise { form, .. } if form.focus.is_some())
+    }
+    /// What the keyboard says was typed.
+    pub(super) fn keyed(&mut self, keys: Vec<Key>) {
+        for key in keys {
+            if key == Key::Go { self.activate(Hit::Connect) } else { self.type_key(key) }
+        }
+    }
+
     /// Networks as a scan would find them, all asking for a password (the tests' Wi-Fi page).
     #[cfg(test)]
     pub fn show(&mut self, names: &[&str]) {
@@ -810,7 +821,7 @@ impl App {
     pub fn cancel_touch(&mut self) {
         self.touch = None;
         self.pressed = None;
-        self.keyboard.pressed = None;
+        self.keyboard.cancel();
         self.held_back = None;
         self.field.cancel();
         self.pages.cancel();
@@ -818,13 +829,26 @@ impl App {
 
     /// `t_us`: when the touch was sampled (`Event::t_us`).
     pub fn touch(&mut self, kind: u16, x: i32, y: i32, t_us: u64) {
-        let typing = matches!(self.page, Page::Password { .. }) || matches!(&self.page, Page::Enterprise { form, .. } if form.focus.is_some());
+        let typing = self.types();
         let on_keys = typing && y >= keyboard::TOP;
         let from_keys = on_keys && kind == TOUCH_DOWN || kind != TOUCH_DOWN && typing && self.touch.as_ref().is_some_and(|t| t.start.1 >= keyboard::TOP);
         if studio::on() && !from_keys {
             self.touch = None;
             if !self.touch_field(kind, x, y) {
                 self.touch_studio(kind, x, y, t_us);
+            }
+            return;
+        }
+        if studio::on() {
+            // (28 December: the keyboard has its fingers itself, as on every other page: what is held, its two menus, the space bar that leads the caret. Until then this page looked up which key was meant, and none of that was here)
+            if kind == TOUCH_DOWN {
+                self.touch = Some(Touch { start: (x, y), last: (x, y), scroll0: 0, dragging: false, net: None });
+            }
+            let before = self.written().map_or(String::new(), |w| self.field.before(w.0).to_string());
+            let keys = self.keyboard.touch(kind, x, y, &before);
+            self.keyed(keys);
+            if kind == TOUCH_UP {
+                self.touch = None;
             }
             return;
         }

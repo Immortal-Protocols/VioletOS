@@ -34,7 +34,7 @@ pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
         .ok_or(INVALID)
 }
-fn form(items: &[(&str, &str)]) -> String {
+pub(super) fn form(items: &[(&str, &str)]) -> String {
     let mut out = String::new();
     for (key, value) in items {
         if !out.is_empty() {
@@ -466,6 +466,8 @@ fn receive(socket: TcpListener, url: &str, cancel: &AtomicBool) -> Result<String
 }
 
 pub fn login(cancel: &AtomicBool) -> Result<()> {
+    super::support::ensure("violet-auth").map_err(|_| "Couldn’t prepare sign-in. Check Wi-Fi and retry.")?;
+    if cancel.load(Ordering::Acquire) { return Err("Sign-in cancelled."); }
     let old = load().ok();
     let client = old.as_ref().and_then(|v| v["client"].as_str());
     let a = Attempt::new();

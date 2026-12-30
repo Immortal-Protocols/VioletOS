@@ -523,12 +523,11 @@ impl Runtime {
                 self.apps[i].as_mut().unwrap().threads[slot].clear_tid = v[0];
                 Done(tid as i32)
             }
-            // Private RAM-only scheduling trial. Agent can only move
-            // its own calling thread, while in front. No priority increase,
-            // affinity inheritance or changes to the normal foreground tier.
+            // Agent speech workers can start behind another app. Pin only the
+            // calling worker, retaining its current priority and CPU budget.
             #[cfg(all(fogona_board, target_arch = "aarch64"))]
             241 if self.apps[i].as_ref().is_some_and(|app| app.path == "/apps/agent") => {
-                if slot == 0 || a[0] != 0 || a[1] != 8 || sys::cores() != 8 || self.foreground != Some(i) || self.tiered != Some(i) {
+                if slot == 0 || a[0] != 0 || a[1] != 8 || sys::cores() != 8 {
                     return Done(EPERM);
                 }
                 let Some(mask) = self.rd(i, v[2], 8) else { return Done(EFAULT) };
@@ -536,7 +535,7 @@ impl Runtime {
                 let core = mask[0].trailing_zeros();
                 if core < 2 { return Done(EPERM); }
                 let t = &self.apps[i].as_ref().unwrap().threads[slot];
-                let tier = sys::Tier { core, ..sys::tier_foreground() };
+                let tier = sys::Tier { core, ..sys::tier_thread(self.tier_of(i), slot) };
                 if sys::tcb_schedule(t.tcb, t.sc, 0, tier).is_err() { return Done(EIO); }
                 self.apps[i].as_mut().unwrap().threads[slot].voice_core = Some(core);
                 crate::log!("ZOAffinity tid={} slot={} core={} priority={}", tid, slot, core, tier.priority);
@@ -1045,12 +1044,19 @@ impl Runtime {
             }
             397 => Done(ENOSYS), // statx: C libraries fall back to fstatat64
             266 | 267 => {
-                // statfs64: report a small in-memory file system.
-                let mut b = [0u8; 84];
-                b[..4].copy_from_slice(&0x01021994u32.to_le_bytes());
-                b[4..8].copy_from_slice(&4096u32.to_le_bytes());
-                self.wr(i, v[2], &b);
-                Done(0)
+                // statfs64(path), fstatfs64(fd).
+                let (stored, p) = if n == 266 {
+                    let p = match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) };
+                    if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
+                    (None, p)
+                } else {
+                    let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
+                    let f = f.borrow();
+                    (f.handle(), match &f.kind { Kind::File { path } | Kind::Dir { path, .. } => path.clone(), _ => String::new() })
+                };
+                let who = self.who(i, super::data::DIR);
+                let room = match self.fs.space_as(&who, stored, &p) { Ok(s) => s, Err(e) => return Done(e) };
+                Done(if self.wr(i, v[2], &fs::statfs64(room)) { 0 } else { EFAULT })
             }
             33 | 334 | 439 => {
                 let (dirfd, ptr) = if n == 33 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };

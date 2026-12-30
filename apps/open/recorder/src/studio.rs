@@ -9,7 +9,7 @@
 //! (Until 27 December only the first page was drawn so. The others had keys 81 high, a menu with lines, boxes that lay loose on a dark page, and notices that dropped onto the name.)
 use super::*;
 use violet::{
-    faceplate::{ask::{Ask, Said}, kit as page, slider::{self, Slider}, studio as st, touch::Pressed},
+    faceplate::{ask::{Ask, Said}, kit as page, pours::{Pour, Shape}, slider::{self, Slider}, studio as st, touch::Pressed},
     shop::parts::{self as p, Look, Says},
     top, Color,
 };
@@ -70,8 +70,10 @@ const LOUD: [f32; 4] = [70.0, LOUD_ROWS, LOUD_ROWS + st::ROW_H + st::GAP, LOUD_R
 const LOUD_H: f32 = LOUD[3] + st::KEY_H + st::POP_IN;
 const IN_CARD: f32 = st::POP_IN + st::POP_IN;
 const CARD_W: f32 = 360.0 - 2.0 * IN_CARD;
+/// Where the field for a name begins, and how wide it is.
+pub const NAME_AT: (f32, f32) = (IN_CARD, CARD_W);
 /// The box with the field for a name.
-const NAME_FIELD: f32 = 70.0;
+pub const NAME_FIELD: f32 = 70.0;
 const NAME_H: f32 = NAME_FIELD + st::SEARCH_H + st::POP_IN;
 
 /// The slider for the speed: from half as fast to twice, a quarter each step.
@@ -166,7 +168,7 @@ impl Recorder {
             let all = self.list(false);
             page::name(cv, f, "Recorder", 0.0, st::NAME_TOP - off);
             page::figure(cv, f, [&mmss(all.iter().map(|&i| self.book.clips[i].duration()).sum()), ""], &counts(all.len()), 0.0, st::BELOW - off);
-            page::field(cv, f, [st::EDGE, FIELD_TOP - off, page::W], "search", "Search recordings", &self.search, if self.typing { page::Writes::AtItsEnd } else { page::Writes::NO });
+            page::field(cv, f, [st::EDGE, FIELD_TOP - off, page::W], "search", "Search recordings", &self.search, if self.typing { page::Writes::Field } else { page::Writes::NO });
             // (the words that say so come as the last one goes)
             let there = match &self.shown_ref()[..] { [] => 1.0, [one] => self.swipe.clears(*one), _ => 0.0 };
             if there > 0.0 {
@@ -262,11 +264,8 @@ impl Recorder {
         let play = |cv: &mut Canvas, x: f32, y: f32, side: f32, ink: Color| fp::icon(cv, glyph, x, y, side, ink);
         let (Some(y), Some((a, b))) = (self.stage().overview, self.trim) else {
             // what else can be done with it
-            let stands = self.stands(Hit::More);
-            page::head_key(cv, page::KEY_RIGHT, "", stands);
-            for n in [-1.0, 0.0, 1.0] {
-                cv.circle((page::KEY_RIGHT + 22.0 + 6.5 * n * stands.scale(44.0, 44.0)) * fp::SCALE, 66.0 * fp::SCALE, 1.7 * fp::SCALE, p::INK);
-            }
+            self.s_more(cv);
+            self.menu_wide.set(page::menu::width(f, MENU.into_iter()));
             return page::key(cv, f, page::FOOT_KEY, if playing { "Pause" } else { "Play" }, Look::DARK, self.stands(Hit::Play), play);
         };
         let [x, h, w] = STRIP;
@@ -297,10 +296,47 @@ impl Recorder {
         let w = page::menu::width(&k.f, MENU.into_iter());
         (page::KEY_RIGHT + st::HEAD_KEY - w, MENU_TOP, w, page::menu::height(MENU.len()))
     }
-    pub fn s_draw_menu(&self, cv: &mut Canvas, k: &Kit, pressed: Option<usize>) {
-        let (x, y, w, h) = self.s_menu(k);
-        st::soft(cv, x, y, w, h, page::menu::CORNER, page::menu::ground(fp::look::exchanged()));
-        page::menu::rows(cv, &k.f, [x, y, w], &MENU, pressed, sign);
+    /// One picture further of the menu: it sets off as soon as it is asked for, and turns round wherever it is. True: that is another picture.
+    pub fn s_pours(&mut self, now: Instant) -> bool {
+        let open = self.sheet == Sheet::More;
+        let dt = self.poured.replace(now).map_or(0.0, |was| now.saturating_duration_since(was).as_secs_f32()).min(0.05);
+        if open && self.pour.is_none() {
+            let (wide, dark) = (self.menu_wide.get().max(200.0), fp::look::exchanged());
+            let card = Shape { at: [page::KEY_RIGHT + st::HEAD_KEY - wide, MENU_TOP, wide, page::menu::height(MENU.len())], corner: page::menu::CORNER, tone: page::menu::ground(dark) };
+            self.pour = Some(Pour::new(Shape::round([page::KEY_RIGHT, st::HEAD_TOP, st::HEAD_KEY, st::HEAD_KEY], st::TILE), card));
+        }
+        let Some(pour) = self.pour.as_mut() else { return false };
+        if pour.goes() == open {
+            if open { pour.opens() } else { pour.closes() }
+        }
+        let moves = pour.step(dt);
+        if pour.gone() {
+            self.pour = None;
+            return true;
+        }
+        moves
+    }
+    /// The menu as far as it is, and its key over that: the sign on it stands where it stands in every picture.
+    pub fn s_draw_menu(&self, cv: &mut Canvas, k: &Kit) {
+        let Some(pour) = &self.pour else { return };
+        let pressed = match self.pressed {
+            Some(Hit::Item(i)) if self.sheet == Sheet::More => Some(i),
+            _ => None,
+        };
+        let [x, y, w, _] = pour.card.at;
+        let what = pressed.map_or(0, |n| n as u64 + 1) << 1 | u64::from(fp::look::exchanged());
+        pour.toned(st::pressed_fill(st::TILE, st::CHOSEN, self.stands(Hit::More).tone), pour.card.tone).draw(cv, [0, 0], what, |cv, dx, dy| {
+            cv.shifted(dy, |cv| page::menu::rows(cv, &k.f, [x + dx as f32 / fp::SCALE, y + dy as f32 / fp::SCALE, w], &MENU, pressed, sign));
+        });
+        self.s_more(cv);
+    }
+    /// The key with three dots.
+    fn s_more(&self, cv: &mut Canvas) {
+        let stands = self.stands(Hit::More);
+        page::head_key(cv, page::KEY_RIGHT, "", stands);
+        for n in [-1.0, 0.0, 1.0] {
+            cv.circle((page::KEY_RIGHT + 22.0 + 6.5 * n * stands.scale(44.0, 44.0)) * fp::SCALE, 66.0 * fp::SCALE, 1.7 * fp::SCALE, p::INK);
+        }
     }
 
     /// The phone's box that asks, over the page as it stands: before a recording is cut, and before what was deleted is gone for good.
@@ -362,7 +398,7 @@ impl Recorder {
                 st::soft(cv, st::POP_IN, y, W - 2.0 * st::POP_IN, card.h, st::POP_CORNER, st::GROUND);
                 p::mid(cv, f, p::title(), if sheet == Sheet::Rename { "Name" } else { "Speed and sound" }, 180.0, y + 28.0, p::INK);
                 if sheet == Sheet::Rename {
-                    return page::field(cv, f, [IN_CARD, y + NAME_FIELD, CARD_W], "", "Name", &self.name, page::Writes::AtItsEnd);
+                    return page::field(cv, f, [IN_CARD, y + NAME_FIELD, CARD_W], "", "Name", &self.name, if self.sheet == sheet { page::Writes::Field } else { page::Writes::NO });
                 }
                 let r = &self.book.clips[self.index];
                 self.speed.draw(cv, f, IN_CARD, y + LOUD[0], &slider::PAGE, slider::Head::Name("Speed"), &format!("{}\u{d7}", speed_of(self.speed.level())));

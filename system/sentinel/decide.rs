@@ -178,7 +178,7 @@ pub fn ask(profile: &Profile, grants: &Grants, owner: &str, cap: Cap) -> Decisio
         return Decision::Deny;
     }
     match profile.origin {
-        Origin::Image if !matches!(cap, Cap::Location | Cap::UsbSerial) => Decision::Allow,
+        Origin::Image if !image_consent(cap, profile.has(Cap::Location)) => Decision::Allow,
         Origin::Installed if bit & PRIVILEGED != 0 => Decision::Deny,
         Origin::Installed if bit & CONSENT == 0 => Decision::Allow,
         Origin::Image | Origin::Installed => match grants.answer(owner, cap) {
@@ -215,6 +215,7 @@ pub fn sys_cap(line: &str) -> Option<Cap> {
     let mut w = line.split_whitespace();
     match (w.next()?, w.next()) {
         ("open" | "launch" | "install" | "uninstall" | "shield-agent" | "shield-link" | "shield-mode" | "shield-release" | "update" | "consents" | "consent-set" | "twin-state" | "twin-apps" | "twin-prefs", _) => Some(Cap::System),
+        ("radios", _) => Some(Cap::System),
         ("wifi", Some("join" | "leave" | "resume" | "forget")) | ("relay", Some(_)) | ("cellular", Some("on" | "off" | "probe" | "apn" | "pin")) => Some(Cap::WifiAdmin),
         ("vpn", _) | ("app-api", Some("discover" | "call" | "result" | "cancel" | "disconnect")) => Some(Cap::System),
         ("diary", _) => Some(Cap::PhoneData),

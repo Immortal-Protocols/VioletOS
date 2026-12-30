@@ -2276,7 +2276,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 }
                 return (
                     online: true,
-                    freeBytes: tenant?.phoneAppsFreeBytes,
+                    freeBytes: tenant?.online == true ? tenant?.phoneAppsFreeBytes : nil,
                     pythonInstalled: (json["pythonReady"] as? Bool) ?? parsed.contains(where: { $0.name == "python" }),
                     apps: parsed,
                     initfsApps: initfsApps
@@ -2288,7 +2288,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         }
         return (
             online: tenant?.online ?? false,
-            freeBytes: tenant?.phoneAppsFreeBytes,
+            freeBytes: tenant?.online == true ? tenant?.phoneAppsFreeBytes : nil,
             pythonInstalled: tenant?.phoneAppsPythonInstalled,
             apps: tenant?.phoneApps ?? [],
             initfsApps: initfsApps
@@ -2422,16 +2422,40 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         start()
     }
 
-    /// `make qemu-image` in Terminal, when running from a local VioletOS checkout.
+    @Published private(set) var buildingImage = false
+    @Published private(set) var imageBuildError: String?
+    var imageBuildLog: URL { supportDirectory.appendingPathComponent("emulator-build.log") }
+
+    @MainActor
     func build() {
         guard AppDelegate.shared.hasLocalCheckout else { choose(); return }
+        guard state == .missing, !buildingImage else { return }
         let repo = AppDelegate.shared.repo
-        let script = FileManager.default.temporaryDirectory.appendingPathComponent("Build the VioletOS emulator.command")
-        let quoted = "'" + repo.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        let python = Self.python(in: nil).map { " PYTHON='\($0)'" } ?? ""
-        try? "#!/bin/sh\ncd \(quoted) && export PATH=/opt/homebrew/bin:$PATH && make qemu-image\(python)\n".write(to: script, atomically: true, encoding: .utf8)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
-        NSWorkspace.shared.open(script)
+        let log = imageBuildLog
+        let epoch = currentStopEpoch()
+        buildingImage = true
+        imageBuildError = nil
+        Task {
+            defer { buildingImage = false }
+            do {
+                let status = try await Task.detached(priority: .userInitiated) {
+                    try CheckoutImageBuild.run(repo: repo, log: log)
+                }.value
+                cachedRootComputed = false
+                guard epoch == currentStopEpoch(), state == .missing else { return }
+                guard status == 0 else {
+                    imageBuildError = "Build failed (exit \(status)). Check the build log and retry."
+                    return
+                }
+                guard resolveSource() != nil else {
+                    imageBuildError = "Build finished without a usable emulator image."
+                    return
+                }
+                start()
+            } catch {
+                imageBuildError = error.localizedDescription
+            }
+        }
     }
 
     // MARK: - Frame & Watchdog Tick
@@ -4859,13 +4883,9 @@ extension Emulator {
             }.value
         } else {
             method = "ram"
-            let ok = await Task.detached(priority: .userInitiated) { [ramInspector] in
+            failure = await Task.detached(priority: .userInitiated) { [ramInspector] in
                 ramInspector.pushBundle(name: cleanName, title: cleanTitle, vbdlData: payload)
             }.value
-            failure = ok ? nil : PreviewAppStoreInventory.Diagnosis(
-                message: "Shared-RAM VBDL1 bundle push for '\(cleanName)' failed or timed out.",
-                isConflict: false
-            )
         }
         if let failure {
             throw failure.isConflict
@@ -5078,12 +5098,8 @@ extension Emulator {
             guard case .bytes(let data) = payload else {
                 throw CapabilityError.conflict("Preview disconnected during bundle validation. Retry after it starts.")
             }
-            let ok = ramInspector.pushBundle(name: cleanName, title: cleanTitle, vbdlData: data,
+            failure = ramInspector.pushBundle(name: cleanName, title: cleanTitle, vbdlData: data,
                                              cancelled: { Task.isCancelled })
-            failure = ok ? nil : PreviewAppStoreInventory.Diagnosis(
-                message: "Shared-RAM VBDL1 bundle push for '\(cleanName)' failed or timed out.",
-                isConflict: false
-            )
         }
         if let failure {
             throw failure.isConflict
@@ -6400,10 +6416,19 @@ struct EmulatorScreen: View {
                 Text("Starting VioletOS").font(Violet.text(13)).foregroundStyle(.white.opacity(0.7))
             case .missing:
                 if AppDelegate.shared.hasLocalCheckout {
-                    Text("This checkout has no emulator built. Build it once (a few minutes), or choose a VioletOS folder that has one.")
-                        .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
-                    Button("Build the emulator") { emulator.build() }.buttonStyle(Pill(kind: .raised, height: 32))
-                    Button("Choose a folder") { emulator.choose() }.buttonStyle(Pill(height: 32)).environment(\.colorScheme, .dark)
+                    if emulator.buildingImage {
+                        ProgressView().controlSize(.small)
+                        Text("Building VioletOS…").font(Violet.text(13))
+                    } else {
+                        Text(emulator.imageBuildError ?? "This checkout has no emulator built. Build it once (a few minutes), or choose a VioletOS folder that has one.")
+                            .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
+                        Button("Build the emulator") { emulator.build() }.buttonStyle(Pill(kind: .raised, height: 32))
+                        Button("Choose a folder") { emulator.choose() }.buttonStyle(Pill(height: 32)).environment(\.colorScheme, .dark)
+                    }
+                    if emulator.buildingImage || emulator.imageBuildError != nil {
+                        Button("Show build log") { NSWorkspace.shared.open(emulator.imageBuildLog) }
+                            .buttonStyle(Pill(height: 32)).environment(\.colorScheme, .dark)
+                    }
                 } else {
                     Text("The optional local emulator needs a VioletOS source folder with the emulator built. Choose that folder, or pair a VioletOS phone.")
                         .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)

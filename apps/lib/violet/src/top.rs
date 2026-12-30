@@ -68,13 +68,26 @@ pub struct Say {
     pub open: String,
     /// Where Violet touches the screen for somebody, in points: a soft round mark lies there for a moment.
     pub taps: Option<(u16, u16)>,
+    /// Somebody talks with Violet and she hears: a word of hers. As long as that is so it is to be seen, and a touch on it ends the talk (apps/open/topedge/src/talk.rs).
+    pub talk: bool,
+    /// What she says in it at this moment.
+    pub says: Option<Says>,
 }
+/// What Violet says, as she says it: some of its words, those she is at among them, how many there were before them, and how many of all she has said by now. (All of a long answer is more than one line of the system's has room for.)
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Says {
+    pub words: String,
+    pub from: u16,
+    pub said: u16,
+}
+/// So many words are passed over at once.
+const PASSED: usize = 16;
 
 /// As long as what is said may be, all of it (bytes): 600 with its key.
 const LINE: usize = 560;
 impl Say {
     fn of(what: What) -> Self {
-        Say { what, sign: String::new(), stay_s: 0, open: String::new(), taps: None }
+        Say { what, sign: String::new(), stay_s: 0, open: String::new(), taps: None, talk: false, says: None }
     }
     /// Violet looks at the screen.
     pub fn looks(word: &str) -> Self {
@@ -117,6 +130,26 @@ impl Say {
     }
     pub fn opens(mut self, path: &str) -> Self {
         self.open = path.into();
+        self
+    }
+    pub fn talks(mut self, on: bool) -> Self {
+        self.talk = on;
+        self
+    }
+    /// She has said the first `said` words of this by now.
+    pub fn says(mut self, text: &str, said: usize) -> Self {
+        let words: Vec<(usize, usize)> = text.split_whitespace().map(|w| (w.as_ptr() as usize - text.as_ptr() as usize, w.len())).map(|(at, n)| (at, at + n)).collect();
+        let said = said.min(words.len());
+        if said == 0 {
+            return self;
+        }
+        let from = (said - 1) / PASSED * PASSED;
+        // (and as many more as there is room for)
+        let room = LINE.saturating_sub(self.wire().len() + 40);
+        let some = |to: usize| &text[words[from].0..words[to].1];
+        let to = (from..words.len()).take_while(|to| quote(some(*to)).len() <= room).last().unwrap_or(from);
+        let n = |v: usize| v.min(u16::MAX as usize) as u16;
+        self.says = Some(Says { words: some(to).into(), from: n(from), said: n(said) });
         self
     }
     pub fn stays(mut self, seconds: u8) -> Self {
@@ -228,6 +261,14 @@ impl Say {
         if !self.open.is_empty() {
             put("open", q(&self.open));
         }
+        if self.talk {
+            put("talk", "true".into());
+        }
+        if let Some(says) = &self.says {
+            put("v", quote(&says.words));
+            put("vf", says.from.to_string());
+            put("vs", says.said.to_string());
+        }
         if let Some((x, y)) = self.taps {
             put("x", x.to_string());
             put("y", y.to_string());
@@ -278,7 +319,7 @@ impl Say {
             What::Timer { .. } => {}
             What::Ask { .. } | What::Try { .. } | What::Music { .. } => return None,
         }
-        Some(Say { sign: format!("app:{name}"), open: path.into(), taps: None, stay_s: self.stay_s.min(12), what: self.what })
+        Some(Say { sign: format!("app:{name}"), open: path.into(), taps: None, talk: false, says: None, stay_s: self.stay_s.min(12), what: self.what })
     }
 
     pub fn read(text: &str) -> Option<Say> {
@@ -318,7 +359,8 @@ impl Say {
             What::Word { word: j.get("w")?.as_str()?.into(), with }
         };
         let taps = n("x").zip(n("y")).map(|(x, y)| (x.clamp(0.0, 360.0) as u16, y.clamp(0.0, 800.0) as u16));
-        Some(Say { what, sign: s("s"), stay_s: n("stay").unwrap_or(0.0).clamp(0.0, 255.0) as u8, open: s("open"), taps })
+        let says = j.get("v").map(|_| Says { words: s("v"), from: n("vf").unwrap_or(0.0) as u16, said: n("vs").unwrap_or(0.0) as u16 });
+        Some(Say { says, what, sign: s("s"), stay_s: n("stay").unwrap_or(0.0).clamp(0.0, 255.0) as u8, open: s("open"), taps, talk: j.get("talk").and_then(Json::as_bool).unwrap_or(false) })
     }
 }
 

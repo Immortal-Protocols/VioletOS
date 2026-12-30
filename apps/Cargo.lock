@@ -17,12 +17,14 @@ dependencies = [
  "miniz_oxide",
  "ptts",
  "qrcodegen",
+ "regex",
  "ring",
  "rqrr",
  "rustls",
  "serde_json",
  "tinyasr",
  "violet",
+ "violet-live-turns",
  "violet-native-build",
  "webpki-roots 0.26.11",
  "xn",
@@ -74,6 +76,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 name = "atlas"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "violet",
 ]
 
@@ -1737,6 +1740,15 @@ dependencies = [
  "serde",
  "serde_json",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "violet-live-turns"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tinyasr",
+ "xn",
 ]
 
 [[package]]

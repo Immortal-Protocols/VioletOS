@@ -1089,6 +1089,7 @@ impl Music {
             // (9 Dec, item 38) at once under the finger, fading back once let go
             let held = if here { self.tone(Hit::Item(n)) } else { 0.0 };
             match spot {
+                Spot::Field => {}, // drawn by the page header
                 Spot::Tape(t) => self.s_tape_row(cv, s, &all[t], x + ox, y, held),
                 Spot::Make => {
                     self.s_ring_key(cv, x + ox, y, w, "Make a mixtape", if here { self.tone(Hit::Generate) } else { 0.0 });
@@ -1154,10 +1155,11 @@ impl Music {
         cv.line((mx + 15.5 * k) * SCALE, (my + 15.5 * k) * SCALE, (mx + 20.0 * k) * SCALE, (my + 20.0 * k) * SCALE, 1.6 * k * SCALE, ink);
         let (words_, ink) = if text.is_empty() { (hint, soft(ground)) } else { (text, INK) };
         // (an input centres its line of `normal` height: half a point under a line of 20's)
-        words(f, cv, words_, x + 46.0, y + (st::FIELD_H - 20.0) / 2.0 + 0.5, w - 46.0 - if text.is_empty() { 20.0 } else { 48.0 }, ink);
         if typing {
-            let cx = x + 46.0 + if text.is_empty() { 0.0 } else { f.width(body(), text) };
-            cv.fill(st::rect(cx, y + 15.0, 1.5, 22.0), INK);
+            violet::select::words(cv, f, body(), text, x + 46., y + (st::FIELD_H - 20.) / 2. + 0.5, w - 94., INK);
+        }
+        if !typing || text.is_empty() {
+            words(f, cv, words_, x + 46.0, y + (st::FIELD_H - 20.0) / 2.0 + 0.5, w - 46.0 - if text.is_empty() { 20.0 } else { 48.0 }, ink);
         }
         if !text.is_empty() {
             let (cx, cy) = (x + w - CLEAR_IN - CLEAR / 2.0, y + CLEAR_IN + CLEAR / 2.0);
@@ -1687,6 +1689,26 @@ mod tests {
         // the clear key (315, 121; 44 to touch)
         assert!(tap(&mut face, &s, 326., 132.).is_empty());
         assert!(face.search.is_empty() && face.typing, "cleared, the caret in the field");
+        // (28 December) what is looked for has a caret of its own: a held space bar leads it, and a letter is written where it stands
+        face.search = "cool jazz".into();
+        face.field.at_end();
+        face.keys.stand();
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let mut goes = |face: &mut Music, ms: u64| { let end = Instant::now() + Duration::from_millis(ms); while Instant::now() < end { face.tick(); face.draw(&mut cv, &s); std::thread::sleep(Duration::from_millis(6)); } };
+        goes(&mut face, 60);
+        let (x, y) = (360, keyboard::TOP + 422);
+        face.touch(TOUCH_DOWN, x, y, &s);
+        goes(&mut face, 650);
+        face.touch(TOUCH_MOVE, x - 60, y, &s);
+        goes(&mut face, 80);
+        face.touch(TOUCH_UP, x - 60, y, &s);
+        goes(&mut face, 300);
+        let at = face.field.at(&face.search);
+        assert!(at < 8 && face.search == "cool jazz", "{at} {}", face.search);
+        face.type_key(keyboard::Key::Char('x'));
+        assert_eq!(face.search.find('x'), Some(at));
+        face.search.clear();
+        face.field.clear();
         face.set_typing(false);
         // back on Genres its own words again
         assert!(tap(&mut face, &s, 96., 760.).is_empty());

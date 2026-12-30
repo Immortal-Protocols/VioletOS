@@ -329,3 +329,24 @@ fn a_frame_costs_little() {
         println!("{what}: {:.2} ms a frame", t.elapsed().as_secs_f64() * 20.0);
     }
 }
+
+/// Black that is all but as wide as the glass runs into its sides: what is left of the page there begins as an arch. (It had a square end at the foot of the glass's round, for one picture, as all of the glass became hers.) A card in the middle leaves the sides as they are.
+#[test]
+fn what_is_left_at_the_sides_has_no_square_end() {
+    let _look = violet::faceplate::look::hold_worn();
+    let mut l = Liquid::default();
+    for gap in 2..34 {
+        l.set(Shape { x: HALF_W, w: HALF_W - gap as f32, h: 420.0, r: 34.0 * SQ, k: 48.0 });
+        assert_eq!(rows_are_the_field(&l), 0, "{gap} beside it");
+        let f = l.field();
+        let left = |y: i32| (0..360).filter(|x| f.at(&f.column((*x as f32 + 0.5) / 2.0), (y as f32 + 0.5) / 2.0) > 0.0).count() as i32;
+        for y in 40..600 {
+            let (a, b) = (left(y - 1), left(y));
+            assert!((a - b).abs() <= gap.max(9), "{gap} beside it: {a} and then {b} pixels of the page in row {y}");
+        }
+        assert!((left(599) - 2 * gap).abs() <= 1, "{gap} beside it, lower down: {}", left(599));
+        if gap >= 28 {
+            assert!((90..600).all(|y| left(y) >= 2 * gap - if y < 170 { 3 } else { 1 }), "{gap} beside it, that is a card");
+        }
+    }
+}

@@ -218,6 +218,9 @@ pub struct Store {
 /// appstore.rs's answers of these names. The shipped ones, with the numbers
 /// of the directories, are runtime/open/tests/appstore_reconcile_host.rs's.
 impl Store {
+    pub fn entry_for_owner(&self, owner: &str) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.name == owner && !e.package)
+    }
     pub fn keep(&mut self, name: &str) -> Option<u32> {
         self.kept = self.entries.iter().find(|e| e.name == name && !e.package).cloned();
         self.kept.as_ref().map(|_| 1)

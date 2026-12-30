@@ -1108,7 +1108,9 @@ class BundleRuntimeTests(unittest.TestCase):
             res = Path(td) / "Resources"
             rep = br.bundle_runtime(REPO_ROOT, res)
             self.assertTrue(rep["passed"], rep["problems"])
-            self.assertLess(rep["total_bytes"], 40 << 20)
+            # The standard Agent now ships its native speech dependency sources.
+            # They add about 2.2 MiB to the prior source bundle.
+            self.assertLess(rep["total_bytes"], 44 << 20)
             rt = res / "violet-runtime"
             manifest = json.loads((rt / br.RUNTIME_MANIFEST_NAME).read_text(encoding="utf-8"))
             self.assertEqual(manifest["schema_version"], 1)

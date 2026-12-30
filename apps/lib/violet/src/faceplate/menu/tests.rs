@@ -2,11 +2,11 @@ use super::*;
 use crate::{Rect, H, W};
 
 const KEY: [f32; 4] = [16.0, 742.0, 44.0, 44.0];
-const TONES: Tones = Tones { card: 0xFFD2_D2D2, row: 0xFFFF_FFFF, ink: 0xFF0F_0F0F };
+const TONES: Tones = Tones { key: 0xFFD2_D2D2, card: 0xFFD2_D2D2, row: 0xFFFF_FFFF, ink: 0xFF0F_0F0F };
 fn menu(words: &[&str]) -> (Menu, Typography) {
     let f = Typography::load();
     let rows = words.iter().enumerate().map(|(n, w)| { let r = Row::new(*w, n == 1); if n + 1 == words.len() { r.apart() } else { r } }).collect();
-    (Menu::open(&f, rows, KEY, 737.0, false), f)
+    (Menu::open(&f, rows, Shape::round([21.0, 747.0, 34.0, 34.0], 0), KEY, 737.0), f)
 }
 fn open(m: &mut Menu) {
     (0..60).for_each(|_| m.step(1.0 / 60.0));
@@ -15,10 +15,10 @@ fn open(m: &mut Menu) {
 fn drawn(m: &Menu, f: &Typography) -> Canvas {
     let mut c = Canvas::new(W, H);
     c.fill(c.bounds(), 0xFF00_00FF);
-    m.draw(&mut c, f, 0.0, &TONES);
+    m.draw(&mut c, f, 0, &TONES);
     c
 }
-/// What of the glass it has: left, top, right and lower edge.
+/// What of the glass it and its key have: left, top, right and lower edge.
 fn room(c: &Canvas) -> Option<Rect> {
     let all: Vec<(i32, i32)> = (0..H as i32).flat_map(|y| (0..W as i32).map(move |x| (x, y))).filter(|(x, y)| c.get(*x, *y) != 0xFF00_00FF).collect();
     let (x, y) = (all.iter().map(|p| p.0), all.iter().map(|p| p.1));
@@ -51,27 +51,22 @@ fn what_lies_in_it_lies_even() {
     }
 }
 
-/// It opens level: its four sides set off together and arrive together, out of its key, and in a quarter of a second it is there but for a hair. It goes back faster, and then there is nothing of it.
+/// It opens out of its key and goes back into it (how: pours/tests.rs), and the row one chose is seen for four pictures before it goes.
 #[test]
-fn it_opens_level_and_goes_faster() {
+fn what_was_chosen_is_seen_before_it_goes() {
     let (mut m, f) = menu(&["One", "Two", "Three"]);
-    assert_eq!(room(&drawn(&m, &f)), None);
-    let (from, to) = (KEY, m.card());
-    let mut took = [0, 0];
-    for n in 1..=60 {
-        m.step(1.0 / 60.0);
-        if let Some(r) = room(&drawn(&m, &f)).filter(|_| n % 3 == 1) {
-            let far: Vec<f32> = [(r.x0, from[0], to[0]), (r.y0, from[1], to[1]), (r.x1, from[0] + from[2], to[0] + to[2]), (r.y1, from[1] + from[3], to[1] + to[3])].iter().filter(|s| (s.1 - s.2).abs() > 20.0).map(|s| (s.0 as f32 / 2.0 - s.1) / (s.2 - s.1)).collect();
-            assert!(far.iter().all(|k| (k - m.far()).abs() < 0.03), "{n}: {far:?} at {}", m.far());
-        }
-        took[0] += usize::from(m.far() < 0.95);
-    }
-    m.closes(false);
-    for _ in 0..60 {
-        m.step(1.0 / 60.0);
-        took[1] += usize::from(m.far() > 0.05);
-    }
-    assert!((8..=18).contains(&took[0]) && took[1] < took[0] && m.gone() && room(&drawn(&m, &f)).is_none(), "{took:?}");
+    assert_eq!(room(&drawn(&m, &f)), Some(Rect::new(42, 1494, 110, 1562)), "in its first picture only what its sign stands on");
+    open(&mut m);
+    let (x, y) = m.middle(2);
+    m.touch(TOUCH_DOWN, x, y);
+    assert_eq!(m.touch(TOUCH_UP, x, y), Did::Chose(2));
+    // no other touch is its own any more
+    assert!(m.goes() && m.moving() && m.touch(TOUCH_DOWN, m.middle(0).0, m.middle(0).1) == Did::Nothing && m.at() == Some(2));
+    let stands = (0..60).take_while(|_| { m.step(1.0 / 60.0); m.far() == 1.0 }).count();
+    assert!((3..=5).contains(&stands), "{stands} pictures");
+    assert_eq!(m.at(), Some(2), "and goes with the card");
+    (0..60).for_each(|_| m.step(1.0 / 60.0));
+    assert!(m.gone() && room(&drawn(&m, &f)).is_none());
 }
 
 /// A finger that stays down goes over the rows and lifts on one. The row it is on is another one at once: nothing slides.
