@@ -61,6 +61,10 @@ impl TestDisk {
     pub fn image(&self) -> Vec<u8> {
         self.0.borrow().image.clone()
     }
+    /// Part of the image, without copying the rest (16 MiB, for each image of a sweep).
+    pub fn bytes(&self, range: std::ops::Range<usize>) -> Vec<u8> {
+        self.0.borrow().image[range].to_vec()
+    }
     fn step(s: &mut State) -> Result<(), ()> {
         if s.fail_at.is_some_and(|at| s.ops >= at) {
             return Err(());

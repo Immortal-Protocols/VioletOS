@@ -445,11 +445,7 @@ impl Rooms {
             Did::Act(act) => self.does(act, st),
             Did::Yes => None,
             Did::Hours(from, to) => {
-                let hours = pages::Night::setting((from, to));
-                for key in ["nightHours", "nightWhen"] {
-                    let _ = violet::sys(&format!("set fp.{key} {hours}"));
-                }
-                Some(Action::App)
+                Some(Action::NightSetting("nightHours", pages::Night::setting((from, to))))
             }
             // (the light shows how warm it is while a finger looks for it, also when it is off; what is kept is said once)
             Did::Slid("nightWarm", level) => {
@@ -457,8 +453,7 @@ impl Rooms {
                 None
             }
             Did::Rests("nightWarm", level) => {
-                let _ = violet::sys(&format!("set fp.nightWarm {}", (level * 100.0).round()));
-                Some(Action::App)
+                Some(Action::NightSetting("nightWarm", ((level * 100.0).round() as u8).to_string()))
             }
             // (how long she thinks is said once, when the finger leaves it)
             Did::Slid(key, level) if places::thinks_at(key, level, st).is_some() => None,
@@ -538,19 +533,7 @@ impl Rooms {
                 look::set(key, to);
                 None
             }
-            Act::Night(on) => {
-                let _ = violet::sys(if on { "set fp.nightLight 1" } else { "set fp.nightLight 0" });
-                Some(Action::App)
-            }
-            Act::NightWhen(when) => {
-                let word = match when {
-                    When::Never => "-".into(),
-                    When::Sun => "sun".into(),
-                    When::Hours => pages::Night::setting(st.night.hours),
-                };
-                let _ = violet::sys(&format!("set fp.nightWhen {word}"));
-                Some(Action::App)
-            }
+            Act::Night(_) | Act::NightPause(_) | Act::NightAdaptive(_) | Act::NightStep(_) | Act::NightWhen(_) => super::night_action(act, st),
             Act::Set("appearance", to) => {
                 look::dress(&to);
                 None

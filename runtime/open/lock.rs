@@ -31,6 +31,8 @@ pub struct Key {
 impl Key {
     /// `down` is the key's level and `count` the board's press counter (0 where
     /// it has none), which catches a press that came and went between samples.
+    /// `now_ns` is when the sample was asked for, not when its answer was read:
+    /// the time between is the loop's own, not the finger's.
     pub fn update(&mut self, down: bool, count: u32, now_ns: u64, screen_on: bool) -> Option<Press> {
         let first = !self.seen;
         let delta = if self.seen { count.wrapping_sub(self.count) } else { 0 };
@@ -65,6 +67,16 @@ mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
+
+    #[test]
+    fn a_tap_is_a_tap_however_late_its_answers_are_read() {
+        // asked at 0, 40 and 80 ms; the loop then stood still and read the last of them at 530
+        let mut k = Key::default();
+        assert_eq!(k.update(false, 0, 0, true), None);
+        assert_eq!(k.update(true, 0, 40 * MS, true), None);
+        assert_eq!(k.update(true, 0, 80 * MS, true), None);
+        assert_eq!(k.update(false, 0, 540 * MS, true), Some(Press::Short));
+    }
 
     #[test]
     fn a_press_acts_as_the_key_comes_up_while_on() {

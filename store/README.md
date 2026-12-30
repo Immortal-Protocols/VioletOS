@@ -22,6 +22,20 @@ behavior before assigning Reviewed. Document the reviewer, date, numeric
 repository ID, digest, findings and supporting evidence in the verdict PR.
 Each new digest needs its own review. Reviewed is no guarantee of safety.
 
+## Discovery order
+
+The phone Store and the Mac Apps and Games pages put **Reviewed** releases
+first within each list, including matching search results and featured picks.
+The usual order applies within each group. A reproducible build alone earns
+no priority. The offer must still match the signed repository and digest,
+and a revocation always takes precedence.
+
+The Mac matches its chosen download to a signed index row by numeric
+repository and GitHub asset IDs, filename, URL and size. Older indexes
+without `asset_id` remain readable. Missing matches and expired snapshots
+get the normal order. Ranking never selects an older version or changes
+installation permissions.
+
 ## Release gates
 
 1. The project owner holds the P-256 verdict key in a local Keychain,

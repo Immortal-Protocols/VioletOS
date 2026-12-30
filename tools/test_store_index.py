@@ -50,7 +50,7 @@ class IndexTests(unittest.TestCase):
             return dict(total_count=len(self.repos), incomplete_results=False,
                         items=self.repos[page-1:page]), page < len(self.repos)
         item = next(x for x in self.repos if f"/{x['id']}/" in url)
-        asset = dict(name="app.elf", size=len(self.asset), digest="sha256:" + "a"*64,
+        asset = dict(id=900 + item["id"], name="app.elf", size=len(self.asset), digest="sha256:" + "a"*64,
                      browser_download_url="https://github.com/" + item["full_name"] + "/releases/download/v1/app.elf")
         return [dict(tag_name="v1", draft=False, prerelease=False, assets=[asset, dict(asset, digest=None)])], False
 
@@ -71,6 +71,7 @@ class IndexTests(unittest.TestCase):
         self.repos = [repo(200, "renamed"), repo(300, "third")]
         second = self.generate(first)
         self.assertEqual(self.reads, [])
+        self.assertEqual([a["releases"][0]["asset_id"] for a in second["apps"]], [1100, 1200])
         self.assertEqual(second["sequence"], 2)
         self.assertEqual(second["names"], {**first["names"], "300": "pixelstudio3"})
         self.assertEqual(second["apps"][0]["name"], "pixelstudio2")

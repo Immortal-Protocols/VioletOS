@@ -106,6 +106,7 @@ struct Phone {
     row_gen: Vec<u32>,
     /// (9 Dec) The backlight levels Display asked the board for, in order (`set_brightness`).
     lit: Vec<u8>,
+    tints: Option<Vec<[u8; 3]>>,
     /// What Display told the cable last (`usb_access`), pixels as the app in front has them, and
     /// each time one was anything else while the cable was told it may look.
     usb_word: u32,
@@ -166,6 +167,7 @@ impl Phone {
             frame_wanted: false,
             cleaned_open: Vec::new(),
             lit: Vec::new(),
+            tints: None,
             usb_word: 0,
             clean: Vec::new(),
             shown_to_usb: Vec::new(),
@@ -350,6 +352,11 @@ impl Hardware for Phone {
 }
 
 impl Board for Phone {
+    fn tint(&mut self, gains: [u8; 3]) -> bool {
+        let Some(tints) = &mut self.tints else { return false };
+        tints.push(gains);
+        true
+    }
     fn now_ns(&mut self) -> u64 {
         self.now
     }
@@ -5325,4 +5332,18 @@ fn dual_pipe_vulkan_snapshot_captures_completed_front_while_overlay_flips_and_pr
     assert_eq!(rep.op, OK);
     let rgb = read_rgb(&mut d, &mut p, rep.arg, 7);
     assert_eq!(&rgb[mid..mid + 3], &[0x22, 0x66, 0xaa]);
+}
+
+#[test]
+fn night_light_reaches_the_display_board() {
+    let (mut d, mut p) = phone(None);
+    p.tints = Some(Vec::new());
+    for rgb in [[255, 210, 167], [255; 3]] {
+        let value = u32::from_le_bytes([rgb[0], rgb[1], rgb[2], 0]);
+        let r = d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_NIGHT, value));
+        assert_eq!((r.op, r.arg), (OK, 1));
+    }
+    assert_eq!(p.tints.take().unwrap(), [[255, 210, 167], [255; 3]]);
+    let r = d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_NIGHT, 0xffffff));
+    assert_eq!((r.op, r.arg), (OK, 0), "a board without colour correction requests the existing fallback");
 }

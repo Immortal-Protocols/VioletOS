@@ -227,7 +227,9 @@ def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_ran
                 if not (name.lower().endswith((".vbdl", ".elf")) and HEX.fullmatch(digest)
                         and asset["digest"] == "sha256:" + digest and url.startswith(f"https://github.com/{full}/releases/download/")):
                     continue
-                row = dict(tag=release["tag_name"], asset=name, url=url, size=asset["size"], sha256=digest)
+                # A replacement upload can retain its release URL, name and byte count.
+                row = dict(tag=release["tag_name"], asset=name, asset_id=identity(asset["id"]),
+                           url=url, size=asset["size"], sha256=digest)
                 hit = cached.get(digest)
                 try:
                     if hit and hit["size"] == row["size"] and hit["asset"].lower().endswith(".elf") == name.lower().endswith(".elf"):

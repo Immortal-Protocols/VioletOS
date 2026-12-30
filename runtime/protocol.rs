@@ -767,7 +767,7 @@ pub const SCREEN_VAULT_QUERY: u32 = 0x5c11;
 /// The night light (runtime/open/night.rs): how much of red, green and blue every pixel keeps on its way to the glass, 255 all of it, in
 /// the value's bytes from the lowest. Reply arg 1: the display engine does it, on everything there is to see; 0: this board's cannot,
 /// and whoever draws has to.
-pub const SCREEN_NIGHT: u32 = 0x5c12;
+pub const SCREEN_NIGHT: u32 = 0x5c13;
 /// What Display says a computer on the cable may do, in one word of its
 /// status page: USB_TAG and the USB_* bits. Each bit is a permission, so a
 /// blank page, a word from something else or a Display that has not got there

@@ -193,7 +193,7 @@ test-unit:
 .PHONY: test-storage-long
 test-storage-long:
 	@mkdir -p build/tests/storage
-	"$(HOST_RUSTC)" --edition=2021 --test -O --cfg fogona_migration services/storage/tests/host.rs -o build/tests/storage/host
+	"$(HOST_RUSTC)" --edition=2021 --test -O --cfg fogona_migration --cfg host_aes services/storage/tests/host.rs -o build/tests/storage/host
 	STORAGE_CRASH_SEEDS=8 VIOLETFS_FUZZ_ITERS=400 build/tests/storage/host
 
 # Package signatures at boot (local, not in CI): staged catalogs with a

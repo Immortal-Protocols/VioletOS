@@ -76,7 +76,16 @@ struct timekeeper {
   unsigned long long period; // ticks between releases while frozen
   unsigned hold_min;         // requests shorter than this are served on time while frozen
   unsigned urgent_mask;      // root-owned device deadlines exempt from suspend batching
+  unsigned rest_mask;        // clients whose idle loops share one wake-up while the phone rests
+  unsigned rest_grid;        // ticks between those wake-ups; 0: the phone does not rest
 };
+
+// Set by the supervisor before a look: the phone rests (the screen off, no
+// wake lock), or not. A deadline already put off then comes at most one grid late.
+static inline void tk_rest(struct timekeeper *k, unsigned mask, unsigned grid) {
+  k->rest_mask = mask;
+  k->rest_grid = grid;
+}
 
 // Look at every page at time `now`; `kicked` has a bit for each client that
 // kicked since the last look. Returns the clients to signal, one bit each,
@@ -134,6 +143,11 @@ static inline unsigned tk_scan(struct timekeeper *k, unsigned long long now, uns
     if (kicked >> i & 1) {
       c->deadline = now + ticks;
       c->counted = 0;
+      // At rest an idle loop's next pass waits for the next tick of the grid,
+      // so that they all share one wake-up. A shorter sleep than hold_min is a
+      // process at work with a device, and is kept.
+      if (k->rest_grid && ticks >= k->hold_min && (k->rest_mask >> i & 1))
+        c->deadline += k->rest_grid - 1 - (c->deadline + k->rest_grid - 1) % k->rest_grid;
       c->urgent = ticks < k->hold_min || (k->urgent_mask >> i & 1);
     }
     if (!ticks) c->deadline = 0;

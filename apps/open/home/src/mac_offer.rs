@@ -91,13 +91,18 @@ pub struct Offer {
     pub as_try: bool,
 }
 
-/// (25 Dec) The same at the phone's top edge, as far as it is Home's to say. That one is offered, and how far it is, the
-/// Agent says (its edge.rs); here is what came of it, with the key the card had. Answers come back under "offer".
+/// (25 Dec) The same at the phone's top edge, as far as it is Home's to say: that
+/// a system is offered, and what came of it, with the key the card had. How far it is is not said here. Answers come back under "offer".
 pub fn at_the_edge(o: &Offer) -> Option<violet::top::Say> {
     use violet::top::Say;
     let name = &o.title;
     let sign = if o.kind == OfferKind::Os { "system".to_string() } else { "ring".to_string() };
     Some(match o.state {
+        // (nothing else shows that a system is offered where the edge speaks; the sheet comes next, with what it would do)
+        OfferState::Ready if o.kind == OfferKind::Os => {
+            let from = if o.mac_name.is_empty() { "From your computer".into() } else { format!("From {}", o.mac_name) };
+            Say::ask(&format!("Install {name}?"), &from, "No", "Look").sign(&sign)
+        }
         OfferState::Restart if o.as_try => Say::ask(&format!("Try {name}?"), "Your phone restarts. The next restart goes back.", "Later", "Restart").sign(&sign),
         OfferState::Restart => Say::ask(&format!("{name} is ready"), "Your phone restarts once.", "Later", "Restart").sign(&sign),
         OfferState::Trying(true) => Say::note(name, "Until you restart").sign(&sign).key("Keep"),
@@ -859,6 +864,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let words = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+        assert_eq!(said(&Offer { mac_name: "Studio Mac".into(), ..offer("os|ready|0|Night") }), words("Install Night?", "From Studio Mac", "Look"));
         assert_eq!(said(&offer("os|restart_ready|100|Night")), words("Night is ready", "Your phone restarts once.", "Restart"));
         assert_eq!(said(&Offer { as_try: true, ..offer("os|restart_ready|100|Night") }).0, "Try Night?");
         assert_eq!(said(&offer("os|trying|100|Night")), words("Night", "Until you restart", "Keep"));

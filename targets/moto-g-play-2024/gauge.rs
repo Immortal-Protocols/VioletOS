@@ -33,6 +33,8 @@ pub struct GaugeReading {
     pub temp_mc: Option<i32>,
     /// Battery net current in mA (positive = charging into the cell).
     pub ma: Option<i32>,
+    /// The charge left in the cell in mAh, where the gauge counts it.
+    pub mah: Option<u16>,
     /// 1 = CW2217B, 2 = RT9426A, 3 = SM5602.
     pub vendor: u8,
 }
@@ -56,7 +58,11 @@ pub fn sample() -> Option<GaugeReading> {
     // current sensor from a measured zero, so retain the option in the reply.
     let ma = reading.and_then(|r| r.ma).unwrap_or(0) as u32;
     let vendor = reading.map_or(0, |r| u32::from(r.vendor));
-    unsafe { telemetry::battery(TELEMETRY_BASE as *mut u32, [packed, temp, ma, vendor]) };
+    let mah = reading.and_then(|r| r.mah).map_or(0, u32::from);
+    unsafe {
+        telemetry::charge_left(TELEMETRY_BASE as *mut u32, mah);
+        telemetry::battery(TELEMETRY_BASE as *mut u32, [packed, temp, ma, vendor]);
+    }
     reading
 }
 
@@ -106,7 +112,7 @@ fn read_cw2217() -> Option<GaugeReading> {
         .be_word(0x64, 0x0e)
         .filter(|&raw| !matches!(raw, 0x7fff | 0x8000 | 0x8001))
         .map(|raw| (i32::from(raw as i16) * 320) / 1000);
-    Some(GaugeReading { soc, mv, temp_mc, ma, vendor: 1 })
+    Some(GaugeReading { soc, mv, temp_mc, ma, mah: None, vendor: 1 })
 }
 
 /// Richtek RT9426A at 0x55.
@@ -120,7 +126,13 @@ fn read_rt9426a() -> Option<GaugeReading> {
         .word(0x55, 0x06)
         .map(|raw| (i32::from(raw) - 2732) * 100)
         .filter(|&mc| (-20_000..=85_000).contains(&mc));
-    Some(GaugeReading { soc, mv, temp_mc, ma: None, vendor: 2 })
+    // CURR (0x04), signed mA, positive into the cell, and RM (0x10), the mAh
+    // left. The factory overlay names CURR as the source (rt,curr_source 1)
+    // and the same sense resistor for the chip and the board
+    // (rt,rs_ic_setting = rt,rs_schematic), so neither is scaled.
+    let ma = BUS.word(0x55, 0x04).map(|raw| i32::from(raw as i16));
+    let mah = BUS.word(0x55, 0x10);
+    Some(GaugeReading { soc, mv, temp_mc, ma, mah, vendor: 2 })
 }
 
 /// Silicon Mitus SM5602 at 0x71 (Motorola `sm5602_fg.c`).
@@ -144,7 +156,7 @@ fn read_sm5602() -> Option<GaugeReading> {
             deg * 1000
         })
         .filter(|&mc| (-20_000..=85_000).contains(&mc));
-    Some(GaugeReading { soc, mv, temp_mc, ma: None, vendor: 3 })
+    Some(GaugeReading { soc, mv, temp_mc, ma: None, mah: None, vendor: 3 })
 }
 
 #[cfg(daily_audio)]

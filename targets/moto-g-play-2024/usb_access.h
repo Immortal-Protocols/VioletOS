@@ -65,6 +65,9 @@ static inline enum fg_usb_answer fg_usb_may(unsigned bmReq, unsigned bReq, unsig
     case 0x5e: case 0x5f: ok = 1; break; /* restart: holding the keys does the same */
     case 0x49: case 0x4a: case 0x4b: ok = on || setup; break; /* installs: the Open Runtime asks again */
     case 0x4e: ok = on; break; /* the audio bench */
+    /* run from the battery for a while (charger.rs OnBattery): what pulling the
+     * cable does, so also while locked, which is how a phone at rest is */
+    case 0x5d: ok = (bits & FG_USB_ON) != 0; break;
     case 0x54: ok = glass; break; /* a touch */
     case 0x53: ok = on && test; break; /* the power key, a failing draw */
     case 0x56: /* the fingerprint service; 2, 6 and 7 say whose finger opens the phone */
@@ -140,7 +143,8 @@ static unsigned fg_usb_lines(unsigned char *dst, unsigned p, unsigned cap, unsig
   X("mark_attempts ", mark_attempts) X("mark_result ", mark_result) X("watchdog_on ", watchdog_on) \
   X("slot_trial ", slot_trial)
 #define FG_USB_HEALTH_BATTERY(X) \
-  X("battery_sample ", battery_sample) X("battery_temp ", battery_temp) X("battery_ma   ", battery_ma)
+  X("battery_sample ", battery_sample) X("battery_temp ", battery_temp) X("battery_ma   ", battery_ma) \
+  X("battery_mah  ", battery_mah) X("on_battery_s ", on_battery_s)
 #define FG_USB_HEALTH_HEAT(X) X("tsens_big_mc   ", tsens_big_mc) X("tsens_little_mc ", tsens_little_mc)
 #define FG_USB_HEALTH_NOW(X) \
   X("reboot_error ", reboot_error) X("wire_stage   ", wire_stage) X("tk_ready     ", tk_ready) \

@@ -135,8 +135,17 @@ pub struct Entry {
     pub protected: Option<Release>,
 }
 
+// Store and USB send chunks before the final origin is known. Only Preview
+// declares its size up front and owns its upload from the first chunk.
+enum BundleSource {
+    Local,
+    Preview { len: u32 },
+    Github { owner: u64, repo: u64, artifact: [u8; 32] },
+}
+
 /// In-flight incremental upload of a VBDL1 bundle (64 KiB chunks from USB/IPC).
 struct BundleUpload {
+    preview: bool,
     name: String,
     title: String,
     first: u32,
@@ -146,6 +155,49 @@ struct BundleUpload {
     meta_prefix: Vec<u8>,
     sha: super::bundle::Sha256,
     crc: u32,
+}
+
+/// The next directory must fit *alongside* the current directory and its data.
+struct DirectoryPlan {
+    generation: u32,
+    protection: Option<(u32, Vec<u8>)>,
+    table: (u32, u32),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InstallError {
+    Invalid(&'static str),
+    Unavailable(&'static str),
+    Busy,
+    Protected,
+    Slots,
+    /// All sizes in sectors. For metadata these are the gaps remaining
+    /// after placing the bundle and any earlier metadata.
+    Space { part: &'static str, needed: u32, largest: u32, free: u32 },
+}
+
+impl InstallError {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Invalid(msg) | Self::Unavailable(msg) => msg,
+            Self::Busy => "bundle transfer in progress",
+            Self::Protected => "protected update requires approval",
+            Self::Slots => "too many installed apps",
+            Self::Space { needed, free, .. } if needed <= free => "app storage is fragmented",
+            Self::Space { .. } => "insufficient app storage",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Slots => alloc::format!("all {} app directory slots are in use", ENTRIES),
+            Self::Space { part, needed, largest, free } => alloc::format!(
+                "{}: {} needs {} contiguous bytes, largest gap {} of {} available",
+                self.reason(), part, u64::from(*needed) * 512, u64::from(*largest) * 512, u64::from(*free) * 512,
+            ),
+            _ => String::from(self.reason()),
+        }
+    }
 }
 
 /// Runtime holds an immutable candidate while Display asks about the exact
@@ -808,30 +860,49 @@ impl Store {
         }
     }
 
+    /// Plan all metadata before any writes. A dry run supplies just the new
+    /// app's extent, without cloning manifests or discarding the old version.
+    /// A protected release is still checked and planned in full at commit.
+    fn plan_directory(&self, entries: &[Entry], staged: Option<(&str, u32, u32)>) -> Result<DirectoryPlan, InstallError> {
+        let generation = self.generation.checked_add(1).ok_or(InstallError::Unavailable("app directory generation exhausted"))?;
+        let mut next: Vec<_> = entries.iter()
+            .filter(|e| e.name != PROTECTION_ENTRY && staged.is_none_or(|(name, _, _)| e.name != name))
+            .map(|e| (e.first, e.len.div_ceil(512))).collect();
+        if let Some((_, first, sectors)) = staged { next.push((first, sectors)); }
+        let has_protected = !self.verdicts.is_empty() || entries.iter().any(|e| matches!(e.origin, Origin::Github { .. }));
+        let count = next.len() + usize::from(has_protected);
+        if count > ENTRIES { return Err(InstallError::Slots); }
+        next.push(self.table);
+        let protection = if has_protected {
+            let data = protection_data(entries, &self.verdicts);
+            let sectors = (data.len() as u32).div_ceil(512);
+            let first = self.place(&next, sectors, "protected release metadata")?;
+            next.push((first, sectors));
+            Some((first, data))
+        } else {
+            None
+        };
+        let sectors = ((count * 32) as u32).div_ceil(512).max(1);
+        let first = self.place(&next, sectors, "directory hash table")?;
+        Ok(DirectoryPlan { generation, protection, table: (first, sectors) })
+    }
+
     /// Write `entries` as the next directory: its hash table into free
     /// sectors, then the directory, tagged by Storage, over the older copy,
     /// flushed, and Storage told (the record moves up to it).
     fn commit(&mut self, m: &mut dyn Medium, mut entries: Vec<Entry>) -> bool {
         if self.write_blocked { return false; }
         entries.retain(|entry| entry.name != PROTECTION_ENTRY);
-        let has_protected = !self.verdicts.is_empty() || entries.iter().any(|e| matches!(e.origin, Origin::Github { .. }));
-        if entries.len() + usize::from(has_protected) > ENTRIES { return false; }
-        let Some(generation) = self.generation.checked_add(1) else { return false };
+        let Ok(plan) = self.plan_directory(&entries, None) else { return false };
+        let generation = plan.generation;
         let target = 1 - self.copy;
-        // Never overwrite the old directory's table, programs or metadata
-        // before the new directory is durable.
-        let mut other: Vec<(u32, u32)> = self.entries.iter().map(|e| (e.first, e.len.div_ceil(512))).collect();
-        other.push(self.table);
-        if has_protected {
-            let data = protection_data(&entries, &self.verdicts);
-            let Some(first) = self.place(&entries, &other, (data.len() as u32).div_ceil(512)) else { return false };
+        if let Some((first, data)) = plan.protection {
             if !m.write(first, &data) || !m.flush() { return false; }
             entries.push(Entry { name: PROTECTION_ENTRY.into(), title: "Protected release records".into(),
                 first, len: data.len() as u32, crc: crc32(&data), hash: super::sha256(&data), package: true, ..Entry::default() });
         }
         let table = hashes(&entries);
-        let sectors = (table.len() as u32).div_ceil(512).max(1);
-        let Some(first) = self.place(&entries, &other, sectors) else { return false };
+        let (first, sectors) = plan.table;
         let mut raw = encode(generation, &entries, (first, table.len() as u32));
         let d = digest(&raw, &table);
         let Some(tag) = m.seal(generation, &d) else { return false };
@@ -848,11 +919,11 @@ impl Store {
         true
     }
 
-    /// First free run of `sectors` after the directories, between the
-    /// programs kept and the `other` runs (first, sectors) in use.
-    fn place(&self, keep: &[Entry], other: &[(u32, u32)], sectors: u32) -> Option<u32> {
-        if self.write_blocked { return None; }
-        let mut used: Vec<(u32, u32)> = keep.iter().map(|e| (e.first, e.first + (e.len + 511) / 512)).collect();
+    /// First fit outside both the live directory and all proposed runs.
+    /// On failure, distinguish fragmentation from an aggregate shortfall.
+    fn place(&self, other: &[(u32, u32)], sectors: u32, part: &'static str) -> Result<u32, InstallError> {
+        if self.write_blocked { return Err(InstallError::Unavailable("app directory unavailable")); }
+        let mut used: Vec<_> = self.entries.iter().map(|e| (e.first, e.first + e.len.div_ceil(512))).collect();
         used.extend(other.iter().filter(|r| r.1 != 0).map(|r| (r.0, r.0 + r.1)));
         // A USB bundle spans multiple requests. Its data must remain reserved
         // while an app or a new directory is committed between chunks.
@@ -860,21 +931,58 @@ impl Store {
             used.push((upload.first, upload.first + upload.total_len.div_ceil(512)));
         }
         // The app that was deleted last keeps its place as long as there is another.
-        let kept = self.kept.as_ref().map(|e| (e.first, e.first + e.len.div_ceil(512)));
-        self.free_run(&used, kept, sectors).or_else(|| kept.and_then(|_| self.free_run(&used, None, sectors)))
+        if let Some(e) = &self.kept {
+            let mut reserved = used.clone();
+            reserved.push((e.first, e.first + e.len.div_ceil(512)));
+            if let Ok(first) = self.free_run(reserved, sectors, part) { return Ok(first); }
+        }
+        self.free_run(used, sectors, part)
     }
-    fn free_run(&self, used: &[(u32, u32)], kept: Option<(u32, u32)>, sectors: u32) -> Option<u32> {
-        let mut used = used.to_vec();
-        used.extend(kept);
+
+    fn free_run(&self, mut used: Vec<(u32, u32)>, sectors: u32, part: &'static str) -> Result<u32, InstallError> {
         super::sort::small(&mut used);
-        let mut at = FIRST_DATA;
-        for (a, b) in used {
-            if a >= at + sectors {
-                break;
-            }
+        let (mut at, mut largest, mut free) = (FIRST_DATA, 0, 0);
+        for (a, b) in used.into_iter().chain(core::iter::once((self.sectors, self.sectors))) {
+            let gap = a.min(self.sectors).saturating_sub(at);
+            if gap >= sectors { return Ok(at); }
+            free += gap;
+            largest = largest.max(gap);
             at = at.max(b);
         }
-        (at + sectors <= self.sectors).then_some(at)
+        Err(InstallError::Space { part, needed: sectors, largest, free })
+    }
+
+    /// Check an ordinary Preview upload without changing a pending transfer,
+    /// the mounted app or the disk. This is advice, never a reservation.
+    pub fn preflight_bundle(&self, fs: &Fs, name: &str, total_len: u32) -> Result<(), InstallError> {
+        self.check_slot(fs, name).map_err(|why| {
+            if self.write_blocked || self.sectors == 0 { InstallError::Unavailable(why) }
+            else { InstallError::Invalid(why) }
+        })?;
+        if self.upload.is_some() { return Err(InstallError::Busy); }
+        self.check_preview_target(name)?;
+        self.plan_bundle(name, total_len).map(|_| ())
+    }
+
+    fn check_preview_target(&self, name: &str) -> Result<(), InstallError> {
+        if let Some(old) = self.entries.iter().find(|e| e.name == name) {
+            if old.protected.is_some() { return Err(InstallError::Protected); }
+            old.origin.check_update(Origin::Local).map_err(InstallError::Invalid)?;
+        }
+        Ok(())
+    }
+
+    fn plan_bundle(&self, name: &str, total_len: u32) -> Result<u32, InstallError> {
+        if total_len < super::bundle::HEADER_SIZE as u32 || total_len > super::bundle::MAX_BUNDLE {
+            return Err(InstallError::Invalid("invalid bundle length"));
+        }
+        let existing = self.entries.iter().find(|e| e.name == name);
+        if existing.is_some_and(|e| e.package) { return Err(InstallError::Invalid("cannot replace package")); }
+        if existing.is_none() && self.entries.len() >= ENTRIES { return Err(InstallError::Slots); }
+        let sectors = total_len.div_ceil(512);
+        let first = self.place(&[self.table], sectors, "bundle")?;
+        self.plan_directory(&self.entries, Some((name, first, sectors)))?;
+        Ok(first)
     }
 
     /// Before app `name` is removed: it may come back (`bring_back`) until
@@ -1073,7 +1181,7 @@ impl Store {
         }
         let sectors = ((data.len() + 511) / 512) as u32;
         // The previous directory still references the old program and table until commit.
-        let first = self.place(&self.entries, &[self.table], sectors).ok_or("no room to stage the program")?;
+        let first = self.place(&[self.table], sectors, "program").map_err(|_| "no room to stage the program")?;
         let package = !bundle && is_package(data);
         if package && Verdicts::parse(&self.verdicts).is_some_and(|v| v.blocks(None, &super::sha256(data))) {
             return Err("release revoked");
@@ -1146,18 +1254,7 @@ impl Store {
         F: FnMut(&mut [u8]) -> Result<usize, &'static str>,
     {
         self.check_slot(fs, name)?;
-        if total_len < super::bundle::HEADER_SIZE as u32 || total_len > super::bundle::MAX_BUNDLE {
-            return Err("program too large or empty");
-        }
-        let existing = self.entries.iter().position(|e| e.name == name);
-        if existing.is_some_and(|i| self.entries[i].package) {
-            return Err("cannot replace package");
-        }
-        if existing.is_none() && self.entries.len() >= ENTRIES {
-            return Err("too many installed apps");
-        }
-        let sectors = total_len.div_ceil(512);
-        let first = self.place(&self.entries, &[self.table], sectors).ok_or("no room to stage the program")?;
+        let first = self.plan_bundle(name, total_len).map_err(|e| e.reason())?;
 
         let chunk_bytes = (WINDOW_SECTORS as usize) * 512;
         let mut buf = alloc::vec![0u8; chunk_bytes];
@@ -1221,7 +1318,7 @@ impl Store {
         data: &[u8],
         time: u32,
     ) -> Result<bool, &'static str> {
-        self.push_bundle_chunk_inner(fs, m, name, title, offset, data, time, None, Origin::Local, None)
+        self.push_bundle_chunk_inner(fs, m, name, title, offset, data, time, None, BundleSource::Local)
     }
 
     /// Finish an active chunked bundle upload after verifying its full-payload SHA-256.
@@ -1234,7 +1331,7 @@ impl Store {
         expected_sha256: [u8; 32],
         time: u32,
     ) -> Result<(), &'static str> {
-        self.push_bundle_chunk_inner(fs, m, name, name, total_len, &[], time, Some(expected_sha256), Origin::Local, None)
+        self.push_bundle_chunk_inner(fs, m, name, name, total_len, &[], time, Some(expected_sha256), BundleSource::Local)
             .map(|_| ())
     }
 
@@ -1245,7 +1342,7 @@ impl Store {
                            provenance: Provenance) -> Result<PreparedRelease, &'static str> {
         if self.write_blocked { return Err("app directory unavailable or incompatible; retry after restart"); }
         let u = self.upload.as_ref().ok_or("no active bundle upload")?;
-        if !provenance.valid() || u.name != name || u.written != u.total_len
+        if u.preview || !provenance.valid() || u.name != name || u.written != u.total_len
             || total_len != u.total_len || u.sha.clone().finish() != provenance.artifact {
             return Err("protected release download changed");
         }
@@ -1323,9 +1420,23 @@ impl Store {
 
     /// Discard an aborted chunked bundle upload.
     pub fn abort_bundle_upload(&mut self, name: &str) {
-        if self.upload.as_ref().is_some_and(|u| u.name == name) {
+        if self.upload.as_ref().is_some_and(|u| !u.preview && u.name == name) {
             self.upload = None;
         }
+    }
+
+    pub fn abort_preview_upload(&mut self) {
+        if self.upload.as_ref().is_some_and(|u| u.preview) {
+            self.upload = None;
+        }
+    }
+
+    /// Only the shared-memory installer owns a Preview upload.
+    pub(super) fn push_preview_bundle(
+        &mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str,
+        offset: u32, data: &[u8], time: u32, expected_sha256: Option<[u8; 32]>, len: u32,
+    ) -> Result<bool, &'static str> {
+        self.push_bundle_chunk_inner(fs, m, name, title, offset, data, time, expected_sha256, BundleSource::Preview { len })
     }
 
     #[inline(never)]
@@ -1339,10 +1450,15 @@ impl Store {
         data: &[u8],
         time: u32,
         expected_sha256: Option<[u8; 32]>,
-        origin: Origin,
-        artifact: Option<[u8; 32]>,
+        source: BundleSource,
     ) -> Result<bool, &'static str> {
         self.check_slot(fs, name)?;
+        let preview = matches!(source, BundleSource::Preview { .. });
+        if self.upload.as_ref().is_some_and(|u| u.preview != preview || (preview && offset == 0)) {
+            return Err("bundle transfer in progress");
+        }
+        // Keep background verification of the old app alive on rejection
+        // or cancellation. finish_bundle_install drops it after commit.
         if data.is_empty() {
             if self.entries.iter().any(|e| e.name == name && e.protected.is_some()) {
                 return Err("protected update requires approval");
@@ -1359,8 +1475,12 @@ impl Store {
                 return Err("download changed");
             }
             let u = self.upload.take().unwrap();
+            let (origin, artifact) = match source {
+                BundleSource::Github { owner, repo, artifact } => (Origin::Github { owner, repo }, artifact),
+                BundleSource::Local | BundleSource::Preview { .. } => (Origin::Local, whole),
+            };
             let result = self.finish_bundle_install(fs, m, &u.name, u.title.clone(), u.first, u.total_len, !u.crc,
-                time, whole, &u.meta_prefix, None, origin, artifact.unwrap_or(whole));
+                time, whole, &u.meta_prefix, None, origin, artifact);
             if result == Err(REVIEW_PENDING) { self.upload = Some(u); }
             result?;
             return Ok(true);
@@ -1368,18 +1488,16 @@ impl Store {
         if offset == 0 {
             self.upload = None;
             let hdr = super::bundle::parse_header(data)?;
-            let existing = self.entries.iter().position(|e| e.name == name);
-            if existing.is_some_and(|i| self.entries[i].package) {
-                return Err("cannot replace package");
+            if let BundleSource::Preview { len } = source {
+                if len != hdr.total_size { return Err("bundle length mismatch"); }
+                self.check_preview_target(name).map_err(|e| e.reason())?;
             }
-            if existing.is_none() && self.entries.len() >= ENTRIES {
-                return Err("too many installed apps");
-            }
-            let sectors = hdr.total_size.div_ceil(512);
-            let first = self.place(&self.entries, &[self.table], sectors).ok_or("no room to stage the program")?;
+            // Re-evaluate with the validated header, even after a host preflight.
+            let first = self.plan_bundle(name, hdr.total_size).map_err(|e| e.reason())?;
             let meta_end = hdr.metadata_end().ok_or("bundle metadata overflow")? as usize;
             let clean_title = clean_title(title);
             self.upload = Some(BundleUpload {
+                preview,
                 name: String::from(name),
                 title: clean_title,
                 first,
@@ -1985,6 +2103,59 @@ fn unpack(fs: &mut Fs, data: &[u8]) -> Result<usize, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preflight_counts_contiguous_space_and_keeps_the_old_version() {
+        let fs = Fs::new(&[]);
+        // Free runs [8,20), [21,26), [28,38). Even an update must keep
+        // the current two-sector app and the old table at sector 20.
+        let store = Store {
+            sectors: 38, table: (20, 1),
+            entries: alloc::vec![Entry { name: "atlas".into(), first: 26, len: 513, ..Entry::default() }],
+            ..Store::default()
+        };
+        assert_eq!(store.preflight_bundle(&fs, "atlas", 12 * 512), Ok(()));
+        let err = store.preflight_bundle(&fs, "atlas", 12 * 512 + 1).unwrap_err();
+        assert_eq!(err, InstallError::Space { part: "bundle", needed: 13, largest: 12, free: 27 });
+        assert_eq!(err.message(), "app storage is fragmented: bundle needs 6656 contiguous bytes, largest gap 6144 of 13824 available");
+        let err = store.preflight_bundle(&fs, "atlas", 28 * 512).unwrap_err();
+        assert_eq!(err.reason(), "insufficient app storage");
+    }
+
+    #[test]
+    fn large_update_depends_on_other_installed_apps() {
+        // Model a 512 MiB extent without allocating a disk image.
+        let fs = Fs::new(&[]);
+        let len = 252 << 20;
+        let end = FIRST_DATA + len / 512;
+        let mut store = Store {
+            sectors: 512 * 2048, table: (end, 1),
+            entries: alloc::vec![Entry { name: "atlas".into(), first: FIRST_DATA, len, ..Entry::default() }],
+            ..Store::default()
+        };
+        assert_eq!(store.preflight_bundle(&fs, "atlas", len), Ok(()));
+        store.entries.push(Entry { name: "extra".into(), first: end + 1, len: 8 << 20, ..Entry::default() });
+        assert_eq!(store.preflight_bundle(&fs, "atlas", len).unwrap_err().reason(), "insufficient app storage");
+    }
+
+    #[test]
+    fn preflight_reserves_a_larger_hash_table_at_the_sixteenth_entry_boundary() {
+        let fs = Fs::new(&[]);
+        let mut store = Store {
+            sectors: 42, table: (24, 1),
+            entries: (0..16).map(|i| Entry {
+                name: alloc::format!("app{}", i), first: 8 + i, len: 512, ..Entry::default()
+            }).collect(),
+            ..Store::default()
+        };
+        // Seventeen sectors remain. Updating uses a one-sector table, adding
+        // the seventeenth app requires two consecutive sectors.
+        assert_eq!(store.preflight_bundle(&fs, "app1", 16 * 512), Ok(()));
+        assert_eq!(store.preflight_bundle(&fs, "new", 16 * 512),
+                   Err(InstallError::Space { part: "directory hash table", needed: 2, largest: 1, free: 1 }));
+        store.entries[0].package = true;
+        assert_eq!(store.preflight_bundle(&fs, "app0", 512), Err(InstallError::Invalid("cannot replace package")));
+    }
+
     #[test]
     fn protection_marker_is_an_ordinary_legacy_package() {
         let bytes = protection_data(&[], &[]);

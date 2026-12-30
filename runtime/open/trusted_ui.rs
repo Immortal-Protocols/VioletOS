@@ -306,6 +306,10 @@ pub fn usb_access() -> bool {
 pub fn note_word(w: u32) {
     st().word = w;
 }
+/// Whether Display has been told the screen is off (`screen_off`).
+pub fn asleep() -> bool {
+    st().asleep
+}
 /// The screen went off: Display locks, if there is a passcode.
 pub fn screen_off() {
     let s = st();
@@ -754,7 +758,9 @@ impl Runtime {
             let text = self.settings_text();
             let on = setting_in(&text, "fp.nightLight").is_some_and(|v| matches!(v.trim(), "1" | "on"));
             let warm = setting_in(&text, "fp.nightWarm").and_then(|v| v.trim().parse().ok()).unwrap_or(50);
-            self.night.set(on, warm, now);
+            let paused = setting_in(&text, "fp.nightPause") == Some("1");
+            let adaptive = setting_in(&text, "fp.nightAdaptive") == Some("1");
+            self.night.configure(on, warm, paused, adaptive, now);
             self.night.look_now();
         }
         if self.night.looks(now) {
@@ -807,7 +813,9 @@ impl Runtime {
     /// `night`: "on=1 warm=50 from=962 to=495 sunset=962 sunrise=495 engine=1", minutes of the day; what is not known is left out.
     pub fn night_line(&self) -> String {
         let now = sys::now_ns();
-        let mut line = alloc::format!("on={} warm={}", self.night.on as u8, self.night.warm);
+        let prefs = self.settings_text();
+        let flag = |key| (setting_in(&prefs, key) == Some("1")) as u8;
+        let mut line = alloc::format!("on={} warm={} paused={} adaptive={}", self.night.on as u8, self.night.warm, flag("fp.nightPause"), flag("fp.nightAdaptive"));
         if super::timesync::synced() {
             let utc = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
             let city = self.setting("time.city").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
@@ -965,7 +973,8 @@ impl Runtime {
         // back-off count, its taps' arming); and otherwise when anything the
         // band shows changed, or every 100 ms (the idle lock) / 33 ms (voice glow).
         let due = s.config_changed || s.word & (ST_CHECKING | ST_EVENTS) != 0
-            || covers()
+            // (not with the screen off: nothing of Display's shows, and no touch reaches it)
+            || (covers() && !s.asleep)
             || told != s.told
             || now.wrapping_sub(s.synced_ns) >= sync_period;
         if due {

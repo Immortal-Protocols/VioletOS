@@ -289,7 +289,26 @@ _Static_assert(FG_FW_INFO_HANDOFF_OFFSET + sizeof(struct FgFwInfoHandoff) <= FG_
 _Static_assert(FG_CRASH_DIAG_HANDOFF_OFFSET + sizeof(struct FgCrashDiagHandoff) <= FG_CELL_HANDOFF_OFFSET, "Crash diag handoff overlaps cellular handoff");
 _Static_assert(FG_IPA_HANDOFF_OFFSET + sizeof(struct FgIpaHandoff) <= FG_RFS_PRESEED_HANDOFF_OFFSET, "IPA handoff overlaps RFS preseed handoff");
 _Static_assert(FG_RFS_PRESEED_HANDOFF_OFFSET + sizeof(struct FgRfsPreseedHandoff) <= FG_CELL_DIAG_HANDOFF_OFFSET, "RFS preseed overlaps cellular diag handoff");
-_Static_assert(FG_CELL_DIAG_HANDOFF_OFFSET + sizeof(struct FgCellDiagHandoff) <= 4096, "Cellular diag handoff exceeds page");
+/* The page's last two words, which the loader does not clear: only 1 is rest. */
+#define FG_REST_HANDOFF_OFFSET 4088u
+struct FgRestHandoff {
+    uint32_t rest;       /* the supervisor's, twice a second: 1 while the phone rests (cpu_rest.h) */
+    uint32_t power_save; /* Radio's: Wi-Fi power save, 1 on, 2 off, 0 not asked for yet */
+};
+_Static_assert(FG_CELL_DIAG_HANDOFF_OFFSET + sizeof(struct FgCellDiagHandoff) <= FG_REST_HANDOFF_OFFSET, "Cellular diag overlaps the rest words");
+_Static_assert(FG_REST_HANDOFF_OFFSET + sizeof(struct FgRestHandoff) <= 4096, "Rest words exceed page");
+static inline volatile struct FgRestHandoff *fg_rest_handoff(volatile struct FgWlanHandoff *header)
+{
+    return (volatile struct FgRestHandoff *)((uintptr_t)header + FG_REST_HANDOFF_OFFSET);
+}
+/* What the Wi-Fi firmware is told of the station's power save (1 on, 2 off). Joined, it sleeps
+ * between beacons while the phone rests, and never makes anything wait with the screen on. Not
+ * started it is always on: the receiver of an idle station with it off runs all the time (Linux,
+ * ath10k_mac_vif_setup_ps, forces it for the same firmware). */
+static inline unsigned fg_wifi_save(unsigned started, unsigned joined, unsigned rests)
+{
+    return !started || (joined && rests) ? 1u : 2u;
+}
 static inline volatile struct FgWifiTotals *fg_wifi_totals(volatile struct FgWlanHandoff *header)
 {
     return (volatile struct FgWifiTotals *)((uintptr_t)header + FG_WIFI_TOTALS_OFFSET);
@@ -297,6 +316,7 @@ static inline volatile struct FgWifiTotals *fg_wifi_totals(volatile struct FgWla
 #ifdef FOGONA_RADIO
 void fg_wifi_event(unsigned code, unsigned detail);
 int fg_ipa_clock_vote(int enable);
+int fg_radio_rest(void);
 void fg_gpu_votes_tick(unsigned long now_ms);
 #endif
 static inline const uint8_t *fg_wlan_blob(unsigned id)

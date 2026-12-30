@@ -480,6 +480,14 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         // Where the agent connects: the developer or a system app only.
         ("set", Some("relay" | "stun")) => SYSTEM | USB,
         ("set", Some("agent.offer")) => return if c.opener && !c.home && !c.usb { Ok(()) } else { Err("error not allowed\n") },
+        ("set", Some(key)) if key.starts_with("fp.night") => {
+            let manual = matches!(key, "fp.nightLight" | "fp.nightWarm");
+            return if (c.settings && c.front || c.edge && manual) && !c.usb && !c.locked && !c.covered {
+                Ok(())
+            } else {
+                Err("error not allowed\n")
+            };
+        }
         ("set", Some("fp.unlock")) => return if (c.settings && c.front && !c.locked) || c.usb { Ok(()) } else { Err("error not allowed\n") },
         // Which apps somebody made themselves (`fp.mine.ID`, for My Violet): the App Store finds it out behind Home too, and
         // says nothing else from there.

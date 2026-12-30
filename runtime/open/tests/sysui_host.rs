@@ -1000,3 +1000,18 @@ fn service_evidence_is_typed_stable_and_consumed_once() {
     }
     assert!(book.previous);
 }
+
+#[test]
+fn night_light_controls() {
+    let settings = Caller { settings: true, system: true, front: true, ..Caller::default() };
+    let edge = Caller { edge: true, system: true, ..Caller::default() };
+    for key in ["fp.nightPause", "fp.nightAdaptive", "fp.nightWhen", "fp.nightHours", "fp.nightWarm", "fp.nightLight"] {
+        let allowed = |c| may("set", Some(key), &c).is_ok();
+        assert!(allowed(settings));
+        assert_eq!(allowed(edge), matches!(key, "fp.nightLight" | "fp.nightWarm"));
+        assert!(!allowed(Caller { locked: true, ..settings }));
+        assert!(!allowed(Caller { covered: true, ..settings }));
+        assert!(!allowed(Caller { front: false, ..settings }));
+        assert!(!allowed(Caller { front: true, ..Caller::default() }));
+    }
+}

@@ -1,0 +1,73 @@
+diff --git a/include/drivers/timer/arm_generic.h b/include/drivers/timer/arm_generic.h
+index 422e7ac..4e725de 100644
+--- a/include/drivers/timer/arm_generic.h
++++ b/include/drivers/timer/arm_generic.h
+@@ -66,6 +66,26 @@ static inline void resetTimer(void)
+      * sensitive configuration. */
+     isb();
+ }
++#ifdef CONFIG_PLAT_FOGONA
++#include <fogona_timeout.h>
++/* An idle core has no time slice to count. Its next tick is 64 periods away
++ * (128 ms) in place of one; switchToThread sets the usual period again before
++ * the core runs anything. A timed build counts its ticks and keeps them. */
++static inline void stretchTimer(void)
++{
++#if VIOLET_FOGONA_EL1_TIMEOUT_TICKS == 0
++    SYSTEM_WRITE_WORD(CNT_TVAL, TIMER_RELOAD * 64ul);
++    isb();
++#endif
++}
++static inline void unstretchTimer(void)
++{
++#if VIOLET_FOGONA_EL1_TIMEOUT_TICKS == 0
++    SYSTEM_WRITE_WORD(CNT_TVAL, TIMER_RELOAD);
++    isb();
++#endif
++}
++#endif
+ #endif /* !CONFIG_KERNEL_MCS */
+ 
+ BOOT_CODE void initGenericTimer(void);
+diff --git a/src/kernel/thread.c b/src/kernel/thread.c
+index 581327f..4f6f1ff 100644
+--- a/src/kernel/thread.c
++++ b/src/kernel/thread.c
+@@ -22,6 +22,9 @@
+ #include <machine/registerset.h>
+ #include <machine/fpu.h>
+ #include <linker.h>
++#ifdef CONFIG_PLAT_FOGONA
++#include <machine/timer.h>
++#endif
+ 
+ static seL4_MessageInfo_t
+ transferCaps(seL4_MessageInfo_t info,
+@@ -470,6 +473,11 @@ void switchToThread(tcb_t *thread)
+ 
+ #ifdef CONFIG_BENCHMARK_TRACK_UTILISATION
+     benchmark_utilisation_switch(NODE_STATE(ksCurThread), thread);
++#endif
++#ifdef CONFIG_PLAT_FOGONA
++    if (NODE_STATE(ksCurThread) == NODE_STATE(ksIdleThread)) {
++        unstretchTimer();
++    }
+ #endif
+     Arch_switchToThread(thread);
+ 
+diff --git a/src/object/interrupt.c b/src/object/interrupt.c
+index a65d5f3..04dd544 100644
+--- a/src/object/interrupt.c
++++ b/src/object/interrupt.c
+@@ -244,6 +244,11 @@ void handleInterrupt(irq_t irq)
+ #else
+         timerTick();
+         resetTimer();
++#ifdef CONFIG_PLAT_FOGONA
++        if (NODE_STATE(ksCurThread) == NODE_STATE(ksIdleThread)) {
++            stretchTimer();
++        }
++#endif
+ #endif
+         break;
+ 

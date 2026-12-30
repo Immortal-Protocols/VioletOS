@@ -20,16 +20,11 @@ struct State {
     slot: Option<usize>,
 }
 
-/// Seconds since 1970 when this image was built.
-fn build_epoch() -> u64 {
-    option_env!("VIOLET_BUILD_EPOCH").and_then(|s| s.parse().ok()).unwrap_or(1_795_000_000)
-}
-
 // The Open Runtime is single-threaded.
 static mut STATE: Option<State> = None;
 fn state() -> &'static mut State {
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
-    state.get_or_insert_with(|| State { client: Client::new(build_epoch()), wifi: false, slot: None })
+    state.get_or_insert_with(|| State { client: Client::new(super::sys::build_epoch()), wifi: false, slot: None })
 }
 
 /// Has a network set the clock since the start?

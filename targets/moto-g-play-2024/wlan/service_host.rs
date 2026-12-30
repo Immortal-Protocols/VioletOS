@@ -196,6 +196,10 @@ mod hardware {
         if !out.is_null() { *out = c_zero_init(); }
     }
     #[no_mangle]
+    extern "C" fn fg_radio_rest() -> i32 {
+        0
+    }
+    #[no_mangle]
     extern "C" fn fg_radio_stage(stage: u32) {
         with(|h| h.stage = stage);
     }
@@ -692,6 +696,21 @@ fn cellular_ipc_and_wifi_failover_keep_sockets_online() {
         assert_eq!(h.cell_route_calls.last().copied(), Some(0));
         assert_eq!(h.sockets_online_calls.last().copied(), Some(1));
     });
+}
+
+#[test]
+fn the_loop_sleeps_longer_only_at_rest_and_once_nothing_moves() {
+    const MS: u32 = 19_200;
+    let mut pace = Pace { moved: 0 };
+    let at = u32::MAX - 20 * MS; // through the counter's wrap
+    let mut sleep = |busy, rests, ms: u32| pace.sleep_ms(busy, rests, at.wrapping_add(ms * MS), MS);
+    assert_eq!(sleep(false, false, 0), 1); // awake: always
+    assert_eq!(sleep(false, true, REST_QUIET_MS - 1), 1);
+    assert_eq!(sleep(false, true, REST_QUIET_MS), REST_SLEEP_MS);
+    assert_eq!(sleep(true, true, 60), 1); // something came: short sleeps again
+    assert_eq!(sleep(false, true, 60 + REST_QUIET_MS - 1), 1);
+    assert_eq!(sleep(false, true, 60 + REST_QUIET_MS), REST_SLEEP_MS);
+    assert_eq!(sleep(false, false, 500), 1);
 }
 
 #[test]

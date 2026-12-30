@@ -874,7 +874,7 @@ void fg_audio_poll(void)
         }
     }
 
-    if (suid_ready && !stream_req_sent && ip_credit_cnt > 0u) {
+    if (suid_ready && !stream_req_sent && !fg_radio_rest() && ip_credit_cnt > 0u) {
         uint8_t pb[128], qpkt[256];
         size_t pb_len = 0;
         /* Request 25.0 Hz (IEEE-754 0x41c80000) continuous accelerometer stream on clean port 0x5003. */
@@ -885,6 +885,21 @@ void fg_audio_poll(void)
                                        ip_sent_ids, ip_sent_sizes, &ip_sent_cnt, 16u,
                                        sns_node, sns_port, 1u, 0x5003u, qpkt, (unsigned)qlen)) {
                 stream_req_sent = 1;
+            }
+        }
+    }
+    /* The screen off: nobody turns the phone's picture then, and the stream keeps the DSP and the
+     * sensor awake. The stream is asked for again, above, on the first pass after. */
+    if (stream_req_sent && accel->state == 1u && fg_radio_rest() && ip_credit_cnt > 0u) {
+        uint8_t pb[128], qpkt[256];
+        size_t pb_len = 0;
+        if (ssc_encode_stream_off_req(pb, sizeof(pb), &pb_len, &accel_suid) == SSC_OK) {
+            size_t qlen = sns_qmi_encode_client_req(qpkt, sizeof(qpkt), 0x201u, pb, pb_len);
+            qlen = qmi_append_jumbo(qpkt, qlen, sizeof(qpkt));
+            if (qlen && fg_ipcrtr_send(ctrl, tx, ip_credits, ip_credit_sizes, &ip_credit_cnt,
+                                       ip_sent_ids, ip_sent_sizes, &ip_sent_cnt, 16u,
+                                       sns_node, sns_port, 1u, 0x5003u, qpkt, (unsigned)qlen)) {
+                stream_req_sent = 0;
             }
         }
     }

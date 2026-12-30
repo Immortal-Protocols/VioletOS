@@ -2,6 +2,7 @@
 #include "reset_trace.h"
 #include "gpu_handoff.h"
 #include "usb_schedule.h"
+#include "cpu_rest.h"
 #include "usb_access.h"
 #ifdef FOGONA_WLAN_LOADER
 #include "wlan/memory.h"
@@ -357,6 +358,8 @@ static unsigned long long fg_trial_pet;
 #endif
 static seL4_CPtr fg_usb_thread, fg_usb_notify;
 static volatile unsigned fg_usb_polls;
+static volatile unsigned long long fg_usb_event; /* when the controller last had one (usb_schedule.h) */
+static unsigned long long fg_usb_woken;
 static struct fg_trace fg_previous;
 static volatile struct fg_trace *const fg_trace =
     (volatile struct fg_trace *)(FG_VA_LOG + FG_TRACE_OFFSET);
@@ -726,6 +729,11 @@ static struct fg_gpu_thermal_sample fg_gpu_thermal_sample_now(void) {
 #endif
 
 
+/* Of Power's page (telemetry.rs). */
+#define FG_POWER_SAMPLES 17u
+#define FG_POWER_MAH 19u
+#define FG_POWER_ON_BATTERY 20u
+#define FG_POWER_ON_BATTERY_LEFT 21u
 #ifdef FOGONA_GPU_GOVERNOR
 #ifndef FOGONA_VULKAN
 #error The GPU governor is in the Vulkan build
@@ -738,8 +746,6 @@ static struct fg_gpu_thermal_sample fg_gpu_thermal_sample_now(void) {
  * loader read (loader/gpu.c). */
 #define FG_GG_STATE (FG_VA_GPU_HANDOFF + 0x480u)
 #define FG_GG_GRADE (FG_VA_GPU_HANDOFF + 0x4c0u)
-/* Of Power's page (telemetry.rs). */
-#define FG_POWER_SAMPLES 17u
 static volatile unsigned *fg_gc_page;
 static struct fg_gc fg_gc_state;
 static struct fg_gv fg_gv_state;
@@ -826,10 +832,10 @@ static void fg_gc_tick(void) {
 }
 #endif
 
+/* Power's word (cpu_rest.h): the screen is off and no wake lock is held. */
+static unsigned fg_cpu_rest;
 static unsigned fg_osm_target_for_level(unsigned lut_len, unsigned level) {
-  if (lut_len <= 1u || level >= 2u) return 0u;
-  if (level == 1u) return lut_len / 2u;
-  return lut_len - 1u;
+  return fg_osm_target(lut_len, level, fg_cpu_rest);
 }
 
 static void fg_thermal_update_domain(const char *tag, unsigned long base, unsigned lut_len,
@@ -860,6 +866,7 @@ static void fogona_osm_init(void) {
   fg_therm_little = 0;
   fg_therm_big = 0;
   fg_therm_last_tick = 0;
+  fg_cpu_rest = 0;
   fg_osm_lut_little = fg_osm_lut_len(FG_VA_OSM_LITTLE);
   fg_osm_lut_big = fg_osm_lut_len(FG_VA_OSM_BIG);
 
@@ -890,8 +897,13 @@ static void fogona_thermal_guard(void) {
   unsigned long long hz = vm_counter_frequency();
   if (!hz) hz = 19200000ull;
   unsigned long long now = vm_counter();
-  if (fg_therm_last_tick && now - fg_therm_last_tick < hz / 2u) return;
+  unsigned rest = fg_power_sample && fg_power_sample[FG_POWER_REST] == 1u;
+  if (!fg_cpu_guard_due(fg_therm_last_tick, now, hz, fg_cpu_rest, rest)) return;
   fg_therm_last_tick = now;
+  fg_cpu_rest = rest;
+#ifdef FOGONA_WLAN_LOADER
+  if (fg_wlan_status) fg_rest_handoff(fg_wlan_status)->rest = rest; /* for Radio, which has no page of Power's */
+#endif
 
   int big_mc = 0, little_mc = 0;
   if (fg_tsens_big_max_mc(&big_mc))
@@ -992,6 +1004,8 @@ static unsigned fg_build_health(unsigned char *dst, unsigned cap, unsigned word)
     h.battery_sample = fg_power_sample[0];
     h.battery_temp = fg_power_sample[2];
     h.battery_ma = fg_power_sample[3];
+    h.battery_mah = fg_power_sample[FG_POWER_MAH];
+    h.on_battery_s = fg_power_sample[FG_POWER_ON_BATTERY_LEFT];
   }
   int big = 0, little = 0;
   if (fg_tsens_mapped && fg_tsens_big_max_mc(&big) && fg_tsens_read_mc(12u, &little)) {
@@ -1028,6 +1042,9 @@ static bool fg_gpu_rate_snapshot(const volatile uint32_t *src, uint32_t out[12])
 }
 #endif
 
+/* Who asks the timekeeper to wake: each client's kicks (its bit in the badge). */
+static unsigned fg_tk_kicks[TK_CLIENTS];
+
 static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word) {
   unsigned p = 0;
   /* Not while the passcode pad or a question is up: taps on the glass can be
@@ -1061,6 +1078,8 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     p = fg_append_kv(dst, p, cap, "battery_sample ", fg_power_sample[0]);
     p = fg_append_kv(dst, p, cap, "battery_temp ", fg_power_sample[2]);
     p = fg_append_kv(dst, p, cap, "battery_ma   ", fg_power_sample[3]);
+    p = fg_append_kv(dst, p, cap, "battery_mah  ", fg_power_sample[FG_POWER_MAH]);
+    p = fg_append_kv(dst, p, cap, "on_battery_s ", fg_power_sample[FG_POWER_ON_BATTERY_LEFT]);
     p = fg_append_kv(dst, p, cap, "gauge_vendor ", fg_power_sample[4]);
     p = fg_append_kv(dst, p, cap, "charger_w0   ", fg_power_sample[5]);
     p = fg_append_kv(dst, p, cap, "charger_w1   ", fg_power_sample[6]);
@@ -1135,6 +1154,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     if (fg_tsens_read_mc(12u, &little_mc))
       p = fg_append_kv(dst, p, cap, "tsens_little_mc ", (unsigned)little_mc);
     p = fg_append_kv(dst, p, cap, "therm_state    ", (fg_therm_big << 8) | fg_therm_little);
+    p = fg_append_kv(dst, p, cap, "cpu_rest       ", fg_cpu_rest);
   }
 #ifdef FOGONA_GPU
   if (fg_gpu_mapped) {
@@ -1223,6 +1243,12 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
   p = fg_append_kv(dst, p, cap, "tk_ticks     ", fg_tk_ticks);
+  for (unsigned i = 0; i < TK_CLIENTS; i++) {
+    if (!fg_tk_kicks[i]) continue;
+    char key[] = "tk_kicks_00 "; /* timekeeper client i (system/runtime/ids) */
+    key[9] = (char)('0' + i / 10u), key[10] = (char)('0' + i % 10u);
+    p = fg_append_kv(dst, p, cap, key, fg_tk_kicks[i]);
+  }
   p = fg_append_kv(dst, p, cap, "usb_polls    ", fg_usb_polls);
   p = fg_append_kv(dst, p, cap, "usb_phase    ", fg_trace->usb_phase);
   p = fg_append_kv(dst, p, cap, "usb_reset    ", fg_trace->usb_reset);
@@ -1300,6 +1326,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     p = fg_append_kv(dst, p, cap, "audio_errors ", fg_wlan_status->audio_errors);
 #endif
     p = fg_append_kv(dst, p, cap, "wifi_stage   ", fg_wlan_status->stage);
+    p = fg_append_kv(dst, p, cap, "wifi_power_save ", fg_rest_handoff(fg_wlan_status)->power_save);
     p = fg_append_kv(dst, p, cap, "wifi_detail  ", fg_wlan_status->detail);
     p = fg_append_str(dst, p, cap, "wifi_event    ");
     for (unsigned i = 0; i < sizeof(fg_wlan_status->last_event) && p < cap; i++) {
@@ -1668,6 +1695,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     p = fg_append_kv(dst, p, cap, "disp_irqs    ", fg_disp_status[14]);
     p = fg_append_kv(dst, p, cap, "disp_bl      ",
                      ((unsigned long)fg_disp_status[443] << 32) | fg_disp_status[444]);
+    p = fg_append_kv(dst, p, cap, "disp_panel   ", fg_disp_status[450]);
     p = fg_append_kv(dst, p, cap, "mdss_zc      ",
                      ((unsigned long)fg_disp_status[441] << 32) | fg_disp_status[442]);
     /* (9 Dec, night) the beam: writes with none to read (high), waits for it that ran out (middle), prints
@@ -1865,6 +1893,15 @@ static void fg_handle_setup(void) {
       }
     }
 #endif
+    if (bReq == 0x5d && !wLen && fg_power_sample) {
+      /* The charger's input off for wVal seconds, 0 on again: Power's
+       * (telemetry.rs ON_BATTERY; the count makes the same request new). */
+      static unsigned count;
+      count = (count + 1u) & 0xffffu;
+      fg_power_sample[FG_POWER_ON_BATTERY] = count << 16 | wVal;
+      __asm__ volatile("dsb sy" ::: "memory");
+      fg_ep0_state = 2; return;
+    }
     if (bReq == 0x54) {
       /* Synthetic touch inject: wVal = x | (down<<15), wIdx = y. */
       fg_usb_finger((1u << 31) | ((wVal >> 15) << 30) | ((wIdx & 0x7fffu) << 15) | (wVal & 0x7fffu));
@@ -2219,6 +2256,7 @@ static void fg_install_out_done(void) {
 static void fg_dwc3_poll(void) {
   if (!fg_usb_ready) return;
   unsigned cnt = fg_rd32(FG_R_GEVNTCOUNT) & 0xfffcu;
+  if (cnt >= 4u) fg_usb_event = vm_counter();
   while (cnt >= 4u) {
     __asm__ volatile("dsb sy" ::: "memory");
     unsigned ev = fg_evt_buf[fg_evt_pos >> 2];
@@ -2340,8 +2378,14 @@ static void fg_dwc3_poll(void) {
 
 static volatile unsigned long long fg_boot_start;
 
-void fogona_usb_tick(void) {
+/* The timekeeper's: whether the phone rests (cpu_rest.h), and how long the USB
+ * worker may go without a look. A timed build pets its watchdog from here. */
+unsigned fogona_resting(void) { return fg_cpu_rest; }
+unsigned fogona_usb_wait_ms(void) { return VIOLET_FOGONA_TIMEOUT_SEC > 0 ? FG_USB_IDLE_MS : fg_usb_wait(fg_cpu_rest); }
+
+void fogona_usb_tick(unsigned badge) {
   fg_tk_ticks++;
+  for (unsigned bits = badge & ((1u << TK_CLIENTS) - 1u); bits; bits &= bits - 1u) fg_tk_kicks[__builtin_ctz(bits)]++;
   fogona_thermal_guard();
   if (fg_log_mapped && !(fg_tk_ticks & 31u)) {
     fg_trace->tk = fg_tk_ticks;
@@ -2373,7 +2417,11 @@ void fogona_usb_tick(void) {
     __asm__ volatile("dsb sy" ::: "memory");
   }
 #endif
-  if (fg_usb_notify) tk_signal(fg_usb_notify);
+  unsigned long long now_usb = vm_counter(), hz_usb = vm_counter_frequency();
+  if (fg_usb_notify && fg_usb_due(now_usb, fg_usb_woken, fg_usb_event, hz_usb, fg_cpu_rest)) {
+    fg_usb_woken = now_usb;
+    tk_signal(fg_usb_notify);
+  }
 #if VIOLET_FOGONA_TIMEOUT_SEC > 0
   if (fg_boot_start) {
     unsigned long long hz = vm_counter_frequency();

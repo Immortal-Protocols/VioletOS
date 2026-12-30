@@ -235,7 +235,7 @@ fn the_ends_of_the_night_are_pulled() {
         assert_eq!(touch(&mut rooms, TOUCH_MOVE, x(1320.0) + 4.0 - 3.0 * n as f32, y + n as f32), None);
     }
     // (36 points to the left are two and a half hours)
-    assert!(matches!(touch(&mut rooms, TOUCH_UP, x(1320.0) - 32.0, y + 12.0), Some(Action::App)));
+    assert_eq!(touch(&mut rooms, TOUCH_UP, x(1320.0) - 32.0, y + 12.0), Some(Action::NightSetting("nightHours", "19:30-07:00".into())));
     assert_eq!(rooms.top().leaf.night(), Some((19 * 60 + 30, 7 * 60)));
     // up and down it is the page's
     assert_eq!(touch(&mut rooms, TOUCH_DOWN, x(420.0), y), None);
@@ -1061,6 +1061,27 @@ fn report_on_system_is_local_details_are_separate_and_clear_asks_first() {
         assert_eq!(tap(&mut rooms, &st, |a| *a == Act::AskClearIncident), None);
         rest(&mut rooms, &st);
         assert_eq!(answer(&mut rooms, &st, yes), yes.then_some(Action::ClearIncident));
+    }
+    look::wear(look::Settings::default());
+}
+
+#[test]
+fn night_light_from_display() {
+    let _held = look::hold_worn();
+    for dark in [false, true] {
+        calm(dark);
+        let mut st = full();
+        st.night.on = false;
+        let mut rooms = Rooms::new();
+        for page in [Page::Display, Page::Night] {
+            assert_eq!(tap(&mut rooms, &st, |a| *a == Act::Open(page)), Some(Action::App));
+            rest(&mut rooms, &st);
+            assert_eq!(rooms.page(), page);
+        }
+        for (act, key) in [(Act::Night(true), "nightLight"), (Act::NightPause(true), "nightPause"), (Act::NightAdaptive(true), "nightAdaptive")] {
+            assert_eq!(tap(&mut rooms, &st, |a| *a == act), Some(Action::NightSetting(key, "1".into())));
+            rest(&mut rooms, &st);
+        }
     }
     look::wear(look::Settings::default());
 }

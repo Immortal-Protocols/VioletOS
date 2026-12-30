@@ -17,6 +17,7 @@ extern "C" {
     fn violet_fogona_usb_lift(sample: u32, word: u32, test: bool) -> u32;
     fn violet_fogona_usb_touched(last: u32, next: u32, test: bool) -> i32;
     fn violet_fogona_usb_test_image() -> i32;
+    fn violet_fogona_usb_due(now: u64, woken: u64, event: u64, hz: u64, rest: u32) -> i32;
     fn violet_fogona_usb_health(dst: *mut u8, cap: u32, word: u32, faults: bool) -> u32;
 }
 const REFUSE: i32 = 0;
@@ -147,6 +148,8 @@ fn only_finding_checking_and_restarting_the_phone_are_open() {
                     let want = match (bm, b) {
                         (0xc0, 0x51) => HEALTH,
                         (0x40, 0x5e | 0x5f) => YES,
+                        // Off USB power for a while: with the switch on, locked or not.
+                        (0x40, 0x5d) if w == single(USB_ON) => YES,
                         _ => REFUSE,
                     };
                     assert_eq!(may(bm, b, value, w), want, "{bm:#x}/{b:#x} value {value} word {w:#x}");
@@ -157,7 +160,7 @@ fn only_finding_checking_and_restarting_the_phone_are_open() {
     // On, and everything clear: the list and nothing else, each in its own direction.
     let on = USB_TAG | USB_ON | USB_UNLOCKED | USB_CLEAR;
     let reads = [0x48, 0x51, 0x52, 0x55, 0x57];
-    let writes = [0x49, 0x4a, 0x4b, 0x4e, 0x54, 0x56, 0x5e, 0x5f];
+    let writes = [0x49, 0x4a, 0x4b, 0x4e, 0x54, 0x56, 0x5d, 0x5e, 0x5f];
     for bm in 0..256 {
         for b in 0..256u32 {
             let want = bm == 0xc0 && reads.contains(&b) || bm == 0x40 && writes.contains(&b);
@@ -241,7 +244,7 @@ fn the_health_text_says_how_the_phone_is_and_nothing_about_who_has_it() {
     let keys: Vec<&str> = t.lines().skip(1).map(|l| l.split_whitespace().next().unwrap()).collect();
     assert_eq!(keys, [
         "prev_epoch", "prev_usb", "prev_stage", "prev_wire", "prev_usb_phase", "prev_usb_reset", "prev_usb_connect", "prev_usb_setup", "prev_usb_cmd_error",
-        "mark_attempts", "mark_result", "watchdog_on", "slot_trial", "battery_sample", "battery_temp", "battery_ma", "tsens_big_mc", "tsens_little_mc",
+        "mark_attempts", "mark_result", "watchdog_on", "slot_trial", "battery_sample", "battery_temp", "battery_ma", "battery_mah", "on_battery_s", "tsens_big_mc", "tsens_little_mc",
         "reboot_error", "wire_stage", "tk_ready", "usb_phase", "usb_reset", "usb_connect", "usb_setup", "usb_cmd_error", "usb_reinit",
         "started_mask", "generation", "check_line", "check_err", "stop_caller", "last_fault0", "open_fault0",
         "healthy", "usb_access", "usb_private", "usb_test_image",
@@ -554,6 +557,24 @@ extern "C" {
     fn violet_fogona_ep0_end(ep: u32);
     fn violet_fogona_ep0_stuck(idle: bool) -> bool;
     fn violet_fogona_ep0_needs_empty(sent: u32, asked: u32) -> bool;
+}
+
+/// How often the USB worker looks (targets/moto-g-play-2024/usb_schedule.h): on every pass while a
+/// computer talks, every 5 ms otherwise, and every 40 with the screen off.
+#[test]
+fn fogona_usb_looks_less_often_when_nobody_talks_and_least_at_rest() {
+    const HZ: u64 = 19_200_000;
+    const MS: u64 = HZ / 1000;
+    let due = |now, woken, event, rest| unsafe { violet_fogona_usb_due(now, woken, event, HZ, rest) } != 0;
+    let at = 100 * HZ;
+    for rest in [0, 1] {
+        // a computer that spoke 999 ms ago is answered at once, rest or not; one second ago, not
+        assert!(due(at, at, at - 999 * MS, rest));
+        assert!(!due(at, at, at - 1000 * MS, rest));
+        assert!(!due(at, at, 0, rest)); // never heard from
+    }
+    let first = |rest| (0..100).find(|&ms| due(at + ms * MS, at, 0, rest)).unwrap();
+    assert_eq!((first(0), first(1)), (5, 40));
 }
 
 /// The Moto G Play's control endpoint (targets/moto-g-play-2024/usb_ep0.h): a request the

@@ -555,3 +555,16 @@ fn vsync_wait_holds_offscreen_gpu_present_for_foreground_motion_and_wakes_immedi
     let shipped = include_str!("../../../runtime/open/device.rs");
     assert!(shipped.contains("Wait::Vsync { after, ptr, hold_motion }"), "device.rs must distinguish GPU off-screen VSync via hold_motion");
 }
+
+/// The panel stops driving its pixels only once the screen is black, and drives them again as the
+/// phone wakes; the Moto G Play's Display then stops and starts its scan of memory with it.
+#[test]
+fn the_panel_goes_off_after_the_black_frame_and_on_at_the_wake() {
+    let mut w = phone();
+    display::with(|_, b| b.panel.clear());
+    crate::open::trusted_ui::screen_off();
+    display::with(|_, b| assert_eq!(b.panel, [(false, true)], "off once, on a black screen"));
+    crate::open::trusted_ui::screen_on();
+    w.settle();
+    display::with(|_, b| assert_eq!(b.panel.iter().map(|p| p.0).collect::<Vec<_>>(), [false, true]));
+}

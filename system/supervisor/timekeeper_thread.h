@@ -46,6 +46,8 @@ enum {
   TK_FREEZE_MS = 500,
   // except waits shorter than this: a process polling a device mid-work.
   TK_HOLD_MIN_MS = 3,
+  // At rest (Moto G Play) idle loops wake together, this often.
+  TK_REST_MS = 40,
   // The guard (timekeeper.h): the priority every process and app thread
   // runs at without MCS, how late the timer may be before it kicks, and
   // health checks in a row stuck in its first WFI before it yields instead.
@@ -61,6 +63,8 @@ static seL4_CPtr tk_ntfn, tk_irq, tk_thread, tk_root_ntfn, tk_root_kick, tk_noti
 static seL4_CPtr tk_guard, tk_guard_kick;
 static unsigned tk_per_ms, tk_guard_looks;
 static volatile unsigned tk_ready;
+// Fogona: Fingerprint holds the USB Diagnostics client index (timekeeper_attach_all).
+static bool tk_fingerprint;
 static char tk_stack[4096] __attribute__((aligned(16)));
 static char tk_guard_stack[1024] __attribute__((aligned(16)));
 
@@ -99,17 +103,24 @@ static void tk_main(void) {
     }
 #endif
 #ifdef VIOLET_FOGONA
-    extern void fogona_usb_tick(void);
-    fogona_usb_tick();
+    extern void fogona_usb_tick(unsigned);
+    fogona_usb_tick((unsigned)badge);
 #endif
     unsigned long long now = tk_now(), next = 0;
+#ifdef VIOLET_FOGONA
+    // Audio, Launcher and Camera only look whether there is something to do.
+    extern unsigned fogona_resting(void);
+    tk_rest(&tk, 1u << AUDIO | 1u << LAUNCHER | 1u << CAMERA, fogona_resting() ? TK_REST_MS * tk_per_ms : 0);
+#endif
     unsigned fire = tk_scan(&tk, now, badge & ((1u << TK_CLIENTS) - 1), &next);
     for (unsigned i = 0; fire; i++, fire >>= 1)
       if ((fire & 1) && tk_notify[i]) tk_signal(tk_notify[i]);
     // The timer is level-triggered: move it on before taking the interrupt again.
     unsigned value = tk_timer_value(now, next);
 #ifdef VIOLET_FOGONA
-    unsigned fg_max = 5u * tk_per_ms;
+    // USB has no interrupt here: its worker is woken from this loop.
+    extern unsigned fogona_usb_wait_ms(void);
+    unsigned fg_max = fogona_usb_wait_ms() * tk_per_ms;
     if (fg_max && (!value || value > fg_max)) value = fg_max;
 #endif
     tk_program(value);
@@ -241,6 +252,7 @@ static void timekeeper_start(void) {
   memset(tk_notify, 0, sizeof(tk_notify));
   memset(&tk_watch, 0, sizeof(tk_watch));
   tk_ready = 0;
+  tk_fingerprint = false;
   tk_ntfn = tk_irq = tk_thread = tk_root_ntfn = tk_root_kick = tk_guard = tk_guard_kick = 0;
   tk_guard_looks = 0;
   // A kernel that does not export the physical timer to user level
@@ -343,6 +355,13 @@ static void timekeeper_attach_all(void) {
   if (gpu_timer_note && tk_attach_client(GPU, SENTINEL, gpu_timer_note))
     // Only root grants this exemption. Clients cannot change it via pages.
     tk.urgent_mask |= 1u << SENTINEL;
+  // Fingerprint's ID30 exceeds the kick bits as well, and it polls its sensor
+  // between delay_ms calls: without a page each delay is a loop of yields
+  // (runtime/transport.c), so its core never reached the idle thread, screen
+  // on or off. Fogona has no USB Diagnostics process (the supervisor serves
+  // USB itself), so that index is free; where one is attached this refuses.
+  _Static_assert(USB_DIAG < TK_CLIENTS && FINGERPRINT >= TK_CLIENTS, "review Fingerprint timer client alias");
+  tk_fingerprint = procs[FINGERPRINT].task.pd && tk_attach_client(FINGERPRINT, USB_DIAG, 0);
 #endif
 }
 
@@ -351,6 +370,8 @@ static unsigned timekeeper_token(unsigned id) {
 #ifdef VIOLET_FOGONA
   if (id == SENTINEL) return 0;
   if (id == GPU) id = SENTINEL;
+  if (id == USB_DIAG && tk_fingerprint) return 0;
+  if (id == FINGERPRINT) return tk_ready && tk_fingerprint ? TK_LIVE : 0;
 #endif
   return tk_ready && id < TK_CLIENTS && tk.c[id].page ? TK_LIVE : 0;
 }
