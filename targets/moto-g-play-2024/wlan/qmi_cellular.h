@@ -552,6 +552,7 @@ void fg_cell_qmi_on_rx(unsigned dst_port, unsigned src_node, unsigned src_port,
 void fg_cell_qmi_tick(unsigned long now_ms);
 /* The screen went off, or came on: how often the modem is asked for what is only shown. */
 void fg_cell_qmi_set_rest(int rest);
+void fg_cell_qmi_set_wifi(int has_address);
 void fg_cell_qmi_poll(void);
 uint32_t fg_cell_bearer_generation(void);
 int fg_cell_qmi_status(struct FgCellQmiStatus *out);
