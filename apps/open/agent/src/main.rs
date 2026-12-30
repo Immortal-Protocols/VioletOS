@@ -265,8 +265,12 @@ impl bundle_install::Backend for RuntimeBundle<'_> {
     fn finish(&mut self, spec: &bundle_install::Spec) -> Result<(), String> {
         bundle_runtime_result((self.sys)(&format!("install-app .bundle-end {} {} {}", spec.name, spec.size, spec.sha256)))
     }
-    fn abort(&mut self, spec: &bundle_install::Spec) {
-        let _ = (self.sys)(&format!("install-app .bundle-abort {}", spec.name));
+    fn abort(&mut self, spec: &bundle_install::Spec, reviewing: bool) {
+        if reviewing {
+            let _ = (self.sys)(&format!("install-app .bundle-withdraw {} {}", spec.name, spec.sha256));
+        } else {
+            let _ = (self.sys)(&format!("install-app .bundle-abort {}", spec.name));
+        }
         let _ = std::fs::remove_file(self.stage);
     }
 }
@@ -1397,11 +1401,10 @@ impl Agent {
             "offer_status" => self.receive_offer_status(&v),
             "clear_offer" | "staged_offer_clear" => {
                 if !self.os_restart_waits() {
-                    let cancels_bundle = self.bundle_install.as_ref().is_some_and(|transfer|
-                        self.staged_offer.as_ref().is_some_and(|offer|
-                            offer.matches_app_install(&transfer.spec.name, &transfer.spec.title, Some(&transfer.spec.request))
-                            && v["offer_id"].as_str().is_none_or(|id| id == offer.offer_id)));
-                    if cancels_bundle { self.abort_bundle_install("cancelled", true); }
+                    if let Some(offer) = &self.staged_offer {
+                        if v["offer_id"].as_str().is_some_and(|id| id != offer.offer_id) { return; }
+                        if self.bundle_for_offer(offer).is_some() { self.abort_bundle_install("cancelled", true); }
+                    }
                     self.cancel_os_install(false);
                     self.clear_staged_offer();
                 }
@@ -1624,6 +1627,7 @@ impl Agent {
         let name = v["name"].as_str().unwrap_or("");
         let title = v["title"].as_str().unwrap_or(name);
         let request = v["request"].as_str().unwrap_or("");
+        if self.bundle_install.as_ref().is_some_and(|i| i.reviewing() && i.spec.matches(name, request)) { return; }
         let checked = bundle_install::Spec::checked(name, title, request, v["size"].as_u64().unwrap_or(0),
             v["bytes"].as_u64().unwrap_or(0), v["sha256"].as_str().unwrap_or(""));
         let spec = match checked {
@@ -1649,6 +1653,7 @@ impl Agent {
     }
 
     fn write_bundle_chunk(&mut self, offset: u64, data: &[u8]) {
+        if self.bundle_install.as_ref().is_some_and(|i| i.reviewing()) { return; }
         let Some(mut transfer) = self.bundle_install.take() else { return };
         let mut backend = RuntimeBundle { stage: &self.bundle_stage_path, sys: &mut *self.sys_hook };
         let result = if let Ok(offset) = u32::try_from(offset) {
@@ -1674,15 +1679,21 @@ impl Agent {
 
     fn try_bundle_commit(&mut self, now: Instant) {
         let Some(mut transfer) = self.bundle_install.take() else { return };
+        let waiting = transfer.reviewing();
         let mut backend = RuntimeBundle { stage: &self.bundle_stage_path, sys: &mut *self.sys_hook };
         match transfer.try_finish(now, &mut backend) {
             Ok(bundle_install::Finish::Pending) => {
                 self.status = format!("Waiting for approval of {}", transfer.spec.title);
-                self.bundle_install = Some(transfer);
             }
-            Ok(bundle_install::Finish::Committed) => self.bundle_install_result(transfer.spec, Ok(())),
-            Err(error) => self.bundle_install_result(transfer.spec, Err(error)),
+            Ok(bundle_install::Finish::Committed) => return self.bundle_install_result(transfer.spec, Ok(())),
+            Err(error) => return self.bundle_install_result(transfer.spec, Err(error)),
         }
+        if !waiting {
+            let spec = &transfer.spec;
+            self.send_json_sure(json!({"t":"install_progress", "name":spec.name, "request":spec.request,
+                "offset":spec.size, "stream":true, "approval_pending":true}));
+        }
+        self.bundle_install = Some(transfer);
     }
 
     fn abort_bundle_install(&mut self, error: &str, notify: bool) {
@@ -2108,6 +2119,21 @@ impl Agent {
         }
     }
 
+    fn bundle_for_offer(&self, offer: &StagedOffer) -> Option<&bundle_install::Transfer> {
+        self.bundle_install.as_ref().filter(|i|
+            offer.matches_app_install(&i.spec.name, &i.spec.title, Some(&i.spec.request)))
+    }
+
+    /// A late approval must not install a withdrawn revision or clear a newer
+    /// card for the same app. Detach the old card before reporting cancellation.
+    fn take_staged_offer(&mut self) -> Option<StagedOffer> {
+        let offer = self.staged_offer.take()?;
+        if self.bundle_for_offer(&offer).is_some_and(|i| i.reviewing()) {
+            self.abort_bundle_install("cancelled", true);
+        }
+        Some(offer)
+    }
+
     /// Receive a Mac → Phone `staged_offer` (single-slot latest-draft-wins; supports `supersedes`).
     pub(crate) fn receive_staged_offer(&mut self, v: &Value) {
         let Some(mut offer) = StagedOffer::from_json(v, &self.mac_name()) else {
@@ -2129,7 +2155,9 @@ impl Agent {
             }
             return;
         }
-        if let Some(prev) = &self.staged_offer {
+        if self.bundle_for_offer(&offer).is_some_and(|i| i.reviewing())
+            && self.staged_offer.as_ref().is_some_and(|prev| prev.offer_id == offer.offer_id) { return; }
+        if let Some(prev) = self.take_staged_offer() {
             let supersedes = v["supersedes"].as_str().unwrap_or("");
             if !supersedes.is_empty() && supersedes == prev.offer_id {
                 println!("agent: staged_offer {} supersedes {}", offer.offer_id, prev.offer_id);
@@ -2238,7 +2266,7 @@ impl Agent {
     }
 
     pub(crate) fn clear_staged_offer(&mut self) {
-        self.staged_offer = None;
+        self.take_staged_offer();
         StagedOffer::clear_files();
         self.offer_pub = Some("-".into());
         if let Some(next) = self.next_offer.take() {
@@ -2312,7 +2340,7 @@ impl Agent {
         if self.dismiss_os_card() || self.os_restart_waits() {
             return;
         }
-        let Some(offer) = self.staged_offer.take() else {
+        let Some(offer) = self.take_staged_offer() else {
             self.clear_staged_offer();
             return;
         };

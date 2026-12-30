@@ -6370,8 +6370,13 @@ final class AgentModel: ObservableObject {
             }
         )
         // The whole app is only queued by now, and a slow connection can still be sending it: give it 32 KB/s.
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout + Double(wire.count) / 32_000) { [weak self] in
-            guard self?.installs[name]?.request == request else { return }
+        scheduleInstallTimeout(name: name, request: request, after: timeout + Double(wire.count) / 32_000)
+    }
+
+    private func scheduleInstallTimeout(name: String, request: UUID, after seconds: Double, awaitingApproval: Bool = false) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard self?.installs[name]?.request == request,
+                  (self?.bundleTransfers[name]?.waitingForApproval ?? false) == awaitingApproval else { return }
             if let pending = self?.bundleTransfers.removeValue(forKey: name), self?.phone?.key == pending.phone {
                 self?.link.send(["t": "install_cancel", "encoding": "vbdl1", "name": name, "request": pending.request.uuidString], bulk: true)
             }
@@ -6403,6 +6408,10 @@ final class AgentModel: ObservableObject {
             }
         case .finish:
             link.send(["t": "install_end", "encoding": "vbdl1", "name": name, "request": pending.request.uuidString], bulk: true)
+        case .waitForApproval:
+            // Replace the transfer timeout once. Allow two minutes for Display and five seconds for the final receipt.
+            scheduleInstallTimeout(name: name, request: pending.request, after: 125, awaitingApproval: true)
+            log("waiting for approval on the phone for \(name)")
         }
     }
 
