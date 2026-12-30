@@ -9,7 +9,8 @@ The phone's agent ([apps/open/agent](../apps/open/agent)) and the Mac companion 
 - Binary messages are forwarded to the other role as they are, or dropped if it is not connected.
 - The relay sends a text message `{"peer":"up"}` to both sides when the second one connects, and `{"peer":"down"}` to the one left when the other goes.
 - Both sides ping every 20 s; the relay closes a connection silent for 60 s.
-- `GET /health` answers `ok` and counts rooms, connections and forwarded messages.
+- `GET /health` answers `ok` and counts connections and forwarded messages.
+- The service may run as many instances ([how](../tools/chariot-relay/README.md#how-the-service-works)); the two ends of a room, and the requests of a polling client, need not reach the same one. A polling client whose `ID` was replaced by a newer connection is answered 410.
 
 **Plain HTTP.** A Chariot's proxy refuses WebSocket upgrades (403) and ends any request after about 12 s, so both ends fall back to polling when the upgrade is refused: `POST /v1/send/ROOM?role=R&id=ID` carries messages up and `GET /v1/recv/ROOM?role=R&id=ID` brings them down, held by the relay for up to 8 s. Each message in a body is a kind byte (1 text, 2 binary), a 4-byte big-endian length and the bytes. `ID` is random per connection: a new one is a new connection (and a `peer up`), and one that stops polling for 45 s is gone. One upload is out at a time on each end, carrying what queued meanwhile (the phone waits 20 ms more for company); both ends simply ask again after a 5xx from the proxy.
 
