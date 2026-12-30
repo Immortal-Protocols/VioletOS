@@ -875,6 +875,33 @@ def include_python_bytecode(files, python_root):
         files["lib/python312.zip"] = (stdlib_zip(python_root, preview=True), 0o100644)
 
 
+def uses_vlz1(compress, arch, board):
+    return compress and board == "pure" and arch == "aarch64"
+
+
+def encode_archive(blob, compress, arch, board):
+    """Encode the release-checked CPIO for the selected boot path."""
+    if len(blob) > LIMIT:
+        raise SystemExit(f"open apps image is {len(blob)} bytes; the window holds {LIMIT}")
+    if uses_vlz1(compress, arch, board):
+        import pure_initfs
+        try:
+            return pure_initfs.pack(blob)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+    if compress:
+        import gzip, struct
+        try:
+            from zopfli.gzip import compress as pack_gzip
+            # Firmware and the catalog share the space below the stock device tree.
+            # Keep the existing gzip wire format and spend the extra work on the host.
+            packed = pack_gzip(bytes(blob), numiterations=2)
+        except ModuleNotFoundError:
+            packed = gzip.compress(bytes(blob), compresslevel=9, mtime=0)
+        blob = b"VGZ1" + struct.pack("<I", len(packed)) + packed
+    return bytes(blob)
+
+
 def reserve_compressed_initfs(blob, headroom_mib=0):
     """Optional factory room for bounded, in-place embedded initfs rebuilds.
 
@@ -915,8 +942,7 @@ def stamp_source(files, pin):
 
 
 def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=False, board=None):
-    """compress=True writes "VGZ1", the gzip length, then the gzip of the
-    archive (the handset carries it compressed in its boot image's ramdisk).
+    """compress=True writes a VLZ1 ramdisk on AArch64 Pure and VGZ1 elsewhere.
     `arch` is the programs' architecture: VIOLET_ARCH (aarch64) unless given.
     `board` ("play" or "pure", else VIOLET_WHATS_NEW_BOARD) is the handset whose features of
     "What's new" are packed; without one the notes are packed whole (QEMU)."""
@@ -1197,18 +1223,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     for name, (data, mode) in sorted(files.items()):
         blob += entry(name, data, mode)
     blob += entry("TRAILER!!!", b"", 0)
-    if len(blob) > LIMIT:
-        raise SystemExit(f"open apps image is {len(blob)} bytes; the window holds {LIMIT}")
-    if compress:
-        import gzip, struct
-        try:
-            from zopfli.gzip import compress as pack_gzip
-            # Firmware and the catalog share the space below the stock device tree.
-            # Keep the existing gzip wire format and spend the extra work on the host.
-            packed = pack_gzip(bytes(blob), numiterations=2)
-        except ModuleNotFoundError:
-            packed = gzip.compress(bytes(blob), compresslevel=9, mtime=0)
-        blob = b"VGZ1" + struct.pack("<I", len(packed)) + packed
+    blob = encode_archive(blob, compress, arch, board)
     raw_headroom=os.environ.get("VIOLET_INITFS_HEADROOM_MIB", "0")
     if raw_headroom not in ("0", "1", "2", "4"):
         raise SystemExit("VIOLET_INITFS_HEADROOM_MIB must be0,1,2 or4")

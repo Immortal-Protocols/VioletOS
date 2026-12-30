@@ -65,6 +65,8 @@ pub mod btremote;
 pub use btremote::{btlink, hci};
 pub mod heap;
 pub mod inflate;
+#[cfg(all(moto_board, target_arch = "aarch64"))]
+mod pure_initfs;
 pub mod iov;
 pub mod names;
 // Open apps' sockets and the resolver: on AArch64 in the network bridge
@@ -654,7 +656,38 @@ impl Runtime {
         }
         let mut image: &'static [u8] =
             unsafe { core::slice::from_raw_parts(sys::INITFS as *const u8, sys::INITFS_BYTES) };
-        // The handset's image is compressed: "VGZ1", the gzip length, the gzip.
+        // Only AArch64 Pure needs a dictionary spanning multiple executables.
+        #[cfg(all(moto_board, target_arch = "aarch64"))]
+        let expected_image = if image.starts_with(pure_initfs::MAGIC) {
+            let archive = pure_initfs::Image::parse(image).map_err(|e| {
+                log!("file system image: {}", e);
+                -1
+            })?;
+            let pages = archive.size.div_ceil(sys::PAGE);
+            if pages > pool.app_pages {
+                log!("image too large for the app pool");
+                return Err(-1);
+            }
+            let Some(base) = memory::image(pages) else {
+                log!("no room to unpack the {} byte file system image", archive.size);
+                return Err(-1);
+            };
+            pool.app_pages -= pages;
+            // As with gzip, the process manager has reserved these pages
+            // for the image. No app can map them.
+            let dest = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, archive.size) };
+            let start = sys::now_ns();
+            archive.unpack(dest).map_err(|e| {
+                log!("file system image: {}", e);
+                -1
+            })?;
+            image = dest;
+            log!("unpacked VLZ1: {} KiB in {} ms", image.len() >> 10, (sys::now_ns() - start) / 1_000_000);
+            Some(archive.sha256)
+        } else {
+            None
+        };
+        // Older Pure and other handset images: "VGZ1", the gzip length, the gzip.
         if &image[..4] == b"VGZ1" {
             let packed_len = u32::from_le_bytes(image[4..8].try_into().unwrap()) as usize;
             let packed = &image[8..(8 + packed_len).min(image.len())];
@@ -685,6 +718,11 @@ impl Runtime {
         // the heaps below and the unpacked image above. Until this, none.
         memory::seal();
         let base_os_digest = sentinel::sha256(image);
+        #[cfg(all(moto_board, target_arch = "aarch64"))]
+        if expected_image.is_some_and(|expected| expected != base_os_digest.as_slice()) {
+            log!("file system image: wrong VLZ1 digest");
+            return Err(-1);
+        }
         let mut fs = Files::new(image);
         // The volume is encrypted (services/storage/mount.rs): its key first.
         // A passcode locks the phone before anything is shown, and /data and
