@@ -7,15 +7,17 @@ use crate::protocol::{USB_CLEAR, USB_ON, USB_SETUP, USB_TAG, USB_UNLOCKED, USB_W
 /// Whether request `b` of type `bm` may go on. `word` is what Display says
 /// now (protocol.rs USB_WORD); a blank page or any other value allows only
 /// what is always open: finding the phone, its counters and fault records,
-/// what is installed, keeping a Diagnostics trial, and a restart.
+/// what is installed, keeping a Diagnostics trial, and a plain restart. Not a
+/// restart into Fastboot (0x70), where the cable may write the phone: by hand
+/// that is Power and Volume Down. Nor where things are in memory (0x5d).
 pub fn may(bm: u8, b: u8, word: u32) -> bool {
     let has = |bits: u32| word & 0xffff_ff00 == USB_TAG && word & bits == bits;
     let on = has(USB_ON | USB_UNLOCKED);
     match (bm, b) {
         // the standard requests every device answers
         (bm, _) if bm & 0x60 == 0 => true,
-        (0xc0, 0x46 | 0x4b | 0x51..=0x53 | 0x56 | 0x57 | 0x59..=0x5d | 0x62 | 0x64 | 0x6d) => true,
-        (0x40, 0x65 | 0x6e | 0x70) => true,
+        (0xc0, 0x46 | 0x4b | 0x51..=0x53 | 0x56 | 0x57 | 0x59..=0x5c | 0x62 | 0x64 | 0x6d) => true,
+        (0x40, 0x65 | 0x6e) => true,
         // installs: the Open Runtime looks at what it is as well (mod.rs `usb_installs`)
         (0xc0, 0x48) | (0x40, 0x49..=0x4b) => on || has(USB_SETUP | USB_UNLOCKED),
         // the screenshot's strip

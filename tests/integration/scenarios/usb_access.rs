@@ -103,11 +103,11 @@ impl Cable {
     pub(super) fn shut(&self) -> bool {
         (0..1600).step_by(200).all(|y| self.row(y).is_none())
             && !self.touch(360, 800, true)
-            && [(0xc0, 0x52), (0xc0, 0x57), (0x40, 0x4e), (0x40, 0x56)].iter().all(|&(bm, b)| !Cable::ok(bm, b))
+            && [(0xc0, 0x52), (0xc0, 0x57), (0x40, 0x4e), (0x40, 0x56), (0x40, 0x5d), (0x40, 0x5e)].iter().all(|&(bm, b)| !Cable::ok(bm, b))
             && may(0xc0, 0x51, 0, word()) == HEALTH
     }
     pub(super) fn open(&self) -> bool {
-        self.row(800).is_some() && Cable::ok(0x40, 0x54) && Cable::ok(0xc0, 0x52) && may(0xc0, 0x51, 0, word()) == YES
+        self.row(800).is_some() && Cable::ok(0x40, 0x54) && Cable::ok(0xc0, 0x52) && Cable::ok(0x40, 0x5e) && may(0xc0, 0x51, 0, word()) == YES
     }
 }
 
@@ -150,9 +150,9 @@ fn only_finding_checking_and_restarting_the_phone_are_open() {
                 for value in [0, 1, 2, 6, 7, 9] {
                     let want = match (bm, b) {
                         (0xc0, 0x51) => HEALTH,
-                        (0x40, 0x5e | 0x5f) => YES,
-                        // Off USB power for a while: with the switch on, locked or not.
-                        (0x40, 0x5d) if w == single(USB_ON) => YES,
+                        // A plain restart. Not one into Fastboot (0x5e), and not off USB power
+                        // (0x5d), also with the switch on while the phone is locked.
+                        (0x40, 0x5f) => YES,
                         _ => REFUSE,
                     };
                     assert_eq!(may(bm, b, value, w), want, "{bm:#x}/{b:#x} value {value} word {w:#x}");
@@ -177,7 +177,7 @@ fn only_finding_checking_and_restarting_the_phone_are_open() {
     // Not set up: the installs' requests pass, for the runtime to look at the name.
     let setup = USB_TAG | USB_UNLOCKED | USB_SETUP | USB_CLEAR;
     for b in 0..256u32 {
-        let want = matches!(b, 0x49 | 0x4a | 0x4b | 0x5e | 0x5f);
+        let want = matches!(b, 0x49 | 0x4a | 0x4b | 0x5f);
         assert_eq!(may(0x40, b, 1, setup) == YES, want, "{b:#x}");
         assert_eq!(may(0xc0, b, 1, setup) == YES, b == 0x48, "{b:#x}");
     }
@@ -186,8 +186,8 @@ fn only_finding_checking_and_restarting_the_phone_are_open() {
 #[test]
 fn the_moto_g_pure_keeps_to_the_same_switch() {
     let open = |bm: u8, b: u8| match bm {
-        0xc0 => [0x46, 0x4b, 0x51, 0x52, 0x53, 0x56, 0x57, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x62, 0x64, 0x6d].contains(&b),
-        0x40 => [0x65, 0x6e, 0x70].contains(&b),
+        0xc0 => [0x46, 0x4b, 0x51, 0x52, 0x53, 0x56, 0x57, 0x59, 0x5a, 0x5b, 0x5c, 0x62, 0x64, 0x6d].contains(&b),
+        0x40 => [0x65, 0x6e].contains(&b),
         _ => false,
     };
     let installs = |bm: u8, b: u8| bm == 0xc0 && b == 0x48 || bm == 0x40 && matches!(b, 0x49 | 0x4a | 0x4b);
@@ -223,8 +223,8 @@ fn a_test_image_lifts_only_the_screens_own_questions() {
     // off is off there too
     for w in [0, USB_TAG, USB_TAG | USB_UNLOCKED | USB_CLEAR] {
         for b in 0..256 {
-            assert_eq!(test(0x40, b, 2, w) == YES, matches!(b, 0x5e | 0x5f));
-            // but for the log of a start that never got as far as Display
+            // but for the log of a start that never got as far as Display, and the way out of it
+            assert_eq!(test(0x40, b, 2, w) == YES, b == 0x5f || b == 0x5e && w == 0);
             let want = if b == 0x51 { HEALTH } else if b == 0x52 && w == 0 { YES } else { REFUSE };
             assert_eq!(test(0xc0, b, 2, w), want, "{b:#x} word {w:#x}");
         }

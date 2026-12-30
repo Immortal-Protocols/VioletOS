@@ -62,12 +62,14 @@ static inline enum fg_usb_answer fg_usb_may(unsigned bmReq, unsigned bReq, unsig
     case 0x55: ok = glass; break; /* the screen */
   }
   if (bmReq == 0x40u) switch (bReq) {
-    case 0x5e: case 0x5f: ok = 1; break; /* restart: holding the keys does the same */
+    case 0x5f: ok = 1; break; /* restart: holding the power key does the same */
+    /* Restart into Fastboot, where the cable may write the phone: for its owner. By hand it is
+     * Power and Volume Down, which needs nothing of this system. (A test image that never got
+     * as far as Display can still be left over the cable.) */
+    case 0x5e: ok = on || (test && fg_usb_silent(word)); break;
     case 0x49: case 0x4a: case 0x4b: ok = on || setup; break; /* installs: the Open Runtime asks again */
     case 0x4e: ok = on; break; /* the audio bench */
-    /* run from the battery for a while (charger.rs OnBattery): what pulling the
-     * cable does, so also while locked, which is how a phone at rest is */
-    case 0x5d: ok = (bits & FG_USB_ON) != 0; break;
+    case 0x5d: ok = on; break; /* run from the battery for a while (charger.rs OnBattery) */
     case 0x54: ok = glass; break; /* a touch */
     case 0x53: ok = on && test; break; /* the power key, a failing draw */
     case 0x56: /* the fingerprint service; 2, 6 and 7 say whose finger opens the phone */

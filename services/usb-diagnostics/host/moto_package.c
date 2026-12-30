@@ -533,7 +533,10 @@ int main(int argc,char **argv) {
         }
         if (rc && refused) {
             const char *why=why_refused(chosen, !strncmp(argv[1],"data-push=.publish-",19), !strncmp(argv[1],"screenshot",10)||!strcmp(argv[1],"display-status"));
-            if (why) { fprintf(stderr,"%s\n",why); rc=4; }
+            if (why) {
+                fprintf(stderr,"%s\n",why); rc=4;
+                if (!strcmp(argv[1],"reboot-bootloader")) fputs("Or start Fastboot by the buttons: hold Power and Volume Down until the phone restarts into it.\n",stderr);
+            }
             else fprintf(stderr,"The phone refused USB request %02x\n",refused_op);
         }
         libusb_close(chosen);
