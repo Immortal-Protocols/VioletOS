@@ -518,6 +518,7 @@ fn job_buf() -> &'static mut Job {
 /// The band's content as the Open Runtime gave it last.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Band {
+    tip: u16,
     status: u32,
     /// In Studio's print (the Open Runtime's SYNC: the look's `form`, tail[7] bit 1).
     studio: bool,
@@ -812,6 +813,7 @@ pub struct Display {
     pub comp: Compositor,
     pub ui: Ui,
     band: Band,
+    tip_start: Option<core::num::NonZeroU64>,
     /// What the band showed when it was last drawn (None: draw it).
     drawn_band: Option<(Mode, Band)>,
     /// The band is drawn over the app's own pixels (a board without a hardware layer, or one with
@@ -1043,11 +1045,12 @@ pub struct Display {
 impl Display {
     pub fn new() -> Display {
         *printed() = [ui::Droplet::new(); 2];
-        let band = Band { status: 0, studio: false, ground: None, title: [0; TITLE], len: 0, app: false, installed: false, indicators: 0 };
+        let band = Band { tip: 0, status: 0, studio: false, ground: None, title: [0; TITLE], len: 0, app: false, installed: false, indicators: 0 };
         Display {
             comp: Compositor::new(),
             ui: Ui::new(),
             band,
+            tip_start: None,
             drawn_band: None,
             over_app: false,
             alpha_band_live: false,
@@ -1926,6 +1929,8 @@ impl Display {
             if self.ask_retire != AskRetire::Idle {
                 at(ISLAND_ANIM_MS);
             }
+        } else if self.tip_start.is_some_and(|start| ui::tip_moving(now.saturating_sub(start.get()), self.voice.reduced)) {
+            at(ISLAND_ANIM_MS);
         } else if self.focused && !self.off && self.voice.animating() {
             at(VOICE_ANIM_MS);
         }
@@ -2073,7 +2078,12 @@ impl Display {
             self.revoke_screen_share(true);
         }
         let text = m.text();
-        let mut band = Band { status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), studio: m.tail[7] & 2 != 0, ground: crate::protocol::sync_ground(m.value), title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
+        if m.tail[4] & LOCK_TIP != 0 && !asleep {
+            self.tip_start.get_or_insert(core::num::NonZeroU64::new(now.max(1)).unwrap());
+        } else {
+            self.tip_start = None;
+        }
+        let mut band = Band { tip: 0, status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), studio: m.tail[7] & 2 != 0, ground: crate::protocol::sync_ground(m.value), title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
         band.indicators = (m.value & SYNC_MIC != 0) as u32 | ((m.value & SYNC_CAM != 0) as u32) << 1 | self.own_lamps();
         for &b in text[..TITLE].iter().take_while(|&&b| b != 0) {
             band.title[band.len] = trusted::clean(b);
@@ -3135,6 +3145,12 @@ impl Display {
             && mode == Mode::App && (!hw.has_open_layer() || hw.open_layer_alpha());
         self.comp.scene.set_band(BAND_H);
         self.comp.scene.set_under(self.over_app);
+        if mode != Mode::App || self.off || !self.focused {
+            self.tip_start = None;
+        }
+        self.band.tip = self.tip_start.map_or(0, |start| {
+            ui::tip_frame(now.saturating_sub(start.get()), self.voice.reduced, self.voice.active)
+        });
         self.comp.top_rows = if self.over_app && self.voice.active && !self.edge_here && self.voice.style == ui::VoiceStyle::Edge {
             ui::CORNER_ROWS
         } else {
@@ -3271,7 +3287,8 @@ impl Display {
         // the key says what the agent does there, and a tap on it opens the agent; 25 Dec, the owner: "activating the
         // agent should obviously also trigger the right liquid edge": where the phone has its top edge, on Home too)
         let able = self.over_app && self.focused && !self.off && mode == Mode::App;
-        let want = able && (self.at_side() || self.edge.draining()) && !agent_front && (!self.key_home || self.edge_here);
+        let guide = able && self.band.tip != 0 && !agent_front;
+        let want = guide || (able && (self.at_side() || self.edge.draining()) && !agent_front && (!self.key_home || self.edge_here));
         let before = (self.droplet.phase, self.droplet.visible());
         self.droplet.set_top(self.drop_top);
         // her page has left (its key, or the power key pressed twice): it sinks into the black, and that runs back into the edge, and what stands
@@ -3334,6 +3351,13 @@ impl Display {
             }
         } else if !self.droplet.animates() {
             self.droplet_ns = now;
+        }
+        // Use the drop's own damage and restoration, including the last frame
+        // after voice ends. A finger pulling it always takes precedence.
+        let frame = if guide && !self.droplet.body() { self.band.tip } else { 0 };
+        if self.droplet.guide != frame {
+            self.droplet.guide = frame;
+            self.drop_dirty = true;
         }
         if before != (self.droplet.phase, self.droplet.visible()) {
             self.drop_dirty = true;
@@ -4106,6 +4130,9 @@ impl Display {
         if j.now {
             let dots = j.dn.is_some_and(|b| y >= b.1 && y < b.3);
             ui::paint_droplet(pen, &self.droplet, &j.on, cols, dots, !self.edge.visible());
+            if dots && self.droplet.guide != 0 {
+                ui::lock_tip(pen, self.droplet.guide, Some(self.droplet.top()));
+            }
             #[cfg(band_over_app)]
             if self.drop_rests() {
                 ui::melt(pen, &self.droplet, &j.on, y);
@@ -4634,6 +4661,9 @@ impl Display {
                     ui::band_system_on(&mut pen, mode, self.band.indicators, self.band.status, self.ui.studio, self.band.ground);
                 } else {
                     ui::band_app_on(&mut pen, self.band.status, self.band.indicators, &self.band_voice(), self.band.studio, self.band.ground);
+                    if self.band.indicators == 0 {
+                        ui::lock_tip(&mut pen, self.band.tip, None);
+                    }
                     self.says_seen(&mut pen);
                 }
             }

@@ -18,6 +18,7 @@ pub const OK_GREEN: u32 = 0xff6ee7a8;
 pub const AMBER: u32 = 0xffeeb264;
 #[path="status_band.rs"]
 mod status_band;
+pub use status_band::{lock_tip, tip_frame, tip_moving};
 #[path = "prompt_type.rs"]
 // (9 Dec) Studio's prompts in Inter (the type and the apps' pictures, ~43 KB) only where the band is drawn over
 // the app: the phone, and QEMU built as the phone. The 32-bit QEMU image has one 1 MiB catalog window and

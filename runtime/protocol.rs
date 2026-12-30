@@ -914,3 +914,5 @@ pub const AGENT_OWN_WAY: u8 = 8;
 pub const AGENT_AT_SIDE: u8 = 16;
 /// (the same byte) A finger that comes in from the right edge is the app's (Settings, Agent: "Swipe from the right edge" is off).
 pub const SIDE_APPS: u8 = 32;
+/// SCREEN_SYNC tail[4]: show the double-press tip while the app is visible.
+pub const LOCK_TIP: u8 = 64;
