@@ -2642,6 +2642,30 @@ impl Runtime {
             };
             let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
             let slice = if len == 0 { &[][..] } else { data };
+            // Checkout Preview can use the legacy mailbox when the command
+            // ring is offline. Reject a space conflict before streaming the
+            // remaining blocks. Old hosts treat any nonzero status as failure.
+            #[cfg(not(any(moto_board, fogona_board)))]
+            if offset == 0 {
+                if let Ok(header) = bundle::parse_header(slice) {
+                    if let Err(e @ appstore::InstallError::Space { .. }) =
+                        self.store.preflight_bundle(self.fs.local(), app_name, header.total_size)
+                    {
+                        let message = e.message();
+                        log!("usb bundle-push {} failed: {}", app_name, message);
+                        // VSPC: reuse the consumed 192-byte name for the response.
+                        unsafe {
+                            for n in 0..192 {
+                                (control as *mut u8).add(24 + n).write_volatile(message.as_bytes().get(n).copied().unwrap_or(0));
+                            }
+                            control.add(2).write_volatile(0x56535043);
+                            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+                            control.add(1).write_volatile(commit);
+                        }
+                        return;
+                    }
+                }
+            }
             let ok = match self.store.push_bundle_chunk(self.fs.local_mut(), &mut data::AppWindow, app_name, title, offset as u32, slice, now) {
                 Ok(true) => {
                     self.finish_app_change(app_name, false);

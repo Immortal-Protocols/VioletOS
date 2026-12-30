@@ -2276,7 +2276,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 }
                 return (
                     online: true,
-                    freeBytes: tenant?.phoneAppsFreeBytes,
+                    freeBytes: tenant?.online == true ? tenant?.phoneAppsFreeBytes : nil,
                     pythonInstalled: (json["pythonReady"] as? Bool) ?? parsed.contains(where: { $0.name == "python" }),
                     apps: parsed,
                     initfsApps: initfsApps
@@ -2288,7 +2288,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         }
         return (
             online: tenant?.online ?? false,
-            freeBytes: tenant?.phoneAppsFreeBytes,
+            freeBytes: tenant?.online == true ? tenant?.phoneAppsFreeBytes : nil,
             pythonInstalled: tenant?.phoneAppsPythonInstalled,
             apps: tenant?.phoneApps ?? [],
             initfsApps: initfsApps
@@ -4859,13 +4859,9 @@ extension Emulator {
             }.value
         } else {
             method = "ram"
-            let ok = await Task.detached(priority: .userInitiated) { [ramInspector] in
+            failure = await Task.detached(priority: .userInitiated) { [ramInspector] in
                 ramInspector.pushBundle(name: cleanName, title: cleanTitle, vbdlData: payload)
             }.value
-            failure = ok ? nil : PreviewAppStoreInventory.Diagnosis(
-                message: "Shared-RAM VBDL1 bundle push for '\(cleanName)' failed or timed out.",
-                isConflict: false
-            )
         }
         if let failure {
             throw failure.isConflict
@@ -5078,12 +5074,8 @@ extension Emulator {
             guard case .bytes(let data) = payload else {
                 throw CapabilityError.conflict("Preview disconnected during bundle validation. Retry after it starts.")
             }
-            let ok = ramInspector.pushBundle(name: cleanName, title: cleanTitle, vbdlData: data,
+            failure = ramInspector.pushBundle(name: cleanName, title: cleanTitle, vbdlData: data,
                                              cancelled: { Task.isCancelled })
-            failure = ok ? nil : PreviewAppStoreInventory.Diagnosis(
-                message: "Shared-RAM VBDL1 bundle push for '\(cleanName)' failed or timed out.",
-                isConflict: false
-            )
         }
         if let failure {
             throw failure.isConflict

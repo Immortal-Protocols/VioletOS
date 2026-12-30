@@ -397,7 +397,13 @@ enum BundledEmulatorHost {
                     if len > 0 {
                         receivedBytes.append(Data(bytes: mem.advanced(by: 0x1000), count: len))
                     }
-                    ctrl[2] = 0 // result = ok
+                    if receivedName == "bundle/notes" {
+                        let report = Array("bundle needs 8192 contiguous bytes, largest gap 4096 of 6144 available".utf8) + [0]
+                        report.withUnsafeBytes { mem.advanced(by: 24).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+                        ctrl[2] = 0x56535043 // VSPC
+                    } else {
+                        ctrl[2] = 0
+                    }
                     OSMemoryBarrier()
                     ctrl[1] = commit.littleEndian
                     done = commit
@@ -409,11 +415,16 @@ enum BundledEmulatorHost {
 
         let payload = EmulatorProvisioner.agentPayload(state: state, macName: "TestMac")
         let ok = EmulatorProvisioner.pushData(ramURL: ramURL, offset: 0, name: "data/agent", data: payload, firstTimeoutSeconds: 3)
-        stopGuest = true
-        _ = guestDone.wait(timeout: .now() + 2)
         precondition(ok, "Expected shared-RAM data/agent push to succeed")
         precondition(receivedName == "data/agent")
         precondition(receivedBytes == payload)
+        var spaceError: String?
+        let accepted = EmulatorProvisioner.pushData(
+            ramURL: ramURL, offset: 0, name: "bundle/notes", data: Data(count: 8192),
+            firstTimeoutSeconds: 3, onSpaceError: { spaceError = $0 })
+        precondition(!accepted && spaceError == "bundle needs 8192 contiguous bytes, largest gap 4096 of 6144 available")
+        stopGuest = true
+        _ = guestDone.wait(timeout: .now() + 2)
     }
 
     // MARK: 6. Chat targeting prefers active emulator while preserving physical phone pairing
