@@ -36,12 +36,12 @@ impl Preview {
     pub(super) fn primary(&self) -> Option<&(Release, &'static str)> {
         self.choices
             .iter()
-            .find(|(_, status)| *status == "Reviewed")
+            .find(|(r, status)| *status == "Reviewed" && self.available(r))
             .or_else(|| self.latest())
     }
 
     pub(super) fn latest(&self) -> Option<&(Release, &'static str)> {
-        self.choices.iter().find(|(_, status)| *status != "Revoked")
+        self.choices.iter().find(|(r, status)| *status != "Revoked" && self.available(r))
     }
 
     pub fn bind(&mut self, digest: &str, receipt: Option<&versions::Receipt>) {
@@ -151,7 +151,7 @@ impl Preview {
     pub fn permits(&self, tag: &str) -> bool {
         !self.stale()
             && self.choices.iter().any(|(r, status)| {
-                r.tag == tag
+                r.tag == tag && self.available(r)
                     && *status != "Revoked"
                     && (*status == "Reviewed"
                         || self
@@ -177,7 +177,7 @@ impl Preview {
     pub(in crate::github) fn resolve(
         &self,
         repo: &str,
-        pkg: &str,
+        _pkg: &str,
         replace: bool,
     ) -> Result<versions::Version, String> {
         if self.stale() {
@@ -191,7 +191,7 @@ impl Preview {
             self.primary().map(|(r, _)| r)
         }
         .ok_or("No eligible release. Check versions.")?;
-        let v = versions::indexed_version(repo, pkg, &r.tag, self.repo)?;
+        let v = versions::indexed_version(repo, r, self.repo)?;
         if !matches_asset(r, &v.asset) {
             return Err("Release changed. Refresh Store.".into());
         }
@@ -219,6 +219,7 @@ mod tests {
     fn row(v: u8, status: &'static str) -> (Release, &'static str) {
         (
             Release {
+                compatibility: None, policy_api: None, policy_sha256: None, update_policy: None,
                 tag: format!("v{v}"),
                 published_at: format!("2026-01-{v:02}T12:00:00Z"),
                 asset: "demo.elf".into(),
@@ -234,6 +235,7 @@ mod tests {
 
     fn split() -> Preview {
         Preview {
+            blocked: Default::default(),
             owner: 12,
             repo: 34,
             start: super::super::now() - 10,
@@ -243,6 +245,49 @@ mod tests {
             installed: None,
             developer: false,
         }
+    }
+
+    #[test]
+    fn compatibility_is_per_asset_and_recomputed_for_each_target() {
+        let mut p = split();
+        let assess = |p: &mut Preview, target: &str| p.assess("demo", target, |q| {
+            assert_eq!(q, "store-fit demo 131072 12 34 replace");
+            "ok".into()
+        });
+        let target = "1 aarch64 900000 preview";
+        assess(&mut p, target);
+        assert!(p.unavailable().unwrap().contains("unknown"));
+        for (r, _) in &mut p.choices {
+            r.compatibility = Some(violet::store_index::Compatibility {
+                program: "aarch64".into(), min_api: 1, requires: vec![], staged_bytes: 131072,
+            });
+        }
+        p.choices[0].0.policy_api = Some(2);
+        let mut sibling = p.choices[1].clone();
+        sibling.0.url.push_str(".vbdl");
+        sibling.0.compatibility.as_mut().unwrap().requires.push("camera".into());
+        p.choices.insert(1, sibling);
+        assess(&mut p, target);
+        assert_eq!(p.release().unwrap().url, p.choices[2].0.url);
+        assert!(p.alternative().is_none() && !p.permits("v3"));
+        let visible = p.figures().releases;
+        assert_eq!(visible.len(), 2);
+        assert!(!visible[0].fits && visible[1].fits);
+        assess(&mut p, "2 aarch64 900000 phone camera");
+        assert_eq!(p.release().unwrap().url, p.choices[1].0.url);
+        assert_eq!(p.alternative().unwrap().tag, "v3");
+        let old = receipt(1, false);
+        p.bind(&old.digest, Some(&old));
+        assert_eq!(p.update().unwrap().tag, "v2");
+        p.assess("demo", target, |_| "error insufficient app storage".into());
+        assert!(p.update().is_none());
+        assess(&mut p, target);
+        assert_eq!(p.update().unwrap().tag, "v2");
+        assess(&mut p, "2 aarch32 900000 phone");
+        assert!(p.update().is_none() && p.unavailable().unwrap().contains("aarch64"));
+        assert!(p.figures().releases.iter().all(|r| !r.fits));
+        assess(&mut p, "");
+        assert!(p.release().is_none());
     }
 
     fn receipt(v: u8, latest: bool) -> versions::Receipt {

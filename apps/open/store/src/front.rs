@@ -878,6 +878,8 @@ impl<'a> Front<'a> {
         match app.here {
             true if self.brought.as_ref() != Some(&app.key) && self.update(app).is_some() => key(Says::icon("Update", "get"), Hit::Update),
             true => key(Says::word("Open"), Hit::Do),
+            false if s.entries.iter().any(|e| e.key == app.key && e.unavailable().is_some()) =>
+                (Goal::Off(Says::word("Unavailable")), Hit::Do),
             false if s.no_release.contains(&app.key) => key(Says::violet("Build it with Violet"), Hit::Do),
             false if app.indexed => key(Says::icon("Get", "get"), Hit::Do),
             false => key(Says::icon("Install", "get"), Hit::Do),
@@ -2127,7 +2129,7 @@ pub fn in_short(why: &str) -> &'static str {
     } else if has(&["not found"]) {
         "Not on GitHub any more"
     } else if has(&["fresh installs only", "remove existing version"]) {
-        "Delete the old one first"
+        "Existing app kept"
     } else {
         "Could not install it"
     }

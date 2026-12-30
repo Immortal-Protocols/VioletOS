@@ -1020,6 +1020,7 @@ impl Agent {
             "t": "hello",
             "typed_status": true,
             "app_bundle_stream": 1,
+            "store_target": (self.sys_hook)("store-target"),
             "chats": 1,
             "single_timeline": 1,
             "conversation_id": self.chat.conversation,

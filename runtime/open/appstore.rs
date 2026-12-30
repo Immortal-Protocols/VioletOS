@@ -49,6 +49,8 @@ mod credential_release;
 pub use credential_release::{Provenance, Release};
 #[path = "install_review.rs"]
 mod install_review;
+#[path = "install_compatibility.rs"]
+mod install_compatibility;
 #[path = "../../store/verdict.rs"]
 mod verdict;
 use verdict::Verdicts;
@@ -229,6 +231,7 @@ pub struct TwinBundleRef {
 
 #[derive(Default)]
 pub struct Store {
+    pub camera_mapped: bool,
     /// Sectors in the extent; 0 when there is none (no Storage, or a small disk).
     sectors: u32,
     generation: u32,
@@ -1294,6 +1297,12 @@ impl Store {
             None
         };
         let (manifest, entrypoint) = if let Some(meta) = &bundle_meta {
+            let file = meta.files.iter().find(|f| f.path == meta.entrypoint).ok_or("missing entrypoint")?;
+            if !Self::support_bundle_name(name) {
+                let head = data.get(file.offset as usize..).and_then(|b| b.get(..file.len.min(65536) as usize))
+                    .ok_or("bad executable bounds")?;
+                self.check_program(fs, meta, head)?;
+            }
             (meta.manifest.clone(), meta.entrypoint.clone())
         } else if package {
             // Unpacked first: a package that does not unpack is never stored. One
@@ -1434,7 +1443,7 @@ impl Store {
     /// Verify the complete staged native bundle and canonical executable before
     /// presenting the protected-release prompt. The uploader's claimed program
     /// digest is never trusted. The caller supplies only audited provenance.
-    pub fn prepare_release(&self, m: &mut dyn Medium, name: &str, total_len: u32,
+    pub fn prepare_release(&self, fs: &Fs, m: &mut dyn Medium, name: &str, total_len: u32,
                            provenance: Provenance) -> Result<PreparedRelease, &'static str> {
         if self.write_blocked { return Err("app directory unavailable or incompatible; retry after restart"); }
         let u = self.upload.as_ref().ok_or("no active bundle upload")?;
@@ -1443,6 +1452,7 @@ impl Store {
             return Err("protected release download changed");
         }
         let meta = super::bundle::parse_metadata(&u.meta_prefix)?;
+        self.check_manifest(fs, &meta.manifest)?;
         if !meta.header.chunked() { return Err("protected release requires chunk integrity"); }
         let executable = meta.files.iter().find(|file| file.path == meta.entrypoint)
             .filter(|file| file.flags == super::bundle::FLAG_EXEC && file.offset % 512 == 0 && file.len != 0)
@@ -1482,7 +1492,7 @@ impl Store {
     /// changed while the prompt was open. All state is committed together.
     pub fn commit_release(&mut self, fs: &mut Fs, m: &mut dyn Medium,
                           prepared: PreparedRelease, time: u32) -> Result<(), &'static str> {
-        let current = self.prepare_release(m, &prepared.name, prepared.total_len, prepared.next.provenance.clone())?;
+        let current = self.prepare_release(fs, m, &prepared.name, prepared.total_len, prepared.next.provenance.clone())?;
         if current != prepared { return Err("protected release changed"); }
         let u = self.upload.take().ok_or("no active bundle upload")?;
         self.finish_bundle_install(fs, m, &u.name, u.title, u.first, u.total_len,
@@ -1826,6 +1836,18 @@ impl Store {
         artifact: [u8; 32],
     ) -> Result<(), &'static str> {
         let meta = super::bundle::parse_metadata(meta_prefix)?;
+        if origin != Origin::Local && Self::support_bundle_name(name) { return Err("reserved system name"); }
+        // Versioned support packages can be staged for an upcoming OS image.
+        if !Self::support_bundle_name(name) {
+            let file = meta.files.iter().find(|f| f.path == meta.entrypoint).ok_or("missing entrypoint")?;
+            let mut head = Vec::new();
+            if file.len == 0 || file.offset % 512 != 0 ||
+                !m.read(first + file.offset / 512, file.len.div_ceil(512).min(WINDOW_SECTORS), &mut head) {
+                return Err("cannot read executable header");
+            }
+            head.truncate(file.len as usize);
+            self.check_program(fs, &meta, &head)?;
+        }
         if artifact != whole && !install_review::matches_wrapped(m, first, &meta, artifact) {
             return Err("original asset digest mismatch");
         }

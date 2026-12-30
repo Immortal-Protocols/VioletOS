@@ -105,7 +105,7 @@ impl Front<'_> {
         if !app.here || !app.removable || app.own || self.store.guarded.contains(&app.id) {
             return None;
         }
-        if app.indexed {
+        if app.indexed || crate::github::index::enabled() {
             return self.entry(app)?.preview?.update().map(|r| version(&r.tag));
         }
         let newest = self.figures(app)?.releases.first().filter(|r| r.fits)?;
@@ -277,7 +277,7 @@ impl Front<'_> {
         for (n, r) in releases.iter().enumerate() {
             let number = version(&r.tag);
             let key = match here {
-                _ if here == Some(n) || !free || !r.fits => "",
+                _ if here == Some(n) || !free || (!app.indexed && !r.fits) => "",
                 _ if !app.here => "Install",
                 Some(h) if n < h => "Update",
                 // (a build that is none of these came after the last of them, or before it: then that is newer. My Violet says the same: facts.rs `came_out`)
@@ -287,7 +287,7 @@ impl Front<'_> {
             let (key, news) = match self.entry(app).filter(|_| crate::github::index::enabled()) {
                 Some(e) => {
                     let summary = e.preview.as_ref().and_then(|p| p.for_tag(&r.tag, e.baseline.as_deref()));
-                    let key = if e.preview.as_ref().is_some_and(|p| !p.permits(&r.tag)) { "" } else { key };
+                    let key = if e.preview.as_ref().is_none_or(|p| !p.permits(&r.tag)) { "" } else { key };
                     (key, format!("{}\n{}", summary.as_deref().unwrap_or("Not reviewed · Permissions unavailable"), r.news))
                 }
                 None => (key, r.news.clone()),
