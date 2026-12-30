@@ -44,7 +44,8 @@ There are three steps: 320, 600 and 1,114.8 MHz. Who decides what:
 ### Limits
 
 - **The supervisor's timekeeper wakes an idle GPU service.** If the timekeeper itself stopped, an idle GPU would keep its last clock until the next call to the service, which then finds the page expired.
-- **The supply votes stay once asked for.** Giving them back after 30 quiet seconds is built with `VIOLET_GPU_VOTE_RELEASE=1`; it worked the one time it ran on a phone.
+- **The supply votes stay once asked for.** Giving them back after 30 quiet seconds is built with `VIOLET_GPU_VOTE_RELEASE=1`; it worked the first time it ran on a phone, and reset the phone the second, when it gave back within a minute of starting. The votes cost nothing measurable at rest ([power](../power/README.md)), so leave it off.
+- **The core's clock is closed whenever the service waits** with nothing in flight at 320 MHz (`rest`, `wake` in gpu_governor.rs), and opened before anything else it does, also when it starts again. The supplies, the PLL and what the GPU holds stay.
 - **A game that is slow mostly because of its own code** (less than half a refresh of GPU work) stays at 320 MHz, though a faster GPU would shorten its frames a little. One with more GPU work than that is raised even if its own code takes most of the frame, and stays there while its frames are more than 3% shorter for it: 40 ms of code and 9 ms of GPU work run at the top for about a tenth more frames.
 - **A draw answered at the kick is timed until the service sees its end,** so waiting for a processor counts as GPU work. Simulated, 6 ms of that changes nothing; with 10 ms, a light game that keeps a processor busy can keep the step of the heavy scene before it. On a phone, light draws beside a thread that made calls all the time were seen within tens of microseconds (one load, 320 MHz).
 - 465, 785 and 1,025 MHz exist in the stock table and have not run on a phone, so they are not steps.
