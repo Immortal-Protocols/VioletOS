@@ -367,6 +367,7 @@ impl Thumb {
         Did::Chose(i)
     }
 
+    pub fn selected(&self) -> Option<usize> { self.means }
     pub fn down(&mut self, x: f32, y: f32) -> Did {
         if self.chose.is_some() || self.come.target == 0.0 {
             return Did::Nothing;

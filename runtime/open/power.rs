@@ -28,6 +28,8 @@ pub struct Power {
     polled_ns: u64,
     /// Power does not answer for the key (no Power service): ask rarely.
     quiet: bool,
+    phone_hold: Option<String>,
+    phone_blocked: bool,
     /// The screen is off.
     pub asleep: bool,
 }
@@ -38,6 +40,16 @@ impl Runtime {
     /// a later pass (`super::key_answer`), so the loop serves apps while
     /// Power, behind the other services on its core, gets to it.
     pub fn power_tick(&mut self, now: u64) {
+        let blocked = trusted_ui::locked() || self.power.asleep;
+        if blocked && !self.power.phone_blocked && self.setting("agent.voice").as_deref() == Some("ptt") {
+            self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("lock{now}:end"));
+            if let Some(token)=self.power.phone_hold.take() {
+                self.ephemeral_settings.insert(String::from("agent.hold"), alloc::format!("{token}:cancel"));
+            } else {
+                self.ephemeral_settings.insert(String::from("agent.hold"), String::from("-"));
+            }
+        }
+        self.power.phone_blocked=blocked;
         if let Some(key) = super::key_answer() {
             self.power.quiet = key.op != OK;
             if key.op != OK {
@@ -53,7 +65,19 @@ impl Runtime {
             // The answer is of when it was asked for. Read after a pass that took long, by the time
             // now a tap would count as held for all of that pass (a stall of 450 ms opened the agent).
             let asked = self.power.polled_ns;
-            match self.power.key.update(down, key.arg, asked, !self.power.asleep) {
+            let press = self.power.key.update(down, key.arg, asked, !self.power.asleep);
+            if let Some(token) = self.power.phone_hold.as_ref() {
+                let cancelled = trusted_ui::locked() || trusted_ui::covers() || self.power.asleep
+                    || self.setting("agent.voice").as_deref() != Some("ptt");
+                if !down || cancelled {
+                    let value = alloc::format!("{token}:{}", if cancelled { "cancel" } else { "send" });
+                    if self.ephemeral_settings.get("agent.hold").and_then(|v|v.split_once(':')).is_some_and(|(owner,_)|owner == token) {
+                        self.ephemeral_settings.insert(String::from("agent.hold"), value);
+                    }
+                    self.power.phone_hold = None;
+                }
+            }
+            match press {
                 Some(Press::Short) if self.power.asleep => self.screen_on(),
                 // (9 Dec, the owner: "to close the agent you should just need to press the button again
                 // once: while the agent is on you can't put the phone out until you close the agent
@@ -151,6 +175,9 @@ impl Runtime {
     }
 
     pub(super) fn screen_off(&mut self) {
+        if self.setting("agent.voice").as_deref() == Some("ptt") {
+            self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("sleep{}:end", sys::now_ns()));
+        }
         // With a passcode set, the trusted UI's lock screen is what comes back.
         trusted_ui::screen_off();
         super::device::fp::sync_lock_sensor(self.fp, trusted_ui::locked(), true, true, false);
@@ -202,6 +229,13 @@ impl Runtime {
             self.screen_on();
         }
         if trusted_ui::locked() {
+            return;
+        }
+        if self.setting("agent.voice").as_deref() == Some("ptt") {
+            if trusted_ui::covers() || !self.agent_behind() { return; }
+            let token = alloc::format!("power-{now}");
+            self.ephemeral_settings.insert(String::from("agent.hold"), alloc::format!("{token}:down"));
+            self.power.phone_hold = Some(token);
             return;
         }
         let paired = self.agent_paired();

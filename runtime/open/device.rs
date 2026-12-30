@@ -3234,6 +3234,13 @@ impl Runtime {
                 }
             }
             Some("set") => {
+                let mut fields=words.clone();
+                let key=fields.next().unwrap_or("");
+                let value=fields.next().unwrap_or("");
+                let owner=self.apps[i].as_ref().map_or("", |app|app.path.as_str());
+                if !super::sysui::phone_voice_setting_allowed(owner, key, value, super::trusted_ui::covers()) {
+                    return String::from("error not allowed\n");
+                }
                 let looks = words.clone().next() == Some("fp.rev");
                 // A manual switch in Settings or Control Center ends Pause.
                 // Internal schedule changes use sys_set and leave it intact.
@@ -4019,12 +4026,15 @@ impl Runtime {
         if key == "agent.cmd" && !super::sysui::agent_command_setting_allowed(value) {
             return String::from("error use agent-unpair\n");
         }
+        if !super::sysui::phone_voice_value_allowed(key, value, super::trusted_ui::covers()) {
+            return String::from("error voice control unavailable\n");
+        }
         if is_ephemeral_setting(key) {
             self.ephemeral_settings.insert(String::from(key), String::from(value));
             if key == "agent.cmd" {
                 super::trusted_ui::on_voice_cmd(value, sys::now_ns());
             }
-            if key == "agent.ui" {
+            if key == "agent.ui" && self.setting("agent.voice").as_deref() != Some("ptt") {
                 super::trusted_ui::voice_agent_ui(value);
             }
             return String::from("ok\n");

@@ -26,6 +26,7 @@ const ENDED: &str = ".ended";
 
 #[derive(Default)]
 pub struct Talk {
+    pub(super) phone: violet::voice_hold::Hold,
     /// She was told to hear then, and has not said yet that she does.
     asked: Option<f64>,
     /// It was begun here, with Talk.
@@ -52,6 +53,10 @@ impl Edge {
     }
     /// Talk was touched: she hears from now on, or the talk that goes on is over. False: there is no Mac yet, and that is what her page is for.
     pub(super) fn talk(&mut self) -> bool {
+        if violet::voice_hold::enabled() {
+            self.tells_her("end");
+            return true;
+        }
         if self.facts.mac.is_none() {
             return false;
         }

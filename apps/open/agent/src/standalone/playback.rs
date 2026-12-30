@@ -144,7 +144,7 @@ impl Playback {
         self.cache = Arc::default();
     }
     pub(super) fn active(&self) -> bool {
-        self.active.is_some()
+        self.active.is_some() || self.pending.as_ref().is_some_and(|p| matches!(p.gate.load(Ordering::Acquire), EARLY | CONFIRMED))
     }
     pub(super) fn stop(&mut self) {
         self.waiting = None;
