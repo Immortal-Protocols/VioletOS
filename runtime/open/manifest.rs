@@ -270,7 +270,7 @@ impl Runtime {
 
     /// The powers of app `name` that only the person grants (the system's prompt asks for
     /// each: trusted.rs `cap_words`), each with the answer that stands: an installed app's
-    /// every consent power its manifest declares, a built-in app's position.
+    /// every consent power its manifest declares, a built-in app's sensitive capabilities.
     fn answers(&self, name: &str) -> Vec<(Cap, Decision)> {
         let Some(p) = self.named_profile(name) else { return Vec::new() };
         policy::CAPS
@@ -279,7 +279,7 @@ impl Runtime {
             .filter(|c| c.bit() & policy::CONSENT != 0 && declares(p.text(), *c))
             .filter(|c| match p.origin {
                 Origin::Installed => true,
-                Origin::Image => matches!(*c, Cap::Location | Cap::UsbSerial),
+                Origin::Image => policy::wire::image_consent(*c, declares(p.text(), Cap::Location)),
                 Origin::Other => false,
             })
             .map(|c| (c, policy::ask(&p, &self.book.grants, name, c)))

@@ -19,3 +19,14 @@ Faceplate's earlier os/data/map.json provides the simplified OpenStreetMap
 extract. Kronberg.vmap stores its geometry and places as geographically indexed
 blocks with Lastbook's delta-encoded coordinates. The adapted map database is
 available under the same license.
+
+Online vector maps
+
+OpenFreeMap © OpenMapTiles Data from OpenStreetMap
+https://openfreemap.org/
+https://www.openmaptiles.org/
+https://www.openstreetmap.org/copyright
+
+The public tile service terms and privacy notice are available at
+https://openfreemap.org/tos/ and https://openfreemap.org/privacy/.
+No OpenFreeMap tile archive is distributed in this image.

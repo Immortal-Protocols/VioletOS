@@ -2,12 +2,15 @@
 mod archive;
 mod camera;
 mod compass;
+mod consent;
 mod destination;
 mod draw;
 mod gather;
 mod ground;
 mod interface;
 mod maps;
+mod online;
+mod vector;
 mod sheets;
 mod tiles;
 mod world;
