@@ -62,6 +62,8 @@ mod twin;
 mod fs;
 #[path = "../bundle.rs"]
 mod bundle;
+#[path = "../abi.rs"]
+mod abi;
 #[path = "../appstore.rs"]
 mod appstore;
 
@@ -548,7 +550,7 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     let body = b"VVT1\x01\0\0\0\0\0\0\0\0\0\0\0";
     store.accept_verdicts(&mut medium, body, b"fixture", |bytes, sig| bytes == body && sig == b"fixture").unwrap();
     let (p1, len1, d1) = stage(&mut store, &mut fs, &mut medium, 1);
-    let initial = store.prepare_release(&mut medium, "chat", len1, p1).unwrap();
+    let initial = store.prepare_release(&fs, &mut medium, "chat", len1, p1).unwrap();
     assert!(!initial.requires_migration_approval());
     store.commit_release(&mut fs, &mut medium, initial, 1).unwrap();
     assert_eq!(store.previous_credential("chat", &d1, "account"), None);
@@ -592,14 +594,14 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     assert!(store.writable());
     assert!(store.is_protected("chat"));
     let (p2, len2, d2) = stage(&mut store, &mut fs, &mut medium, 2);
-    let prepared = store.prepare_release(&mut medium, "chat", len2, p2.clone()).unwrap();
+    let prepared = store.prepare_release(&fs, &mut medium, "chat", len2, p2.clone()).unwrap();
     assert!(prepared.requires_migration_approval());
     let (p3, len3, _) = stage(&mut store, &mut fs, &mut medium, 3);
     assert!(store.commit_release(&mut fs, &mut medium, prepared, 2).is_err());
-    assert!(store.prepare_release(&mut medium, "chat", len3, appstore::Provenance { repository: 456, ..p3.clone() }).is_err());
+    assert!(store.prepare_release(&fs, &mut medium, "chat", len3, appstore::Provenance { repository: 456, ..p3.clone() }).is_err());
     assert!(store.push_bundle_finish_verified(&mut fs, &mut medium, "chat", len3, p3.artifact, 3).is_err());
     let (p2, len2, _) = stage(&mut store, &mut fs, &mut medium, 2);
-    let prepared = store.prepare_release(&mut medium, "chat", len2, p2.clone()).unwrap();
+    let prepared = store.prepare_release(&fs, &mut medium, "chat", len2, p2.clone()).unwrap();
     medium.write_budget = Some(2); // New metadata and hash table durable, cut before directory.
     assert!(store.commit_release(&mut fs, &mut medium, prepared, 2).is_err());
     medium.write_budget = None;
@@ -607,7 +609,7 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     let mut store = appstore::Store::load(&mut fs, &mut medium);
     assert_eq!(store.entries[0].protected.as_ref().unwrap().executable, d1);
     let (p2, len2, _) = stage(&mut store, &mut fs, &mut medium, 2);
-    let prepared = store.prepare_release(&mut medium, "chat", len2, p2.clone()).unwrap();
+    let prepared = store.prepare_release(&fs, &mut medium, "chat", len2, p2.clone()).unwrap();
     medium.refuse_check = true; // New directory durable, anchor check response lost.
     store.commit_release(&mut fs, &mut medium, prepared, 2).unwrap();
     medium.refuse_check = false;
@@ -627,9 +629,9 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     assert_eq!(store.previous_credential("chat", &d2, "account"), None);
     assert_eq!(store.previous_credential("chat", &d2, "messages"), Some(d1));
     let (p3, len3, _) = stage(&mut store, &mut fs, &mut medium, 3);
-    assert!(store.prepare_release(&mut medium, "chat", len3, p3.clone()).is_err());
+    assert!(store.prepare_release(&fs, &mut medium, "chat", len3, p3.clone()).is_err());
     assert!(store.acknowledge_credential(&mut medium, "chat", &d2, "messages"));
-    assert!(store.prepare_release(&mut medium, "chat", len3, p3).is_ok());
+    assert!(store.prepare_release(&fs, &mut medium, "chat", len3, p3).is_ok());
     store.abort_bundle_upload("chat");
     assert!(store.remove(&mut fs, &mut medium, "chat").is_err());
     let overlay = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"chat\tChat\n", 0o100644),
@@ -1142,4 +1144,26 @@ fn chunked_bundle_update_repairs_corrupted_payload_and_preserves_app_data() {
         }
         assert_eq!(restored, raw);
     }
+}
+
+#[test]
+fn store_checks_requirements_before_replacing_an_app() {
+    let (mut medium, mut fs, mut store) = plain(4096);
+    let old = b"\x7fELF old";
+    put(&mut store, &mut fs, &mut medium, "demo", old).unwrap();
+    let previous = store.bundle_digest("demo");
+    let github = appstore::Origin::Github { owner: 1, repo: 2 };
+    assert!(store.store_fit(&fs, "demo", 8192, github, "replace").is_err());
+    assert!(store.store_fit(&fs, "demo", 8192, appstore::Origin::Local, "fresh-install-only").is_err());
+    assert_eq!(store.store_query(&fs, "other 8192 1 2 replace".split_whitespace()), "ok\n");
+    for text in ["min-api: 999", "requires: camera", "min-api: broken", "requires: future"] {
+        let raw = bundle::encode("bin/demo", text, &[("bin/demo", 0o755, b"new")]).unwrap();
+        store.push_bundle_chunk(&mut fs, &mut medium, "demo", "Demo", 0, &raw, 1).unwrap();
+        assert!(store.push_bundle_finish_verified(&mut fs, &mut medium, "demo", raw.len() as u32, sha256(&raw), 1).is_err());
+        assert_eq!(store.bundle_digest("demo"), previous);
+        assert_eq!(mounted(&fs, &mut medium, "demo"), old);
+    }
+    let raw = bundle::encode("bin/demo", "caps: camera\nmin-api: 1", &[("bin/demo", 0o755, b"new")]).unwrap();
+    store.push_bundle_chunk(&mut fs, &mut medium, "demo", "Demo", 0, &raw, 1).unwrap();
+    assert_eq!(store.push_bundle_finish_verified(&mut fs, &mut medium, "demo", raw.len() as u32, sha256(&raw), 1), Err("install approval pending"));
 }
