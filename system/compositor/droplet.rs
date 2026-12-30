@@ -327,6 +327,9 @@ struct Veil {
 /// (Copied as it was printed: Display gives back what that print covered as it moves.)
 #[derive(Clone, Copy)]
 pub struct Droplet {
+    /// The two power-key actions, drawn inside the drop. Only the painted
+    /// outline expands. Hit testing and the pull keep their usual geometry.
+    pub guide: u16,
     pub phase: u8,
     /// At the top edge rather than beside the power key.
     top: bool,
@@ -435,7 +438,7 @@ fn seen(p: f32) -> f32 {
 impl Droplet {
     pub const fn new() -> Self {
         Droplet {
-            phase: HIDDEN, top: false,
+            phase: HIDDEN, top: false, guide: 0,
             key: false, out: Spr::at(0.0), plateau: Spr::at(SIDE.plateau), cy: Spr::at(KEY_Y), wobble: Spr::at(0.0), hint: Spr::at(0.0), leaves: None,
             answered: false, t: 0.0, beckon_in: BECKON_EVERY,
             tip: 0.0, aside: 0.0, let_go: 0.0, more: 0.0, glide: None, finger: Finger::NONE, swing: None,
@@ -755,7 +758,17 @@ impl Droplet {
     pub fn outline(&self) -> Outline {
         let (o, half, cy, sh) = self.drop_shape();
         let (edge, belly) = (self.edge(), self.belly(self.tip));
-        Outline { o, half, cy, sh, edge, belly, line: edge.line(&belly) }
+        let mut outline = Outline { o, half, cy, sh, edge, belly, line: edge.line(&belly) };
+        if self.guide != 0 {
+            let t = (self.guide as u8) as f32 / 255.0;
+            // Leave the dots where the key is. Make space for both lines
+            // next to them, or under them on a top-edge drop.
+            let (depth, span, shoulder) = if self.top { (93., 82., 29.) } else { (193., 21., 31.) };
+            outline.o += (depth - o) * t;
+            outline.half += (span - half) * t;
+            outline.sh += (shoulder - sh) * t;
+        }
+        outline
     }
 
     /// The colour it is drawn in now: black, and her page's ground where it takes all of the glass.

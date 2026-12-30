@@ -3149,11 +3149,9 @@ impl Display {
             self.tip_start = None;
         }
         self.band.tip = self.tip_start.map_or(0, |start| {
-            ui::tip_frame(now.saturating_sub(start), self.voice.reduced)
+            ui::tip_frame(now.saturating_sub(start), self.voice.reduced, self.voice.active)
         });
-        self.comp.top_rows = if self.over_app && self.band.tip != 0 {
-            ui::TIP_ROWS
-        } else if self.over_app && self.voice.active && !self.edge_here && self.voice.style == ui::VoiceStyle::Edge {
+        self.comp.top_rows = if self.over_app && self.voice.active && !self.edge_here && self.voice.style == ui::VoiceStyle::Edge {
             ui::CORNER_ROWS
         } else {
             0
@@ -3289,7 +3287,8 @@ impl Display {
         // the key says what the agent does there, and a tap on it opens the agent; 25 Dec, the owner: "activating the
         // agent should obviously also trigger the right liquid edge": where the phone has its top edge, on Home too)
         let able = self.over_app && self.focused && !self.off && mode == Mode::App;
-        let want = able && (self.at_side() || self.edge.draining()) && !agent_front && (!self.key_home || self.edge_here);
+        let guide = able && self.band.tip != 0 && !agent_front;
+        let want = guide || (able && (self.at_side() || self.edge.draining()) && !agent_front && (!self.key_home || self.edge_here));
         let before = (self.droplet.phase, self.droplet.visible());
         self.droplet.set_top(self.drop_top);
         // her page has left (its key, or the power key pressed twice): it sinks into the black, and that runs back into the edge, and what stands
@@ -3352,6 +3351,13 @@ impl Display {
             }
         } else if !self.droplet.animates() {
             self.droplet_ns = now;
+        }
+        // Use the drop's own damage and restoration, including the last frame
+        // after voice ends. A finger pulling it always takes precedence.
+        let frame = if guide && !self.droplet.body() { self.band.tip } else { 0 };
+        if self.droplet.guide != frame {
+            self.droplet.guide = frame;
+            self.drop_dirty = true;
         }
         if before != (self.droplet.phase, self.droplet.visible()) {
             self.drop_dirty = true;
@@ -4124,6 +4130,9 @@ impl Display {
         if j.now {
             let dots = j.dn.is_some_and(|b| y >= b.1 && y < b.3);
             ui::paint_droplet(pen, &self.droplet, &j.on, cols, dots, !self.edge.visible());
+            if dots && self.droplet.guide != 0 {
+                ui::lock_tip(pen, self.droplet.guide, Some(self.droplet.top()));
+            }
             #[cfg(band_over_app)]
             if self.drop_rests() {
                 ui::melt(pen, &self.droplet, &j.on, y);
@@ -4131,7 +4140,6 @@ impl Display {
         }
         if band_row {
             self.print_header(pen, y, self.shown_status(), &j.voice, j.palette);
-            ui::lock_tip(pen, self.band.tip, true);
         }
         if band_row {
             self.says_seen(pen);
@@ -4654,7 +4662,7 @@ impl Display {
                 } else {
                     ui::band_app_on(&mut pen, self.band.status, self.band.indicators, &self.band_voice(), self.band.studio, self.band.ground);
                     if self.band.indicators == 0 {
-                        ui::lock_tip(&mut pen, self.band.tip, false);
+                        ui::lock_tip(&mut pen, self.band.tip, None);
                     }
                     self.says_seen(&mut pen);
                 }

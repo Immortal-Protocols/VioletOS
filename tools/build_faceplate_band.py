@@ -469,7 +469,13 @@ def main():
         print(f"small {c!r}: ink {ink_box(cell, small_w, small_h)}")
     print(f"advances {' '.join(f'{a:.2f}' for a in advs)}, cell {w}x{line}, baseline {base:.3f}; small {' '.join(f'{a:.2f}' for a in small_advs)}, cell {small_w}x{small_h}; LTE {lte_adv:.3f}, No SIM {nosim_adv:.3f}; {len(atlas)} bytes")
     (ROOT / "system/compositor/faceplate-band.alpha").write_bytes(atlas)
-    _, _, tip = word_strip(small, "Press power twice to lock", 26, -0.35, line, baseline_in(small, 26, line))
+    # Two lines inside the agent's drop. Store each row at four bits per pixel.
+    tip = bytearray()
+    for text, px in (("One press to talk to Violet", 24), ("One press to stop Violet", 24), ("Two presses to lock", 30)):
+        width, _, mask = word_strip(small, text, px, -0.35, 36, baseline_in(small, px, 36))
+        assert width <= 304
+        tip.extend(struct.pack("<H", width))
+        tip.extend((a & 0xf0) | (b >> 4) for a, b in zip(mask[::2], mask[1::2]))
     (ROOT / "system/compositor/lock-tip.alpha").write_bytes(tip)
 
 
