@@ -574,7 +574,7 @@ keeps it in the sealed key block ([crypt](../../services/storage/README.md)),
 so after a restart it counts once `/data` is open. While it is on the status
 band shows a USB mark.
 
-| | Off, or not known yet | On | On, with a passcode pad or private sheet up |
+| | Off, or not known yet | On | On, with a passcode pad or a question up |
 |---|---|---|---|
 | Finding the phone, restart, restart to bootloader (0x5e, 0x5f) | yes | yes | yes |
 | Status (0x51) | a short health text | all of it | all but touch, motion, microphone and the display's frame counters |
@@ -587,7 +587,7 @@ band shows a USB mark.
 With a passcode, a locked phone counts as off until it is unlocked; without one
 the phone never locks. The short status has `usb_access` (0 off or not known, 1
 on, 2 on and waiting for the phone to be unlocked), `usb_private` (1 while a
-private screen is up), `healthy` (the supervisor's first health check passed)
+question or the pad is up), `healthy` (the supervisor's first health check passed)
 and `usb_test_image`.
 
 A phone nobody has set up (no passcode, no paired Mac, `/data` open) takes its
@@ -619,11 +619,12 @@ answers everything, as it did. After a restart `tools/moto.py` and
 they may not read the log, and say that Home was not checked. `tools/moto.py install`
 then writes the image only with `--seen-home`: you saw Home on the phone.
 
-After the owner enables USB access, a connected computer can see and answer
-permission and OS approval prompts while the phone is unlocked. There is no
-cooldown after USB input. Passcodes, enabling USB itself and the separate
-snapshot consent sheet stay on the handset. Turning access off takes effect
-on the next request.
+With USB access on and the phone unlocked, a connected computer can see and tap
+apps, Home and Settings, with no cooldown after its taps. What Display itself puts
+up it can neither see nor answer: the lock screen, the passcode pad, and every
+question, whether an app asks for a permission or the system for an update, a
+pairing, USB access or a look at the screen. Those are answered by hand. Turning
+access off takes effect on the next request.
 
 The USB worker makes one check for every vendor request
 ([usb_access.h](usb_access.h)), against a word Display writes in its status
@@ -634,8 +635,8 @@ and a supervisor that is stopping all mean off. The host tests are
 [usb_access.rs](../../tests/integration/scenarios/usb_access.rs).
 
 **Test images only.** `VIOLET_TEST_USB_PROMPTS=1` builds an image in which, with
-USB access on, a computer can also see and interact with private screens including
-the passcode pad. The build says so, the status says `usb_test_image 0x1`, and
+USB access on, a computer can also see and answer the phone's questions and its
+passcode pad. The build says so, the status says `usb_test_image 0x1`, and
 the build refuses it with `VIOLET_RELEASE=1`. The image carries a mark: the
 release key does not sign it ([ota_bundle.py](../../tools/ota_bundle.py)), and
 `tools/publish_ota.py` puts it on no channel but `test`. `./violet-moto` builds one

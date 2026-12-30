@@ -26,7 +26,7 @@ enum {
   FG_USB_TAG = 0x55534200u,
   FG_USB_ON = 1u,       /* turned on, and /data is open */
   FG_USB_UNLOCKED = 2u, /* not locked behind a passcode */
-  FG_USB_CLEAR = 4u,    /* Display permits viewing and tapping this screen */
+  FG_USB_CLEAR = 4u,    /* no lock screen, passcode pad or question on the glass */
   FG_USB_SETUP = 8u,    /* not set up yet: no passcode, /data open */
 };
 /* The word of the install control page that counts injected touches: the Open

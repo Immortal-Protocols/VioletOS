@@ -2937,23 +2937,17 @@ impl Display {
         v
     }
 
-    /// Keep credentials and the act of granting USB access local to the phone.
+    /// Whether what is on the glass is for the person at the phone alone: the lock screen, the
+    /// passcode pad, and every question of Display's, whoever it is for. A yes to one of those is
+    /// worth something because a computer on the cable can neither see it nor give it.
     fn usb_private_now(&self) -> bool {
         // (a question of Studio's is there until it has gone down under the foot; what was there
         // when a built-in app took the front stays until we draw again)
-        let private = match self.ui.mode() {
-            Mode::App => false,
-            Mode::Lock | Mode::Entry => true,
-            // Only expose a fully presented approval on an already authorized phone.
-            // A snapshot sheet can cover even a locked phone or the passcode pad.
-            Mode::Prompt => !self.ui.pass.usb || !self.prompt_armed || self.ui.snapshot_prompt
-                || !self.ui.prompt.as_ref().is_some_and(|ask| ask.cap != trusted::CAP_USB),
-        };
-        private || self.question_closing() || (self.usb_private && !self.focused && !self.off)
+        self.ui.mode() != Mode::App || self.question_closing() || (self.usb_private && !self.focused && !self.off)
     }
 
     /// Say what the cable may do now (protocol.rs USB_*). Called before anything is drawn, so a
-    /// pad or a private question is never on the glass while the cable may look or tap.
+    /// pad or a question is never on the glass while the cable may look or tap.
     fn tell_usb(&mut self, hw: &mut impl Board, now: u64) {
         let private = self.usb_private_now();
         let p = &self.ui.pass;

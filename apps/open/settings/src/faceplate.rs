@@ -770,7 +770,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 Act::Usb(!st.usb_on),
             )])),
             (st.usb_unsaved && !st.usb_on).then(|| Part::Note("Off for now. It could not be saved, so it may be on again after a restart.")),
-            Some(Part::Note("Any connected computer can see and tap the screen, read logs, install apps and approve permissions and OS changes. The phone must be unlocked. Enter passcodes on the phone. It stays on after a restart.")),
+            Some(Part::Note("Any connected computer can see and tap the screen, read logs and install apps while the phone is unlocked. The phone\u{2019}s own questions and the passcode are for you alone. It stays on after a restart.")),
         ]
         .into_iter()
         .flatten()

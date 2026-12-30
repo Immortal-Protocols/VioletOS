@@ -1285,7 +1285,7 @@ fn usb_access_that_cannot_be_kept_is_not_turned_on_and_is_off_for_now() {
 /// has been told it may not look; it may again only once the last of it is gone, and a while more.
 #[test]
 fn the_cable_is_told_before_the_pad_or_a_question_is_drawn() {
-    for layer in [false, true] {
+    for (layer, usb) in [(false, false), (false, true), (true, false), (true, true)] {
         for studio in [false, true] {
             let (mut d, mut p) = phone_with(Some("4826"), layer);
             enter(&mut d, &mut p, "4826");
@@ -1294,12 +1294,14 @@ fn the_cable_is_told_before_the_pad_or_a_question_is_drawn() {
             m.tail[7] = (studio as u8) << 1;
             call(&mut d, &mut p, m);
             show(&mut d, &mut p, Rect::new(0, 0, W, H));
+            // With USB access on too: it is no leave to answer for the person.
+            (d.ui.pass.usb, p.keys.usb) = (usb, usb);
             pass(&mut d, &mut p, 1000);
             assert!(p.usb_word & USB_CLEAR != 0);
             p.clean = (0..60).map(|k| (k % 6 * 120 + 60, 200 + k / 6 * 130)).map(|(x, y)| (x, y, p.pixel(x, y))).collect();
             assert!(p.clean.iter().all(|&(x, y, c)| p.surface[(y * W + x) as usize] == c), "the app is not what is shown");
 
-            let ups: [(&str, Message); 4] = [
+            let ups: [(&str, Message); 6] = [
                 ("the lock screen", Message::new(EXECUTE, SCREEN_LOCK, 0)),
                 ("an app's question", {
                     let mut m = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(SYSTEM_PID);
@@ -1312,8 +1314,18 @@ fn the_cable_is_told_before_the_pad_or_a_question_is_drawn() {
                     m
                 }),
                 ("the question about USB access", Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_USB).with_arg(SYSTEM_PID)),
+                ("the question about going back", Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_OS_BACK).with_arg(SYSTEM_PID)),
+                ("a picture of the screen", {
+                    let mut m = Message::new(EXECUTE, SCREEN_SNAPSHOT, SNAPSHOT_BEGIN);
+                    m.data[..4].copy_from_slice(&5u32.to_le_bytes());
+                    m
+                }),
             ];
+            p.systems.back = true;
             for (what, up) in ups {
+                if usb && what.contains("USB") {
+                    continue; // (it is on: nothing is asked)
+                }
                 assert_eq!(call(&mut d, &mut p, up).op, OK, "{what}");
                 assert_eq!(p.usb_word & USB_CLEAR, 0, "{what}");
                 pass(&mut d, &mut p, 700);
@@ -1322,6 +1334,11 @@ fn the_cable_is_told_before_the_pad_or_a_question_is_drawn() {
                 match mode(&mut d, &mut p) {
                     Mode::Lock => {
                         enter(&mut d, &mut p, "4826");
+                    }
+                    Mode::Prompt if up.key == SCREEN_SNAPSHOT => {
+                        let mut m = Message { value: SNAPSHOT_CANCEL, ..up };
+                        m.arg = 0;
+                        call(&mut d, &mut p, m);
                     }
                     Mode::Prompt => {
                         press(&mut d, &mut p, trusted::DENY);

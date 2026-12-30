@@ -63,15 +63,18 @@ impl Cable {
         let at = ((next & 0x7fff) as i32, (next >> 15 & 0x7fff) as i32);
         crate::display::with(|_, b| b.finger = (next >> 30 == 3).then_some(at));
     }
-    pub(super) fn answer(&self, w: &mut World, allow: bool) {
-        w.advance_ms(1200);
-        assert_eq!(w.mode(), sysui::Mode::Prompt);
-        assert!(self.open());
-        let [x, y, width, height] = sysui::prompt_rect(if allow { sysui::ALLOW } else { sysui::DENY });
-        for down in [true, false] {
-            assert!(self.touch((x + width / 2) as i32, (y + height / 2) as i32, down));
-            w.rt.display_touch();
-            w.advance_ms(if down { 150 } else { 50 });
+    /// A question is up, as it comes and once it has settled: with USB access on the cable sees
+    /// no row of it and can put a finger on neither key.
+    pub(super) fn kept_out(&self, w: &mut World) {
+        for _ in 0..3 {
+            assert_eq!((w.mode(), word() & USB_CLEAR), (sysui::Mode::Prompt, 0), "{}", w.log());
+            assert!((0..1600).step_by(100).all(|y| self.row(y).is_none()));
+            for [x, y, width, height] in [sysui::ALLOW, sysui::DENY].map(sysui::prompt_rect) {
+                assert!(!self.touch((x + width / 2) as i32, (y + height / 2) as i32, true));
+            }
+            // (the logs and installs go on: there is no question in them)
+            assert!(Cable::ok(0xc0, 0x52));
+            w.advance_ms(1200);
         }
     }
     /// The computer resets the bus, or the cable is pulled out.
@@ -420,19 +423,33 @@ fn a_disk_that_fails_never_leaves_it_on() {
 }
 
 #[test]
-fn usb_can_answer_permissions_but_not_enter_passcodes() {
+fn the_pad_and_every_question_are_the_persons_alone() {
     let mut w = phone(Some("1357"));
     turn_on(&mut w, Some("1357"));
     w.install("game", "caps: net mic\n");
     let game = w.open_app("game");
     assert!(Cable.open());
     assert_eq!(w.app(game).sys("consent mic"), "pending");
-    Cable.answer(&mut w, true);
+    Cable.kept_out(&mut w);
+    w.answer_prompt(true);
     assert_eq!(w.mode(), sysui::Mode::App);
+    assert!(Cable.row(800).is_none() && !Cable.touch(360, 800, true), "its last frame may still be there");
     w.advance_ms(500);
     assert!(Cable.open());
     assert_eq!(w.app(game).sys("consent mic"), "allow");
     let settings = w.open_app("settings");
+    w.present(settings, 0xff11_cc55);
+    w.advance_ms(500);
+    assert!(Cable.open());
+    // The sheet that lets Violet see the screen.
+    assert_eq!(w.app(settings).sys("screen-access on"), "pending");
+    w.settle();
+    Cable.kept_out(&mut w);
+    let [x, y, width, height] = crate::display::trusted::snapshot_rect(sysui::DENY);
+    w.tap((x + width / 2) as i32, (y + height / 2) as i32);
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=0 on=0 save_failed=0");
+    w.settle();
+    w.present(settings, 0xff11_cc55);
     w.advance_ms(500);
     assert!(Cable.open());
     assert_eq!(w.app(settings).sys("passcode set"), "ok");
