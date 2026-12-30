@@ -125,6 +125,64 @@ class IndexTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 idx.previous(directory=self.keys)
 
+    def site_fixture(self):
+        site = self.keys / "site"
+        site.mkdir()
+        (site / "missions.json").write_bytes(b"fresh missions")
+        (self.keys / "verdicts.json").write_text(json.dumps(dict(sequence=1, reviewed=[], revoked=[])))
+        body = (json.dumps(self.generate(), indent=2) + "\n").encode()
+        return site, body, idx.openssl("index", body, private=self.signer)
+
+    def test_issue_only_copies_exact_signed_pair_without_discovery(self):
+        site, body, sig = self.site_fixture()
+        with patch.object(idx, "bounded", side_effect=[body, sig]) as gets, patch.object(idx, "generate") as generate:
+            idx.reuse_store(site, 121, self.keys)
+            self.assertEqual([c.args[0] for c in gets.call_args_list], [idx.BASE, idx.BASE + ".sig"])
+            generate.assert_not_called()
+        self.assertEqual((site / "store-index.json").read_bytes(), body)
+        self.assertEqual((site / "store-index.json.sig").read_bytes(), sig)
+        self.assertEqual((site / "missions.json").read_bytes(), b"fresh missions")
+
+    def test_issue_rejects_incomplete_stale_or_tampered_store(self):
+        site, body, sig = self.site_fixture()
+        for data, signature, now in [(body + b" ", sig, 121), (body, b"", 121),
+                                     (body, sig, json.loads(body)["expires"])]:
+            with patch.object(idx, "bounded", side_effect=[data, signature]), self.assertRaises(ValueError):
+                idx.reuse_store(site, now, self.keys)
+        (self.keys / "verdicts.json").write_text(json.dumps(dict(sequence=2, reviewed=[], revoked=[])))
+        with patch.object(idx, "bounded", side_effect=[body, sig]), self.assertRaises(ValueError):
+            idx.reuse_store(site, 121, self.keys)
+        self.assertEqual(list(site.iterdir()), [site / "missions.json"])
+
+    def test_verdict_push_preserves_expiry_and_never_enumerates(self):
+        site, body, sig = self.site_fixture()
+        decisions = dict(sequence=2, reviewed=[], revoked=[dict(repo_id=200, reason="withdrawn")])
+        (self.keys / "verdicts.json").write_text(json.dumps(decisions))
+        (self.keys / "verdicts.sig").write_text(self.verdicts(2, True)["signature"])
+        with patch.object(idx, "bounded", side_effect=[body, sig]), patch.object(idx.time, "time", return_value=130), \
+                patch.object(idx, "generate") as generate:
+            idx.build(site, False, verdicts_only=True, keys=self.keys)
+            generate.assert_not_called()
+        updated = json.loads((site / "store-index.json").read_bytes())
+        self.assertEqual(idx.check_verdicts(updated["verdicts"], self.keys)[0], 2)
+        self.assertEqual(updated, dict(json.loads(body), sequence=2, verdicts=updated["verdicts"]))
+        idx.sign(site, self.signer, self.keys)
+
+    def test_scheduled_store_carries_only_valid_mission_status(self):
+        site = self.keys / "new-site"
+        good = dict(repo="Immortal-Protocols/VioletOS", schema_version="2.0.0", count=1,
+                    generated_at="2026-12-29T00:10:00Z", missions=[dict(number=1, state="open")])
+        for bad in [dict(good, repo="other"), dict(good, count=0), dict(good, title="private"),
+                    dict(good, missions=[dict(number=1, state="open", body="untrusted")]),
+                    dict(good, missions=[dict(number=True, state="open")]),
+                    dict(good, count=2, missions=good["missions"] * 2)]:
+            with patch.object(idx, "bounded", return_value=json.dumps(bad).encode()), self.assertRaises(ValueError):
+                idx.reuse_missions(site)
+            self.assertFalse(site.exists())
+        with patch.object(idx, "bounded", return_value=json.dumps(good).encode()):
+            idx.reuse_missions(site)
+        self.assertEqual(json.loads((site / "missions.json").read_bytes()), good)
+
     def test_range_refusal_does_not_read_fallback_body(self):
         with patch.object(idx, "urlopen") as request:
             response = request.return_value.__enter__.return_value

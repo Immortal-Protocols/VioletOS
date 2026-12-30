@@ -58,8 +58,8 @@ installed copy’s update offers independently of discovery order.
    offline key in GitHub. Coordinate pin changes with OS delivery.
 4. Rehearse a combined artifact before enabling clients. The single
    Missions workflow runs from main. Keep MISSIONS_OWNS_PAGES=true.
-   STORE_INDEX_ENABLED=true adds hourly Store builds to existing daily and
-   issue updates. Stage the pins, signed decisions, environment and first
+   STORE_INDEX_ENABLED=true enables the publication paths below.
+   Stage the pins, signed decisions, environment and first
    manual run together. A manual dispatch defaults to inspection only.
    Use bootstrap only on the first run, when the index returns 404. Check
    missions.json, store-index.json and store-index.json.sig before a
@@ -67,6 +67,27 @@ installed copy’s update offers independently of discovery order.
    index to sequence 1. Restore the last verified combined artifact first.
    Once pinned, disabling publication fails the build to avoid erasing
    Store data. A failed build leaves the prior site intact.
+
+## One Pages deployment, independent refreshes
+
+Every deployment contains all three files. Only scheduled discovery and
+manual builds search repositories or list releases. While release
+notifications are being developed, discovery stays hourly.
+
+| Trigger | Missions | Store |
+| --- | --- | --- |
+| Qualifying issue event | Refresh all mission statuses | Copy verified JSON and signature byte for byte, without a signing key |
+| Hourly schedule except 04:23 UTC | Validate and reuse published statuses | Discover releases and sign |
+| Daily 04:23 UTC or manual dispatch | Refresh all mission statuses | Discover releases and sign |
+| Changes to verdicts.json or verdicts.sig on main | Validate and reuse published statuses | Verify offline decisions, advance the index sequence and sign without renewing the release snapshot |
+
+Reuse reads the public Pages files without GitHub credentials. A mismatched
+signature, expired Store snapshot, stale verdict set on an issue event or
+invalid Missions envelope stops publication. A verdict-only update preserves
+the original generation and expiry times. If a new review refers to a release
+outside the current snapshot, the next discovery includes it. For a failed
+refresh, inspect a full manual build before deploying a replacement. Keep the
+last verified pair for recovery and do not bootstrap over an existing site.
 
 ## Wire format and trust
 

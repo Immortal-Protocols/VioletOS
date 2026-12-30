@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from missions_index import read_api
+from missions_index import read_api, validate_snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 STORE = ROOT / "store"
@@ -101,25 +101,56 @@ def check_verdicts(value, directory=STORE):
 
 
 def bounded(url, size):
-    with urlopen(Request(url, headers={"User-Agent": "VioletOS-Store"}), timeout=20) as resp:
+    with urlopen(Request(url, headers={"User-Agent": "VioletOS-Store", "Cache-Control": "no-cache"}), timeout=20) as resp:
         data = resp.read(size + 1)
         require(resp.status == 200 and len(data) <= size, "Invalid Pages response")
         return data
 
 
-def previous(bootstrap=False, directory=STORE):
+def signed_snapshot(bootstrap=False, directory=STORE):
     try:
         body = bounded(BASE, LIMIT)
     except HTTPError as exc:
         if bootstrap and exc.code == 404:
             return None
         raise
-    openssl("index", body, signature=bounded(BASE + ".sig", 64), directory=directory)
+    signature = bounded(BASE + ".sig", 64)
+    openssl("index", body, signature=signature, directory=directory)
     doc = json.loads(body)
     require(doc["schema_version"] == 1, "Unknown catalogue schema")
     identity(doc["sequence"])
     check_verdicts(doc["verdicts"], directory)
-    return doc
+    return doc, body, signature
+
+
+def previous(bootstrap=False, directory=STORE):
+    snapshot = signed_snapshot(bootstrap, directory)
+    return snapshot[0] if snapshot else None
+
+
+def require_fresh(doc, now):
+    start, end = doc["generated_at"], doc["expires"]
+    require(start < end <= start + 48 * 3600 and start - 300 <= now < end, "Full Store refresh required")
+
+
+def reuse_store(site, now, directory=STORE):
+    """An issue event must not sign, reserialize, renew or enumerate the Store."""
+    require((site / "missions.json").is_file(), "Missing Missions feed")
+    doc, body, signature = signed_snapshot(directory=directory)
+    require_fresh(doc, now)
+    # Reject a stale Pages response if main already carries newer decisions.
+    decisions = verdict_bytes(json.loads((directory / "verdicts.json").read_text()))
+    require(bytes.fromhex(doc["verdicts"]["body"]) == decisions, "Store verdicts need publication")
+    (site / "store-index.json").write_bytes(body)
+    (site / "store-index.json.sig").write_bytes(signature)
+
+
+def reuse_missions(site):
+    body = bounded(BASE.rsplit("/", 1)[0] + "/missions.json", LIMIT)
+    doc = json.loads(body)
+    validate_snapshot(doc)
+    site.mkdir()
+    (site / "missions.json").write_text(json.dumps(doc) + "\n", encoding="utf-8")
 
 
 def read_range(url, start, length, size):
@@ -220,13 +251,18 @@ def release_window(api, rid, reviewed):
     return sorted(releases, key=lambda r: r.get("published_at") or "", reverse=True)
 
 
-def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_range, reviewed=()):
+def verify_transition(old, verdicts, directory):
     seq, body, blocks = check_verdicts(verdicts, directory)
-    names = json.loads((directory / "names.json").read_text())
-    cached = {}
     if old:
         prev, prior, revoked = check_verdicts(old["verdicts"], directory)
         require(seq >= prev and (seq != prev or body == prior) and revoked <= blocks, "Verdict rollback")
+
+
+def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_range, reviewed=()):
+    verify_transition(old, verdicts, directory)
+    names = json.loads((directory / "names.json").read_text())
+    cached = {}
+    if old:
         for key, value in old["names"].items():
             require(names.setdefault(key, value) == value, "Name reassigned")
         cached = {a["sha256"]: a for app in old["apps"] for a in app["releases"]}
@@ -268,12 +304,20 @@ def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_ran
                 expires=now + 48 * 3600, apps=apps, names=names, verdicts=verdicts)
 
 
-def build(directory, bootstrap):
+def build(directory, bootstrap, *, verdicts_only=False, keys=STORE):
     require((directory / "missions.json").is_file(), "Missing Missions feed")
-    decisions = json.loads((STORE / "verdicts.json").read_text())
+    decisions = json.loads((keys / "verdicts.json").read_text())
     body = verdict_bytes(decisions)
-    verdicts = dict(body=body.hex(), signature=(STORE / "verdicts.sig").read_text().strip())
-    result = generate(previous(bootstrap), int(time.time()), verdicts, reviewed=decisions["reviewed"])
+    verdicts = dict(body=body.hex(), signature=(keys / "verdicts.sig").read_text().strip())
+    old = previous(bootstrap, keys)
+    now = int(time.time())
+    if verdicts_only:
+        require_fresh(old, now)
+        verify_transition(old, verdicts, keys)
+        # A verdict update cannot extend the lifetime of the underlying release metadata.
+        result = dict(old, sequence=identity(old["sequence"] + 1), verdicts=verdicts)
+    else:
+        result = generate(old, now, verdicts, directory=keys, reviewed=decisions["reviewed"])
     data = json.dumps(result, separators=(",", ":"), sort_keys=True).encode() + b"\n"
     require(len(data) <= LIMIT, "Catalogue too large")
     (directory / "store-index.json").write_bytes(data)
@@ -290,12 +334,18 @@ def sign(directory, private, keys=STORE):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["build", "sign", "verdict-payload"])
+    parser.add_argument("command", choices=["build", "reuse-store", "reuse-missions", "update-verdicts", "sign", "verdict-payload"])
     parser.add_argument("path", type=Path)
     parser.add_argument("--bootstrap", action="store_true")
     args = parser.parse_args()
     if args.command == "build":
         build(args.path, args.bootstrap)
+    elif args.command == "reuse-store":
+        reuse_store(args.path, int(time.time()))
+    elif args.command == "reuse-missions":
+        reuse_missions(args.path)
+    elif args.command == "update-verdicts":
+        build(args.path, False, verdicts_only=True)
     elif args.command == "sign":
         sign(args.path, os.environ.pop("STORE_INDEX_KEY").encode())
     else:
