@@ -2619,18 +2619,23 @@ impl Runtime {
             }
             return;
         }
+        // The response replaces the consumed name. Publish the status
+        // and bounded text before acknowledging this request.
+        let reply = |text: &str, limit: usize, status: u32| unsafe {
+            for n in 0..limit {
+                (control as *mut u8).add(24 + n).write_volatile(text.as_bytes().get(n).copied().unwrap_or(0));
+            }
+            control.add(2).write_volatile(status);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            control.add(1).write_volatile(commit);
+        };
         // A bounded, read-only response on the existing owner-enabled mailbox.
         if let Some(package) = name.strip_prefix("bundle-digest/") {
             let answer = if offset == 0 && len == 0 && appstore::valid_name(package) {
                 self.store.bundle_digest(package)
             } else { String::from("error invalid bundle query") };
-            unsafe {
-                for n in 0..96 { (control as *mut u8).add(24+n).write_volatile(answer.as_bytes().get(n).copied().unwrap_or(0)); }
-                control.add(3).write_volatile(0x56444947); // VDIG, response at byte 24
-                control.add(2).write_volatile(0);
-                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-                control.add(1).write_volatile(commit);
-            }
+            unsafe { control.add(3).write_volatile(0x56444947); } // VDIG
+            reply(&answer, 96, 0);
             return;
         }
         // Developer USB push of a VBDL1 RO app bundle: streams 64 KiB blocks directly
@@ -2642,6 +2647,20 @@ impl Runtime {
             };
             let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
             let slice = if len == 0 { &[][..] } else { data };
+            // Checkout Preview can use the legacy mailbox when the command
+            // ring is offline. Reject a space conflict before streaming the
+            // remaining blocks. Old hosts treat any nonzero status as failure.
+            #[cfg(not(any(moto_board, fogona_board)))]
+            if offset == 0 {
+                if let Ok(header) = bundle::parse_header(slice) {
+                    if let Err(e @ appstore::InstallError::Space { .. }) =
+                        self.store.preflight_bundle(self.fs.local(), app_name, header.total_size)
+                    {
+                        reply(&e.message(), 192, 0x56535043); // VSPC
+                        return;
+                    }
+                }
+            }
             let ok = match self.store.push_bundle_chunk(self.fs.local_mut(), &mut data::AppWindow, app_name, title, offset as u32, slice, now) {
                 Ok(true) => {
                     self.finish_app_change(app_name, false);

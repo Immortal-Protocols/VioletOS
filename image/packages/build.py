@@ -617,6 +617,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             # The shared runtime must fit its fixed package window on QEMU and
             # both handsets. Use the handset's existing instruction outlining.
             *(["-Cllvm-args=--enable-machine-outliner=always", "-Cllvm-args=--machine-outliner-reruns=2", "-Cllvm-args=--enable-linkonceodr-outlining"] if arch == "aarch64" and (name == "open" or target == "fogona" and name in ("radio", "display", "bluetooth", "storage")) else []),
+            # Keep Preview's two install transports in the fixed Open window.
+            # Merge identical functions and outline repeated IR before machine outlining.
+            *(["-Cllvm-args=--enable-merge-functions", "-Cllvm-args=--ir-outliner", "-Cllvm-args=--enable-linkonceodr-ir-outlining"] if arch == "aarch64" and target == "qemu" and name == "open" else []),
             # A component is under 1 MiB (package_window), so one instruction reaches
             # any of its addresses instead of two. Not the handsets' Radio, whose
             # private RAM is linked at 0x02800000.
