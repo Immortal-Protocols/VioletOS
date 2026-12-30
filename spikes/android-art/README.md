@@ -20,7 +20,7 @@ The realistic goal is selected apps that don't need Google services. It is not
 
 | Milestone | Done when |
 | --- | --- |
-| 1. Fast start, on a handset | On a Moto G Play, the bundle here passes its checks and shows its first frame in under 2 s. In QEMU it takes 9–10 s, and 3–4 s when opened again. The JIT stays off. |
+| 1. Fast start, on a handset | On a Moto G Play, the bundle here passes its checks and shows its first frame in under 2 s. In QEMU it takes 8–10 s, and 3–4 s when opened again. The JIT stays off. |
 | 2. One real APK with a screen | A simple open-source APK, unmodified, opens an Activity, draws text and a button, takes a tap, and pauses and resumes. It uses under 200 MB. Packing turns the APK into a sealed bundle and maps its Android permissions to VioletOS capabilities. |
 | 3. A measured set of apps | 20 APKs from F-Droid, chosen beforehand, each recorded as works, partly works or fails, with the missing API. The result decides whether to offer this to users. |
 
@@ -45,9 +45,9 @@ All in QEMU, which emulates the processor. None of these are handset figures.
 
 | | First version | Now | Opened again |
 | --- | --- | --- | --- |
-| Load `libart.so` | 8–11 s | 2.3–2.7 s | 0.7–0.8 s |
-| Start ART | 18–22 s | 5.8–6.2 s | 1.8–2.7 s |
-| First frame, from the start | no screen yet | 9.2–10.1 s | 3.3–4.3 s |
+| Load `libart.so` | 8–11 s | 1.9–2.7 s | 0.7–0.8 s |
+| Start ART | 18–22 s | 4.9–6.2 s | 1.8–2.7 s |
+| First frame, from the start | no screen yet | 7.6–10.1 s | 3.3–4.3 s |
 | `fib(27)` | 0.23–0.36 s | 0.005–0.007 s | |
 
 An earlier version of this page blamed the cost of each system call and page. A
@@ -155,6 +155,11 @@ for missing pieces, so expect gaps.
 - `dex2oat` failed once more after the crash fix, with no log
   kept. It did not recur in 137 repeats.
 - Most stock apps were left out of the test image.
+- `make test-unit`, `test-system` and `test-ci` pass, except three unit tests
+  that need Swift. `make test-system32` did not: its image is 880 KB too big
+  for the test slot, and with three games left out it never reports ready. It
+  fails the same way with `main`'s storage and runtime, so the changes to those
+  are untested on the 32-bit system.
 
 ## Run it
 
