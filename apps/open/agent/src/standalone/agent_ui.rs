@@ -53,6 +53,7 @@ impl Phone {
         self.page.busy == Busy::Idle && self.page.action.is_none()
     }
     pub(crate) fn close(&mut self) {
+        phone_tools::stop_all();
         #[cfg(feature="phone-live")] self.live.stop();
         #[cfg(feature = "phone-voice")]
         { self.speech.take(); self.playback.close(); self.voice_turn=false; self.system_hold=false; self.hold_input.clear(); }
@@ -351,6 +352,20 @@ impl Agent {
             if terminal { timing::end(); }
             changed = true;
         }
+        let mut available = phone.idle() && !self.change_route && !phone.page.settings && !phone.page.retry;
+        #[cfg(feature="phone-voice")]
+        { available &= !phone.playback.active() && phone.playback.waiting.is_none(); }
+        if available {
+            if let Some(note)=phone_tools::announcement(phone.page.conversation.scope()) {
+                #[cfg(feature="phone-live")]
+                if phone.live.enabled {
+                    phone.live.pause();
+                    if let Err(e)=phone.playback.play(note.clone(),false){phone.page.notice=e;}
+                }
+                phone.page.lines.push((false,note));
+                changed=true;
+            }
+        }
         let page = &mut phone.page;
         if page.account.is_some()
             && !page.settings
@@ -553,6 +568,7 @@ impl Agent {
                 if let Some(models) = &phone.service {
                     models.available(false);
                 }
+                phone_tools::stop_all();
                 page.conversation.discard_memory();
                 page.lines.clear();
                 page.partial.clear();

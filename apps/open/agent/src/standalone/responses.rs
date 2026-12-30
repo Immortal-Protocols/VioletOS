@@ -1,6 +1,6 @@
 //! Direct Responses stream. Conversation context is scoped to the current
 //! on-device chat. A suggested action never executes in the network thread.
-use super::{auth, native, os, projects, Result};
+use super::{phone_tools, auth, native, os, projects, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
 use violet::http;
@@ -8,6 +8,7 @@ use violet::http;
 pub enum Reply {
     Text(String),
     Open(String),
+    Device { output: Vec<Value>, call: Value, args: Value },
     Project(projects::Project),
     Native(native::Plan),
     Os(os::Plan),
@@ -21,7 +22,7 @@ pub enum Reply {
 const NETWORK: &str = "Can’t reach OpenAI. Check your connection.";
 const INTERRUPTED: &str = "Reply interrupted. Tap Retry to send again.";
 
-fn status(n: u16) -> Result<()> {
+pub(super) fn status(n: u16) -> Result<()> {
     match n {
         200 => Ok(()),
         401 => Err("Session expired. Sign out and reconnect."),
@@ -92,7 +93,7 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
     let named = json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false});
     v["tools"] = json!([
         {"type":"web_search"},
-        {"type":"namespace","name":"violet","description":"VioletOS phone tools. Ordinary apps follow the phone install setting. Opening and restoring require a tap.","tools":[
+        {"type":"namespace","name":"violet","description":"VioletOS phone tools. Ordinary apps follow the phone install setting. Opening is direct. Remove only after owner agreement. Restoring requires a tap.","tools":[
             {"type":"function","name":"native_c_api","description":"Read the exact C screen/touch API and native worker limits.","strict":true,"parameters":no_args},
             {"type":"function","name":"read_os_build","description":"Read public running OS source, decoded base-files digest, slot/trial state and Home note. No account data or system changes.","strict":true,"parameters":no_args},
             {"type":"function","name":"show_os_note","description":"Show the existing Home release notes when requested. No installation or reboot.","strict":true,"parameters":no_args},
@@ -130,6 +131,7 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
                 .iter()
                 .cloned(),
         );
+    phone_tools::register(&mut v);
     v
 }
 fn completed(response: &Value, partial: String) -> Result<Reply> {
@@ -156,6 +158,13 @@ fn completed_with_apps(response: &Value, partial: String, catalog: &str) -> Resu
                     serde_json::from_str(item["arguments"].as_str().ok_or(INTERRUPTED)?)
                         .map_err(|_| INTERRUPTED)?;
                 let name = item["name"].as_str().ok_or(INTERRUPTED)?;
+                if phone_tools::known(name) {
+                    if output.iter().filter(|v| v["type"]=="function_call").count()!=1 {
+                        return Err("Request one phone action at a time.");
+                    }
+                    auth::field(item,"call_id")?;
+                    return Ok(Reply::Device { output: output.clone(), call:item.clone(), args });
+                }
                 let result = match name {
                     "open_app" if action.is_none() => {
                         let wanted = auth::field(&args, "app")?;
@@ -309,7 +318,7 @@ fn completed_with_apps(response: &Value, partial: String, catalog: &str) -> Resu
 // A completed event may contain only a summary. Keep the completed items
 // from the stream until the terminal event authorizes using them.
 #[derive(Default)]
-struct StreamOutput(Vec<(Option<u64>, Value)>);
+pub(super) struct StreamOutput(Vec<(Option<u64>, Value)>);
 impl StreamOutput {
     fn push(&mut self, index: Option<u64>, item: Value) -> Result<()> {
         let same_identity = |old: &Value| {
@@ -349,7 +358,7 @@ impl StreamOutput {
         }
         Ok(())
     }
-    fn value(mut self, response: &Value) -> Result<Value> {
+    pub(super) fn value(mut self, response: &Value) -> Result<Value> {
         if response["status"] != "completed" {
             return Err(INTERRUPTED);
         }
@@ -383,7 +392,7 @@ fn stream_with<T>(
 ) -> Result<T> {
     stream_events(r, delta, || {}, finish)
 }
-fn stream_events<T>(
+pub(super) fn stream_events<T>(
     r: impl Read,
     mut delta: impl FnMut(&str),
     mut tool: impl FnMut(),
@@ -474,6 +483,14 @@ pub fn ask(
         }
         status(code)?;
         match stream_events(reader, &mut delta, &mut tool, StreamOutput::finish)? {
+            Reply::Device {output,call,args} => {
+                models.check_account()?;
+                let name = auth::field(&call, "name")?;
+                let result = phone_tools::execute(name,&args,models)?;
+                let input = body["input"].as_array_mut().ok_or(INTERRUPTED)?;
+                input.extend(output);
+                input.push(json!({"type":"function_call_output","call_id":call["call_id"],"output":result.to_string()}));
+            }
             Reply::Read { output, results } => {
                 let input = body["input"].as_array_mut().ok_or(INTERRUPTED)?;
                 input.extend(output);

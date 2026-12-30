@@ -22,6 +22,7 @@ mod os;
 mod store_source;
 mod projects;
 mod responses;
+mod phone_tools;
 mod chat_models;
 use chat_models::ChatModels;
 use std::{
@@ -390,7 +391,7 @@ impl Page {
                             ready = self.offer(projects::prepare_restore(&name, &revision).map(AppPlan::Python), || false);
                         }
                     }
-                    Ok(responses::Reply::Read { .. }) => {
+                    Ok(responses::Reply::Read { .. } | responses::Reply::Device { .. }) => {
                         self.notice = "Tool request did not complete.";
                         self.retry = true;
                     }

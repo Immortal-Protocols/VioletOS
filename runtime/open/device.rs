@@ -2985,6 +2985,14 @@ impl Runtime {
                 } else if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
                     String::from("error the open apps are not on screen\n")
                 } else {
+                    if words.clone().next() == Some("phone") {
+                        words.next();
+                        let target = words.next();
+                        if !self.phone_screen_allowed() || !self.foreground.and_then(|f| self.apps[f].as_ref())
+                            .is_some_and(|a| Some(a.name.as_str()) == target) {
+                            return String::from("error revoked\n");
+                        }
+                    }
                     self.sys_gesture(words)
                 }
             }
@@ -3939,8 +3947,7 @@ impl Runtime {
             let requester = self.apps[i].as_ref().unwrap().pid;
             return self.screenshot_display(requester, words);
         }
-        // Per-app and one-shot Agent screen approvals are retired: screen capture is governed
-        // solely by Settings > Agent > Allow screen access via `screenshot display paired <key>`.
+        // Both routes use Settings > Agent > Allow screen access.
         let _ = self.fs.unlink("/tmp/.agent-screen", false);
         super::trusted_ui::screen_share_revoke();
         String::from("error denied\n")

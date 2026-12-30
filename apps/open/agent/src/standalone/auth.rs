@@ -34,7 +34,7 @@ pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
         .ok_or(INVALID)
 }
-fn form(items: &[(&str, &str)]) -> String {
+pub(super) fn form(items: &[(&str, &str)]) -> String {
     let mut out = String::new();
     for (key, value) in items {
         if !out.is_empty() {

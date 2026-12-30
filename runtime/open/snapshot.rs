@@ -63,6 +63,7 @@ impl Capture {
 pub struct ScreenAccess {
     // A failed Off save still revokes access for that pairing in this boot.
     blocked: Option<Pairing>,
+    unpaired_blocked: bool,
     confirm: Option<Capture>,
     capture: Option<Capture>,
     release: Option<(Capture, u64)>,
@@ -133,15 +134,26 @@ impl super::Runtime {
         };
         let off = bytes.strip_prefix(b"off ");
         let owner = off.unwrap_or(&bytes);
-        owner.len() == 96 && lower_hex(owner)
-            && (off.is_none() || owner != pairing.0)
+        bytes == b"phone" || (owner.len() == 96 && lower_hex(owner)
+            && (off.is_none() || owner != pairing.0))
+    }
+
+    // One Settings switch. Without a pairing, only an explicit Display
+    // approval enables access. A Mac cannot use the unpaired capture route.
+    fn allowed_for(&self, pairing: Option<Pairing>) -> bool {
+        match pairing {
+            Some(p) => self.screen_granted(p),
+            None => !self.screen_access.unpaired_blocked
+                && matches!(self.screen_record(GRANT_FILE, 100), Ok(Some(v)) if v == b"phone"),
+        }
+    }
+
+    pub(super) fn phone_screen_allowed(&self) -> bool {
+        self.allowed_for(self.screenshot_pairing())
     }
 
     fn capture_valid(&self, capture: Capture) -> bool {
-        capture.pairing.is_none_or(|pairing| {
-            self.screenshot_pairing() == Some(pairing)
-                && (!capture.standing || self.screen_granted(pairing))
-        })
+        self.screenshot_pairing() == capture.pairing && (!capture.standing || self.allowed_for(capture.pairing))
     }
 
     pub(super) fn cancel_display_capture(&mut self) {
@@ -159,8 +171,8 @@ impl super::Runtime {
         match words.next() {
             Some("status") if settings || hub => self.screen_access_status(requester),
             Some("on") if settings => {
-                let Some(pairing) = self.screenshot_pairing() else { return String::from("error pair first\n") };
-                if self.screen_granted(pairing) {
+                let pairing = self.screenshot_pairing();
+                if self.allowed_for(pairing) {
                     return String::from("ok\n");
                 }
                 self.cancel_display_capture();
@@ -168,7 +180,7 @@ impl super::Runtime {
                 if r.op != OK {
                     return String::from("error display_busy\n");
                 }
-                self.screen_access.confirm = Some(Capture { id: r.arg, requester, pairing: Some(pairing), standing: false });
+                self.screen_access.confirm = Some(Capture { id: r.arg, requester, pairing, standing: false });
                 String::from("pending\n")
             }
             Some("off") if settings => self.revoke_screen_permission(),
@@ -200,23 +212,26 @@ impl super::Runtime {
                     self.screen_access.confirm = None;
                 }
                 if r.op == OK && confirm.call(SNAPSHOT_TAKE_GRANT).op == OK {
-                    let p = pairing.unwrap();
-                    if self.save_screen_grant(&p.0) {
+                    let grant = pairing.as_ref().map_or(&b"phone"[..], |p| &p.0[..]);
+                    if self.save_screen_grant(grant) {
+                        self.screen_access.unpaired_blocked = false;
                         self.screen_access.blocked = None;
                     } else {
-                        self.screen_access.blocked = Some(p);
+                        self.screen_access.blocked = pairing;
+                        self.screen_access.unpaired_blocked = pairing.is_none();
                         save_failed = true;
                     }
                 }
             }
         }
         format!("paired={} on={} save_failed={}\n", pairing.is_some() as u8,
-            pairing.is_some_and(|p| self.screen_granted(p)) as u8, save_failed as u8)
+            self.allowed_for(pairing) as u8, save_failed as u8)
     }
 
     fn revoke_screen_permission(&mut self) -> String {
         let pairing = self.screenshot_pairing();
         self.screen_access.blocked = pairing;
+        self.screen_access.unpaired_blocked = true;
         self.cancel_display_capture();
         let saved = match pairing {
             Some(p) => {
@@ -269,7 +284,7 @@ impl super::Runtime {
 
     fn begin_display_capture(&mut self, requester: u32, pairing: Option<Pairing>) -> String {
         let _ = self.fs.unlink(PATH, false);
-        let standing = pairing.is_some_and(|p| self.screen_granted(p));
+        let standing = self.allowed_for(pairing);
         if !standing {
             return String::from("error denied\n");
         }
@@ -288,7 +303,11 @@ impl super::Runtime {
 
     pub(super) fn screenshot_display<'a>(&mut self, requester: u32, mut words: impl Iterator<Item = &'a str>) -> String {
         let id = match words.next() {
-            None => return self.begin_display_capture(requester, None),
+            None => return String::from("error denied\n"),
+            Some("phone") if words.next().is_none() => {
+                let current = self.screenshot_pairing();
+                return self.begin_display_capture(requester, current);
+            }
             Some("paired") => {
                 let current = self.screenshot_pairing();
                 let supplied = words.next();

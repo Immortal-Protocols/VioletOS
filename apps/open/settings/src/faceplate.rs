@@ -632,13 +632,13 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 lit(Some(if trial { "Chat" } else { "Your Mac" }), mac),
                 rows(Some("Screen sharing"), vec![(
                     Row::new("Allow screen access")
-                        .caption(if !st.screen_pair_ready { "Pair with your Mac first" } else if st.screen_access {
-                            "On · Your paired Agent can take screenshots on request"
+                        .caption(if st.screen_access {
+                            "On · Violet can share screenshots with your AI on request"
                         } else {
-                            "Off · Your paired Agent cannot take screenshots"
+                            "Off · Violet cannot share screenshots"
                         })
                         .trail(Trail::Switch(if st.screen_access { 1.0 } else { 0.0 })),
-                    if st.screen_pair_ready { Act::ScreenAccess(!st.screen_access) } else { Act::None },
+                    Act::ScreenAccess(!st.screen_access),
                 )]),
                 // where an ordinary app build goes is one choice for the whole handset
                 rows(Some("Installing"), vec![
