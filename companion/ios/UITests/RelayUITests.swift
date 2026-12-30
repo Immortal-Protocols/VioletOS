@@ -62,13 +62,15 @@ final class RelayUITests: XCTestCase {
             handled += acceptSystemAlerts()
             let hotspot = app.staticTexts["hotspot"].label
             let joinSettled = !joining || hotspot.hasPrefix("Connected to") || hotspot.hasPrefix("Still waiting") || hotspot.hasPrefix("iOS couldn’t join")
-            if listener.label.hasPrefix("listening"), joinSettled, Date() > deadline.addingTimeInterval(-12) { break }
+            if joinSettled, Date() > deadline.addingTimeInterval(-12) { break }
             sleep(1)
         }
         print("RELAY handled alerts: \(handled)")
         print("RELAY listener: \(listener.label) wifi: \(app.staticTexts["wifi-ip"].label) hotspot: \(app.staticTexts["hotspot"].label)")
         attachScreenshot("relay-running")
-        XCTAssertTrue(listener.label.hasPrefix("listening"), "listener: \(listener.label)")
+        // It listens on VioletOS's network and nowhere else.
+        let onViolet = app.staticTexts["wifi-ip"].label.contains("192.168.77.2")
+        XCTAssertTrue(listener.label.hasPrefix(onViolet ? "listening" : "waiting for VioletOS"), "listener: \(listener.label)")
 
         if let hold = env["RELAY_HOLD_SECONDS"].flatMap(Double.init), hold > 0 {
             let end = Date().addingTimeInterval(hold)

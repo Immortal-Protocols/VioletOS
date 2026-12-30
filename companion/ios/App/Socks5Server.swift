@@ -122,6 +122,20 @@ struct RelayFlowSnapshot: Codable {
     }
 }
 
+/// Where VioletOS's network has this iPhone: the listener's only address, on its only interface.
+struct RelayReach: Equatable {
+    let address: IPv4Address
+    let interface: NWInterface
+
+    /// Nil when there is no such interface.
+    init?(address: String, interface: String) {
+        guard let scoped = IPv4Address("\(address)%\(interface)"), let on = scoped.interface,
+              let plain = IPv4Address(address) else { return nil }
+        self.address = plain
+        self.interface = on
+    }
+}
+
 /// SOCKS5 server (RFC 1928 CONNECT) that dials out over cellular only. Its clients come either over the
 /// encrypted link, which has already shown that they know the pairing code, or from this computer's own
 /// loopback with a password (RFC 1929). There is no third way in: a password never crosses a network.
@@ -133,6 +147,10 @@ final class RelayServer {
     private var tryPort: UInt16
     private var listener: NWListener?
     private var stopped = false
+    /// Nil while this iPhone is not on VioletOS's network: then nothing listens and nothing is advertised.
+    private var reach: RelayReach?
+    /// Its name in Bonjour.
+    var serviceName = "Violet Relay"
     private var sessions: [ObjectIdentifier: Socks5Session] = [:]
     private enum Access {
         case password(user: String, pass: String)
@@ -154,7 +172,7 @@ final class RelayServer {
         access = .password(user: username, pass: password)
     }
 
-    /// For VioletOS, over the link that `link` makes of a connection.
+    /// For VioletOS, over the link that `link` makes of a connection. It listens once `listen(on:)` says where.
     init(port: UInt16, link: @escaping (NWConnection) -> ClientStream) {
         loopbackOnly = false
         localInvitation = nil
@@ -225,6 +243,20 @@ final class RelayServer {
         queue.async { self.startListener() }
     }
 
+    /// Listen and advertise at this one place, or nowhere. Connections made at another end.
+    func listen(on place: RelayReach?) {
+        queue.async {
+            guard !self.loopbackOnly, !self.stopped, place != self.reach else { return }
+            self.reach = place
+            self.listener?.cancel()
+            self.listener = nil
+            self.counters.boundPort = nil
+            self.counters.listenerState = "waiting for VioletOS"
+            for session in Array(self.sessions.values) { session.abort("left VioletOS's network") }
+            self.startListener()
+        }
+    }
+
     func stop() {
         queue.async {
             self.stopped = true
@@ -235,7 +267,7 @@ final class RelayServer {
     }
 
     private func startListener() {
-        guard !stopped else { return }
+        guard !stopped, listener == nil, loopbackOnly || reach != nil else { return }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
@@ -243,18 +275,20 @@ final class RelayServer {
             tcp.enableKeepalive = true
             tcp.keepaliveIdle = 60
         }
-        // Never accept over cellular: the client is on the local Wi-Fi.
-        if loopbackOnly {
-            params.requiredInterfaceType = .loopback
-            params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: tryPort) ?? .any)
+        let bindPort = NWEndpoint.Port(rawValue: tryPort) ?? .any
+        if let reach {
+            // Bonjour advertises on the required interface alone, too.
+            params.requiredInterface = reach.interface
+            params.requiredLocalEndpoint = .hostPort(host: .ipv4(reach.address), port: bindPort)
         } else {
-            params.prohibitedInterfaceTypes = [.cellular]
+            params.requiredInterfaceType = .loopback
+            params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: bindPort)
         }
         let listenPort = tryPort
         do {
-            let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: listenPort) ?? .any)
+            let l = try NWListener(using: params, on: bindPort)
             l.stateUpdateHandler = { [weak self] state in
-                guard let self, !self.stopped else { return }
+                guard let self, !self.stopped, self.listener === l else { return }
                 switch state {
                 case .ready:
                     self.counters.listenerState = "listening"
@@ -269,6 +303,7 @@ final class RelayServer {
                     self.counters.listenerState = "failed"
                     self.counters.boundPort = nil
                     l.cancel()
+                    self.listener = nil
                     if case .posix(.EADDRINUSE) = err, self.loopbackOnly, listenPort < UInt16.max,
                        Int(listenPort) < Int(self.port) + 9 {
                         self.tryPort = listenPort + 1
@@ -279,19 +314,17 @@ final class RelayServer {
                         if case .posix(.EADDRINUSE) = err { self.tryPort = self.port }
                         self.queue.asyncAfter(deadline: .now() + 2) { self.startListener() }
                     }
-                case .cancelled:
-                    if self.counters.listenerState != "failed" { self.counters.listenerState = "cancelled" }
                 default:
                     break
                 }
             }
             // Advertising over Bonjour lets VioletOS discover the relay and triggers the Local Network prompt early.
             if !loopbackOnly {
-                l.service = NWListener.Service(name: "Violet Relay", type: "_violetrelay._tcp")
+                l.service = NWListener.Service(name: serviceName, type: "_violetrelay._tcp")
             }
             l.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
-            l.start(queue: queue)
             listener = l
+            l.start(queue: queue)
         } catch {
             counters.listenerState = "failed"
             counters.noteError("cannot create listener: \(error)")

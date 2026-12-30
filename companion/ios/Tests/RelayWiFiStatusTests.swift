@@ -1,3 +1,4 @@
+import Network
 import XCTest
 @testable import VioletRelay
 
@@ -36,5 +37,11 @@ final class RelayWiFiStatusTests: XCTestCase {
         XCTAssertEqual(RelayWiFiStatus.observed(
             targetSSID: violetSSID, currentSSID: violetSSID, unencrypted: true, wifiIPv4: ["192.168.77.2"]
         ), .unencrypted)
+    }
+
+    func testTheRelayListensOnVioletsNetworkAlone() {
+        for status in [RelayWiFiStatus.awaitingAddress, .waitingForNetwork, .unencrypted] { XCTAssertNil(status.reach) }
+        XCTAssertEqual(RelayWiFiStatus.connected.reach?.interface.name, "en0")
+        XCTAssertEqual(RelayWiFiStatus.connected.reach?.address, IPv4Address("192.168.77.2"))
     }
 }

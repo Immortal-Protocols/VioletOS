@@ -112,7 +112,6 @@ final class RelayModel: ObservableObject {
     }
 
     private var started = false
-    private var serving = false
     private let clock = ContinuousClock()
     private var targetSSID = RelayConfig.pairing?.ssid
     private var joinPhase: JoinPhase?
@@ -146,7 +145,7 @@ final class RelayModel: ObservableObject {
 
     init() {
         RelayConfig.dropOpenPairing()
-        // Nobody gets in with an empty key: it is replaced before the listener starts (`serve`).
+        // Nobody gets in with an empty key: it is replaced before anything listens (`serve`).
         server = RelayServer(port: RelayConfig.port, link: { LinkStream($0, psk: Data()) })
         status = RelayStatus(updatedAt: Date(), launchedAt: launchedAt, listenerState: "stopped", port: 0, requestedPort: RelayConfig.port,
                              wifiIPv4: [], allIPv4: [:], cellularAvailable: false, activeConnections: 0,
@@ -188,9 +187,13 @@ final class RelayModel: ObservableObject {
     private func serve(_ pairing: RelayPairing) {
         let key = pairing.linkKey
         server.setLink { LinkStream($0, psk: key) }
-        guard !serving else { return }
-        serving = true
-        server.start()
+    }
+
+    private var wifiStatus: RelayWiFiStatus? {
+        targetSSID.map {
+            RelayWiFiStatus.observed(targetSSID: $0, currentSSID: currentSSID, unencrypted: unencrypted,
+                                     wifiIPv4: needsNewLease ? [] : wifiIPv4)
+        }
     }
 
     /// Remove the Wi-Fi networks with this prefix that this app saved in iOS.
@@ -310,9 +313,8 @@ final class RelayModel: ObservableObject {
     private var connectionMessage: String? {
         if let hotspotMessage { return hotspotMessage }
         if let problem { return problem.message }
-        guard let targetSSID else { return nil }
-        switch RelayWiFiStatus.observed(targetSSID: targetSSID, currentSSID: currentSSID, unencrypted: unencrypted,
-                                        wifiIPv4: needsNewLease ? [] : wifiIPv4) {
+        guard let targetSSID, let wifiStatus else { return nil }
+        switch wifiStatus {
         case .unencrypted:
             return "\(targetSSID) is not encrypted, so it is not your VioletOS. Leave it in iPhone Wi-Fi Settings."
         case .connected:
@@ -412,6 +414,7 @@ final class RelayModel: ObservableObject {
             needsNewLease = false
         }
         observeSSID()
+        server.listen(on: wifiStatus?.reach)
         problem = snapshot.clientProblem
         status = RelayStatus(updatedAt: Date(), launchedAt: launchedAt, listenerState: snapshot.listenerState,
                              port: snapshot.boundPort ?? 0, requestedPort: RelayConfig.port, wifiIPv4: wifiIPv4, allIPv4: ifs,

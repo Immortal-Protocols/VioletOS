@@ -13,7 +13,8 @@ On VioletOS, turn on **Phone Internet** in **Settings › Phone Link**. In Viole
 
 - **Encrypted link.** Every connection on port 1081 starts with a Noise handshake (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`) keyed by the pairing code; the code itself is never sent. Both sides show that they know it, and what follows is encrypted with keys made for that one connection, inside the Wi-Fi's own encryption ([RelayLink.swift](App/RelayLink.swift), [relay_link.c](../../targets/moto-g-pure/ip/relay_link.c)). There is no password login and no way in without the link. Inside it, the app speaks SOCKS5: CONNECT only, for IPv4, IPv6 and domain targets.
 - **Versions.** If VioletOS or Violet Relay is too old for the link, or the codes differ, nothing is relayed, and the newer side says what to update. Neither falls back to an unencrypted connection.
-- **Cellular only.** Outbound connections set `requiredInterfaceType = .cellular`. The listener refuses connections that arrive over cellular.
+- **Reach.** The app listens and advertises only while the iPhone holds VioletOS's lease, `192.168.77.2`, and only at that address on the Wi-Fi interface. On any other network, or when iOS reports another network's name, nothing listens.
+- **Cellular only.** Outbound connections set `requiredInterfaceType = .cellular`.
 - **Joining.** Relay watches for VioletOS’s Wi-Fi address and checks the network name when iOS makes it available. The status updates automatically when you return from Settings. **Reconnect** reuses the saved code. iOS saves the network and rejoins it by itself. If it does not join, **Copy Wi-Fi Password** gives the password for iPhone Wi-Fi Settings.
 - **Status.** `Documents/status.json` is updated every 2 s, and the app logs under the subsystem `com.immortal.violet.relay`.
 

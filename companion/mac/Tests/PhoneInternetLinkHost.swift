@@ -1,4 +1,5 @@
 import Darwin
+import dnssd
 import Foundation
 import Network
 
@@ -103,15 +104,82 @@ struct PhoneInternetLinkHost {
         UserDefaults.standard.setVolatileDomain(["upstream": "any"], forName: UserDefaults.argumentDomain)
         let echo = Echo()
         let server = RelayServer(port: 0, link: { LinkStream($0, psk: key) })
-        server.start()
+        reach(server)
         let port = port(of: server)
         exchange(port, echo)
         turnedAway(port, server, echo)
         recorded(port, server, echo)
         // One each from exchange, turnedAway and recorded: nobody else got out, however late.
         check(echo.count == 3, "\(echo.count) connections reached the internet, not 3")
+        leaves(server, port)
         passwordIsForThisComputer(echo)
         print("PhoneInternetLinkHost: passed")
+    }
+
+    static func connects(_ host: String, _ port: Int32) -> Bool {
+        var hints = addrinfo(), found: UnsafeMutablePointer<addrinfo>?
+        hints.ai_socktype = SOCK_STREAM
+        hints.ai_flags = AI_NUMERICHOST
+        guard getaddrinfo(host, "\(port)", &hints, &found) == 0, let to = found else { return false }
+        defer { freeaddrinfo(found) }
+        let s = socket(to.pointee.ai_family, SOCK_STREAM, 0)
+        defer { close(s) }
+        return Darwin.connect(s, to.pointee.ai_addr, to.pointee.ai_addrlen) == 0
+    }
+
+    /// This computer's addresses other than 127.0.0.1.
+    static func otherAddresses() -> [String] {
+        var head: UnsafeMutablePointer<ifaddrs>?, out = ["::1"]
+        guard getifaddrs(&head) == 0, let first = head else { return out }
+        defer { freeifaddrs(head) }
+        for i in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            guard let a = i.pointee.ifa_addr, a.pointee.sa_family == UInt8(AF_INET), i.pointee.ifa_flags & UInt32(IFF_UP) != 0 else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            getnameinfo(a, socklen_t(a.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
+            if String(cString: host) != "127.0.0.1" { out.append(String(cString: host)) }
+        }
+        return out
+    }
+
+    /// Nothing listens before the relay is told where; then it listens and advertises there alone.
+    /// Loopback stands for VioletOS's network, and this computer's other interfaces for any other.
+    static func reach(_ server: RelayServer) {
+        server.start()
+        usleep(300_000)
+        check(server.queue.sync { server.counters.boundPort } == nil, "it listens on no network of VioletOS's")
+        check(RelayReach(address: "127.0.0.1", interface: "none0") == nil, "an interface that is not there")
+
+        let name = "Violet test \(UUID().uuidString.prefix(8))"
+        server.serviceName = name
+        server.listen(on: RelayReach(address: "127.0.0.1", interface: "lo0")!)
+        let port = port(of: server)
+        for address in otherAddresses() { check(!connects(address, port), "it listens on \(address)") }
+
+        final class Seen { var name = "", on: Set<UInt32> = [] }
+        let seen = Seen(), queue = DispatchQueue(label: "bonjour")
+        seen.name = name
+        var browser: DNSServiceRef?
+        let started = DNSServiceBrowse(&browser, 0, 0, "_violetrelay._tcp", "local.", { _, _, interface, error, name, _, _, context in
+            let seen = Unmanaged<Seen>.fromOpaque(context!).takeUnretainedValue()
+            if error == 0, let name, String(cString: name) == seen.name { seen.on.insert(interface) }
+        }, Unmanaged.passUnretained(seen).toOpaque())
+        check(started == 0 && DNSServiceSetDispatchQueue(browser, queue) == 0, "cannot browse")
+        wait("it is not advertised") { queue.sync { !seen.on.isEmpty } }
+        // The other interfaces' would come with it: give them a second.
+        sleep(1)
+        check(queue.sync { seen.on } == [if_nametoindex("lo0")], "it is advertised on interfaces \(queue.sync { seen.on })")
+        DNSServiceRefDeallocate(browser)
+    }
+
+    /// Away from VioletOS's network the listener and its connections end.
+    static func leaves(_ server: RelayServer, _ port: Int32) {
+        let client = connect(port)
+        check(link(client, key) == RELAY_UP, "no link")
+        server.listen(on: nil)
+        check(receive(client) == nil, "a connection outlived the network")
+        relay_client_close(client)
+        wait("it still listens") { !connects("127.0.0.1", port) }
+        check(server.queue.sync { server.counters.boundPort } == nil, "it still has a port")
     }
 
     /// Bytes go through both ways and arrive whole, each end is told, and none of it is readable on the way.

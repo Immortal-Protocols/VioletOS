@@ -81,7 +81,7 @@ struct StatusView: View {
                 Text("Turn on Phone Internet in VioletOS Settings › Phone Link and enter the code here. The network is encrypted with a password made from the code. iOS saves it and rejoins by itself. If it does not, copy the password and join the network in iPhone Wi-Fi Settings.")
             }
             Section("SOCKS5 relay") {
-                row("Listener", "\(s.listenerState) :\(s.port)", id: "listener-state")
+                row("Listener", s.port == 0 ? s.listenerState : "\(s.listenerState) :\(s.port)", id: "listener-state")
                 row("Wi-Fi IPv4 (en0)", s.wifiIPv4.isEmpty ? "none" : s.wifiIPv4.joined(separator: ", "), id: "wifi-ip")
                 row("Cellular", s.cellularAvailable ? "available" : "unavailable", id: "cellular")
                 Text("The relay uses silent audio to stay active with the screen locked. Playing other audio or video can pause it.")
