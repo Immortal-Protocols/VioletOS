@@ -52,7 +52,7 @@ class IndexTests(unittest.TestCase):
         item = next(x for x in self.repos if f"/{x['id']}/" in url)
         asset = dict(id=900 + item["id"], name="app.elf", size=len(self.asset), digest="sha256:" + "a"*64,
                      browser_download_url="https://github.com/" + item["full_name"] + "/releases/download/v1/app.elf")
-        return [dict(tag_name="v1", draft=False, prerelease=False, assets=[asset, dict(asset, digest=None)])], False
+        return [dict(id=700 + item["id"], tag_name="v1", draft=False, prerelease=False, assets=[asset, dict(asset, digest=None)])], False
 
     def read(self, url, start, count, size):
         self.assertLess(count, size)
@@ -84,9 +84,69 @@ class IndexTests(unittest.TestCase):
                             assets=[dict(digest="sha256:" + d*64) for d in "ab"]), False
             return [dict(tag_name=f"v{n}", published_at=f"2026-02-{n:02}T00:00:00Z")
                     for n in range(3, 11)], True
-        rows = idx.release_window(feed, 100, records)
+        rows, _ = idx.release_window(feed, 100, records, 121, {"sampled_at": 120})
         self.assertEqual([r["tag_name"] for r in rows], [f"v{i}" for i in range(10, 1, -1)])
         self.assertEqual(rows[-1]["assets"], [dict(digest="sha256:" + "a"*64)])
+
+    def test_daily_downloads_use_one_list_without_widening_release_window(self):
+        calls = []
+        def feed(url):
+            calls.append(url)
+            return [dict(tag_name=f"v{n}", draft=n == 1, assets=[
+                dict(name="a.elf", download_count=n, digest="sha256:" + "a"*64),
+                dict(name="a.vbdl", download_count=1),
+                dict(name="violet-install.json", download_count=55)]) for n in range(10, 0, -1)], True
+
+        selected, stats = idx.release_window(feed, 100, [], 123, None)
+        self.assertEqual(len(selected), 8)
+        self.assertTrue(stats["truncated"])
+        self.assertEqual(stats["downloads"], {f"v{n}": n+1 for n in range(2, 11)})
+        _, same = idx.release_window(feed, 100, [], 234, stats)
+        self.assertEqual(same, stats)
+        reviewed = [dict(repo_id=100, docker=dict(tag="v2"), sha256="a"*64)]
+        selected, tomorrow = idx.release_window(feed, 100, reviewed, 86400, stats)
+        self.assertEqual(tomorrow["sampled_at"], 86400)
+        self.assertEqual(len(selected), 9)
+        self.assertEqual([a["name"] for a in selected[-1]["assets"]], ["a.elf", "violet-install.json"])
+        self.assertEqual(calls, [f"{idx.API}/repositories/100/releases?per_page={n}" for n in (100, 8, 100)])
+
+    def test_mac_only_assets_are_signed_but_invisible_to_legacy_phone(self):
+        self.repos = [dict(repo(100, "alice"), topics=["violetos", "game"], language="Python", forks_count=3)]
+        def api(url):
+            page, more = self.api(url)
+            if "/search/" not in url:
+                first = page[0]["assets"][0]
+                def new(name, size, number):
+                    return dict(first, name=name, id=number, size=size, updated_at="2026-01-01T00:00:00Z",
+                                browser_download_url=first["browser_download_url"].replace("app.elf", name))
+                page[0]["assets"] += [new("radio-violet.py", len(self.asset), 12),
+                                     new("game-aarch64.elf", 9 << 20, 13),
+                                     new("too-big.elf", 33 << 20, 14),
+                                     new("unrelated.py", 100, 15), new("violet-install.json", 64, 16)]
+            return page, more
+
+        def read(url, start, count, size):
+            if size > 8 << 20:
+                self.assertEqual((start, count), (size-6, 6))
+                return bytes(6)
+            return self.read(url, start, count, size)
+
+        first = idx.generate(None, 120, self.verdicts(), directory=self.keys, api=api, read=read)
+        app = first["apps"][0]
+        self.assertEqual([a["asset"] for a in app["releases"]], ["app.elf"])
+        self.assertEqual([a["asset_id"] for a in app["mac_releases"]], [12, 13])
+        self.assertEqual((app["language"], app["forks"], app["topics"]), ("Python", 3, ["violetos", "game"]))
+        for row in app["releases"] + app["mac_releases"]:
+            self.assertEqual(row["release_id"], 800)
+            self.assertTrue(row["has_install_policy"])
+        # A prior v1 index can lack the new keys. Existing assets must remain usable.
+        prior = dict(first, apps=[{k: v for k, v in app.items() if k not in ("statistics", "mac_releases")}])
+        self.reads.clear()
+        second = idx.generate(prior, 121, self.verdicts(), directory=self.keys, api=api, read=read)
+        self.assertEqual(len(self.reads), 2)  # Python must not reuse the ELF cache entry.
+        self.assertEqual(second["apps"][0]["mac_releases"], app["mac_releases"])
+        idx.generate(second, 122, self.verdicts(), directory=self.keys, api=api,
+                     read=lambda *args: self.fail("Unexpected range read for unchanged metadata"))
 
     def test_only_bounded_vbdl_metadata(self):
         m = b"caps: camera"
@@ -124,6 +184,64 @@ class IndexTests(unittest.TestCase):
         with patch.object(idx, "bounded", side_effect=[body + b" ", sig]):
             with self.assertRaises(ValueError):
                 idx.previous(directory=self.keys)
+
+    def site_fixture(self):
+        site = self.keys / "site"
+        site.mkdir()
+        (site / "missions.json").write_bytes(b"fresh missions")
+        (self.keys / "verdicts.json").write_text(json.dumps(dict(sequence=1, reviewed=[], revoked=[])))
+        body = (json.dumps(self.generate(), indent=2) + "\n").encode()
+        return site, body, idx.openssl("index", body, private=self.signer)
+
+    def test_issue_only_copies_exact_signed_pair_without_discovery(self):
+        site, body, sig = self.site_fixture()
+        with patch.object(idx, "bounded", side_effect=[body, sig]) as gets, patch.object(idx, "generate") as generate:
+            idx.reuse_store(site, 121, self.keys)
+            self.assertEqual([c.args[0] for c in gets.call_args_list], [idx.BASE, idx.BASE + ".sig"])
+            generate.assert_not_called()
+        self.assertEqual((site / "store-index.json").read_bytes(), body)
+        self.assertEqual((site / "store-index.json.sig").read_bytes(), sig)
+        self.assertEqual((site / "missions.json").read_bytes(), b"fresh missions")
+
+    def test_issue_rejects_incomplete_stale_or_tampered_store(self):
+        site, body, sig = self.site_fixture()
+        for data, signature, now in [(body + b" ", sig, 121), (body, b"", 121),
+                                     (body, sig, json.loads(body)["expires"])]:
+            with patch.object(idx, "bounded", side_effect=[data, signature]), self.assertRaises(ValueError):
+                idx.reuse_store(site, now, self.keys)
+        (self.keys / "verdicts.json").write_text(json.dumps(dict(sequence=2, reviewed=[], revoked=[])))
+        with patch.object(idx, "bounded", side_effect=[body, sig]), self.assertRaises(ValueError):
+            idx.reuse_store(site, 121, self.keys)
+        self.assertEqual(list(site.iterdir()), [site / "missions.json"])
+
+    def test_verdict_push_preserves_expiry_and_never_enumerates(self):
+        site, body, sig = self.site_fixture()
+        decisions = dict(sequence=2, reviewed=[], revoked=[dict(repo_id=200, reason="withdrawn")])
+        (self.keys / "verdicts.json").write_text(json.dumps(decisions))
+        (self.keys / "verdicts.sig").write_text(self.verdicts(2, True)["signature"])
+        with patch.object(idx, "bounded", side_effect=[body, sig]), patch.object(idx.time, "time", return_value=130), \
+                patch.object(idx, "generate") as generate:
+            idx.build(site, False, verdicts_only=True, keys=self.keys)
+            generate.assert_not_called()
+        updated = json.loads((site / "store-index.json").read_bytes())
+        self.assertEqual(idx.check_verdicts(updated["verdicts"], self.keys)[0], 2)
+        self.assertEqual(updated, dict(json.loads(body), sequence=2, verdicts=updated["verdicts"]))
+        idx.sign(site, self.signer, self.keys)
+
+    def test_scheduled_store_carries_only_valid_mission_status(self):
+        site = self.keys / "new-site"
+        good = dict(repo="Immortal-Protocols/VioletOS", schema_version="2.0.0", count=1,
+                    generated_at="2026-12-29T00:10:00Z", missions=[dict(number=1, state="open")])
+        for bad in [dict(good, repo="other"), dict(good, count=0), dict(good, title="private"),
+                    dict(good, missions=[dict(number=1, state="open", body="untrusted")]),
+                    dict(good, missions=[dict(number=True, state="open")]),
+                    dict(good, count=2, missions=good["missions"] * 2)]:
+            with patch.object(idx, "bounded", return_value=json.dumps(bad).encode()), self.assertRaises(ValueError):
+                idx.reuse_missions(site)
+            self.assertFalse(site.exists())
+        with patch.object(idx, "bounded", return_value=json.dumps(good).encode()):
+            idx.reuse_missions(site)
+        self.assertEqual(json.loads((site / "missions.json").read_bytes()), good)
 
     def test_range_refusal_does_not_read_fallback_body(self):
         with patch.object(idx, "urlopen") as request:

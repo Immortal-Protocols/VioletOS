@@ -1,6 +1,9 @@
 name: Publish Missions and Store
 
 on:
+  push:
+    branches: [main]
+    paths: [store/verdicts.json, store/verdicts.sig]
   issues:
     types: [opened, edited, closed, reopened, labeled, unlabeled, deleted, transferred]
   # Reconcile missed events, including repository-wide label changes.
@@ -60,26 +63,38 @@ jobs:
           sparse-checkout-cone-mode: false
       - run: python3 tools/test_missions_index.py
       - name: Build public issue status index
+        if: github.event_name == 'issues' || github.event_name == 'workflow_dispatch' || github.event.schedule == '23 4 * * *'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/missions_index.py "$RUNNER_TEMP/site"
+      - name: Carry forward the public issue status index
+        if: github.event_name == 'push' || (github.event_name == 'schedule' && github.event.schedule != '23 4 * * *')
+        run: python3 tools/store_index.py reuse-missions "$RUNNER_TEMP/site"
       # Never replace a combined site with a Missions-only artifact on
       # accidental opt-out. Both public keys ship before the first deployment.
       - name: Check site ownership
         if: vars.STORE_INDEX_ENABLED != 'true'
         run: test ! -s store/index.pub
-      - name: Build Store metadata alongside Missions
-        if: vars.STORE_INDEX_ENABLED == 'true'
+      - name: Preserve the signed Store on issue events
+        if: vars.STORE_INDEX_ENABLED == 'true' && github.event_name == 'issues'
+        run: python3 tools/store_index.py reuse-store "$RUNNER_TEMP/site"
+      - name: Apply offline verdict changes without enumerating releases
+        if: vars.STORE_INDEX_ENABLED == 'true' && github.event_name == 'push'
+        run: python3 tools/store_index.py update-verdicts "$RUNNER_TEMP/site"
+      - name: Test the Store publisher
+        if: vars.STORE_INDEX_ENABLED == 'true' && github.event_name != 'issues'
+        run: python3 tools/test_store_index.py
+      - name: Discover Store releases
+        if: vars.STORE_INDEX_ENABLED == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         env:
           GH_TOKEN: ${{ github.token }}
           BOOTSTRAP: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap }}
         run: |
-          python3 tools/test_store_index.py
           args=()
           if [[ "$BOOTSTRAP" == true ]]; then args+=(--bootstrap); fi
           python3 tools/store_index.py build "$RUNNER_TEMP/site" "${args[@]}"
       - name: Sign the combined site's catalogue
-        if: vars.STORE_INDEX_ENABLED == 'true'
+        if: vars.STORE_INDEX_ENABLED == 'true' && github.event_name != 'issues'
         env:
           STORE_INDEX_KEY: ${{ secrets.STORE_INDEX_KEY }}
         run: python3 tools/store_index.py sign "$RUNNER_TEMP/site"

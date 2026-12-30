@@ -58,8 +58,8 @@ installed copy’s update offers independently of discovery order.
    offline key in GitHub. Coordinate pin changes with OS delivery.
 4. Rehearse a combined artifact before enabling clients. The single
    Missions workflow runs from main. Keep MISSIONS_OWNS_PAGES=true.
-   STORE_INDEX_ENABLED=true adds hourly Store builds to existing daily and
-   issue updates. Stage the pins, signed decisions, environment and first
+   STORE_INDEX_ENABLED=true enables the publication paths below.
+   Stage the pins, signed decisions, environment and first
    manual run together. A manual dispatch defaults to inspection only.
    Use bootstrap only on the first run, when the index returns 404. Check
    missions.json, store-index.json and store-index.json.sig before a
@@ -67,6 +67,27 @@ installed copy’s update offers independently of discovery order.
    index to sequence 1. Restore the last verified combined artifact first.
    Once pinned, disabling publication fails the build to avoid erasing
    Store data. A failed build leaves the prior site intact.
+
+## One Pages deployment, independent refreshes
+
+Every deployment contains all three files. Only scheduled discovery and
+manual builds search repositories or list releases. While release
+notifications are being developed, discovery stays hourly.
+
+| Trigger | Missions | Store |
+| --- | --- | --- |
+| Qualifying issue event | Refresh all mission statuses | Copy verified JSON and signature byte for byte, without a signing key |
+| Hourly schedule except 04:23 UTC | Validate and reuse published statuses | Discover releases and sign |
+| Daily 04:23 UTC or manual dispatch | Refresh all mission statuses | Discover releases and sign |
+| Changes to verdicts.json or verdicts.sig on main | Validate and reuse published statuses | Verify offline decisions, advance the index sequence and sign without renewing the release snapshot |
+
+Reuse reads the public Pages files without GitHub credentials. A mismatched
+signature, expired Store snapshot, stale verdict set on an issue event or
+invalid Missions envelope stops publication. A verdict-only update preserves
+the original generation and expiry times. If a new review refers to a release
+outside the current snapshot, the next discovery includes it. For a failed
+refresh, inspect a full manual build before deploying a replacement. Keep the
+last verified pair for recovery and do not bootstrap over an existing site.
 
 ## Wire format and trust
 
@@ -90,8 +111,9 @@ set survives restart. Older, conflicting or incomplete sets cannot lift a
 known block. Offline devices cannot know about a new block until refresh.
 
 The builder paginates public topic search and examines the latest eight
-release records plus reviewed tags outside that window. It fetches each
-extra tag again and retains only assets matching the documented digests.
+release records plus reviewed tags outside that window. It uses the current
+release response when available and fetches any other reviewed tag by name.
+Only matching reviewed digests can add offers outside the recent window.
 Signed rows include GitHub’s UTC publication date and are sorted newest
 first. It excludes drafts, prereleases, binaries without GitHub
 SHA-256 and malformed manifests. It reads only VMF1 or VBDL metadata and
@@ -103,6 +125,32 @@ limits. Watch the [Pages bandwidth limit](https://docs.github.com/en/pages/getti
 and [scheduled workflow inactivity](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
 The installer still resolves and verifies the downloaded artifact and its
 actual manifest. Listing metadata cannot grant an update or a capability.
+
+### Additive schema 1 fields
+
+The signed catalogue includes repository topics, primary language, push
+time and fork count. Each release row includes numeric release and asset
+IDs, publication time, asset modification time, SHA-256, size and URL.
+`has_install_policy` records the presence of `violet-install.json`,
+including for retained reviewed tags. It does not authorize an install.
+Resolve source commits and check policies and ownership live as before.
+
+`releases` remains the existing phone-compatible input. `mac_releases`
+adds standalone `-violet.py` uploads up to 8 MiB and ELF uploads over
+8 MiB through 32 MiB, the Mac publisher limit. Both arrays use the same
+digest and bounded manifest checks. A future Mac reader must merge them
+by publication time before applying package, architecture and review
+selection. Runtime checks still apply to the downloaded bytes.
+
+On the first discovery each UTC day, the existing releases request samples
+up to 100 records. `statistics` contains `sampled_at` (Unix seconds),
+`downloads` (native ELF and VBDL download counts by public, non-draft
+tag) and `truncated` (more pages existed). Missing counts are unknown.
+This never extends the eight-record selection window. Later discoveries
+reuse the sample only for the same numeric repository and owner. Readers
+must tolerate older catalogues without these additive fields.
+
+## Local verification
 
 Run `VIOLET_TEST_DOCKER=1 python3 tools/test_store_build.py` with Docker available
 to exercise the real publisher and reviewer with both the SDK fallback and
