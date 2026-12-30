@@ -51,6 +51,8 @@ pub const CMD_FLAG_NO_WAKE: u16 = 1 << 0;
 pub const CMD_FLAG_REPLACE: u16 = 1 << 1;
 pub const CMD_FLAG_RAW_ELF: u16 = 1 << 2;
 pub const CMD_FLAG_APPEND: u16 = 1 << 3;
+/// COMMIT may return EINPROGRESS. Older hosts discard the upload on any error.
+pub const CMD_FLAG_WAIT_APPROVAL: u16 = 1 << 4;
 
 // Event Kinds
 pub const EV_CMD_DONE: u16 = 1;

@@ -301,6 +301,10 @@ enum PreviewInstallPayload: Sendable {
         name: String, title: String?, rawELF: Bool, replace: Bool,
         cancelled: () -> Bool = { Task.isCancelled },
         progress: (Int) -> Void = { _ in },
+        waitForPoll: (DispatchTime) -> Bool = { deadline in
+            Thread.sleep(forTimeInterval: 0.25)
+            return DispatchTime.now() < deadline
+        },
         send: (UInt16, UInt16, UInt32, Data, Data?) -> ShmCmdResult
     ) -> ShmCmdResult {
         func failure(_ message: String, status: Int32 = -22) -> ShmCmdResult {
@@ -318,11 +322,11 @@ enum PreviewInstallPayload: Sendable {
         let begin = send(EmulatorShmRing.cmdInstallBegin, flags, size, beginPayload, nil)
         guard begin.ok else { return begin }
 
-        // Never abort a rejected BEGIN (another upload may own the slot) or
-        // retry an uncertain COMMIT. All other early exits release our staging.
-        var committing = false
+        // A rejected BEGIN never owned the slot. A COMMIT releases it unless
+        // the guest explicitly says it retained the upload for approval.
+        var staged = true
         defer {
-            if !committing { _ = send(EmulatorShmRing.cmdInstallAbort, 0, 0, nameData, nil) }
+            if staged { _ = send(EmulatorShmRing.cmdInstallAbort, 0, 0, nameData, nil) }
         }
         var sha = SHA256()
         var offset = 0
@@ -351,8 +355,23 @@ enum PreviewInstallPayload: Sendable {
             }
         }
         guard !cancelled() else { return failure("install cancelled", status: -125) }
-        committing = true
-        let commit = send(EmulatorShmRing.cmdInstallCommit, flags, size, digest, nil)
+        let commitFlags = rawELF ? flags : flags | EmulatorShmRing.cmdFlagWaitApproval
+        var commit = send(EmulatorShmRing.cmdInstallCommit, commitFlags, size, digest, nil)
+        let deadline = DispatchTime.now() + .seconds(120)
+        // Poll only a retained, digest-checked upload. A timeout or a lost
+        // reply leaves the outcome uncertain and must never trigger a retry.
+        while !rawELF && commit.status == -115 && commit.errorMessage == "install approval pending" {
+            guard waitForPoll(deadline) else { return failure("install approval expired", status: -110) }
+            guard !cancelled() else { return failure("install cancelled", status: -125) }
+            commit = send(EmulatorShmRing.cmdInstallCommit, commitFlags, size, digest, nil)
+            // The guest starts its deadline before sending the first reply.
+            // It can release the slot just before our final poll.
+            if commit.status == -22 && commit.errorMessage == "no active install" {
+                staged = false
+                return failure("install approval expired", status: -110)
+            }
+        }
+        staged = false
         return ShmCmdResult(ok: commit.ok, status: commit.status, arg0: commit.arg0, arg1: commit.arg1,
                             guestTimestampNs: commit.guestTimestampNs, data: commit.data,
                             roundTripUs: Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1000.0)
@@ -424,6 +443,7 @@ final class EmulatorShmRing {
     static let cmdFlagReplace: UInt16 = 1 << 1
     static let cmdFlagRawELF: UInt16 = 1 << 2
     static let cmdFlagAppend: UInt16 = 1 << 3
+    static let cmdFlagWaitApproval: UInt16 = 1 << 4
 
     // Event Constants
     static let evCmdDone: UInt16 = 1

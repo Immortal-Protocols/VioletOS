@@ -996,6 +996,39 @@ enum CapabilityRuntimeHost {
         try check(uncertain.status == -110 && finalCommands == [Ring.cmdInstallCommit],
                   "A timed-out COMMIT must not be retried or aborted")
 
+        // After all bytes arrive only a retained COMMIT may be polled.
+        let pending = ShmCmdResult(ok: false, status: -115, arg0: 0, arg1: 0, guestTimestampNs: 0,
+                                   data: Data(#"{"error":"install approval pending"}"#.utf8), roundTripUs: 0)
+        for status: Int32 in [0, -13, -110, -125, -22] {
+            var commands: [UInt16] = []
+            var sent = 0
+            var deadlines: [DispatchTime] = []
+            let outcome = legacy.install(name: "test", title: nil, rawELF: false, replace: true,
+                                         cancelled: { deadlines.count == 2 && status == -125 },
+                                         waitForPoll: { deadline in
+                deadlines.append(deadline)
+                return deadlines.count < 2 || status != -110
+            }) { op, flags, size, digest, chunk in
+                if let chunk { sent += chunk.count; return result() }
+                commands.append(op)
+                guard op == Ring.cmdInstallCommit else { return result() }
+                guard flags & Ring.cmdFlagWaitApproval != 0, size == bytes.count, digest == receipt else {
+                    return result(-22)
+                }
+                if deadlines.count < 2 { return pending }
+                if status == -22 {
+                    return ShmCmdResult(ok: false, status: status, arg0: 0, arg1: 0, guestTimestampNs: 0,
+                                        data: Data(#"{"error":"no active install"}"#.utf8), roundTripUs: 0)
+                }
+                return result(status)
+            }
+            let last = status == -125 || status == -110 ? Ring.cmdInstallAbort : Ring.cmdInstallCommit
+            try check(deadlines.count == 2 && deadlines.first == deadlines.last, "Polling must not extend the approval deadline")
+            try check(outcome.status == (status == -22 ? -110 : status) && sent == bytes.count &&
+                      commands == [Ring.cmdInstallBegin, Ring.cmdInstallCommit, Ring.cmdInstallCommit, last],
+                      "Only poll the identical COMMIT or release on cancellation or expiry")
+        }
+
         // Sparse transport fixture, just over the former 128 MiB ceiling. The guest owns metadata validation.
         let size = (128 << 20) + 65536
         var header = Data(bytes.prefix(64))
