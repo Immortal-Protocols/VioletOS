@@ -111,17 +111,40 @@ def cmake_cache_matches(cache, expected):
     return True
 
 
+# In the order they are applied; kernel/sel4/fogona/delta.json lists what each changes.
+KERNEL_PATCHES = (
+    "kernel/sel4/aarch64/linux-svc.patch",
+    "kernel/sel4/aarch64/ellis-timer.patch",
+    "targets/moto-g-play-2024/fogona-reset.patch",
+    "targets/moto-g-play-2024/fogona-idle-tick.patch",
+)
+
+
+def kernel_options(cores=8):
+    """Every kernel option the build sets, besides the paths of its own tools
+    (kernel/sel4/fogona/delta.json has the reason for each)."""
+    return {
+        "TRIPLE": "aarch64-none-elf",
+        "KernelPlatform": "fogona",
+        "KernelSel4Arch": "aarch64",
+        "KernelIsMCS": "OFF",
+        "KernelPrinting": "OFF",
+        "KernelDebugBuild": "OFF",
+        "KernelVerificationBuild": "OFF",
+        "KernelIRQReporting": "OFF",
+        "KernelColourPrinting": "OFF",
+        "KernelArmExportVCNTUser": "ON",
+        "KernelArmExportPTMRUser": "OFF",
+        "KernelAllowSMCCalls": "ON",
+        "KernelMaxNumNodes": str(cores),
+        "KernelRootCNodeSizeBits": "16",
+        "KernelArmHypervisorSupport": "OFF",
+    }
+
+
 def kernel_source(parent, out):
     """Cache the patched source by its pinned archive and ordered patch contents."""
-    patches = [
-        path.read_bytes()
-        for path in (
-            REPO / "kernel/sel4/aarch64/linux-svc.patch",
-            REPO / "kernel/sel4/aarch64/ellis-timer.patch",
-            HERE / "fogona-reset.patch",
-            HERE / "fogona-idle-tick.patch",
-        )
-    ]
+    patches = [(REPO / path).read_bytes() for path in KERNEL_PATCHES]
     key = hashlib.sha256(parent.KERNEL[2].encode("ascii"))
     for patch in patches:
         key.update(hashlib.sha256(patch).digest())
@@ -177,28 +200,15 @@ def build_kernel(out, timeout_sec=0, cores=8):
 
     # seL4's default tick period is 2 ms (500 Hz).
     el1_ticks = timeout_sec * 500 if timeout_sec > 0 else 0
-    parent.update(
-        src / "include/fogona_timeout.h",
-        f"#pragma once\n#undef VIOLET_FOGONA_EL1_TIMEOUT_TICKS\n#define VIOLET_FOGONA_EL1_TIMEOUT_TICKS {el1_ticks}\n".encode(),
-    )
+    timeout_header = f"#pragma once\n#undef VIOLET_FOGONA_EL1_TIMEOUT_TICKS\n#define VIOLET_FOGONA_EL1_TIMEOUT_TICKS {el1_ticks}\n".encode()
+    parent.update(src / "include/fogona_timeout.h", timeout_header)
     kernel = src.parent / "kernel"
     cache = kernel / "CMakeCache.txt"
-    kernel_options = {
-        "KernelPlatform": "fogona",
-        "KernelSel4Arch": "aarch64",
-        "KernelIsMCS": "OFF",
-        "KernelPrinting": "OFF",
-        "KernelDebugBuild": "OFF",
-        "KernelVerificationBuild": "OFF",
-        "KernelIRQReporting": "OFF",
-        "KernelColourPrinting": "OFF",
-        "KernelArmExportVCNTUser": "ON",
-        "KernelArmExportPTMRUser": "OFF",
-        "KernelAllowSMCCalls": "ON",
-        "KernelMaxNumNodes": str(cores),
-        "KernelRootCNodeSizeBits": "16",
-        "KernelArmHypervisorSupport": "OFF",
-    }
+    options = kernel_options(cores)
+    # Upstream plus exactly what delta.json lists, before anything is compiled.
+    check = module("fogona_kernel_check", REPO / "kernel/sel4/fogona/check.py")
+    archive = parent.ensure_archive(parent.KERNEL)
+    check.enforce_tree(src, archive, options, {"include/fogona_timeout.h": timeout_header})
     watched_keys = (
         "KernelMaxNumNodes",
         "KernelDebugBuild",
@@ -206,19 +216,20 @@ def build_kernel(out, timeout_sec=0, cores=8):
         "KernelIRQReporting",
         "KernelColourPrinting",
     )
-    if cache.is_file() and not cmake_cache_matches(cache, {k: kernel_options[k] for k in watched_keys}):
+    if cache.is_file() and not cmake_cache_matches(cache, {k: options[k] for k in watched_keys}):
         shutil.rmtree(kernel)
     subprocess.run(
         [
             str(cmake_bin or "cmake"), "-GNinja", "-S", src, "-B", kernel,
             "-DCMAKE_TOOLCHAIN_FILE=" + str(src / "llvm.cmake"),
-            symbols.kernel_flags(src), "-DTRIPLE=aarch64-none-elf",
+            symbols.kernel_flags(src),
             "-DPYTHON3=" + str(py),
-            *[f"-D{k}={v}" for k, v in kernel_options.items()],
+            *[f"-D{k}={v}" for k, v in options.items()],
         ],
         env=env,
         check=True,
     )
+    check.enforce_configuration(cache.read_text(), archive)
     generated = [
         "include/sel4/" + f for f in ("shared_types_gen.h", "syscall.h", "invocation.h")
     ] + [
@@ -232,6 +243,10 @@ def build_kernel(out, timeout_sec=0, cores=8):
         env=env,
         check=True,
     )
+    objdump = tc.find_llvm_bin("llvm-objdump", repo=REPO)
+    if objdump is None:
+        sys.exit("The kernel's secure-monitor calls cannot be checked: no llvm-objdump next to clang.")
+    check.enforce_smc(subprocess.check_output([str(objdump), "-d", kernel / "kernel.elf"], text=True))
     # The board reserves all 64 KiB of the RAM console, so none of it is ever
     # ordinary memory. A bench kernel with KernelPrinting maps every page of it
     # too: with only the first it froze (README.md, "Kernel console freeze").

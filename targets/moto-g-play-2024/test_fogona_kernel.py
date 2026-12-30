@@ -1,6 +1,8 @@
 """The Moto G Play's kernel, built and read (make test-unit). It takes about
 four seconds: only the kernel is compiled, by build.py's own build_kernel."""
+import copy
 import importlib.util
+import inspect
 import os
 from pathlib import Path
 import re
@@ -25,6 +27,7 @@ def load(name, path):
 
 
 board = load("fogona_build_kernel_test", HERE / "build.py")
+check = load("fogona_kernel_check_test", REPO / "kernel/sel4/fogona/check.py")
 ARCHIVE = REPO / "build/sel4/downloads/seL4-17.0.0.tar.gz"
 
 
@@ -57,6 +60,33 @@ class Kernel(unittest.TestCase):
         objdump = tc.find_llvm_bin("llvm-objdump", repo=REPO)
         cls.listing = subprocess.check_output([objdump, "-d", cls.kernel / "kernel.elf"], text=True)
 
+    def test_the_built_kernel_is_what_the_manifest_says(self):
+        # build_kernel has already stopped on any difference; what it checks
+        # must also be able to fail.
+        manifest = check.load()
+        text = (self.kernel / "CMakeCache.txt").read_text()
+        self.assertEqual(check.configuration_errors(manifest, text, ARCHIVE), [])
+        for old, new in (("KernelPrinting:BOOL=OFF", "KernelPrinting:BOOL=ON"), ("KernelFastpath:BOOL=ON", "KernelFastpath:BOOL=OFF"),
+                         ("KernelDebugBuild:BOOL=OFF", "KernelDebugBuild:BOOL=ON")):
+            self.assertIn(old, text)
+            errors = check.configuration_errors(manifest, text.replace(old, new), ARCHIVE)
+            self.assertTrue(any(old.split(":")[0] in e for e in errors), errors)
+        self.assertEqual(delta.smc_sites(self.listing), {"decodeARMSMCInvocation", "fogonaReset"})
+        errors = delta.smc_errors(manifest, "ffff0000 <uart_drv_putchar>:\nffff0000: d4000003 \tsmc\t#0\n")
+        self.assertEqual(len(errors), 1)
+        # A file of the tree with other content, one more file, and one missing.
+        src = self.kernel.parent / "upstream"
+        pristine, tree = delta.archive_hashes(ARCHIVE), delta.tree_hashes(src)
+        header = "include/fogona_timeout.h"
+        expected = delta.expected_hashes(manifest, ARCHIVE, derived={header: tree[header]})
+        self.assertEqual(delta.tree_errors(manifest, pristine, tree, expected), [])
+        for path in ("include/drivers/timer/arm_generic.h", "src/drivers/serial/violet-pstore.c", "src/kernel/cspace.c", "src/new.c"):
+            errors = delta.tree_errors(manifest, pristine, {**tree, path: "0" * 64}, expected)
+            self.assertTrue(errors and all(path in e for e in errors), errors)
+        self.assertTrue(delta.tree_errors(manifest, pristine, {p: h for p, h in tree.items() if p != header}, expected))
+        # The timer header is the release's: it counts nothing.
+        self.assertIn("VIOLET_FOGONA_EL1_TIMEOUT_TICKS 0\n", (src / header).read_text())
+
     def test_there_is_no_kernel_console(self):
         self.assertEqual({k: self.cache[k] for k in ("KernelPrinting", "KernelDebugBuild", "KernelIRQReporting")},
                          {"KernelPrinting": "OFF", "KernelDebugBuild": "OFF", "KernelIRQReporting": "OFF"})
@@ -81,6 +111,37 @@ class Kernel(unittest.TestCase):
         self.assertFalse([l for l in patch.splitlines() if re.match(r"\+\s*halt\(\)", l)])
         self.assertIn("<fogonaReset>", function(self.listing, "halt"))
 
+
+
+class Manifest(unittest.TestCase):
+    def test_the_repository_matches_the_manifest(self):
+        manifest = check.load()
+        self.assertEqual(check.source_errors(manifest), [])
+        self.assertEqual(check.option_errors(manifest, board.kernel_options()), [])
+        self.assertIs(manifest["verified_configuration"], False)
+        # The patches are applied in the order the manifest lists them.
+        self.assertEqual([p for p in manifest["sources"] if p.endswith(".patch")], list(board.KERNEL_PATCHES))
+        # Nothing else is passed to CMake but the paths of the build's tools.
+        self.assertEqual(re.findall(r'"-D(\w*)', inspect.getsource(board.build_kernel)), ["CMAKE_TOOLCHAIN_FILE", "PYTHON3", ""])
+        readme = (REPO / "kernel/sel4/fogona/README.md").read_text()
+        for path in [*manifest["changed"], *manifest["added"], *manifest["options"], *manifest["smc"]["functions"]]:
+            self.assertIn(f"`{path}`", readme)
+
+    def test_an_unlisted_difference_is_reported(self):
+        manifest = check.load()
+        options = board.kernel_options()
+        for changed, name in (({**options, "KernelPrinting": "ON"}, "KernelPrinting"), ({**options, "KernelBenchmarks": "x"}, "KernelBenchmarks"),
+                              ({k: v for k, v in options.items() if k != "KernelDebugBuild"}, "KernelDebugBuild")):
+            errors = check.option_errors(manifest, changed)
+            self.assertTrue(len(errors) == 1 and name in errors[0], errors)
+        # A bench build with fewer cores is a listed variant.
+        self.assertEqual(check.option_errors(manifest, board.kernel_options(cores=1)), [])
+        stale = copy.deepcopy(manifest)
+        stale["sources"]["targets/moto-g-play-2024/fogona-reset.patch"] = "0" * 64
+        stale["changed"]["include/drivers/timer/arm_generic.h"]["from"] = "targets/moto-g-play-2024/fogona-idle-tick.patch"
+        errors = check.source_errors(stale)
+        self.assertTrue(any("changed since" in e for e in errors), errors)
+        self.assertTrue(any("fogona-reset.patch touches" in e for e in errors), errors)
 
 
 class Console(unittest.TestCase):

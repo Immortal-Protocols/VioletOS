@@ -85,7 +85,7 @@ python3 -m tools.cap_verify \
 
 The [seL4 proofs](https://github.com/seL4/l4v) use Isabelle/HOL to check kernel properties such as functional correctness for [specific configurations](https://docs.sel4.systems/projects/sel4/verified-configurations.html). `cap_verify` checks the VioletOS capability graph using seL4 access-control rules.
 
-The [Fogona build](../../targets/moto-g-play-2024/build.py) runs seL4 17.0.0 on eight AArch64 cores with SMC calls enabled and three local patches (`linux-svc`, `ellis-timer`, `fogona-reset`). The upstream proofs do not cover this configuration. The graph results depend on this kernel enforcing the modeled capability rules.
+The [Fogona build](../../targets/moto-g-play-2024/build.py) runs seL4 17.0.0 on eight AArch64 cores with SMC calls enabled and four local patches (`linux-svc`, `ellis-timer`, `fogona-reset`, `fogona-idle-tick`; [every difference](../../kernel/sel4/fogona/README.md)). The upstream proofs do not cover this configuration. The graph results depend on this kernel enforcing the modeled capability rules.
 
 ## Remaining Trust Assumptions
 
