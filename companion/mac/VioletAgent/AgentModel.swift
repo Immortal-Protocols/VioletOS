@@ -5396,6 +5396,16 @@ final class AgentModel: ObservableObject {
             return answer(["ok": false, "status": "failed",
                            "reason": "Keep the current app open. Use build_app for the edit or ask which project to use."])
         }
+        if name == "find_apps" {
+            let query = args["query"] as? String ?? ""
+            Task { @MainActor in
+                guard let apps = await AppDirectoryStore.shared.search(query) else {
+                    return answer(["ok": false, "error": "No current verified app catalog. Try again shortly."])
+                }
+                answer(["ok": true, "topic": "violetos", "apps": apps])
+            }
+            return
+        }
         if name == "publishing_allowed" {
             guard let phone, phone.allowPublishing != false else { return answer(["ok": false]) }
             return answer(["ok": true, "namespace": phone.key == host.legacyWorkspaceOwner ? "" : String(phone.key.prefix(12))])

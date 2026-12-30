@@ -579,7 +579,8 @@ struct DirectoryRank {
             let owner_id: Int64?
             let owner, repo: String
             let name: String?
-            let description, pushed_at: String?
+            let description, pushed_at, language, title: String?
+            let stars: Int?
             let topics: [String]?
             let releases: [Release]
             let mac_releases: [Release]?
@@ -603,6 +604,7 @@ struct DirectoryRank {
     private var offers = Set<Offer>()
     private var indexed = [Int64: [DirectoryRelease]]()
     private var blocked = Set<Int64>()
+    private var projects = [Index.App]()
     private var reviewed = Set<Data>()
     private var packages = [Int64: String]()
     private(set) var apps = [DirectoryApp]()
@@ -640,9 +642,6 @@ struct DirectoryRank {
             let full = app.owner + "/" + app.repo
             guard app.repo_id > 0, ids.insert(app.repo_id).inserted, names.insert(full.lowercased()).inserted,
                   AppDirectory.normalizeRepo(full) == full else { throw AppDirectory.Malformed() }
-            guard let base = AppDirectory.listing(owner: app.owner, name: app.repo, id: app.repo_id,
-                                                  description: app.description, topics: app.topics ?? [],
-                                                  pushed: app.pushed_at, dates: dates) else { continue }
             let repo = withUnsafeBytes(of: app.repo_id.littleEndian) { Data($0) }
             if revoked.contains(repo + Data(count: 32)) {
                 blocked.insert(app.repo_id)
@@ -652,10 +651,12 @@ struct DirectoryRank {
             indexed[app.repo_id] = []
             // Old signed caches lack mac_releases. Never infer ordering from which array held a release.
             let releases = (app.releases + (app.mac_releases ?? [])).sorted { ($0.published_at ?? "") > ($1.published_at ?? "") }
+            var searchable = releases.isEmpty
             for r in releases {
-                guard let asset = r.asset_id, asset > 0, r.size > 0, r.size <= (r.asset.hasSuffix(".vbdl") ? 512 : 32) << 20 else { continue }
                 let hash = try Self.hex(r.sha256)
                 guard hash.count == 32, !revoked.contains(Data(count: 8) + hash) else { continue }
+                searchable = true
+                guard let asset = r.asset_id, asset > 0, r.size > 0, r.size <= (r.asset.hasSuffix(".vbdl") ? 512 : 32) << 20 else { continue }
                 let passed = reviewed.contains(repo + hash)
                 if passed {
                     offers.insert(Offer(repo: app.repo_id, asset: asset, name: r.asset, url: r.url, size: r.size))
@@ -666,6 +667,10 @@ struct DirectoryRank {
                     architecture: r.asset.lowercased().hasSuffix(".py") ? "python" : "aarch64",
                     assetID: asset, modified: r.updated_at, published: r.published_at, store: proof))
             }
+            if searchable { projects.append(app) }
+            guard let base = AppDirectory.listing(owner: app.owner, name: app.repo, id: app.repo_id,
+                                                  description: app.description, topics: app.topics ?? [],
+                                                  pushed: app.pushed_at, dates: dates) else { continue }
             for package in AppDirectory.packages(for: base) {
                 var entry = base
                 entry.package = package
@@ -680,6 +685,20 @@ struct DirectoryRank {
                     mods.append(entry)
                 }
             }
+        }
+    }
+
+    /// Public project discovery includes source-only repositories. It never selects a download.
+    func search(_ query: String, now: Date = Date()) -> [[String: Any]]? {
+        guard now >= start.addingTimeInterval(-300), now < end else { return nil }
+        let terms = query.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        return projects.filter { app in
+            let fields = [app.owner + "/" + app.repo, app.name, app.title, app.description, app.language]
+            let text = (fields.compactMap { $0 } + (app.topics ?? [])).joined(separator: " ").lowercased()
+            return terms.allSatisfy { text.contains($0) }
+        }.sorted { ($0.stars ?? 0) > ($1.stars ?? 0) }.prefix(10).map { app in
+            ["repo": app.owner + "/" + app.repo, "description": app.description ?? "",
+             "stars": app.stars ?? 0, "language": app.language ?? ""]
         }
     }
 
@@ -837,12 +856,27 @@ final class AppDirectoryStore: ObservableObject {
         } while !Task.isCancelled
     }
 
+    private var searches: [CheckedContinuation<Void, Never>] = []
+
+    func search(_ query: String) async -> [[String: Any]]? {
+        if status == .loading {
+            await withCheckedContinuation { searches.append($0) }
+        } else {
+            await refresh()
+        }
+        return rank?.search(query)
+    }
+
     func refresh(force: Bool = false, now: Date = Date()) async {
         guard status != .loading, let fetch else { return }
         // Explicit retries share the one-minute budget with automatic refreshes.
         if let fetched, now >= fetched, now.timeIntervalSince(fetched) < 60 { return }
         fetched = now
         status = .loading
+        defer {
+            for waiter in searches { waiter.resume() }
+            searches.removeAll()
+        }
         do {
             guard let keys else { throw AppDirectory.Malformed() }
             let snapshot = try await fetch(saved)
