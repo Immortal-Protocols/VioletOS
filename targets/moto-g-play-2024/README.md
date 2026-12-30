@@ -478,6 +478,14 @@ Measured on November 30, 2026 on ZY22N3S4JG (RAM trials with `fastboot boot`), a
 
 ### Kernel console freeze
 
+The kernel in every image is now built without a console
+(`KernelPrinting=OFF`), so `seL4_DebugPutChar` does nothing and no
+character can reset the phone or dump its timers. The loader and the
+supervisor write the RAM console themselves (`fg_ring_putc` in
+[reset_trace.h](reset_trace.h)). The supervisor restarts the phone through its own
+secure-monitor capability (`fg_system_reset`). What follows is about the
+earlier kernels and any bench kernel built with a console.
+
 The Fogona RAM console occupies 64 KiB at `0xaf000000`. The kernel
 inherited a 4 KiB mapping from the serial UART device rule. With its
 12-byte header, the console could hold 4,084 bytes of output before the
@@ -578,7 +586,7 @@ band shows a USB mark.
 |---|---|---|---|
 | Finding the phone, restart, restart to bootloader (0x5e, 0x5f) | yes | yes | yes |
 | Status (0x51) | a short health text | all of it | all but touch, motion, microphone and the display's frame counters |
-| Wi-Fi counters (0x57), kernel log (0x52) | no | yes | yes |
+| Wi-Fi counters (0x57), loader and supervisor log (0x52) | no | yes | yes |
 | Installing apps and files (0x48–0x4b) | no, see below | yes | yes |
 | Audio bench (0x4e), fingerprint service (0x56) | no | yes | yes |
 | The screen (0x55) and touches (0x54) | no | yes | no |

@@ -187,10 +187,10 @@ def build_kernel(out, timeout_sec=0, cores=8):
         "KernelPlatform": "fogona",
         "KernelSel4Arch": "aarch64",
         "KernelIsMCS": "OFF",
-        "KernelPrinting": "ON",
+        "KernelPrinting": "OFF",
         "KernelDebugBuild": "OFF",
         "KernelVerificationBuild": "OFF",
-        "KernelIRQReporting": "ON",
+        "KernelIRQReporting": "OFF",
         "KernelColourPrinting": "OFF",
         "KernelArmExportVCNTUser": "ON",
         "KernelArmExportPTMRUser": "OFF",
@@ -232,8 +232,9 @@ def build_kernel(out, timeout_sec=0, cores=8):
         env=env,
         check=True,
     )
-    # The DT reserves the whole console even when seL4 maps only one frame.
-    # Check the compiled board's actual mappings before packaging it.
+    # The board reserves all 64 KiB of the RAM console, so none of it is ever
+    # ordinary memory. A bench kernel with KernelPrinting maps every page of it
+    # too: with only the first it froze (README.md, "Kernel console freeze").
     devices = (kernel / "gen_headers/plat/machine/devices_gen.h").read_text()
     frames = {int(pa, 16) for pa in re.findall(r"\.paddr = (0x[0-9a-fA-F]+),", devices)}
     if not all(pa in frames for pa in range(0xaf000000, 0xaf010000, 4096)):
