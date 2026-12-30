@@ -771,7 +771,7 @@ impl Mux {
                 self.paging = None;
                 self.paging_live = false;
             }
-            if CLASSIC && op == BR_CANCEL {
+            if CLASSIC && op == BR_CANCEL && self.paging_live {
                 self.paging = None; // orphan any late completion
                 self.paging_live = false;
             }
@@ -1028,7 +1028,7 @@ impl Mux {
                     self.paging_live = false;
                 }
             }
-            BR_CANCEL if CLASSIC => {
+            BR_CANCEL if CLASSIC && self.paging_live => {
                 self.paging = None;
                 self.paging_live = false;
             }

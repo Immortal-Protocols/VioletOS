@@ -1020,3 +1020,36 @@ fn timed_out_classic_create_clears_paging_for_retry() {
     b.run();
     assert_eq!(answers(&mut b, host), [(0x0405, 0)]);
 }
+
+#[test]
+fn reconnect_during_prior_classic_cancel_completion_succeeds() {
+    let mut b = Bench::new(8);
+    let host = open(&mut b, 0, true);
+    let addr = [1, 2, 3, 4, 5, 6];
+    let create = cmd(0x0405, &[1, 2, 3, 4, 5, 6, 0x18, 0xcc, 1, 0, 0, 0, 1]);
+    let cancel = cmd(0x0408, &addr);
+
+    // First attempt is live at the controller.
+    b.write(host, &create).unwrap();
+    assert_eq!(answers(&mut b, host), [(0x0405, 0)]);
+
+    // Cancel is sent and still in flight when the first attempt ends with Page Timeout.
+    b.ctl.silent = true;
+    b.write(host, &cancel).unwrap();
+    assert_eq!(b.ctl.commands.last().map(|p| op_of(p)), Some(0x0408));
+    b.from_controller(&ev(0x03, &[0x04, 0, 0, 1, 2, 3, 4, 5, 6, 1, 0]));
+    let _ = b.read(host);
+
+    // Reconnect is queued while the earlier BR_CANCEL is still completing.
+    b.write(host, &create).unwrap();
+    b.ctl.silent = false;
+    // Prior BR_CANCEL completes: must not clear the queued reconnect's paging state.
+    b.from_controller(&ev(0x0e, &[1, 0x08, 0x04, 0, 1, 2, 3, 4, 5, 6]));
+    assert_eq!(answers(&mut b, host), [(0x0408, 0), (0x0405, 0)]);
+
+    // Controller reports Connection Complete for the retry: must belong to host and stay up.
+    b.from_controller(&ev(0x03, &[0, 11, 0, 1, 2, 3, 4, 5, 6, 1, 0]));
+    let evs = b.read(host);
+    assert!(evs.iter().any(|p| p[1] == 0x03 && p[3] == 0), "retry completion must reach host");
+    assert_ne!(b.ctl.commands.last().map(|p| op_of(p)), Some(0x0406), "retry link must not be disconnected");
+}
