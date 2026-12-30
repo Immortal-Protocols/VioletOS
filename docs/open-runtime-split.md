@@ -8,16 +8,18 @@ Today one Open Runtime process serves every app, so a bug reached from a web pag
 
 | Runtime | Apps |
 | --- | --- |
-| `OPEN_SYS` | Home, Settings, Agent, Store |
+| `OPEN_SYS` | Home, Settings, Agent, Store, Topedge, WireGuard |
 | `OPEN_APP` | Every other app without `jit`: BitChat, Music, Agent-built apps |
 | `OPEN_JIT` | Every app whose manifest lists `jit` |
 
-## Decisions needed
+## Decisions
 
-1. **Ladybird does not list `jit` today** (`caps: net audio-out`), and neither does any other manifest in `apps/`. By the rule as written OPEN_JIT would be empty and Ladybird would land in OPEN_APP. *Proposed:* add `jit` to Ladybird's manifest in step 3. Image apps get `jit` without a question, so this also lets Ladybird map JIT memory, which it cannot do now.
-2. **Two other built-in apps hold `system`:** Topedge and WireGuard. *Proposed:* put both in OPEN_SYS, so that `system` is never honoured outside it. MyViolet (`phone-data install-apps`) and BitChat (`hci`) stay in OPEN_APP, and OPEN_SYS performs MyViolet's installs.
-3. **"Signed manifest" is not true of every installed app yet.** Image manifests are covered by the boot image. An installed app's manifest is sealed on the phone after install, which stops later changes but does not prove who wrote it. *Proposed:* place by the sealed manifest now, and by the signed index once #489 lands. A false manifest can then only ask for `jit` and get the runtime with the least authority.
-4. **Start OPEN_JIT only when needed, on both phones** (see [Cost](#cost)).
+Decided on December 30, 2026.
+
+1. **Ladybird gets `jit`.** Its manifest does not list it today (`caps: net audio-out`), and neither does any other in `apps/`, so OPEN_JIT would be empty. Step 3 adds it. Image apps get `jit` without a question, so this also lets Ladybird map JIT memory, which it cannot do now.
+2. **Topedge and WireGuard go in OPEN_SYS.** Both hold `system`, which is then never honoured outside it. MyViolet (`phone-data install-apps`) and BitChat (`hci`) stay in OPEN_APP, and OPEN_SYS performs MyViolet's installs.
+3. **The manifest sealed on the phone decides placement for now.** Image manifests are covered by the boot image. An installed app's manifest is sealed after install, which stops later changes but does not prove who wrote it. The signed index takes over once #489 lands. Until then a false manifest can only ask for `jit` and get the runtime with the least authority.
+4. **OPEN_JIT starts only when an app needs it**, on both phones (see [Cost](#cost)).
 
 ## Placement
 
@@ -149,7 +151,7 @@ The unpacked apps image (72 MiB on the Pure, 58 MiB on the G Play, in builds fro
 ## Next steps
 
 2. Add the badges and checks with today's runtime as OPEN_SYS. It keeps every right until step 3, including JIT memory.
-3. Move apps: first everything except the four system apps to OPEN_APP, then `jit` apps to OPEN_JIT. Then remove what the contract refuses.
+3. Move apps: first everything except the OPEN_SYS apps to OPEN_APP, then `jit` apps to OPEN_JIT. Then remove what the contract refuses.
 4. Host tests in `tests/integration`: each cell above that says no, a crash of each runtime, and restarts. One added check in the existing QEMU boot covers real badges and mappings.
 
 The 32-bit Pure image keeps one runtime. It has a 256 MiB pool, 48 MiB runtime heaps and none of the separate file and network services this contract relies on.
