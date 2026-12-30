@@ -66,10 +66,8 @@ enum Busy {
 }
 
 enum Action {
-    Open(String, String),
     Install(AppPlan),
     Os(os::Plan),
-    OsNotes,
 }
 enum AppPlan {
     Python(projects::InstallPlan),
@@ -121,6 +119,28 @@ fn app(catalog: &str, wanted: &str) -> Option<(String, String)> {
         return None;
     }
     Some((name.into(), title.into()))
+}
+
+// Resolve against the current Home catalog again when the reply arrives.
+// Like a Mac launch, this is an explicit open, never a post-install auto-open.
+fn open_requested(catalog: &str, wanted: &str, sys: impl FnOnce(&str) -> String) -> String {
+    let Some((name, title)) = app(catalog, wanted) else {
+        return "I couldn’t find a unique match on Home.".into();
+    };
+    let label = if title.is_empty() { &name } else { &title };
+    if sys(&format!("open /apps/{name} explicit")) == "ok" {
+        format!("Opened {label}.")
+    } else {
+        format!("Couldn’t open {label}.")
+    }
+}
+
+fn show_notes(mut sys: impl FnMut(&str) -> String) -> String {
+    if sys("set ui.whatsnew open") == "ok" && sys("home") == "ok" {
+        "Showing release notes.".into()
+    } else {
+        "Couldn’t show release notes.".into()
+    }
 }
 
 fn button(c: &mut Canvas, f: &Fonts, r: Rect, label: &str, prominent: bool) {
@@ -200,9 +220,7 @@ impl Page {
         c.fill(Rect::new(0, TRAY_TOP, 720, 1600), DARK);
         c.round_rect(Rect::new(16, TRAY_TOP+10, 704, 1576), 52., WELL);
         let (title, label) = match &self.action {
-            Some(Action::Open(_, title)) => (title.as_str(), "Open"),
             Some(Action::Os(_)) => ("System update", "Try OS change"),
-            Some(Action::OsNotes) => ("Release notes", "Show OS note"),
             Some(Action::Install(p)) => {
                 let (title, restore) = p.details();
                 (title, if restore { "Restore" } else { "Install" })
@@ -312,6 +330,14 @@ impl Page {
         None
     }
 
+    fn finish_text(&mut self, ticket: conversation::Ticket, scope: Option<&str>, text: String) {
+        let saved = match scope {
+            Some(key) => auth::with_conversation_scope(key, || self.conversation.finish(ticket, Some(&text), Some(key))),
+            None => self.conversation.finish(ticket, Some(&text), None),
+        };
+        if let Err(e) = saved { self.notice = e; }
+        self.lines.push((false, text));
+    }
     fn update(&mut self, event: Update, tx: &mpsc::SyncSender<Update>) {
         let mut ready = None;
         match event {
@@ -339,31 +365,17 @@ impl Page {
                 if invalidate { self.models.invalidate(); }
                 self.partial.clear();
                 match reply {
-                    Ok(responses::Reply::Text(t)) => {
-                        let saved = match current_scope.as_deref() {
-                            Some(key) => auth::with_conversation_scope(key, || self.conversation.finish(ticket, Some(&t), Some(key))),
-                            None => self.conversation.finish(ticket, Some(&t), None),
-                        };
-                        if let Err(e) = saved { self.notice = e; }
-                        self.lines.push((false, t));
-                    },
+                    Ok(responses::Reply::Text(t)) => self.finish_text(ticket, current_scope.as_deref(), t),
                     Ok(responses::Reply::Open(wanted)) => {
-                        self.action = app(
+                        let text = open_requested(
                             &std::fs::read_to_string("/apps/.home").unwrap_or_default(),
-                            &wanted,
-                        )
-                        .map(|(n, t)| Action::Open(n, t));
-                        self.lines.push((
-                            false,
-                            if self.action.is_some() {
-                                "Open this app?"
-                            } else {
-                                "I couldn’t find that app on Home."
-                            }
-                            .into(),
-                        ));
+                            &wanted, violet::sys,
+                        );
+                        self.finish_text(ticket, current_scope.as_deref(), text);
                     }
-                    Ok(responses::Reply::OsNotes) => { self.lines.push((false,"Show this system’s Home release note?".into())); self.action=Some(Action::OsNotes); }
+                    Ok(responses::Reply::OsNotes) => {
+                        self.finish_text(ticket, current_scope.as_deref(), show_notes(violet::sys));
+                    }
                     Ok(responses::Reply::Os(p)) => {
                         self.lines.push((false, p.summary.clone()));
                         self.action = Some(Action::Os(p));
@@ -440,6 +452,22 @@ mod agent_ui;
 pub(crate) use agent_ui::{Phone,Service};
 
 #[test]
+fn explicit_opens_use_the_home_package_and_report_the_actual_result() {
+    let catalog = "calc\tCalculator\nnotes\tNotes\nother\tNotes\n";
+    assert_eq!(open_requested(catalog, "Calculator", |command| {
+        assert_eq!(command, "open /apps/calc explicit");
+        "ok".into()
+    }), "Opened Calculator.");
+    assert_eq!(open_requested(catalog, "calc", |_| "error busy".into()), "Couldn’t open Calculator.");
+    for name in ["Notes", "missing", "../calc"] {
+        open_requested(catalog, name, |_| panic!("unexpected open"));
+    }
+    let mut calls = Vec::new();
+    assert_eq!(show_notes(|cmd| { calls.push(cmd.to_owned()); "ok".into() }), "Showing release notes.");
+    assert_eq!(calls, ["set ui.whatsnew open", "home"]);
+}
+
+#[test]
 fn only_resolve_a_unique_home_entry() {
     let catalog = "calculator\tCalculator\nsettings\tSettings\nother\tSettings\nagent\tAgent\nviolet-auth\tViolet Sign In\n../bad\tBad\n";
     assert_eq!(
@@ -474,7 +502,7 @@ fn builtin_handoffs_preserve_drafts_actions_and_submit_at_most_once() {
     page.busy = Busy::Reply;
     assert_eq!(page.receive_handoff_from(a, b), None);
     page.busy = Busy::Idle;
-    page.action = Some(Action::Open("qaorbit".into(), "Orbit Counter".into()));
+    page.action = Some(Action::Install(AppPlan::Python(projects::test_install())));
     assert_eq!(page.receive_handoff_from(a, b), None);
     page.action = None;
     page.draft = "my unfinished words".into();

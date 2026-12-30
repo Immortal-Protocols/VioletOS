@@ -552,21 +552,6 @@ impl Agent {
         } else if page.action.is_some() {
             if hit(ACTION) {
                 match page.action.take().unwrap() {
-                    Action::Open(name, _) => {
-                        let ok = violet::sys(&format!("open /apps/{name}")).starts_with("ok");
-                        page.lines.push((
-                            false,
-                            if ok {
-                                format!("Opened {name}.")
-                            } else {
-                                format!("Couldn’t open {name}.")
-                            },
-                        ));
-                    }
-                    Action::OsNotes => {
-                        let _ = violet::sys("set ui.whatsnew open");
-                        let _ = violet::sys("home");
-                    }
                     Action::Os(mut p) => {
                         page.busy = Busy::Install;
                         page.notice = "Waiting for trusted OS approval…";
@@ -757,7 +742,7 @@ mod tests {
         assert!(!a.phone_settings());
         a.composer.draft = "draft".into();
         a.composer.typing = true;
-        a.phone.as_mut().unwrap().page.action = Some(Action::Open("counter".into(),"Counter".into()));
+        a.phone.as_mut().unwrap().page.action = Some(Action::Install(AppPlan::Python(projects::test_install())));
         a.refresh_phone();
         assert!(!a.composer.typing);
         canvas.fill(canvas.bounds(), 0xffabcdef);
