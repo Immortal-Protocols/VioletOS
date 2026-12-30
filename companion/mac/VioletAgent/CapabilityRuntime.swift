@@ -8,17 +8,90 @@ import Foundation
 // MARK: - Async Serial Lane (FIFO Actor Mutex)
 
 actor AsyncSerialLane {
+    enum AcquireError: Error, Equatable {
+        case cancelled
+        case timedOut
+    }
+
+    private struct Waiter {
+        let id: UInt64
+        let timer: Task<Void, Never>?
+        let resume: (Result<Void, AcquireError>) -> Void
+    }
+
     private var isLocked = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var nextWaiterID: UInt64 = 1
+    private var waiters: [Waiter] = []
 
     func acquire() async {
         if !isLocked {
             isLocked = true
             return
         }
-        await withCheckedContinuation { cont in
-            waiters.append(cont)
+        let id = nextWaiterID
+        nextWaiterID &+= 1
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            waiters.append(Waiter(id: id, timer: nil) { _ in cont.resume() })
         }
+    }
+
+    /// Acquires the lane while respecting Swift `Task` cancellation and an optional uptime deadline.
+    /// A cancelled or expired waiter is removed before acquiring the lane so it never runs later.
+    func acquireCancellable(deadlineUptimeNs: UInt64? = nil) async throws {
+        if Task.isCancelled { throw AcquireError.cancelled }
+        if let deadline = deadlineUptimeNs, DispatchTime.now().uptimeNanoseconds >= deadline {
+            throw AcquireError.timedOut
+        }
+        if !isLocked {
+            isLocked = true
+            return
+        }
+        let id = nextWaiterID
+        nextWaiterID &+= 1
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: AcquireError.cancelled)
+                    return
+                }
+                if let deadline = deadlineUptimeNs {
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    if now >= deadline {
+                        cont.resume(throwing: AcquireError.timedOut)
+                        return
+                    }
+                    let remaining = deadline &- now
+                    let timer = Task.detached(priority: .userInitiated) { [weak self] in
+                        try? await Task.sleep(nanoseconds: max(1, remaining))
+                        await self?.failWaiter(id: id, error: .timedOut)
+                    }
+                    waiters.append(Waiter(id: id, timer: timer) { result in
+                        switch result {
+                        case .success: cont.resume()
+                        case .failure(let err): cont.resume(throwing: err)
+                        }
+                    })
+                } else {
+                    waiters.append(Waiter(id: id, timer: nil) { result in
+                        switch result {
+                        case .success: cont.resume()
+                        case .failure(let err): cont.resume(throwing: err)
+                        }
+                    })
+                }
+            }
+        } onCancel: {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                await self?.failWaiter(id: id, error: .cancelled)
+            }
+        }
+    }
+
+    private func failWaiter(id: UInt64, error: AcquireError) {
+        guard let idx = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = waiters.remove(at: idx)
+        waiter.timer?.cancel()
+        waiter.resume(.failure(error))
     }
 
     func release() {
@@ -26,13 +99,27 @@ actor AsyncSerialLane {
             isLocked = false
         } else {
             let next = waiters.removeFirst()
-            next.resume()
+            next.timer?.cancel()
+            next.resume(.success(()))
         }
     }
 
     func run<T>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
         await acquire()
         defer { release() }
+        return try await operation()
+    }
+
+    func runCancellable<T>(
+        deadlineUptimeNs: UInt64? = nil,
+        _ operation: @Sendable () async throws -> T
+    ) async throws -> T {
+        try await acquireCancellable(deadlineUptimeNs: deadlineUptimeNs)
+        defer { release() }
+        if Task.isCancelled { throw AcquireError.cancelled }
+        if let deadline = deadlineUptimeNs, DispatchTime.now().uptimeNanoseconds >= deadline {
+            throw AcquireError.timedOut
+        }
         return try await operation()
     }
 }
@@ -116,6 +203,8 @@ struct CapabilityExecutionContext: Sendable {
     // Host-only constraints. Neither can be supplied by tool arguments.
     var verifyProjectInstall = false
     var expectedAppSHA256: String?
+    var appAPISession: AppAPISessionBinding?
+    var appAPIDeadlineUptimeNs: UInt64?
 
     init(
         caller: CapabilityAudience,
@@ -491,7 +580,7 @@ final class CapabilityCoordinator: @unchecked Sendable {
                 "Capability '\(capability.rawValue)' is not permitted for caller '\(context.caller.rawValue)'."
             )
         }
-        guard context.isEmulatorTarget else {
+        guard context.isEmulatorTarget || spec.allowsPhysicalTarget else {
             throw CapabilityError.forbidden(
                 "Emulator capability '\(capability.rawValue)' cannot target a physical handset."
             )
@@ -505,6 +594,24 @@ final class CapabilityCoordinator: @unchecked Sendable {
         // Two-phase build + optional initfs patch/reboot: never hold buildLane across lifecycleLane (Red-Team #10).
         if capability == .osBuildApp {
             return try await executeOSBuildApp(argumentsData: argumentsData, context: context)
+        }
+
+        // Bind app_api to its call-entry deadline and make queue waiting cancellable so a
+        // cancelled or expired pending call never runs after waking up from inputPowerLane.
+        if capability == .appApi {
+            let deadline = context.appAPIDeadlineUptimeNs
+                ?? (DispatchTime.now().uptimeNanoseconds &+ AppAPIWire.defaultTimeoutNs)
+            var scopedContext = context
+            scopedContext.appAPIDeadlineUptimeNs = deadline
+            do {
+                return try await inputPowerLane.runCancellable(deadlineUptimeNs: deadline) { [backend, scopedContext] in
+                    try await backend.execute(capability: capability, argumentsData: argumentsData, context: scopedContext)
+                }
+            } catch AsyncSerialLane.AcquireError.cancelled {
+                return .json(Data("{\"errorCode\":\"cancelled\",\"ok\":false,\"status\":\"failed\"}".utf8))
+            } catch AsyncSerialLane.AcquireError.timedOut {
+                return .json(Data("{\"errorCode\":\"timeout\",\"ok\":false,\"status\":\"failed\"}".utf8))
+            }
         }
 
         // Built-in ROM app replacement runs on lifecycleLane; user VBDL1 install runs on ramTransferLane.

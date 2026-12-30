@@ -797,6 +797,24 @@ def cmd_ctl(args: argparse.Namespace) -> int:
     if sub == "glass" and args.glass_cmd == "status":
         print(json.dumps(_ctl_json(sock_path, "GET", "/v1/glass/status", auth_token=auth_token), indent=2))
         return 0
+
+    if sub == "app-api":
+        api_sub = args.app_api_cmd
+        if api_sub == "discover":
+            res = _ctl_json(sock_path, "POST", "/v1/app-api", {"action": "discover"}, auth_token=auth_token)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok", False) else 1
+        if api_sub == "call":
+            if args.payload is not None and args.hex is not None:
+                raise SystemExit("Pass either --payload or --hex, not both")
+            payload: dict[str, object] = {"action": "call", "pid": args.pid, "method": args.method}
+            if args.payload is not None:
+                payload["payloadText"] = args.payload
+            elif args.hex is not None:
+                payload["payloadHex"] = args.hex
+            res = _ctl_json(sock_path, "POST", "/v1/app-api", payload, auth_token=auth_token)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok", False) else 1
     if sub == "accel":
         if args.retry_hvf:
             print(json.dumps(_ctl_json(sock_path, "POST", "/v1/accel", {"retryHVF": True}, auth_token=auth_token), indent=2))
@@ -972,6 +990,15 @@ def build_parser() -> argparse.ArgumentParser:
     c_glass = csp.add_parser("glass")
     glass_sp = c_glass.add_subparsers(dest="glass_cmd", required=True)
     glass_sp.add_parser("status")
+
+    c_app_api = csp.add_parser("app-api", help="Discover and invoke foreground violet::app_api operations")
+    app_api_sp = c_app_api.add_subparsers(dest="app_api_cmd", required=True)
+    app_api_sp.add_parser("discover")
+    c_api_call = app_api_sp.add_parser("call")
+    c_api_call.add_argument("pid", type=int)
+    c_api_call.add_argument("method")
+    c_api_call.add_argument("--payload", help="UTF-8 text payload (mutually exclusive with --hex)")
+    c_api_call.add_argument("--hex", help="Hex payload or '-' (mutually exclusive with --payload)")
 
     c_accel = csp.add_parser("accel", help="Query or configure emulator accelerator policy (auto|hvf|tcg)")
     c_accel.add_argument("policy", nargs="?", choices=("auto", "hvf", "tcg"), help="Accelerator policy")
