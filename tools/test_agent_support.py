@@ -1,7 +1,9 @@
-"""Standard Agent build defaults and immutable support asset staging."""
+"""Standard Agent defaults and offline immutable support kits."""
 import copy
 import json
 from pathlib import Path
+import subprocess
+import shutil
 import sys
 import tempfile
 import unittest
@@ -9,18 +11,18 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_support as support
 import vbundle
-import publish_ota
+
+
+def bundle(root, name, content=b"#!/bin/python3\n"):
+    folder = root / (name + "-src")
+    folder.mkdir(exist_ok=True)
+    (folder / "run.py").write_bytes(content)
+    path = root / (name + ".vbdl")
+    path.write_bytes(vbundle.pack_bundle(folder, "run.py", "caps:\n"))
+    return path
 
 
 class AgentSupport(unittest.TestCase):
-    def bundle(self, root, name):
-        folder = root / name
-        folder.mkdir()
-        (folder / "run.py").write_text("#!/bin/python3\n")
-        path = root / (name + ".vbdl")
-        path.write_bytes(vbundle.pack_bundle(folder, "run.py", "caps:\n"))
-        return path
-
     def test_handsets_have_both_modes_without_private_build_flags(self):
         for board in ("play", "pure"):
             env = {}
@@ -38,18 +40,19 @@ class AgentSupport(unittest.TestCase):
         good = support.manifest()
         for edit in (lambda v: v["packages"].pop(),
                      lambda v: v["packages"].append(v["packages"][0]),
-                     lambda v: v["packages"][0].update(url="http://untrusted/voice"),
+                     lambda v: v["packages"][0].update(file="../outside.vbdl"),
+                     lambda v: v["packages"][0].update(file="/absolute.vbdl"),
+                     lambda v: v["packages"][0].update(package="unversioned"),
+                     lambda v: v["packages"][0].update(url="unexpected"),
                      lambda v: v["packages"][0].update(bytes=513 << 20)):
             value = copy.deepcopy(good)
             edit(value)
-            if len(value["packages"]) == len(good["packages"]) - 1:
-                value["packages"] = [p for p in value["packages"] if p["name"] != "agent-zoey"]
             with self.assertRaises(ValueError):
                 support.validate(value)
 
     def test_chunk_corruption_is_detected_even_when_metadata_pin_is_unchanged(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = self.bundle(Path(folder), "voice")
+            path = bundle(Path(folder), "voice")
             support.bundle_identity(path)
             raw = bytearray(path.read_bytes())
             raw[-1] ^= 1
@@ -57,28 +60,41 @@ class AgentSupport(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Corrupt"):
                 support.bundle_identity(path)
 
-    def test_release_kit_preserves_exact_objects_and_contains_no_local_paths(self):
+    def test_local_kit_preserves_exact_objects_and_contains_no_host_paths(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            inputs = {name: self.bundle(root, name) for name in support.REQUIRED}
-            path = support.stage(inputs, root / "out", "https://example.test/os/support")
+            inputs = {name: bundle(root, name) for name in support.REQUIRED}
+            path = support.stage(inputs, root / "out")
             value = support.manifest(path)
             self.assertEqual({r["name"] for r in value["packages"]}, support.REQUIRED)
             self.assertNotIn(folder, path.read_text())
             for row in value["packages"]:
-                staged = root / "out" / row["sha256"] / (row["name"] + ".vbdl")
+                staged = root / "out" / row["file"]
                 self.assertEqual(staged.read_bytes(), inputs[row["name"]].read_bytes())
-                self.assertIn(row["sha256"], row["url"])
-            support.stage(inputs, root / "out", "https://example.test/os/support", path)
+                self.assertEqual(len(row["package"]), 12)
+                self.assertEqual(row["package"], support.PREFIX[row["name"]] + row["sha256"][:9])
+            support.stage(inputs, root / "out", path)
 
-    def test_publisher_reads_the_manifest_from_the_image(self):
-        text = json.dumps(support.manifest()).encode()
-        name = b"etc/agent-support.json\0"
-        fields = [0, 0o100444, 0, 0, 1, 0, len(text), 0, 0, 0, 0, len(name), 0]
-        header = b"070701" + b"".join(f"{n:08x}".encode() for n in fields)
-        archive = header + name
-        archive += bytes(-len(archive) % 4) + text
-        self.assertEqual(json.loads(publish_ota._image_field(archive, name)), support.manifest())
+    def test_generated_runtime_rows_have_compiler_checked_binary_pins(self):
+        value = support.manifest()
+        source = support.rust_source(value)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "rows.rs"
+            path.write_text("#![no_std]\n" + source)
+            tool = shutil.which("rustc")
+            if not tool:
+                self.skipTest("host rustc unavailable")
+            subprocess.run([tool, str(path), "--crate-type", "lib", "--emit", "metadata", "-o", str(Path(folder) / "rows.rmeta")], check=True, capture_output=True)
+
+    def test_local_paths_cannot_follow_an_object_link_out_of_the_kit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            row = support.manifest()["packages"][0]
+            path = root / row["file"]
+            path.parent.mkdir(parents=True)
+            path.symlink_to(Path(folder).parent / "outside.vbdl")
+            with self.assertRaisesRegex(ValueError, "escapes"):
+                support.object_path(root, row)
 
 
 if __name__ == "__main__":
