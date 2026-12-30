@@ -113,7 +113,7 @@ fn titles_path(base: &str) -> std::path::PathBuf {
 /// Only the name Notes shows, never a preview or text from a later line.
 fn title(text: &str) -> Option<&str> {
     let first = text.split(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']).next()?.trim();
-    let name = &first[..first.floor_char_boundary(note_search::MAX_TITLE_BYTES.min(first.len()))];
+    let name = &first[..violet::boundary::place(&first, note_search::MAX_TITLE_BYTES)];
     (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name)
 }
 

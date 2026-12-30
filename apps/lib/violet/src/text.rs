@@ -15,6 +15,8 @@ const MAX_GLYPH_CACHE: usize = 4096;
 const MAX_ADVANCE_CACHE: usize = 4096;
 
 /// Byte ends of text characters and complete supported emoji, for fields that wrap inside words.
+/// A wrapping unit, not the logical character boundary (see `crate::boundary`):
+/// consolidating the two is the next step, with the wrapping rules.
 pub fn cluster_ends(text: &str) -> impl Iterator<Item = usize> + '_ {
     let mut at = 0;
     std::iter::from_fn(move || {
@@ -341,7 +343,7 @@ impl Face {
             return s.to_string();
         }
         let mut text = s.to_string();
-        while emoji::pop(&mut text) && !text.is_empty() {
+        while crate::boundary::pop(&mut text) && !text.is_empty() {
             let t = text.trim_end().to_string() + "…";
             if self.width(&t) <= width {
                 return t;

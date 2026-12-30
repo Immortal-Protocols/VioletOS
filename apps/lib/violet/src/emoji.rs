@@ -140,29 +140,6 @@ pub(crate) fn units_to(text: &str) -> impl Iterator<Item = (usize, Unit)> + '_ {
     })
 }
 
-/// The previous caret stop: a complete supported emoji sequence or one character.
-pub(crate) fn last_start(text: &str) -> Option<usize> {
-    let last = text.chars().next_back()?;
-    if !last.is_ascii() {
-        if let Some(atlas) = atlas() {
-            let mut first = None;
-            for (at, _) in text.char_indices().rev() {
-                if text.len() - at > atlas.max_bytes { break; }
-                if atlas.lookup.contains_key(&text[at..]) { first = Some(at); }
-            }
-            if first.is_some() { return first; }
-        }
-    }
-    Some(text.len() - last.len_utf8())
-}
-
-/// Remove a complete supported emoji sequence, otherwise the last character.
-pub(crate) fn pop(text: &mut String) -> bool {
-    let Some(at) = last_start(text) else { return false };
-    text.truncate(at);
-    true
-}
-
 /// Draw the native pixels with nearest-neighbor scaling and the same clipping as text.
 pub(crate) fn draw(c: &mut Canvas, glyph: u16, x: i32, top: i32, size: i32, ink: Color) {
     if size <= 0 || !Rect::new(x, top, x + size, top + size).touches(c.clip()) { return; }
@@ -199,13 +176,13 @@ mod tests {
             assert!(!e.name.is_empty());
             assert_eq!(prefix(e.text), Some((e.text.len(), e.glyph)));
             let mut text = format!("a{}", e.text);
-            assert!(pop(&mut text));
+            assert!(crate::boundary::pop(&mut text));
             assert_eq!(text, "a");
         }
         for s in ["😀", "👍🏽", "🇺🇸", "1️⃣", "👨‍👩‍👧‍👦", "❤️"] {
             assert!(matches!(units(s).collect::<Vec<_>>().as_slice(), [Unit::Emoji(_)]), "{s}");
             let mut text = format!("a{s}");
-            assert!(pop(&mut text));
+            assert!(crate::boundary::pop(&mut text));
             assert_eq!(text, "a");
         }
         assert!(matches!(units("©©️⚙︎").collect::<Vec<_>>().as_slice(),
