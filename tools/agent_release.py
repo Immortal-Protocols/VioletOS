@@ -17,6 +17,7 @@ import tempfile
 import zipfile
 import zlib
 import agent_support as support
+import pure_initfs
 
 MAX_OS = (96 << 20) + 512
 MAX_MANIFEST = 128 << 10
@@ -49,9 +50,12 @@ def _cpio_manifests(raw):
 
 
 def image_manifest(image):
-    """Read the actual raw or bounded VGZ1 initfs in an already verified image."""
-    found = _cpio_manifests(image)
-    at = image.find(b"VGZ1")
+    """Read the raw, VGZ1 or VLZ1 initfs in an already verified image."""
+    archive = pure_initfs.archive_from_image(image)
+    found = _cpio_manifests(archive if archive is not None else image)
+    # A decoded Pure archive can itself contain packed files. As on the
+    # VGZ1 path, read only the manifest in the outer ramdisk.
+    at = -1 if archive is not None else image.find(b"VGZ1")
     while at >= 0:
         if image[at + 8:at + 10] == b"\x1f\x8b" and at + 8 <= len(image):
             length = int.from_bytes(image[at + 4:at + 8], "little")

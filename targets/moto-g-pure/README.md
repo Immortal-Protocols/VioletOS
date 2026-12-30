@@ -220,9 +220,22 @@ Every image flashed, all to `boot_b` with `moto-flash` (sparse, saved data kept)
 
 The boot history now tells which loader got how far: the AArch64 loader records 21, 22 and 23 for the 32-bit loader's 1-3 (the supervisor and Storage add 4-6 in both), and a handoff it refuses as 40 + the check that failed (60 + it when the device tree was not in x0), so a 32-bit boot after a failed 64-bit one reports it as `previous_boot_stage`. USB request 0x59 (`moto-debug`: `word_bits`, `entry_el`, `last_fault`, `boot_disk`) says which architecture answered. `make moto64` builds with `targets/moto-g-pure/build64.py --probe-stage N` for the fast-boot-flag probes (1 C entered, 2 handoff checked, 3 history opened, 4 before the kernel). `python3 targets/moto-g-pure/test_boot.py --arch aarch64` (after `make moto` and `make qemu-image`, about 10 s) boots the same loader and supervisor on QEMU's AArch64 kernel with as many cores as the handset image is built for (one by default; QEMU's own image has four, so the script builds a QEMU kernel for the handset's count once, in `build/sel4/qemu-aarch64-1core`), entered at EL2 away from its link address, and checks the entry level, the four supervisor stages, Home on the scanout and Radio's memory IPC through the kernel extension.
 
-### Building an image that fits (December 22, 2026)
+### Building an image that fits
 
-Three limits bound the 64-bit image. Service sizes below are from December 29, 2026 (Rust 1.91.1):
+Run `make moto` with the [stock inputs](../../README.md#handset). The
+64-bit Pure uses a [VLZ1 ramdisk](ramdisk.md) so the base apps, including
+Python, Ladybird, Hypernova and Bitchat, fit below the 16 MiB storage marker.
+The marker applies to the entire Android v2 payload, including the compressed
+kernel, device tree and padding. Keep the ramdisk and Open Runtime together.
+
+`make moto VIOLET_OPEN_SKIP=bitchat` drops just that app. Bluetooth remains
+in the service catalog and Settings checks for the controller. The independent
+limit on a catalog bank still prevents single-service installs with all 16
+services. See [measurements and verification](ramdisk.md#host-checks).
+
+#### Earlier VGZ1 builds (December 22–29, 2026)
+
+Three limits bounded those images. Service sizes below are from December 29, 2026 (Rust 1.91.1).
 
 | Limit | With `VIOLET_OPEN_OPT=s` | Default build |
 | --- | --- | --- |

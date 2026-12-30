@@ -443,9 +443,7 @@ static bool own_stack(unsigned id) {
 static unsigned package_window(unsigned id) {
   return id == RUNTIME ? 0x38000 : id == OPEN_RT ? OPEN_WINDOW : own_stack(id) ? SERVICE_WINDOW : 0x3e000;
 }
-// A package's signed ABI word names its architecture in the top byte
-// (image/packages/package_format.py ARCH_ABI): none for AArch32, 0x64 for
-// AArch64. Only exact words of this supervisor's own architecture are accepted.
+// Signed ABI top byte (image/packages/package_format.py): 0 for AArch32, 0x64 for AArch64.
 #define ABI_ARCH (VM_AARCH64 ? 0x64000000u : 0u)
 extern void package_sha256(const unsigned char *, size_t, unsigned char *);
 #ifdef VIOLET_MOTO
@@ -469,6 +467,8 @@ static bool valid_package(const struct package *p, unsigned limit) {
   if (limit < sizeof(*p) + SIGNATURE) return false;
   bool abi_ok=p->abi==((p->id==RUNTIME ? 2u : 1u) | ABI_ARCH);
 #ifdef VIOLET_MOTO
+  // A boot_a update may leave an older Open Runtime in boot_b that cannot read VLZ1.
+  if (VM_AARCH64 && p->id == OPEN_RT) abi_ok = p->abi == (7 | ABI_ARCH);
   if (p->id == TOUCH && p->abi == TOUCH_ASSET_ABI) abi_ok = true;
   // The handset's Radio: ABI 3 has 128 KiB of private RAM, ABI 4 has 192 KiB.
   if (p->id==RADIO && (p->abi==(3|ABI_ARCH) || p->abi==(4|ABI_ARCH))) abi_ok=true;

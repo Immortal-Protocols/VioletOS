@@ -2771,8 +2771,8 @@ impl Runtime {
                     (" open=", super::hci::is_open() as u64),
                     (" host=", ready as u64),
                     (" bonds=", bonds as u64),
-                    // (whether this board's Radio drives a controller at all: off is not the same as not there)
-                    (" here=", cfg!(any(moto_board, fogona_board)) as u64),
+                    // An off controller is present. A bring-up image can omit the service.
+                    (" here=", cfg!(all(any(moto_board, fogona_board), not(no_bluetooth))) as u64),
                 ]);
                 s.push('\n');
                 s

@@ -1672,6 +1672,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("audio_host", "runtime/open/tests/audio_host.rs", "build/tests/audio_host", [], [], None, 15),
         ("power_policy", "services/power/policy.rs", "build/tests/power_policy", [], [], None, 15),
         ("power_motor", "services/power/motor.rs", "build/tests/power_motor", [], [], None, 15),
+        ("pure_initfs_host", "runtime/open/pure_initfs.rs", "build/tests/pure_initfs_host", [], [], None, 15),
         ("haptic_host", "runtime/open/haptic.rs", "build/tests/haptic_host", [], [], None, 15),
         ("motion_draw", "runtime/open/motion_draw.rs", "build/tests/motion_draw", [], [], None, 15),
         ("gpu_clock", "targets/moto-g-play-2024/test_gpu_clock.rs", "build/tests/gpu_clock", ["-O"], [], None, 15),

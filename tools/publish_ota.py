@@ -54,6 +54,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import daily_release  # noqa: E402
 import ota_bundle  # noqa: E402
 import ota_feed  # noqa: E402
+import pure_initfs  # noqa: E402
 import r2_guard  # noqa: E402
 import sign  # noqa: E402
 
@@ -189,10 +190,12 @@ def _image_field(image: bytes, name: bytes) -> str | None:
     """A source stamp a built image embeds, or None.
 
     tools/build_initfs.py writes it to etc/violet-commit in the initfs (system
-    v17 and later). A handset image carries the initfs as "VGZ1", the gzip
-    length, then the gzip of the cpio archive; other images carry the archive
-    as it is.
+    v17 and later). A handset carries a compressed VGZ1 or VLZ1 ramdisk.
+    Other images carry the archive as it is.
     """
+    archive = pure_initfs.archive_from_image(image)
+    if archive is not None:
+        return _cpio_field(archive, name)
     found = _cpio_field(image, name)
     at = image.find(b"VGZ1")
     while found is None and at >= 0:
