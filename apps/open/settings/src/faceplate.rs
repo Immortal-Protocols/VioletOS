@@ -1019,7 +1019,9 @@ fn link(st: &Status) -> Vec<Part> {
         if usable { Act::Relay(!on) } else { Act::None },
         Lamp::None,
     )];
+    let problem = pages::relay_problem(st.relay_failure);
     let state = match st.relay.as_str() {
+        _ if problem.is_some() => None,
         "online" => Some(("Online through your phone", Lamp::On)),
         "joined" => Some(("Your phone joined", Lamp::Link)),
         "waiting" => Some(("Waiting for your phone", Lamp::Busy)),
@@ -1030,6 +1032,9 @@ fn link(st: &Status) -> Vec<Part> {
     };
     if let (true, Some((word, lamp))) = (usable && on, state) {
         net.push((Row::new(word), Act::None, lamp));
+    }
+    if let (true, Some(problem)) = (usable && on, problem) {
+        net.push((Row::new("No internet yet").caption(problem), Act::None, Lamp::Fault));
     }
     if usable && st.relay_again {
         net.push((Row::new("Pair your iPhone again").caption("Phone internet is now encrypted, with a new code"), Act::None, Lamp::Fault));

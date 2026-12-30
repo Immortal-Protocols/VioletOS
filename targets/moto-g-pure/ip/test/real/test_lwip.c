@@ -22,7 +22,12 @@ static unsigned now_ms = 1000, seed = 1;
 unsigned radio_monotonic_ms(void) { return now_ms; }
 u32_t sys_now(void) { return now_ms; }
 unsigned radio_ip_random(void) { return seed = seed * 1103515245 + 12345; }
-int station_relay_info(unsigned char *password, unsigned *len) { return 0; }
+int station_relay_key(unsigned char key[32]) { return 0; }
+int relay_link_hello(struct relay_link *l, const unsigned char key[32], unsigned char out[RELAY_HELLO]) { return 0; }
+enum relay_result relay_link_answer(struct relay_link *l, const unsigned char *in, size_t n, size_t *used) { return RELAY_BAD; }
+unsigned relay_link_seal(struct relay_link *l, unsigned char *record, unsigned n) { return 0; }
+void relay_link_sent(struct relay_link *l) {}
+int relay_link_open(struct relay_link *l, unsigned char *sealed, unsigned n) { return -1; }
 
 // ---- The network ------------------------------------------------------------
 static struct netif nif;

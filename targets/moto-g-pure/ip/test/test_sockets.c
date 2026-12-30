@@ -14,10 +14,44 @@ struct netif *netif_default;
 static unsigned now_ms, live_pbufs, live_tcp, live_udp, refuse_writes, no_pcbs;
 unsigned radio_monotonic_ms(void) { return now_ms; }
 static int relay_known = 1;
-int station_relay_info(unsigned char *password, unsigned *len) {
-  memcpy(password, "secret-pass", 11);
-  *len = 11;
+int station_relay_key(unsigned char key[32]) {
+  memset(key, 7, 32);
   return relay_known;
+}
+// A stand-in for relay_link.c (test_relay_link.c has the real one): records
+// have its form and its order, and what they carry is not in the clear.
+int relay_link_hello(struct relay_link *l, const unsigned char key[32], unsigned char out[RELAY_HELLO]) {
+  assert(key[0] == 7 && key[31] == 7);
+  memset(l, 0, sizeof *l);
+  memset(out, 0, RELAY_HELLO);
+  memcpy(out, "VRLK\2", 5);
+  return 1;
+}
+enum relay_result relay_link_answer(struct relay_link *l, const unsigned char *in, size_t n, size_t *used) {
+  if (memcmp(in, "VRLK", n < 4 ? n : 4)) return RELAY_BAD;
+  if (n < 6) return RELAY_MORE;
+  if (in[4] != 2) return RELAY_UPDATE_PHONE;
+  if (in[5]) return RELAY_WRONG_CODE;
+  if (n < RELAY_ANSWER) return RELAY_MORE;
+  *used = RELAY_ANSWER;
+  return RELAY_UP;
+}
+static unsigned fake_seal(uint64_t count, unsigned char *r, unsigned n) {
+  r[0] = (n + RELAY_TAG) >> 8;
+  r[1] = n + RELAY_TAG;
+  for (unsigned k = 0; k < n; k++) r[RELAY_HEAD + k] ^= 0x55;
+  for (unsigned k = 0; k < RELAY_TAG; k++) r[RELAY_HEAD + n + k] = count + k;
+  return RELAY_HEAD + n + RELAY_TAG;
+}
+unsigned relay_link_seal(struct relay_link *l, unsigned char *record, unsigned n) { return fake_seal(l->way[0].count, record, n); }
+void relay_link_sent(struct relay_link *l) { l->way[0].count++; }
+int relay_link_open(struct relay_link *l, unsigned char *b, unsigned n) {
+  n -= RELAY_TAG;
+  for (unsigned k = 0; k < RELAY_TAG; k++)
+    if (b[n + k] != (unsigned char)(l->way[1].count + k)) return -1;
+  l->way[1].count++;
+  for (unsigned k = 0; k < n; k++) b[k] ^= 0x55;
+  return n;
 }
 void sys_check_timeouts(void) {}
 
@@ -713,61 +747,100 @@ static void an_answer_for_an_earlier_connect_is_ignored(void) {
   assert(state(0) == CONNECTING && pcb_of(0) && !s[0].connected && !s[0].failed);
 }
 
-// Feed the relay's reply a byte at a time, a poll between each.
-static void relay_says(int i, const unsigned char *reply, unsigned n) {
-  for (unsigned k = 0; k < n; k++) {
-    assert(net_deliver(pcb_of(i), reply + k, 1) == ERR_OK);
+// Violet Relay's side of a link: deliver bytes one at a time with a poll
+// between each, make its records, and read the phone's from what was sent.
+static void relay_says(int i, const void *reply, unsigned n) {
+  for (unsigned k = 0; k < n && pcb_of(i); k++) {
+    net_deliver(pcb_of(i), (const unsigned char *)reply + k, 1);
     poll();
   }
 }
+static unsigned char wire[RX * 2];
+static unsigned relay_record(uint64_t count, unsigned at, const void *data, unsigned n) {
+  memcpy(wire + at + RELAY_HEAD, data, n);
+  return at + fake_seal(count, wire + at, n);
+}
+// The phone's record at *at in what it sent, opened: its length, or -1.
+static int phone_record(struct tcp_pcb *pcb, uint64_t count, unsigned *at, unsigned char *out) {
+  unsigned n = pcb->out[*at] << 8 | pcb->out[*at + 1];
+  if (*at + RELAY_HEAD + n > pcb->out_len || n < RELAY_TAG) return -1;
+  n -= RELAY_TAG;
+  for (unsigned k = 0; k < RELAY_TAG; k++) assert((unsigned char)pcb->out[*at + RELAY_HEAD + n + k] == (unsigned char)(count + k));
+  for (unsigned k = 0; k < n; k++) out[k] = pcb->out[*at + RELAY_HEAD + k] ^ 0x55;
+  *at += RELAY_HEAD + n + RELAY_TAG;
+  return n;
+}
+static const unsigned char taken_answer[RELAY_ANSWER] = "VRLK\2";
+static const unsigned char socks_ok[12] = {5, 0, 5, 0, 0, 1};
+static struct tcp_pcb *relay_dialled(int i, unsigned ip, unsigned port, const char *name) {
+  online = 2;
+  poll();
+  start(i, CMD_CONNECT, ip, port, name);
+  poll();
+  struct tcp_pcb *pcb = pcb_of(i);
+  assert(remote(pcb) == ip4(192, 168, 77, 2) && pcb->port == 1081 && asked_count == 0);
+  net_connected(pcb);
+  poll();
+  return pcb;
+}
+static struct tcp_pcb *relay_open(int i) {
+  struct tcp_pcb *pcb = relay_dialled(i, 0, 443, "example.com");
+  net_deliver(pcb, taken_answer, sizeof taken_answer);
+  poll();
+  net_deliver(pcb, wire, relay_record(0, 0, socks_ok, sizeof socks_ok));
+  poll();
+  assert(state(i) == OPEN && slot(i)->rx_head == 0);
+  net_ack(pcb);
+  return pcb;
+}
+
 static void relay_handshake_in_pieces(void) {
   fresh();
   online = 2;
   poll();
   start(0, CMD_CONNECT, 0, 443, "example.com");
   poll();
+  assert(pcb_of(0)->out_len == 0);  // nothing is said before the connection is up
   struct tcp_pcb *pcb = pcb_of(0);
-  assert(remote(pcb) == ip4(192, 168, 77, 2) && pcb->port == 1081 && asked_count == 0);
-  poll();
-  assert(pcb->out_len == 0);  // nothing is said before the connection is up
   net_connected(pcb);
   poll();
-  assert(pcb->out_len == 3 && !memcmp(pcb->out, "\5\1\2", 3));
-  relay_says(0, (const unsigned char *)"\5\2", 2);
-  assert(pcb->out_len == 3 + 20 && !memcmp(pcb->out + 3, "\1\6violet\13secret-pass", 20));
-  relay_says(0, (const unsigned char *)"\1\0", 2);
-  static const unsigned char request[] = "\5\1\0\3\13example.com\1\273";
-  assert(pcb->out_len == 23 + 18 && !memcmp(pcb->out + 23, request, 18));
+  // The link comes first: an old Violet Relay, which waits for a 5, hangs up.
+  assert(pcb->out_len == RELAY_HELLO && !memcmp(pcb->out, "VRLK\2", 5));
+  relay_says(0, taken_answer, sizeof taken_answer);
+  // SOCKS5's greeting without a password and the request, in one record.
+  static const unsigned char request[] = "\5\1\0\5\1\0\3\13example.com\1\273";
+  unsigned char buf[64];
+  unsigned at = RELAY_HELLO;
+  assert(phone_record(pcb, 0, &at, buf) == 21 && !memcmp(buf, request, 21) && at == pcb->out_len);
+  for (unsigned k = 0; k + 7 <= pcb->out_len; k++) assert(memcmp(pcb->out + k, "example", 7));
   assert(state(0) == CONNECTING);
-  // The reply (an IPv4 bound address) and the server's first bytes in one segment.
-  unsigned char reply[15] = {5, 0, 0, 1, 0, 0, 0, 0, 0, 0, 'H', 'E', 'L', 'L', 'O'};
-  relay_says(0, reply, 9);
+  // The reply and the server's first bytes in one record.
+  unsigned char reply[17] = {5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0, 'H', 'E', 'L', 'L', 'O'};
+  unsigned n = relay_record(0, 0, reply, sizeof reply);
+  relay_says(0, wire, n - 1);
   assert(state(0) == CONNECTING && slot(0)->rx_head == 0);
-  assert(net_deliver(pcb, reply + 9, 6) == ERR_OK);
+  // The rest of it, and part of the next.
+  unsigned more = relay_record(1, n, "200", 3);
+  assert(net_deliver(pcb, wire + n - 1, more - n - 1) == ERR_OK);
   poll();
-  assert(state(0) == OPEN);
-  unsigned char buf[32];
-  assert(app_read(0, buf, sizeof buf) == 5 && !memcmp(buf, "HELLO", 5));
-  // After the handshake the bytes are the app's, both ways.
+  assert(state(0) == OPEN && app_read(0, buf, sizeof buf) == 5 && !memcmp(buf, "HELLO", 5));
+  assert(net_deliver(pcb, wire + more - 2, 2) == ERR_OK);
+  poll();
+  assert(app_read(0, buf, sizeof buf) == 3 && !memcmp(buf, "200", 3));
   app_send(0, "GET /", 5);
   poll();
-  assert(pcb->out_len == 41 + 5 && !memcmp(pcb->out + 41, "GET /", 5));
-  assert(net_deliver(pcb, "200", 3) == ERR_OK);
-  assert(app_read(0, buf, sizeof buf) == 3 && !memcmp(buf, "200", 3));
+  assert(phone_record(pcb, 1, &at, buf) == 5 && !memcmp(buf, "GET /", 5) && at == pcb->out_len);
   poll();
   assert(pcb->rcv_wnd == TCP_WND && live_pbufs == 0);
 
-  // By address, with a domain-name bound address in the reply.
-  start(1, CMD_CONNECT, ip4(8, 8, 4, 4), 53, NULL);
-  poll();
-  pcb = pcb_of(1);
-  net_connected(pcb);
-  poll();
-  relay_says(1, (const unsigned char *)"\5\2\1\0", 4);
-  assert(pcb->out_len == 23 + 10 && !memcmp(pcb->out + 23, "\5\1\0\1\10\10\4\4\0\65", 10));
-  relay_says(1, (const unsigned char *)"\5\0\0\3\3abc\0\0", 9);
+  // By address, with a domain-name bound address in the reply, in two records.
+  pcb = relay_dialled(1, ip4(8, 8, 4, 4), 53, NULL);
+  relay_says(1, taken_answer, sizeof taken_answer);
+  at = RELAY_HELLO;
+  assert(phone_record(pcb, 0, &at, buf) == 13 && !memcmp(buf, "\5\1\0\5\1\0\1\10\10\4\4\0\65", 13));
+  relay_says(1, wire, relay_record(0, 0, "\5\0\5\0\0\3\3abc\0", 11));
   assert(state(1) == CONNECTING);
-  relay_says(1, (const unsigned char *)"\0", 1);
+  relay_says(1, wire, relay_record(1, 0, "\0", 1));
   assert(state(1) == OPEN && slot(1)->rx_head == 0);
 }
 
@@ -775,41 +848,49 @@ static void relay_refusals_and_stalls(void) {
   static const struct {
     const char *said;
     unsigned n, error;
-  } cases[] = {
-      {"\5\377", 2, E_REFUSED},                // no acceptable method
-      {"\5\2\1\1", 4, 13},                     // wrong password
-      {"\5\2\1\0\5\5\0\1", 8, E_REFUSED},      // connection refused
-      {"\5\2\1\0\5\4\0\1", 8, E_UNREACH},      // host unreachable
-      {"\5\2\1\0\5\3\0\1", 8, E_NETUNREACH},   // network unreachable
-      {"\5\2\1\0\5\6\0\1", 8, E_TIMEOUT},      // TTL expired
-      {"\5\2\1\0\5\0\0\7", 8, E_REFUSED},      // an address type that does not exist
-      {"\5\2\1\0\4\0\0\1", 8, E_REFUSED},      // not SOCKS5
+  } links[] = {
+      {"\5\377", 2, E_REFUSED},          // SOCKS5 without a link: never taken up
+      {"\5\0\5\0\0\1", 6, E_REFUSED},
+      {"VRLK\2\1", 6, E_ACCES},          // another pairing code
+      {"VRLK\3\2", 6, E_ACCES},          // another version
+      {"HTTP/1.1", 8, E_REFUSED},
+  }, answers[] = {
+      {"\5\377", 2, E_REFUSED},             // no acceptable method
+      {"\5\2", 2, E_REFUSED},               // it wants a password: there is none
+      {"\5\0\5\5\0\1", 6, E_REFUSED},       // connection refused
+      {"\5\0\5\4\0\1", 6, E_UNREACH},       // host unreachable
+      {"\5\0\5\3\0\1", 6, E_NETUNREACH},    // network unreachable
+      {"\5\0\5\6\0\1", 6, E_TIMEOUT},       // TTL expired
+      {"\5\0\5\0\0\7", 6, E_REFUSED},       // an address type that does not exist
+      {"\5\0\4\0\0\1", 6, E_REFUSED},       // not SOCKS5
   };
-  for (unsigned c = 0; c < sizeof cases / sizeof *cases; c++) {
+  for (unsigned c = 0; c < sizeof links / sizeof *links; c++) {
     fresh();
-    online = 2;
-    poll();
-    start(0, CMD_CONNECT, 0, 443, "example.com");
-    poll();
-    net_connected(pcb_of(0));
-    poll();
-    for (unsigned k = 0; k < cases[c].n && pcb_of(0); k++) {
-      net_deliver(pcb_of(0), cases[c].said + k, 1);
-      poll();
-    }
-    assert(state(0) == FAILED && slot(0)->error == cases[c].error && live_tcp == 0 && live_pbufs == 0);
+    relay_dialled(0, 0, 443, "example.com");
+    relay_says(0, links[c].said, links[c].n);
+    assert(state(0) == FAILED && slot(0)->error == links[c].error && live_tcp == 0 && live_pbufs == 0);
   }
-  // A relay that stops answering at each step; one that hangs up; one unknown.
-  for (unsigned said = 0; said <= 4; said += 2) {
+  for (unsigned c = 0; c < sizeof answers / sizeof *answers; c++) {
     fresh();
-    online = 2;
-    poll();
-    start(0, CMD_CONNECT, 0, 443, "example.com");
-    start(1, CMD_CONNECT, 0, 443, "example.org");
-    poll();
-    net_connected(pcb_of(0));
-    poll();
-    relay_says(0, (const unsigned char *)"\5\2\1\0", said);
+    relay_dialled(0, 0, 443, "example.com");
+    relay_says(0, taken_answer, sizeof taken_answer);
+    relay_says(0, wire, relay_record(0, 0, answers[c].said, answers[c].n));
+    assert(state(0) == FAILED && slot(0)->error == answers[c].error && live_tcp == 0 && live_pbufs == 0);
+  }
+  // SOCKS5's answers outside the link, after it is up, are not records.
+  fresh();
+  relay_dialled(0, 0, 443, "example.com");
+  relay_says(0, taken_answer, sizeof taken_answer);
+  relay_says(0, socks_ok, sizeof socks_ok);
+  assert(state(0) == FAILED || state(0) == CONNECTING);
+  now_ms += RELAY_MS;
+  poll();
+  assert(state(0) == FAILED);
+  // A relay that stops answering at each step; one that hangs up; one unknown.
+  for (unsigned said = 0; said <= RELAY_ANSWER; said += RELAY_ANSWER / 2) {
+    fresh();
+    relay_dialled(0, 0, 443, "example.com");
+    relay_says(0, taken_answer, said);
     now_ms += RELAY_MS - 1;
     poll();
     assert(state(0) == CONNECTING);
@@ -818,12 +899,7 @@ static void relay_refusals_and_stalls(void) {
     assert(state(0) == FAILED && slot(0)->error == E_TIMEOUT);
   }
   fresh();
-  online = 2;
-  poll();
-  start(0, CMD_CONNECT, 0, 443, "example.com");
-  poll();
-  net_connected(pcb_of(0));
-  poll();
+  relay_dialled(0, 0, 443, "example.com");
   pcb_of(0)->recv(pcb_of(0)->arg, pcb_of(0), NULL, ERR_OK);
   poll();
   assert(state(0) == FAILED && slot(0)->error == E_REFUSED);
@@ -842,7 +918,106 @@ static void relay_refusals_and_stalls(void) {
   assert(pcb_of(0)->out_len == 0 && state(0) == CONNECTING);
   refuse_writes = 0;
   poll();
-  assert(pcb_of(0)->out_len == 3);
+  assert(pcb_of(0)->out_len == RELAY_HELLO);
+}
+
+// A ring full of records of every size, delivered in odd pieces while the app
+// reads in others: all of it arrives, in order, and the window comes back.
+static void relay_records_through_a_full_ring(void) {
+  fresh();
+  struct tcp_pcb *pcb = relay_open(0);
+  static unsigned char back[RX];
+  static const unsigned sizes[] = {1, RELAY_RECORD, 700, 17, RELAY_RECORD - 1, 3000};
+  unsigned char data[RELAY_RECORD];
+  unsigned made = 0, got = 0, held = 0, given = 0;
+  uint64_t count = 1;
+  for (unsigned round = 0; got < RX * 4u; round++) {
+    assert(round < 100000);
+    if (held - given < 1460 && held + RELAY_SEALED < sizeof wire) {
+      unsigned n = sizes[count % 6];
+      for (unsigned k = 0; k < n; k++) data[k] = (made + k) * 31 >> 3;
+      made += n;
+      held = relay_record(count++, held, data, n);
+    } else if (held - given < 1460) {
+      memmove(wire, wire + given, held - given);
+      held -= given;
+      given = 0;
+    }
+    unsigned n = 1 + round * 7 % 1460;
+    if (n > held - given) n = held - given;
+    if (n > pcb->rcv_wnd) n = pcb->rcv_wnd;
+    if (n > 1) {
+      assert(net_deliver(pcb, wire + given, n) == ERR_OK);
+      given += n;
+    }
+    poll();
+    assert(state(0) == OPEN && slot(0)->rx_head - slot(0)->rx_tail + s[0].staged <= RX);
+    if (round % 3) {
+      n = app_read(0, back, 1 + round * 13 % 5000);
+      for (unsigned k = 0; k < n; k++) assert(back[k] == (unsigned char)((got + k) * 31 >> 3));
+      got += n;
+    }
+  }
+  assert(live_pbufs == 0);
+}
+
+// What the app sends goes out in whole records, whatever lwIP has room for,
+// and the same place in the stream is never used for two that were sent.
+static void relay_sends_whole_records(void) {
+  fresh();
+  struct tcp_pcb *pcb = relay_open(0);
+  static unsigned char data[TX], out[TX + RELAY_RECORD];
+  for (unsigned k = 0; k < TX; k++) data[k] = k * 7 >> 2;
+  unsigned at = RELAY_HELLO + 21 + RELAY_HEAD + RELAY_TAG, got = 0;
+  uint64_t count = 1;
+  refuse_writes = 1;
+  app_send(0, data, TX);
+  poll();
+  assert(pcb->out_len == at && slot(0)->tx_tail == 0);
+  refuse_writes = 0;
+  for (unsigned round = 0; got < TX; round++) {
+    assert(round < 1000);
+    pcb->snd_buf = round % 2 ? TCP_SND_BUF : 200;
+    poll();
+    while (at < pcb->out_len) {
+      int n = phone_record(pcb, count++, &at, out + got);
+      assert(n > 0);
+      got += n;
+    }
+  }
+  assert(got == TX && !memcmp(out, data, TX));
+}
+
+// The end of either direction is a record. A connection that only closes was
+// cut by somebody, and the app hears of a reset, not of an end.
+static void relay_ends_are_authentic(void) {
+  fresh();
+  unsigned char buf[8];
+  struct tcp_pcb *pcb = relay_open(0);
+  net_deliver(pcb, wire, relay_record(1, relay_record(1, 0, "bye", 3), "", 0));
+  // The second one repeats a place: it is no record.
+  poll();
+  assert(state(0) == FAILED && slot(0)->error == E_RESET);
+  fresh();
+  pcb = relay_open(0);
+  net_deliver(pcb, wire, relay_record(2, relay_record(1, 0, "bye", 3), "", 0));
+  poll();
+  assert(state(0) == PEER_CLOSED && app_read(0, buf, 8) == 3 && !memcmp(buf, "bye", 3));
+  // Ours: after what was queued, before the FIN.
+  unsigned at = pcb->out_len;
+  app_send(0, "last", 4);
+  slot(0)->shut = 1;
+  poll();
+  poll();
+  assert(phone_record(pcb, 1, &at, buf) == 4 && !memcmp(buf, "last", 4));
+  assert(phone_record(pcb, 2, &at, buf) == 0 && at == pcb->out_len && pcb->shut);
+
+  fresh();
+  pcb = relay_open(0);
+  net_deliver(pcb, wire, relay_record(1, 0, "half", 4));
+  pcb->recv(pcb->arg, pcb, NULL, ERR_OK);
+  poll();
+  assert(state(0) == FAILED && slot(0)->error == E_RESET);
 }
 
 static void received_bytes_hold_no_lwip_buffers(void) {
@@ -1434,6 +1609,9 @@ int main(void) {
   RUN(an_answer_for_an_earlier_connect_is_ignored);
   RUN(relay_handshake_in_pieces);
   RUN(relay_refusals_and_stalls);
+  RUN(relay_records_through_a_full_ring);
+  RUN(relay_sends_whole_records);
+  RUN(relay_ends_are_authentic);
   RUN(received_bytes_hold_no_lwip_buffers);
   RUN(retry_wrapped_pbuf_chain);
   RUN(stalled_senders_share_the_heap);

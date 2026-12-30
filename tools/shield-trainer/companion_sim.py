@@ -1,6 +1,6 @@
 """A Mac stand-in for the iPhone companion's Violet Shield, for headless tests.
 
-    build/shield/venv/bin/python tools/shield-trainer/companion_sim.py --port 1080 [--model] [--record trace.jsonl]
+    build/shield/venv/bin/python tools/shield-trainer/companion_sim.py --port 1080 --password SECRET [--model] [--record trace.jsonl]
 
 Speaks the companion's protocols exactly: SOCKS5 with username/password (the
 relay QEMU's net_relay.py dials with VIOLET_NET_SOCKS), `sentinel.violet:7000`
@@ -330,7 +330,7 @@ class StudentModel:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=1080)
-    ap.add_argument("--password", default="violet-dev")
+    ap.add_argument("--password", required=True)
     ap.add_argument("--key", default=str(ROOT / "build/shield/companion-signing.pem"))
     ap.add_argument("--model", action="store_true")
     ap.add_argument("--record")

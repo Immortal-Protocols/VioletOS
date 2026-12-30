@@ -161,7 +161,9 @@ class Relay(threading.Thread):
         if proxy:
             h, _, p = proxy.rpartition(":")
             self.socks_proxy = (h or "127.0.0.1", int(p))
-        self.socks_pass = os.environ.get("VIOLET_NET_SOCKS_PASS", "violet-dev")
+        self.socks_pass = os.environ.get("VIOLET_NET_SOCKS_PASS", "")
+        if proxy and not self.socks_pass:
+            raise SystemExit("VIOLET_NET_SOCKS needs the relay's password in VIOLET_NET_SOCKS_PASS")
         self.stopped = threading.Event()
 
     def word(self, slot, i):

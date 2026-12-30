@@ -397,7 +397,7 @@ impl App {
     /// The pages that hold a device of their own are told what the menu knows that stands on them too. Whether that is another than before.
     fn see(&mut self) -> bool {
         let st = &self.status;
-        let wifi = wifi::Sees { relay: st.relay.clone(), relay_on: self.relay_on, relay_again: self.relay_again, relay_failed: st.relay_failure != 0, code: self.code.clone(), vpn: st.vpn.clone(), net: self.test.outcome() };
+        let wifi = wifi::Sees { relay: st.relay.clone(), relay_on: self.relay_on, relay_again: self.relay_again, relay_failed: st.relay_failure != 0, relay_problem: pages::relay_problem(st.relay_failure), code: self.code.clone(), vpn: st.vpn.clone(), net: self.test.outcome() };
         let lock = fingerprint::Sees { usb_here: st.usb_here, usb_on: st.usb_on, usb_unsaved: self.usb_unsaved };
         self.fp.passcode_set = st.passcode;
         let same = self.wifi.sees == wifi && self.fp.sees == lock;

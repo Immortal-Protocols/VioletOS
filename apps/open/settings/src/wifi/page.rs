@@ -21,6 +21,8 @@ pub struct Sees {
     pub relay_on: bool,
     pub relay_again: bool,
     pub relay_failed: bool,
+    /// What the iPhone that joined needs first (`pages::relay_problem`).
+    pub relay_problem: Option<&'static str>,
     pub code: String,
     pub vpn: String,
     pub net: nettest::Outcome,
@@ -180,6 +182,9 @@ impl App {
     }
 
     fn relay_says(&self) -> &'static str {
+        if let Some(problem) = self.sees.relay_problem {
+            return problem;
+        }
         match self.sees.relay.as_str() {
             "online" => "Connected",
             "joined" => "Your iPhone has joined",

@@ -295,6 +295,17 @@ pub fn problem_details(answer: &str) -> Vec<(&'static str, String)> {
     rows
 }
 
+/// What stands between a joined iPhone and its internet, by the runtime's `relay` failure
+/// (runtime/protocol.rs RELAY_UPDATE_IPHONE and the two after it). None: hosting itself failed, or nothing did.
+pub fn relay_problem(failure: u32) -> Option<&'static str> {
+    Some(match failure {
+        0x101 => "Update Violet Relay on your iPhone, then enter the code there again.",
+        0x102 => "Your iPhone has another code. Enter this one in Violet Relay.",
+        0x103 => "Update VioletOS: Violet Relay on your iPhone is newer.",
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct Status {
     /// What the shield does, a place in `SHIELD_MODES`; None while the runtime has not said.

@@ -15,11 +15,11 @@ VioletOS app ─▶ Radio (lwIP TCP + BearSSL TLS) ─▶ VioletOS hotspot (WPA2
 **VioletOS (Radio).**
 - The MT6765 Wi-Fi chip runs as an access point: beacons, open authentication, association, then WPA2-PSK with VioletOS as the authenticator.
 - A one-lease DHCP server gives the phone an address with **no default gateway**, so the phone keeps its own traffic on cellular.
-- When the phone is the uplink, Radio's TCP connect opens a SOCKS5 connection to the phone with the hostname and port. Name lookup happens on the phone. TLS still runs end to end from VioletOS, and the phone only relays encrypted bytes. Callers of Radio's connect don't change.
+- When the phone is the uplink, Radio's TCP connect opens an encrypted link to the phone, keyed by the pairing code, and sends a SOCKS5 request with the hostname and port inside it. Name lookup happens on the phone. TLS still runs end to end from VioletOS, and the phone only relays encrypted bytes. Callers of Radio's connect don't change.
 
 **iPhone app.**
 - Joins the hotspot with `NEHotspotConfiguration`.
-- Listens for SOCKS5 connections on its Wi-Fi address, authenticated by username and password with the pairing secret.
+- Listens for VioletOS's encrypted links on its Wi-Fi address. The pairing code authenticates both sides and is never sent.
 - Opens each outgoing connection with `requiredInterfaceType = .cellular`.
 
 ## Order of work

@@ -17,6 +17,8 @@ final class RelayCounters {
     var listenerState = "stopped"
     var boundPort: UInt16?
     var recentErrors: [String] = []
+    /// Why VioletOS was last turned away, until it gets in.
+    var clientProblem: ClientProblem?
 
     func noteError(_ message: String) {
         lastError = message
@@ -24,6 +26,65 @@ final class RelayCounters {
         recentErrors.append("\(ISO8601DateFormatter().string(from: Date())) \(message)")
         if recentErrors.count > 20 { recentErrors.removeFirst(recentErrors.count - 20) }
         relayLog.error("\(message, privacy: .public)")
+    }
+}
+
+/// Why a client was turned away before it said what it wants.
+enum ClientProblem: Equatable {
+    /// VioletOS is from before the encrypted link, or this app is.
+    case oldPhone, oldApp
+    /// VioletOS has another pairing code.
+    case wrongCode
+    case cut
+
+    var message: String {
+        switch self {
+        case .oldPhone: return "This VioletOS is too old for the encrypted connection. Update VioletOS, then enter the new code it shows."
+        case .oldApp: return "VioletOS is newer than this app. Update Violet Relay on this iPhone."
+        case .wrongCode: return "VioletOS has another pairing code. Enter the code it shows now."
+        case .cut: return "a client left during the handshake"
+        }
+    }
+}
+
+/// A client's connection as its session reads and writes it: encrypted (RelayLink.swift) or, on a
+/// computer's own loopback, as it is.
+protocol ClientStream: AnyObject {
+    func open(queue: DispatchQueue, closed: @escaping (String?) -> Void, ready: @escaping (ClientProblem?) -> Void)
+    /// The bytes, whether they are the last, and what went wrong.
+    func receive(atLeast: Int, atMost: Int, _ then: @escaping (Data?, Bool, String?) -> Void)
+    func send(_ data: Data, _ then: @escaping (String?) -> Void)
+    /// Say that no more bytes follow; the other direction stays open.
+    func finish()
+    func cancel()
+}
+
+final class PlainStream: ClientStream {
+    let connection: NWConnection
+    init(_ connection: NWConnection) { self.connection = connection }
+
+    func open(queue: DispatchQueue, closed: @escaping (String?) -> Void, ready: @escaping (ClientProblem?) -> Void) {
+        connection.stateUpdateHandler = { state in
+            if case .failed(let error) = state { closed("client failed: \(error)") }
+            if case .cancelled = state { closed(nil) }
+        }
+        connection.start(queue: queue)
+        ready(nil)
+    }
+    func receive(atLeast: Int, atMost: Int, _ then: @escaping (Data?, Bool, String?) -> Void) {
+        connection.receive(minimumIncompleteLength: atLeast, maximumLength: atMost) { data, _, complete, error in
+            then(data, complete, error.map { "\($0)" })
+        }
+    }
+    func send(_ data: Data, _ then: @escaping (String?) -> Void) {
+        connection.send(content: data, completion: .contentProcessed { error in then(error.map { "\($0)" }) })
+    }
+    func finish() {
+        connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
+    }
+    func cancel() {
+        connection.stateUpdateHandler = nil
+        connection.cancel()
     }
 }
 
@@ -61,7 +122,9 @@ struct RelayFlowSnapshot: Codable {
     }
 }
 
-/// SOCKS5 server (RFC 1928 CONNECT + RFC 1929 username/password) that dials out over cellular only.
+/// SOCKS5 server (RFC 1928 CONNECT) that dials out over cellular only. Its clients come either over the
+/// encrypted link, which has already shown that they know the pairing code, or from this computer's own
+/// loopback with a password (RFC 1929). There is no third way in: a password never crosses a network.
 final class RelayServer {
     let queue = DispatchQueue(label: "com.immortal.violet.relay.net")
     let counters = RelayCounters()
@@ -71,19 +134,33 @@ final class RelayServer {
     private var listener: NWListener?
     private var stopped = false
     private var sessions: [ObjectIdentifier: Socks5Session] = [:]
-    private var credentials: (user: String, pass: String)
+    private enum Access {
+        case password(user: String, pass: String)
+        case link((NWConnection) -> ClientStream)
+    }
+    private var access: Access
     let loopbackOnly: Bool
     let localInvitation: ((@escaping (String?) -> Void) -> Void)?
     var onReady: ((UInt16) -> Void)?
     var anyUpstream: Bool { loopbackOnly || UserDefaults.standard.string(forKey: "upstream") == "any" }
 
-    init(port: UInt16, username: String, password: String, loopbackOnly: Bool = false,
+    /// For programs on this computer: listens on 127.0.0.1 alone.
+    init(loopbackPort port: UInt16, username: String, password: String,
          localInvitation: ((@escaping (String?) -> Void) -> Void)? = nil) {
-        self.loopbackOnly = loopbackOnly
+        loopbackOnly = true
         self.localInvitation = localInvitation
         self.port = port
-        self.tryPort = port
-        self.credentials = (username, password)
+        tryPort = port
+        access = .password(user: username, pass: password)
+    }
+
+    /// For VioletOS, over the link that `link` makes of a connection.
+    init(port: UInt16, link: @escaping (NWConnection) -> ClientStream) {
+        loopbackOnly = false
+        localInvitation = nil
+        self.port = port
+        tryPort = port
+        access = .link(link)
     }
 
     private struct ObservedFlow {
@@ -222,7 +299,11 @@ final class RelayServer {
     }
 
     private func accept(_ conn: NWConnection) {
-        let session = Socks5Session(client: conn, server: self)
+        let session: Socks5Session
+        switch access {
+        case .password: session = Socks5Session(client: PlainStream(conn), endpoint: conn.endpoint, needsPassword: true, server: self)
+        case .link(let make): session = Socks5Session(client: make(conn), endpoint: conn.endpoint, needsPassword: false, server: self)
+        }
         let id = ObjectIdentifier(session)
         sessions[id] = session
         counters.activeConnections += 1
@@ -237,17 +318,19 @@ final class RelayServer {
     }
 
     func checkCredentials(user: String, pass: String) -> Bool {
-        user == credentials.user && pass == credentials.pass
+        guard case .password(let expectedUser, let expectedPass) = access else { return false }
+        return user == expectedUser && pass == expectedPass
     }
 
-    /// New credentials start a fresh observation history. Existing data streams can finish.
-    func setPassword(_ password: String) {
+    /// A new pairing starts a fresh observation history. Existing data streams can finish.
+    func setLink(_ link: @escaping (NWConnection) -> ClientStream) {
         queue.async {
-            guard self.credentials.pass != password else { return }
+            guard case .link = self.access else { return }
             for session in Array(self.sessions.values) { session.pairingChanged() }
             self.observed.removeAll()
             self.incompleteUntil = 0
-            self.credentials.pass = password
+            self.counters.clientProblem = nil
+            self.access = .link(link)
         }
     }
 }
@@ -265,8 +348,10 @@ final class Socks5Session {
     static let idleTimeout: TimeInterval = 600
     static let chunk = 64 * 1024
 
-    private let client: NWConnection
-    private var upstream: NWConnection?
+    private let client: ClientStream
+    private let endpoint: NWEndpoint
+    private let needsPassword: Bool
+    private var upstream: PlainStream?
     private unowned let server: RelayServer
     private var queue: DispatchQueue { server.queue }
     private var counters: RelayCounters { server.counters }
@@ -282,30 +367,41 @@ final class Socks5Session {
     private var currentPairing = false
     fileprivate var observationID: Int?
     fileprivate var peer: NWEndpoint.Host? {
-        if case .hostPort(let host, _) = client.endpoint { return host }
+        if case .hostPort(let host, _) = endpoint { return host }
         return nil
     }
     private var upDone = false, downDone = false
     var onFinish: (() -> Void)?
 
-    init(client: NWConnection, server: RelayServer) {
+    init(client: ClientStream, endpoint: NWEndpoint, needsPassword: Bool, server: RelayServer) {
         self.client = client
+        self.endpoint = endpoint
+        self.needsPassword = needsPassword
         self.server = server
     }
 
     func start() {
-        client.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            if case .failed(let err) = state { self.finish("client failed: \(err)") }
-            if case .cancelled = state { self.finish(nil) }
-        }
-        client.start(queue: queue)
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 1, repeating: 1)
         t.setEventHandler { [weak self] in self?.tick() }
         t.resume()
         timer = t
-        readGreeting()
+        client.open(queue: queue, closed: { [weak self] error in self?.finish(error) }) { [weak self] problem in
+            guard let self, !self.finished else { return }
+            if let problem {
+                if problem != .cut {
+                    self.counters.authFailures += 1
+                    self.counters.clientProblem = problem
+                }
+                return self.finish(problem.message)
+            }
+            self.lastActivity = Date()
+            if !self.needsPassword {
+                self.counters.clientProblem = nil
+                self.currentPairing = true
+            }
+            self.readGreeting()
+        }
     }
 
     private func tick() {
@@ -325,7 +421,7 @@ final class Socks5Session {
     // MARK: - Handshake
 
     private func read(_ n: Int, _ then: @escaping (Data) -> Void) {
-        client.receive(minimumIncompleteLength: n, maximumLength: n) { [weak self] data, _, isComplete, error in
+        client.receive(atLeast: n, atMost: n) { [weak self] data, isComplete, error in
             guard let self, !self.finished else { return }
             if let error { return self.finish("client read error: \(error)") }
             guard let data, data.count == n else { return self.finish(isComplete ? nil : "short read") }
@@ -335,11 +431,11 @@ final class Socks5Session {
     }
 
     private func write(_ bytes: [UInt8], then: (() -> Void)? = nil) {
-        client.send(content: Data(bytes), completion: .contentProcessed { [weak self] error in
+        client.send(Data(bytes)) { [weak self] error in
             guard let self, !self.finished else { return }
             if let error { return self.finish("client write error: \(error)") }
             then?()
-        })
+        }
     }
 
     private func readGreeting() {
@@ -348,6 +444,10 @@ final class Socks5Session {
             let n = Int(head[1])
             guard n > 0 else { return self.write([0x05, 0xFF]) { self.finish("no auth methods") } }
             self.read(n) { methods in
+                if !self.needsPassword {
+                    guard methods.contains(0x00) else { return self.write([0x05, 0xFF]) { self.finish("no auth method for the link") } }
+                    return self.write([0x05, 0x00]) { self.readRequest() }
+                }
                 guard methods.contains(0x02) else {
                     self.counters.authFailures += 1
                     return self.write([0x05, 0xFF]) { self.finish("client does not offer username/password auth") }
@@ -468,7 +568,8 @@ final class Socks5Session {
         params.prohibitExpensivePaths = false
         params.prohibitConstrainedPaths = false
         let up = NWConnection(host: host, port: NWEndpoint.Port(rawValue: port)!, using: params)
-        upstream = up
+        let stream = PlainStream(up)
+        upstream = stream
         up.stateUpdateHandler = { [weak self] state in
             guard let self, !self.finished else { return }
             switch state {
@@ -477,8 +578,8 @@ final class Socks5Session {
                 relayLog.info("connected \(self.target, privacy: .public) via \(up.currentPath?.availableInterfaces.first?.name ?? "?", privacy: .public)")
                 self.phase = "relay"
                 self.write(self.successReply(up)) {
-                    self.pump(from: self.client, to: up, up: true)
-                    self.pump(from: up, to: self.client, up: false)
+                    self.pump(from: self.client, to: stream, up: true)
+                    self.pump(from: stream, to: self.client, up: false)
                 }
             case .waiting(let err):
                 // .waiting means NWConnection will retry; give up now on definitive errors.
@@ -486,10 +587,10 @@ final class Socks5Session {
                     self.fail(code, "connect \(self.target): \(err)")
                 }
             case .failed(let err):
+                // Once it relays, pump hears of this in its turn, after the last bytes. A connection that has ended
+                // both ways also "fails" (ENETDOWN), while VioletOS is still being sent the rest.
                 if self.phase == "connecting" {
                     self.fail(Self.definitiveReply(err) ?? .hostUnreachable, "connect \(self.target): \(err)")
-                } else {
-                    self.finish("upstream \(self.target) failed: \(err)")
                 }
             default:
                 break
@@ -536,8 +637,10 @@ final class Socks5Session {
             self.timer?.cancel()
             self.timer = nil
             self.finished = true
-            self.client.stateUpdateHandler = nil
-            Shield.shared.attachSentinel(self.client)
+            if let client = self.client as? PlainStream {
+                client.connection.stateUpdateHandler = nil
+                Shield.shared.attachSentinel(client.connection)
+            }
             let done = self.onFinish
             self.onFinish = nil
             done?()
@@ -602,15 +705,14 @@ final class Socks5Session {
             counters.noteError(message)
         }
         phase = "failed"
-        client.send(content: Data([0x05, code.rawValue, 0x00, 0x01, 0, 0, 0, 0, 0, 0]),
-                    completion: .contentProcessed { [weak self] _ in self?.finish(nil) })
+        client.send(Data([0x05, code.rawValue, 0x00, 0x01, 0, 0, 0, 0, 0, 0])) { [weak self] _ in self?.finish(nil) }
     }
 
     // MARK: - Relay
 
     /// Copy bytes `from` -> `to`; the next receive is issued only after the send completes (backpressure).
-    private func pump(from src: NWConnection, to dst: NWConnection, up: Bool) {
-        src.receive(minimumIncompleteLength: 1, maximumLength: Self.chunk) { [weak self] data, _, isComplete, error in
+    private func pump(from src: ClientStream, to dst: ClientStream, up: Bool) {
+        src.receive(atLeast: 1, atMost: Self.chunk) { [weak self] data, isComplete, error in
             guard let self, !self.finished else { return }
             if let data, !data.isEmpty {
                 self.lastActivity = Date()
@@ -619,11 +721,11 @@ final class Socks5Session {
                 #if os(macOS)
                 if let id = self.flowId { Shield.shared.flowBytes(id, up: up ? data.count : 0, down: up ? 0 : data.count) }
                 #endif
-                dst.send(content: data, completion: .contentProcessed { [weak self] sendErr in
+                dst.send(data) { [weak self] sendErr in
                     guard let self, !self.finished else { return }
                     if let sendErr { return self.finish("send error (\(up ? "up" : "down")) \(self.target): \(sendErr)") }
                     if isComplete { self.halfClose(dst, up: up) } else { self.pump(from: src, to: dst, up: up) }
-                })
+                }
                 return
             }
             if let error { return self.finish("receive error (\(up ? "up" : "down")) \(self.target): \(error)") }
@@ -632,8 +734,8 @@ final class Socks5Session {
     }
 
     /// Forward a FIN; tear the pair down once both directions are finished.
-    private func halfClose(_ dst: NWConnection, up: Bool) {
-        dst.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
+    private func halfClose(_ dst: ClientStream, up: Bool) {
+        dst.finish()
         if up { upDone = true } else { downDone = true }
         if upDone && downDone {
             queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.finish(nil) }
@@ -652,8 +754,6 @@ final class Socks5Session {
         timer = nil
         upstream?.cancel()
         client.cancel()
-        upstream?.stateUpdateHandler = nil
-        client.stateUpdateHandler = nil
         let done = onFinish
         onFinish = nil
         done?()

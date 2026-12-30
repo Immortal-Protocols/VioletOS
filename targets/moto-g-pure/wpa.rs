@@ -388,6 +388,7 @@ pub fn tick_clock() {
 }
 extern "C" {
     fn station_net_phone_time(out: *mut u32) -> i32;
+    fn station_net_relay_fault() -> i32;
     static ticks_per_ms: u32;
 }
 /// Ask the phone's relay for the time. Returns true when it answered.
@@ -398,6 +399,16 @@ pub unsafe fn phone_time() -> bool {
     }
     PHONE_CLOCK = Some((secs, radio_io::now()));
     true
+}
+/// Why the last `phone_time` got no link, as RELAY's failure code (0: it may still come).
+pub fn relay_fault() -> u32 {
+    // relay_link.h's relay_result
+    match unsafe { station_net_relay_fault() } {
+        3 => RELAY_WRONG_CODE,
+        4 => RELAY_UPDATE_IPHONE,
+        5 => RELAY_UPDATE_PHONE,
+        _ => 0,
+    }
 }
 /// The best Unix time Radio has (0: none): `radio_unix_time`.
 pub fn unix_time() -> u32 {

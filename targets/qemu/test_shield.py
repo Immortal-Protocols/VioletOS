@@ -19,6 +19,7 @@ import argparse
 import http.server
 import json
 import os
+import secrets
 import socket
 import socketserver
 import subprocess
@@ -265,10 +266,10 @@ def listed_titles(cpio: bytes):
     return []
 
 
-def start_sim(host_map, tmp: Path):
+def start_sim(host_map, tmp: Path, password: str):
     port = free_port()
     status = tmp / "shield-status.json"
-    proc = subprocess.Popen([str(ROOT / "build/shield/venv/bin/python"), str(ROOT / "tools/shield-trainer/companion_sim.py"), "--port", str(port),
+    proc = subprocess.Popen([str(ROOT / "build/shield/venv/bin/python"), str(ROOT / "tools/shield-trainer/companion_sim.py"), "--port", str(port), "--password", password,
                              "--model", "--status", str(status), "--host-map", json.dumps(host_map),
                              "--record", str(tmp / "records.jsonl")])
     deadline = time.time() + 120
@@ -315,13 +316,14 @@ def main():
         # machine() took build/sel4/qemu as its default when tools/run.py was imported.
         import functools
         run.machine = functools.partial(run.machine, image)
-        port, status, helper = start_sim(host_map, tmp)
+        password = secrets.token_hex(8)
+        port, status, helper = start_sim(host_map, tmp, password)
         viewer = tmp / "viewer.py"
         script = SCRIPT.replace("#!PYTHON", "#!" + str(ROOT / "build/shield/venv/bin/python"))
         viewer.write_text(home_grid.viewer(script, (image / "initfs.cpio").read_bytes()))
         viewer.chmod(0o755)
-        os.environ.update(VIOLET_NET_SOCKS=f"127.0.0.1:{port}", VIOLET_NET_SOCKS_PASS="violet-dev", SHIELD_APPS=json.dumps(APPS),
-                          SHIELD_STATUS=str(status), SHIELD_SOCKS_PORT=str(port), SHIELD_PASS="violet-dev")
+        os.environ.update(VIOLET_NET_SOCKS=f"127.0.0.1:{port}", VIOLET_NET_SOCKS_PASS=password, SHIELD_APPS=json.dumps(APPS),
+                          SHIELD_STATUS=str(status), SHIELD_SOCKS_PORT=str(port), SHIELD_PASS=password)
         if record:
             os.environ["SHIELD_RECORD"] = str(record)
             (record / "qemu.start").write_text(str(time.time()))

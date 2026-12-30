@@ -22,8 +22,15 @@ static struct netif iface;
 #define HOST_ADDR 0xc0a84d01u  /* 192.168.77.1 */
 #define PHONE_ADDR 0xc0a84d02u /* 192.168.77.2 */
 static int hosting, leased;
-static unsigned char host_mac[6], relay_password[64];
-static unsigned relay_password_len;
+static unsigned char host_mac[6], relay_key[32];
+// This file's own connection to the iPhone, once its link is up: tunnel_read
+// and tunnel_write pass through it. What one record brought waits in `plain`.
+static struct relay_link stream;
+static int linked;
+static unsigned char plain[RELAY_RECORD + RELAY_TAG];
+static unsigned plain_at, plain_end;
+// Why the last attempt failed (relay_link.h).
+static enum relay_result relay_fault;
 
 static struct tcp_pcb *connection;
 static struct pbuf *pending;
@@ -206,6 +213,9 @@ static void abort_connection(void) {
     pending = NULL;
   }
   established = 0;
+  linked = 0;
+  plain_at = plain_end = 0;
+  memset(&stream, 0, sizeof stream);
 }
 static void client_on_failover(void) {
   abort_connection();
@@ -227,8 +237,7 @@ void station_net_close(void) {
 }
 // The pairing's root key (relay_link.c), for the network about to be hosted.
 void station_net_relay_root(const unsigned char root[32]) {
-  relay_passphrase(root, (char *)relay_password);
-  relay_password_len = RELAY_PASSPHRASE - 1;
+  relay_link_key(root, relay_key);
 }
 // Host the phone's network and wait up to wait_ms for it to take the lease.
 int station_net_host(const unsigned char *mac, unsigned wait_ms) {
@@ -254,12 +263,11 @@ int station_net_host(const unsigned char *mac, unsigned wait_ms) {
   return !failed;
 }
 int station_net_leased(void) { return hosting && leased && !failed; }
-// For app sockets through the relay (sockets.c): the relay's password, while the phone has a lease.
-int station_relay_info(unsigned char *password, unsigned *len) {
+// For app sockets through the relay (sockets.c): the link's key, while the iPhone has a lease.
+int station_relay_key(unsigned char key[32]) {
   if (!hosting || !leased || failed)
     return 0;
-  memcpy(password, relay_password, relay_password_len);
-  *len = relay_password_len;
+  memcpy(key, relay_key, 32);
   return 1;
 }
 int station_net_begin_join(const unsigned char *mac) {
@@ -327,7 +335,7 @@ static void resolved(const char *name, const ip_addr_t *addr, void *arg) {
   else
     failed = 1;
 }
-int tunnel_read(void *ctx, unsigned char *out, size_t size) {
+static int wire_read(unsigned char *out, size_t size) {
   unsigned start = sys_now();
   while (!pending && !failed && !eof && sys_now() - request_start < 15000 &&
          sys_now() - start < 5000)
@@ -342,7 +350,7 @@ int tunnel_read(void *ctx, unsigned char *out, size_t size) {
   tcp_recved(connection, n);
   return n ? (int)n : -1;
 }
-int tunnel_write(void *ctx, const unsigned char *buf, size_t len) {
+static int wire_write(const unsigned char *buf, size_t len) {
   unsigned start = sys_now();
   while (connection && !failed && sys_now() - request_start < 15000 &&
          sys_now() - start < 5000) {
@@ -357,6 +365,60 @@ int tunnel_write(void *ctx, const unsigned char *buf, size_t len) {
   }
   return -1;
 }
+static int wire_exact(unsigned char *p, unsigned n) {
+  while (n) {
+    int got = wire_read(p, n);
+    if (got <= 0)
+      return 0;
+    p += got;
+    n -= got;
+  }
+  return 1;
+}
+static int wire_all(const unsigned char *p, unsigned n) {
+  while (n) {
+    int put = wire_write(p, n);
+    if (put <= 0)
+      return 0;
+    p += put;
+    n -= put;
+  }
+  return 1;
+}
+int tunnel_read(void *ctx, unsigned char *out, size_t size) {
+  if (!linked)
+    return wire_read(out, size);
+  if (plain_at == plain_end) {
+    unsigned char head[RELAY_HEAD];
+    if (!wire_exact(head, sizeof head))
+      return -1;
+    unsigned n = head[0] << 8 | head[1];
+    if (n < RELAY_TAG || n > sizeof plain || !wire_exact(plain, n))
+      return -1;
+    int got = relay_link_open(&stream, plain, n);
+    if (got <= 0) // the iPhone's end, or not its record
+      return -1;
+    plain_at = 0;
+    plain_end = got;
+  }
+  unsigned n = plain_end - plain_at;
+  if (n > size)
+    n = size;
+  memcpy(out, plain + plain_at, n);
+  plain_at += n;
+  return (int)n;
+}
+int tunnel_write(void *ctx, const unsigned char *buf, size_t len) {
+  static unsigned char record[RELAY_HEAD + 1024 + RELAY_TAG];
+  if (!linked)
+    return wire_write(buf, len);
+  unsigned n = len < 1024 ? len : 1024;
+  memcpy(record + RELAY_HEAD, buf, n);
+  // From here the record goes out whole or the connection is over.
+  unsigned size = relay_link_seal(&stream, record, n);
+  relay_link_sent(&stream);
+  return n && wire_all(record, size) ? (int)n : -1;
+}
 static int read_exact(unsigned char *p, unsigned n) {
   while (n) {
     int got = tunnel_read(NULL, p, n);
@@ -367,43 +429,43 @@ static int read_exact(unsigned char *p, unsigned n) {
   }
   return 1;
 }
-static int write_all(const unsigned char *p, unsigned n) {
-  while (n) {
-    int put = tunnel_write(NULL, p, n);
-    if (put <= 0)
-      return 0;
-    p += put;
-    n -= put;
+// The encrypted link with the iPhone's Violet Relay (relay_link.c).
+static enum relay_result link_up(void) {
+  unsigned char hello[RELAY_HELLO], answer[RELAY_ANSWER];
+  unsigned have = 0;
+  size_t used = 0;
+  if (!relay_link_hello(&stream, relay_key, hello) || !wire_all(hello, sizeof hello))
+    return RELAY_BAD;
+  enum relay_result r = RELAY_MORE;
+  while (r == RELAY_MORE) {
+    int got = wire_read(answer + have, sizeof answer - have);
+    if (got <= 0)
+      // A Violet Relay from before the link hangs up without a word: the first
+      // byte is not SOCKS5's.
+      return !have && (eof || failed) ? RELAY_UPDATE_IPHONE : have ? RELAY_BAD : RELAY_SILENT;
+    have += got;
+    r = relay_link_answer(&stream, answer, have, &used);
   }
-  return 1;
+  linked = r == RELAY_UP;
+  return r;
 }
-// SOCKS5 CONNECT (RFC 1928) with username/password (RFC 1929) through the phone.
+// SOCKS5 CONNECT (RFC 1928) inside the link, which has already shown who we
+// are: no password.
 static int socks_connect(const char *host, unsigned port) {
   unsigned char b[300];
-  static const unsigned char hello[] = {5, 1, 2};
-  if (!write_all(hello, 3) || !read_exact(b, 2) || b[0] != 5 || b[1] != 2)
+  unsigned hl = strlen(host), n = 0;
+  if (hl > 255)
     return 0;
-  unsigned n = 0;
-  b[n++] = 1;
-  b[n++] = 6;
-  memcpy(b + n, "violet", 6);
-  n += 6;
-  b[n++] = relay_password_len;
-  memcpy(b + n, relay_password, relay_password_len);
-  n += relay_password_len;
-  if (!write_all(b, n) || !read_exact(b, 2) || b[1] != 0)
-    return 0;
-  unsigned hl = strlen(host);
-  n = 0;
+  b[n++] = 5; b[n++] = 1; b[n++] = 0;
   b[n++] = 5; b[n++] = 1; b[n++] = 0; b[n++] = 3; b[n++] = hl;
   memcpy(b + n, host, hl);
   n += hl;
   b[n++] = port >> 8;
   b[n++] = port;
-  if (!write_all(b, n) || !read_exact(b, 4) || b[0] != 5 || b[1] != 0)
+  if (tunnel_write(NULL, b, n) != (int)n || !read_exact(b, 6) || b[0] != 5 || b[1] != 0 || b[2] != 5 || b[3] != 0)
     return 0;
-  unsigned rest = b[3] == 1 ? 6 : b[3] == 4 ? 18 : 0;
-  if (b[3] == 3) {
+  unsigned rest = b[5] == 1 ? 6 : b[5] == 4 ? 18 : 0;
+  if (b[5] == 3) {
     if (!read_exact(b, 1))
       return 0;
     rest = b[0] + 2;
@@ -411,7 +473,7 @@ static int socks_connect(const char *host, unsigned port) {
   return rest && read_exact(b, rest);
 }
 // Open a TCP stream ready for TLS to host:443. When hosting the phone's network,
-// the stream goes through the phone's SOCKS5 relay and the phone resolves `host`.
+// the stream goes through the iPhone's relay and the iPhone resolves `host`.
 static int relay_open(const char *host, unsigned port, int attempts) {
   IP4_ADDR(ip_2_ip4(&destination), 192, 168, 77, 2);
   IP_SET_TYPE_VAL(destination, IPADDR_TYPE_V4);
@@ -430,7 +492,8 @@ static int relay_open(const char *host, unsigned port, int attempts) {
         station_net_poll();
   }
   request_start = sys_now();
-  return established && !failed && socks_connect(host, port);
+  relay_fault = established && !failed ? link_up() : RELAY_SILENT;
+  return linked && socks_connect(host, port);
 }
 static int station_open(const char *host) {
   static unsigned generation;
@@ -480,7 +543,10 @@ static int open_https(const char *host) {
 }
 // Violet Relay answers a CONNECT to "time.violet" with the phone's Unix time as four
 // big-endian bytes. One quick attempt: Radio's event loop retries every few seconds.
+// Returns 1, or 0 with why in station_net_relay_fault.
+int station_net_relay_fault(void) { return relay_fault; }
 int station_net_phone_time(unsigned *out) {
+  relay_fault = RELAY_SILENT;
   if (!hosting || !attached || !leased)
     return 0;
   abort_connection();
@@ -490,6 +556,9 @@ int station_net_phone_time(unsigned *out) {
   unsigned char b[4];
   int ok = relay_open("time.violet", 1, 1) && read_exact(b, 4);
   abort_connection();
+  // Violet Relay may not be listening yet: that is this attempt's failure, not
+  // the network's, and the next one is made only while the lease stands.
+  failed = 0;
   if (ok)
     *out = (unsigned)b[0] << 24 | (unsigned)b[1] << 16 | (unsigned)b[2] << 8 | b[3];
   return ok;

@@ -54,6 +54,8 @@
 // answer delays no other slot, nor the rest of Radio's loop. Received bytes
 // are copied into the slot's ring as they arrive and the TCP window follows
 // what the app has read, so a slot holds none of lwIP's buffers; what a slot
+// through the relay receives waits there encrypted, after what the app may
+// read, until a whole record has come (relay_link.c). What a slot
 // may queue for sending is its share of lwIP's heap. A connection that is
 // closing gives its lwIP connection up to the next connect that needs one, and
 // a name lwIP is still asking for counts against the app that asked.
@@ -62,6 +64,7 @@
 #include "lwip/udp.h"
 #include "lwip/netif.h"
 #include "lwip/timeouts.h"
+#include "relay_link.h"
 #ifdef VIOLET_NATIVE_VPN
 #include "vpn_netif.h"
 #endif
@@ -94,7 +97,7 @@ enum { MAGIC = 0x3254454e };  // "NET2"
 enum { CMD_CONNECT = 1, CMD_CLOSE = 2, CMD_UDP = 3, CMD_LISTEN = 4, CMD_ACCEPT = 5 };
 enum { IDLE, CONNECTING, OPEN, PEER_CLOSED, FAILED };
 enum {
-  E_NONAME = 2, E_AGAIN = 11, E_INVALID = 22, E_OPNOTSUPP = 95, E_ADDRINUSE = 98, E_NETUNREACH = 101, E_RESET = 104,
+  E_NONAME = 2, E_AGAIN = 11, E_ACCES = 13, E_INVALID = 22, E_OPNOTSUPP = 95, E_ADDRINUSE = 98, E_NETUNREACH = 101, E_RESET = 104,
   E_NOBUFS = 105, E_TIMEOUT = 110, E_REFUSED = 111, E_UNREACH = 113
 };
 // Connections waiting to be accepted: on the phone, and on one listener.
@@ -111,6 +114,8 @@ enum { MAX_DATAGRAM = 1472, MAX_NAME = 253 };
 enum { RESOLVE_MS = 5000, CONNECT_MS = 8000, RELAY_MS = 5000 };
 // The least a sending slot may have queued in lwIP, whatever its share.
 enum { MIN_SHARE = 256 };
+// A record is not made smaller than this only because lwIP has little room now.
+enum { LEAST_RECORD = 512 };
 // The region of a supervisor that does not say how much it mapped (49 pages).
 #ifdef VIOLET_FOGONA_WIDE_SOCKETS
 enum { LEGACY_EXTENT = 0x31000, MAX_EXTENT = 0x1000000 };
@@ -140,7 +145,7 @@ _Static_assert(sizeof(struct slot) == HEADER, "slot header size");
 _Static_assert(RX >= TCP_WND, "receive ring smaller than the TCP window");
 
 // Where a slot's connect has got to.
-enum { P_IDLE, P_RESOLVE, P_CONNECT, P_HELLO, P_AUTH, P_REPLY, P_UP, P_LISTEN };
+enum { P_IDLE, P_RESOLVE, P_CONNECT, P_HELLO, P_REPLY, P_UP, P_LISTEN };
 // A name lookup: not asked, asked, answered, failed.
 enum { D_NONE, D_WAIT, D_OK, D_FAILED };
 
@@ -153,8 +158,9 @@ static struct state {
   ip_addr_t addr;
   // When the current step gives up (radio_monotonic_ms).
   unsigned deadline;
-  // Relay handshake bytes held in the receive ring, not yet the app's.
-  unsigned staged;
+  // Bytes held in the receive ring after the app's, not yet its own: first the
+  // relay's answers, decrypted, then what has come and is not decrypted.
+  unsigned opened, staged;
   // Received bytes the TCP window has not been reopened for.
   unsigned owed;
   // Counts this slot's uses: a callback from an earlier use is ignored.
@@ -163,7 +169,10 @@ static struct state {
   unsigned owner;
   // The question this slot waits on, plus one (asks[]).
   unsigned char ask;
+  // Through the relay: the iPhone said that it sends no more, and so did we.
+  unsigned char ended, bye;
   unsigned char phase, dns, sent, connected, failed, eof, relay, waiting, shut, backlog;
+  struct relay_link link;
 } s[SLOTS];
 // Connections that came to a listening slot, waiting for an accept.
 static struct parked {
@@ -188,7 +197,10 @@ static unsigned share;
 // Progress seen by callbacks or poll steps (read/cleared by open_sockets_active).
 static unsigned sockets_activity;
 extern unsigned radio_monotonic_ms(void);
-extern int station_relay_info(unsigned char *password, unsigned *len);
+extern int station_relay_key(unsigned char key[32]);
+// One record on its way in or out. Nothing here waits, so one is enough.
+static unsigned char record[RELAY_SEALED];
+_Static_assert(RX >= RELAY_SEALED + 512, "a whole record must fit an empty receive ring");
 
 static volatile struct slot *slot(int i) { return (volatile struct slot *)((unsigned char *)page + HEADERS) + i; }
 static unsigned ring_offset(int i) { return i < FIRST ? RINGS_A + i * STRIDE : RINGS_B + (i - FIRST) * STRIDE; }
@@ -200,6 +212,12 @@ static void ring_write(unsigned char *r, unsigned head, const void *src, unsigne
   if (first > len) first = len;
   memcpy(r + pos, src, first);
   if (len > first) memcpy(r, (const unsigned char *)src + first, len - first);
+}
+static void ring_read(const unsigned char *r, unsigned size, unsigned tail, void *dst, unsigned len) {
+  unsigned pos = tail & (size - 1u), first = size - pos;
+  if (first > len) first = len;
+  memcpy(dst, r + pos, first);
+  memcpy((unsigned char *)dst + first, r, len - first);
 }
 // The slots that lie wholly inside `extent` bytes of the region.
 static unsigned fitting(unsigned extent) {
@@ -306,7 +324,7 @@ static void fail(int i, unsigned error) {
 static void credit(int i) {
   if (!s[i].pcb) return;
   volatile struct slot *q = slot(i);
-  unsigned used = q->rx_head - q->rx_tail + s[i].staged;
+  unsigned used = q->rx_head - q->rx_tail + s[i].opened + s[i].staged;
   unsigned room = used < RX ? RX - used : 0;
   unsigned wnd = TCP_WND_MAX(s[i].pcb);
   unsigned keep = room >= wnd ? 0 : wnd - room;
@@ -337,7 +355,8 @@ static void on_error(void *arg, err_t err) {
   sockets_activity++;
 }
 // Received bytes go straight into the slot's ring: the app's once the
-// connection is up, held back (staged) during the relay's handshake.
+// connection is up, held back (staged) until then, and through the relay until
+// they are decrypted.
 static err_t on_received(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) {
   int i = tagged(arg);
   if (i < 0) {
@@ -350,7 +369,7 @@ static err_t on_received(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t e
     return ERR_OK;
   }
   volatile struct slot *q = slot(i);
-  unsigned head = q->rx_head, used = head - q->rx_tail + s[i].staged, in = head + s[i].staged;
+  unsigned head = q->rx_head, held = s[i].opened + s[i].staged, used = head - q->rx_tail + held, in = head + held;
   // Not while the peer keeps to the window. lwIP offers the bytes again.
   if (used > RX || p->tot_len > RX - used) return ERR_MEM;
   unsigned char *r = rx_ring(i);
@@ -359,7 +378,7 @@ static err_t on_received(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t e
     in += b->len;
   }
   s[i].owed += p->tot_len;
-  if (s[i].phase == P_UP) {
+  if (s[i].phase == P_UP && !s[i].relay) {
     barrier();
     q->rx_head = in;
   } else {
@@ -461,101 +480,163 @@ static void start_tcp(int i, const ip_addr_t *addr, unsigned port, unsigned now)
   s[i].deadline = now + CONNECT_MS;
 }
 
-// A byte of the relay's reply, and taking n of them off the front.
-static unsigned staged_byte(int i, unsigned k) { return rx_ring(i)[(slot(i)->rx_head + k) % RX]; }
+// Take n bytes off the front of what is staged.
 static void consume(int i, unsigned n) {
+  unsigned at = slot(i)->rx_head + s[i].opened;
   unsigned char *r = rx_ring(i);
-  unsigned head = slot(i)->rx_head;
   s[i].staged -= n;
-  for (unsigned k = 0; k < s[i].staged; k++) r[(head + k) % RX] = r[(head + k + n) % RX];
-  credit(i);
+  for (unsigned k = 0; k < s[i].staged; k++) r[(at + k) % RX] = r[(at + n + k) % RX];
 }
+// Decrypt the whole records that are staged, in their place. What they carry
+// is the app's at once, or during the handshake SOCKS's answer. False when one
+// is not what the iPhone sent next.
+static int unseal(int i) {
+  volatile struct slot *q = slot(i);
+  unsigned to = q->rx_head + s[i].opened, from = to;
+  while (!s[i].ended && s[i].staged >= RELAY_HEAD) {
+    unsigned char head[RELAY_HEAD];
+    ring_read(rx_ring(i), RX, from, head, RELAY_HEAD);
+    unsigned n = head[0] << 8 | head[1];
+    if (n < RELAY_TAG || n > RELAY_RECORD + RELAY_TAG) return 0;
+    if (s[i].staged < RELAY_HEAD + n) break;
+    ring_read(rx_ring(i), RX, from + RELAY_HEAD, record, n);
+    int plain = relay_link_open(&s[i].link, record, n);
+    if (plain < 0) return 0;
+    if (!plain) s[i].ended = 1;
+    ring_write(rx_ring(i), to, record, plain);
+    to += plain;
+    from += RELAY_HEAD + n;
+    s[i].staged -= RELAY_HEAD + n;
+    sockets_activity++;
+  }
+  // Nothing follows the end.
+  if (s[i].ended) s[i].staged = 0;
+  if (from != to) {
+    // The part of a record that is left closes up: less than one, for the
+    // whole ones are gone.
+    ring_read(rx_ring(i), RX, from, record, s[i].staged);
+    ring_write(rx_ring(i), to, record, s[i].staged);
+    if (s[i].phase == P_UP) {
+      barrier();
+      q->rx_head = to;
+    } else {
+      s[i].opened = to - q->rx_head;
+    }
+  }
+  credit(i);
+  return 1;
+}
+// Send n bytes that stand at record + RELAY_HEAD as one record, or nothing.
+static int send_record(int i, unsigned n) {
+  /* Use pcb->snd_buf directly: lwIP's tcp_sndbuf() caps at 65535 via TCPWND16. */
+  if ((unsigned)s[i].pcb->snd_buf < RELAY_HEAD + n + RELAY_TAG) return 0;
+  unsigned size = relay_link_seal(&s[i].link, record, n);
+  if (tcp_write(s[i].pcb, record, size, TCP_WRITE_FLAG_COPY) != ERR_OK) return 0;
+  relay_link_sent(&s[i].link);
+  return 1;
+}
+
 // SOCKS5 reply codes as the errno the app sees.
 static unsigned socks_error(unsigned code) {
   static const unsigned char errors[] = {0, 5, 13, E_NETUNREACH, E_UNREACH, E_REFUSED, E_TIMEOUT, 95, 97};
   return code < sizeof errors ? errors[code] : E_REFUSED;
 }
-// What to send the relay in this step (RFC 1928, RFC 1929); 0 if it cannot be built.
-static unsigned relay_message(int i, unsigned char *b) {
-  unsigned n = 0;
-  if (s[i].phase == P_HELLO) {
-    b[n++] = 5; b[n++] = 1; b[n++] = 2;
-  } else if (s[i].phase == P_AUTH) {
-    unsigned char password[64];
-    unsigned plen = 0;
-    if (!station_relay_info(password, &plen) || plen > sizeof password) return 0;
-    b[n++] = 1;
-    b[n++] = 6;
-    memcpy(b + n, "violet", 6);
-    n += 6;
-    b[n++] = plen;
-    memcpy(b + n, password, plen);
-    n += plen;
+// SOCKS5's greeting (no password: the link has shown who we are) and CONNECT
+// (RFC 1928) in one, by name when there is one so the iPhone resolves it.
+static unsigned socks_request(int i, unsigned char *b) {
+  volatile struct slot *q = slot(i);
+  char name[NAME];
+  slot_name(i, name);
+  unsigned n = 0, ip = q->ip, port = q->port, hl = strlen(name);
+  b[n++] = 5; b[n++] = 1; b[n++] = 0;
+  b[n++] = 5; b[n++] = 1; b[n++] = 0;
+  if (hl) {
+    b[n++] = 3;
+    b[n++] = hl;
+    memcpy(b + n, name, hl);
+    n += hl;
   } else {
-    // CONNECT, by name when there is one so the phone resolves it.
-    volatile struct slot *q = slot(i);
-    char name[NAME];
-    slot_name(i, name);
-    unsigned ip = q->ip, port = q->port, hl = strlen(name);
-    b[n++] = 5; b[n++] = 1; b[n++] = 0;
-    if (hl) {
-      b[n++] = 3;
-      b[n++] = hl;
-      memcpy(b + n, name, hl);
-      n += hl;
-    } else {
-      b[n++] = 1;
-      b[n++] = ip >> 24; b[n++] = ip >> 16; b[n++] = ip >> 8; b[n++] = ip;
-    }
-    b[n++] = port >> 8;
-    b[n++] = port;
+    b[n++] = 1;
+    b[n++] = ip >> 24; b[n++] = ip >> 16; b[n++] = ip >> 8; b[n++] = ip;
   }
+  b[n++] = port >> 8;
+  b[n++] = port;
   return n;
 }
-// The relay's handshake: send this step's message, then take its reply when
-// all of it has come. Bytes after the last reply are the connection's.
+// SOCKS5's two answers: 1 when both have come whole and the iPhone is
+// connected, 0 while not, -1 (the slot has failed) if it is not.
+static int socks_reply(int i) {
+  volatile struct slot *q = slot(i);
+  unsigned char b[7] = {0};
+  unsigned have = s[i].opened, need = 6;
+  ring_read(rx_ring(i), RX, q->rx_head, b, have < sizeof b ? have : sizeof b);
+  if ((have >= 1 && b[0] != 5) || (have >= 2 && b[1] != 0) || (have >= 3 && b[2] != 5)) return fail(i, E_REFUSED), -1;
+  if (have >= 4 && b[3] != 0) return fail(i, socks_error(b[3])), -1;
+  if (have >= need) {
+    if (b[5] == 1) need = 12;
+    else if (b[5] == 4) need = 24;
+    else if (b[5] != 3) return fail(i, E_REFUSED), -1;
+    else need = have >= 7 ? 9 + b[6] : 7;
+  }
+  if (have < need) return 0;
+  // Bytes after the reply are the connection's.
+  unsigned char *r = rx_ring(i);
+  for (unsigned k = need; k < have + s[i].staged; k++) r[(q->rx_head + k - need) % RX] = r[(q->rx_head + k) % RX];
+  s[i].opened -= need;
+  return 1;
+}
+// The relay's handshake: the link's (relay_link.c), then SOCKS5's inside it.
 static void relay_step(int i, unsigned now) {
   volatile struct slot *q = slot(i);
-  for (;;) {
-    if (s[i].failed || !s[i].pcb) return fail(i, E_REFUSED);
+  if (s[i].failed || !s[i].pcb) return fail(i, E_REFUSED);
+  if (s[i].phase == P_HELLO) {
     if (!s[i].sent) {
-      unsigned char b[8 + NAME];
-      unsigned n = relay_message(i, b);
-      if (!n) return fail(i, E_NETUNREACH);
-      /* Use pcb->snd_buf directly: lwIP's tcp_sndbuf() caps at 65535 via TCPWND16. */
-      if ((unsigned)s[i].pcb->snd_buf < n || tcp_write(s[i].pcb, b, n, TCP_WRITE_FLAG_COPY) != ERR_OK) break;
+      unsigned char key[32], hello[RELAY_HELLO];
+      if (!station_relay_key(key)) return fail(i, E_NETUNREACH);
+      if ((unsigned)s[i].pcb->snd_buf >= RELAY_HELLO) {
+        int made = relay_link_hello(&s[i].link, key, hello);
+        memset(key, 0, sizeof key);
+        if (!made) return fail(i, E_NETUNREACH);
+        if (tcp_write(s[i].pcb, hello, RELAY_HELLO, TCP_WRITE_FLAG_COPY) == ERR_OK) {
+          tcp_output(s[i].pcb);
+          s[i].sent = 1;
+        }
+      }
+    }
+    unsigned char answer[RELAY_ANSWER];
+    unsigned have = s[i].staged < RELAY_ANSWER ? s[i].staged : RELAY_ANSWER;
+    size_t used = 0;
+    ring_read(rx_ring(i), RX, q->rx_head, answer, have);
+    enum relay_result r = s[i].sent && have ? relay_link_answer(&s[i].link, answer, have, &used) : RELAY_MORE;
+    if (r == RELAY_UP) {
+      consume(i, used);
+      credit(i);
+      s[i].phase = P_REPLY;
+      s[i].sent = 0;
+      s[i].deadline = now + RELAY_MS;
+    } else if (r != RELAY_MORE) {
+      return fail(i, r == RELAY_BAD ? E_REFUSED : E_ACCES);
+    }
+  }
+  if (s[i].phase == P_REPLY) {
+    if (!s[i].sent && send_record(i, socks_request(i, record + RELAY_HEAD))) {
       tcp_output(s[i].pcb);
       s[i].sent = 1;
     }
-    unsigned need = 2;
-    if (s[i].phase == P_REPLY) {
-      need = 4;
-      if (s[i].staged >= 4) {
-        if (staged_byte(i, 0) != 5) return fail(i, E_REFUSED);
-        if (staged_byte(i, 1) != 0) return fail(i, socks_error(staged_byte(i, 1)));
-        unsigned kind = staged_byte(i, 3);
-        if (kind == 1) need = 10;
-        else if (kind == 4) need = 22;
-        else if (kind != 3) return fail(i, E_REFUSED);
-        else need = s[i].staged >= 5 ? 7 + staged_byte(i, 4) : 5;
-      }
-    }
-    if (s[i].staged < need) break;
-    if (s[i].phase == P_HELLO && (staged_byte(i, 0) != 5 || staged_byte(i, 1) != 2)) return fail(i, E_REFUSED);
-    if (s[i].phase == P_AUTH && staged_byte(i, 1) != 0) return fail(i, 13);
-    consume(i, need);
-    s[i].sent = 0;
-    s[i].deadline = now + RELAY_MS;
-    if (++s[i].phase == P_UP) {
-      unsigned rest = s[i].staged;
-      s[i].staged = 0;
+    if (!unseal(i)) return fail(i, E_REFUSED);
+    int done = socks_reply(i);
+    if (done < 0) return;
+    if (done) {
+      unsigned rest = s[i].opened;
+      s[i].opened = 0;
+      s[i].phase = P_UP;
       barrier();
       q->rx_head = q->rx_head + rest;
       q->state = OPEN;
       return;
     }
   }
-  if (s[i].eof) return fail(i, E_REFUSED);
+  if (s[i].eof || s[i].ended) return fail(i, E_REFUSED);
   if (expired(i, now)) fail(i, E_TIMEOUT);
 }
 
@@ -927,12 +1008,12 @@ static void command(int i, unsigned online, unsigned now) {
     if (numeric(name)) return fail(i, E_NONAME);
   }
   if (online == 2) {
-    // SOCKS5 CONNECT through Violet Relay on the phone.
-    unsigned char password[64];
-    unsigned plen = 0;
+    // SOCKS5 CONNECT through Violet Relay on the iPhone, inside its encrypted link.
+    unsigned char key[32];
     ip_addr_t phone;
     set_ip4_host(&phone, 0xc0a84d02u);
-    if (!station_relay_info(password, &plen)) return fail(i, E_NETUNREACH);
+    if (!station_relay_key(key)) return fail(i, E_NETUNREACH);
+    memset(key, 0, sizeof key);
     s[i].relay = 1;
     return start_tcp(i, &phone, 1081, now);
   }
@@ -964,6 +1045,11 @@ static void pump(int i, unsigned now) {
   volatile struct slot *q = slot(i);
   if (s[i].phase != P_UP) return;
   if (s[i].udp) return pump_udp(i, now);
+  if (s[i].relay) {
+    if (!unseal(i)) return fail(i, E_RESET);
+    // A connection that only closes was cut: the end is a record of its own.
+    if (s[i].eof && !s[i].ended) return fail(i, E_RESET);
+  }
   if (!s[i].pcb) {
     if (s[i].shut && s[i].eof && !s[i].failed) return;
     return fail(i, E_RESET);
@@ -977,6 +1063,20 @@ static void pump(int i, unsigned now) {
     unsigned n = head - tail, at = tail % TX, room = (unsigned)s[i].pcb->snd_buf;
     unsigned queued = room < TCP_SND_BUF ? TCP_SND_BUF - room : 0;
     if (queued >= share) break;
+    if (s[i].relay) {
+      unsigned most = share - queued < room ? share - queued : room;
+      if (n > RELAY_RECORD) n = RELAY_RECORD;
+      if (most <= RELAY_HEAD + RELAY_TAG) break;
+      most -= RELAY_HEAD + RELAY_TAG;
+      if (n > most) {
+        if (queued && most < LEAST_RECORD) break;
+        n = most;
+      }
+      ring_read(tx_ring(i), TX, tail, record + RELAY_HEAD, n);
+      if (!send_record(i, n)) break;
+      tail += n;
+      continue;
+    }
     if (n > TX - at) n = TX - at;
     if (n > room) n = room;
     if (n > share - queued) n = share - queued;
@@ -994,7 +1094,8 @@ static void pump(int i, unsigned now) {
     sockets_activity++;
   }
   // Word 11 is the Open Runtime's: that it was done is kept here.
-  if (q->shut == 1 && tail == head && !s[i].shut) {
+  if (q->shut == 1 && tail == head && !s[i].shut && s[i].relay && !s[i].bye) s[i].bye = send_record(i, 0);
+  if (q->shut == 1 && tail == head && !s[i].shut && (!s[i].relay || s[i].bye)) {
     if (tcp_shutdown(s[i].pcb, 0, 1) == ERR_OK) {
       s[i].shut = 1;
       sockets_activity++;
@@ -1002,7 +1103,7 @@ static void pump(int i, unsigned now) {
   }
   // Bytes from the network are in the ring already (on_received).
   credit(i);
-  if (s[i].eof && q->state == OPEN) {
+  if ((s[i].relay ? s[i].ended : s[i].eof) && q->state == OPEN) {
     q->state = PEER_CLOSED;
     sockets_activity++;
   }

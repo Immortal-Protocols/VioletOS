@@ -471,6 +471,12 @@ pub const RELAY_STARTING: u32 = 1;
 pub const RELAY_WAITING: u32 = 2;
 pub const RELAY_JOINED: u32 = 3;
 pub const RELAY_ONLINE: u32 = 4;
+/// Failure codes for a joined iPhone whose Violet Relay does not take the link
+/// (others are Radio's own steps): it is too old, it has another pairing code,
+/// or this VioletOS is too old for it.
+pub const RELAY_UPDATE_IPHONE: u32 = 0x101;
+pub const RELAY_WRONG_CODE: u32 = 0x102;
+pub const RELAY_UPDATE_PHONE: u32 = 0x103;
 /// The alphabet has no I, L, O or U: 5 bits a character.
 pub const RELAY_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 pub const RELAY_CODE_LEN: usize = 20;

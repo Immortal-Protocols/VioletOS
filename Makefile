@@ -377,9 +377,8 @@ test-shield-unit: $(SHIELD_PY)
 	SHIELD_PYTHON=$(SHIELD_PY) HOST_RUSTC="$(HOST_RUSTC)" targets/qemu/test_shield_unit.sh
 test-shield: qemu32-image $(SHIELD_PY)
 	$(SHIELD_PY) targets/qemu/test_shield.py
-SHIELD_PROXY ?= Mac
 test-shield-proxy: qemu32-image
-	$(PYTHON) targets/qemu/test_shield_proxy.py "$(SHIELD_PROXY)"
+	$(PYTHON) targets/qemu/test_shield_proxy.py
 # Moto image with the demo apps for use with the Mac companion.
 moto-shield: setup
 	VIOLET_OPEN_EXTRA_APPS=$(abspath apps/shield-demo) $(PYTHON) tools/build_sel4.py moto32

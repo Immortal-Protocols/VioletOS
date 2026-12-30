@@ -223,7 +223,7 @@ pub fn run() -> ! {
             if connected != 0 {
                 // Already hosting (or joined to a network): report the current state.
                 let mut r = Message::result(relay_state());
-                r.arg = relay_failure.get();
+                r.arg = relay_failed(relay_failure.get());
                 return r;
             }
             relay_job = Some(code.try_into().unwrap());
@@ -235,7 +235,7 @@ pub fn run() -> ! {
         }
         if (m.op, m.key) == (GET, RELAY) && connected == 0 {
             let mut r = Message::result(RELAY_OFF);
-            r.arg = relay_failure.get();
+            r.arg = relay_failed(relay_failure.get());
             return r;
         }
         if (m.op, m.key, m.value, m.arg) == (EXECUTE, RADIO, 1, 0) {
@@ -345,7 +345,7 @@ pub fn run() -> ! {
                 }
                 (GET, RELAY) => {
                     let mut r = Message::result(relay_state());
-                    r.arg = relay_failure.get();
+                    r.arg = relay_failed(relay_failure.get());
                     r
                 }
                 (EXECUTE, RADIO_TEST) => {
@@ -930,6 +930,8 @@ struct Relay {
     net_up: bool,
     /// The phone answered a time request through its relay, so internet works.
     online: bool,
+    /// Why its Violet Relay takes no link (RELAY_UPDATE_IPHONE and the others), or 0.
+    fault: u32,
     last_time_try: u32,
     started: u32,
 }
@@ -948,6 +950,7 @@ fn relay_start(axi: &mut wlan_axi::Axi, ssid: &[u8], image: &[u8], root: [u8; 32
             pmk,
             net_up: false,
             online: false,
+            fault: 0,
             last_time_try: 0,
             started: radio_io::now(),
         })
@@ -956,6 +959,13 @@ fn relay_start(axi: &mut wlan_axi::Axi, ssid: &[u8], image: &[u8], root: [u8; 32
 }
 
 /// RELAY_OFF when not hosting, otherwise how far the phone has got.
+/// GET RELAY's failure code: why hosting failed (`start`), or why the phone that joined gives no internet.
+fn relay_failed(start: u32) -> u32 {
+    match unsafe { (*core::ptr::addr_of!(RELAY_AP)).as_ref() } {
+        Some(r) if r.fault != 0 => r.fault,
+        _ => start,
+    }
+}
 fn relay_state() -> u32 {
     match unsafe { (*core::ptr::addr_of!(RELAY_AP)).as_ref() } {
         None => RELAY_OFF,
@@ -975,6 +985,7 @@ fn relay_step(dev: *mut wlan_axi::Axi) -> bool {
         unsafe { wpa::close_net() };
         relay.net_up = false;
         relay.online = false;
+        relay.fault = 0;
         stage(58);
     }
     if !relay.net_up {
@@ -1007,6 +1018,7 @@ fn relay_step(dev: *mut wlan_axi::Axi) -> bool {
         if !relay.online && (relay.last_time_try == 0 || radio_io::expired(relay.last_time_try, 5000)) {
             relay.last_time_try = radio_io::now() | 1;
             relay.online = unsafe { wpa::phone_time() };
+            relay.fault = if relay.online { 0 } else { wpa::relay_fault() };
         }
     } else {
         relay.online = false;

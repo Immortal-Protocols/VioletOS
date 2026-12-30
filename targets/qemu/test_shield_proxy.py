@@ -1,12 +1,11 @@
 """Exercise the paired Agent flow cross-check with real SOCKS traffic.
 
 Build the QEMU image and Mac app with Shield models first. Run on macOS:
-  python3 targets/qemu/test_shield_proxy.py Mac
-  python3 targets/qemu/test_shield_proxy.py iPhone --ios-port 19823
+  python3 targets/qemu/test_shield_proxy.py
 
-For the iPhone case, run Violet Relay in an iOS simulator with -upstream any
-and -port 19823. Set VIOLET_TEST_RELAY_PASSWORD to its test pairing secret.
-Both upstreams are loopback-only. Each run uses a fresh guest disk and Mac profile.
+The upstream is loopback-only. Each run uses a fresh guest disk and Mac profile.
+Violet Relay on an iPhone takes no SOCKS5 login, only Phone Internet's encrypted
+link: companion/mac/Tests/PhoneInternetLinkHost.swift tests that.
 """
 import argparse
 import base64
@@ -77,7 +76,7 @@ def viewer(ram, open_icon):
         status = shield_directory / "shield-status.json"
         if status.exists():
             data = json.loads(status.read_text())
-            return data["link"] == "Mac Agent" and data["flow_observer"] == config["source"]
+            return data["link"] == "Mac Agent" and data["flow_observer"] == "Mac"
 
     with open(ram, "rb") as f, mmap.mmap(f.fileno(), 4096, access=mmap.ACCESS_READ, offset=0x9220000) as log:
         def guest_log(start=0):
@@ -110,19 +109,15 @@ def viewer(ram, open_icon):
         mac = subprocess.Popen([config["mac"], "-ApplePersistenceIgnoreState", "YES", "--no-speech", "--pair", code],
                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            wait_for("paired " + config["source"] + " proxy", connected, 180)
+            wait_for("paired Mac proxy", connected, 180)
             time.sleep(4)
             back_home()
             open_icon("flowcheck")
             wait_for("Flowcheck launch", lambda: "home: opening flowcheck" in guest_log())
             match = f"127.0.0.1:{config['matched']} SOCKS5_SEEN=1"
             wait_for("corroborated guest socket", lambda: any(r["app"] == "flowcheck" and match in r["window"] for r in rows()))
-            if config["source"] == "Mac":
-                relay = json.loads((base / "build/local-companion/connection.json").read_text())
-                port, password = relay["socksPort"], relay["password"]
-            else:
-                port, password = config["ios_port"], os.environ["VIOLET_TEST_RELAY_PASSWORD"]
-            proxy_only(port, password, config["unmatched"])
+            relay = json.loads((base / "build/local-companion/connection.json").read_text())
+            proxy_only(relay["socksPort"], relay["password"], config["unmatched"])
             def reported(port):
                 return any(r["tier"] == "relay" and f"127.0.0.1:{port}" in r["hosts"] for r in rows())
             wait_for("proxy-only verdict", lambda: reported(config["unmatched"]))
@@ -140,12 +135,8 @@ class Sink(socketserver.BaseRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", choices=("Mac", "iPhone"))
-    parser.add_argument("--ios-port", type=int, default=19823)
     parser.add_argument("--mac", type=Path, default=ROOT / "build/mac-agent/Build/Products/Debug/Violet Agent.app/Contents/MacOS/Violet Agent")
     args = parser.parse_args()
-    if args.source == "iPhone" and not os.environ.get("VIOLET_TEST_RELAY_PASSWORD"):
-        parser.error("Set VIOLET_TEST_RELAY_PASSWORD for the simulator relay")
     with tempfile.TemporaryDirectory(prefix="shield-proxy-") as directory, \
             socketserver.ThreadingTCPServer(("127.0.0.1", 0), Sink) as matched, \
             socketserver.ThreadingTCPServer(("127.0.0.1", 0), Sink) as unmatched:
@@ -184,12 +175,9 @@ def main():
             for key in ("VIOLET_NET_HOSTS", "VIOLET_NET_SOCKS", "VIOLET_NET_SOCKS_SCOPE"):
                 os.environ.pop(key, None)
             os.environ["VIOLET_NET_UDP"] = "0"
-            if args.source == "iPhone":
-                os.environ.update(VIOLET_NET_SOCKS=f"127.0.0.1:{args.ios_port}",
-                                  VIOLET_NET_SOCKS_PASS=os.environ["VIOLET_TEST_RELAY_PASSWORD"])
-            os.environ["SHIELD_PROXY_TEST"] = json.dumps(dict(directory=directory, source=args.source, mac=str(args.mac.resolve()),
+            os.environ["SHIELD_PROXY_TEST"] = json.dumps(dict(directory=directory, mac=str(args.mac.resolve()),
                 profile="flow-" + uuid.uuid4().hex[:12], matched=matched.server_address[1],
-                unmatched=unmatched.server_address[1], ios_port=args.ios_port))
+                unmatched=unmatched.server_address[1]))
             launcher = base / "viewer"
             script = (f"#!{sys.executable}\nimport sys\n"
                       f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
@@ -198,7 +186,7 @@ def main():
             launcher.chmod(0o755)
             if run.main(str(launcher)):
                 raise SystemExit("Proxy cross-check failed")
-            print(args.source, "proxy verified in both directions")
+            print("Mac proxy verified in both directions")
         finally:
             relay.terminate()
             relay.wait()

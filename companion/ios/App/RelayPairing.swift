@@ -61,4 +61,7 @@ struct RelayPairing: Equatable {
             return signs[pair >> (11 - at % 8) & 31]
         })
     }
+
+    /// The key of the encrypted link (RelayLink.swift).
+    var linkKey: Data { Data(derive("link")) }
 }

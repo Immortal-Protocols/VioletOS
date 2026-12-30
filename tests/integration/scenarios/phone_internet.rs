@@ -17,6 +17,14 @@ extern "C" {
     fn relay_root(code: *const u8, len: usize, root: *mut u8);
     fn relay_passphrase(root: *const u8, out: *mut u8);
     fn relay_wifi_key(root: *const u8, ssid: *const u8, len: usize, pmk: *mut u8);
+    fn relay_link_key(root: *const u8, key: *mut u8);
+}
+
+/// Radio's random numbers (ip/client.c), which relay_link.c starts a link with. No link starts here:
+/// ip/test/test_relay_link.c and companion/mac/Tests/PhoneInternetLinkHost.swift test those.
+#[no_mangle]
+extern "C" fn radio_random(_: *mut u8, _: usize) -> i32 {
+    -1
 }
 
 fn hex(b: &[u8]) -> String {
@@ -37,15 +45,17 @@ fn a_pairing_code_names_an_encrypted_network_and_an_old_one_names_none() {
 
     // The values of Python's hmac and hashlib, which moto-relay uses, and of
     // companion/ios/Tests/RelayPairingTests.swift.
-    let (mut root, mut word, mut pmk) = ([0u8; 32], [0xffu8; 17], [0u8; 32]);
+    let (mut root, mut word, mut pmk, mut link) = ([0u8; 32], [0xffu8; 17], [0u8; 32], [0u8; 32]);
     unsafe {
         relay_root(CODE.as_ptr(), CODE.len(), root.as_mut_ptr());
         relay_passphrase(root.as_ptr(), word.as_mut_ptr());
         relay_wifi_key(root.as_ptr(), ssid.as_ptr(), n, pmk.as_mut_ptr());
+        relay_link_key(root.as_ptr(), link.as_mut_ptr());
     }
     assert_eq!(hex(&root), "0c867b8a305e341ef3010894ba563e233dc0c3d65184687765acfbed0cfe28ba");
     assert_eq!(&word, b"EKA2EDRMYNMAAWH0\0");
     assert_eq!(hex(&pmk), "f1d36f62005d5e3781820ad33b28699721e041a10bd6cff9ddff31da9127f0c4");
+    assert_eq!(hex(&link), "d7d410480537fbddb3b0a832f13e13411941b0fa48c938a2b018f890a02ae852");
 }
 
 /// What the access point sent, from the 802.11 header on.

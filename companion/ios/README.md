@@ -2,7 +2,7 @@
 
 **[Branch policy](../../docs/daily-releases.md)** — Keep `main` stable. Review the exact commit and dogfood results before cutting a release. Build VioletOS and companion releases only from the same reviewed `release/YYYY-MM-DD` branch and pinned commit. **@wonderdawg, @nskpaun and @Leanderlorenzo should stay on `main` for daily dogfooding** of both products. Everyone else should use a reviewed release branch or the installed release for everyday builds. Use topic branches for development and testing.
 
-The companion app for VioletOS's phone relay. It joins the VioletOS network and accepts SOCKS5 connections from VioletOS. Each connection goes out over the iPhone's cellular data.
+The companion app for VioletOS's phone relay. It joins the VioletOS network and accepts connections from VioletOS over an encrypted link. Each connection goes out over the iPhone's cellular data.
 
 For Violet Shield monitoring and Home warnings, pair VioletOS with [Violet Agent for macOS](../mac/README.md).
 
@@ -11,7 +11,8 @@ On VioletOS, turn on **Phone Internet** in **Settings › Phone Link**. In Viole
 - **Encrypted network.** VioletOS hosts `VioletRelay-XXXX` with WPA2. The first four characters of the code are the XXXX; the other 16 are 80 secret bits, and the app makes the Wi-Fi password from them ([RelayPairing.swift](App/RelayPairing.swift)), so nobody types it. iOS lets an app give a network's name and password and read back how the joined network is secured; it does not let the app choose between WPA2 and WPA3. The app leaves a network of that name that has no password alone.
 - **Moving over from 1.0.** VioletOS used to host an open network, `VioletRelayOpen-XXXX`, with a 12-character code. Violet Relay 2.0 never joins one: at its first start it removes the saved open networks and the old code, and asks for the new one. If it is given a 12-character code it says to update VioletOS. Violet Relay 1.0 does not see the new network and does not take the new code; update it.
 
-- **SOCKS5.** CONNECT only, for IPv4, IPv6 and domain targets, with username/password authentication. The username is `violet` and the password is the pairing secret. The app listens on port 1081, which the Moto uses.
+- **Encrypted link.** Every connection on port 1081 starts with a Noise handshake (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`) keyed by the pairing code; the code itself is never sent. Both sides show that they know it, and what follows is encrypted with keys made for that one connection, inside the Wi-Fi's own encryption ([RelayLink.swift](App/RelayLink.swift), [relay_link.c](../../targets/moto-g-pure/ip/relay_link.c)). There is no password login and no way in without the link. Inside it, the app speaks SOCKS5: CONNECT only, for IPv4, IPv6 and domain targets.
+- **Versions.** If VioletOS or Violet Relay is too old for the link, or the codes differ, nothing is relayed, and the newer side says what to update. Neither falls back to an unencrypted connection.
 - **Cellular only.** Outbound connections set `requiredInterfaceType = .cellular`. The listener refuses connections that arrive over cellular.
 - **Joining.** Relay watches for VioletOS’s Wi-Fi address and checks the network name when iOS makes it available. The status updates automatically when you return from Settings. **Reconnect** reuses the saved code. iOS saves the network and rejoins it by itself. If it does not join, **Copy Wi-Fi Password** gives the password for iPhone Wi-Fi Settings.
 - **Status.** `Documents/status.json` is updated every 2 s, and the app logs under the subsystem `com.immortal.violet.relay`.

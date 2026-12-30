@@ -253,6 +253,10 @@ fn the_other_ways_to_be_online_stand_under_the_networks() {
         (app.sees.relay, app.sees.relay_on) = ("waiting".into(), true);
         shot(&rest(&mut app), &name("relay-on"));
         assert_eq!(words(&app)[1], "3FA9 4C0B 17DE\nHJKM NPQR: Waiting for your iPhone");
+        // An older Violet Relay joined: the page says what to do, not that it works.
+        (app.sees.relay, app.sees.relay_failed, app.sees.relay_problem) = ("joined".into(), true, crate::pages::relay_problem(0x101));
+        assert!(words(&app)[1].contains("Update Violet Relay on your iPhone"));
+        (app.sees.relay_failed, app.sees.relay_problem) = (false, None);
         app.left();
         assert!(!app.pages.over() && matches!(app.page, Page::List));
         shot(&drawn(&app), &name("wifi-vpn"));

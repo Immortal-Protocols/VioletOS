@@ -849,6 +849,8 @@ class CompileCAS:
                     src_entries.append([norm_path(p), file_sha256(p)])
                 i += 2
                 continue
+            if f.endswith(".a") and Path(f).is_file():
+                src_entries.append([norm_path(Path(f)), file_sha256(Path(f))])
             i += 1
         sw_env = self._toolchain_env_snapshot(os.environ)
         primary = {
@@ -1134,6 +1136,11 @@ def add_rustc_test(
         dag.add(f"run:{name}", do_run, deps=[comp_name], priority=priority)
 
 
+RELAY_LINK_BEARSSL = """codec/ccopy.c codec/dec32be.c codec/dec32le.c codec/enc32be.c codec/enc32le.c codec/enc64be.c
+    codec/enc64le.c ec/ec_c25519_m31.c hash/sha1.c hash/sha2small.c mac/hmac.c symcipher/chacha20_ct.c
+    symcipher/poly1305_ctmul.c""".split()
+
+
 def add_cc_test(
     dag: DAGRunner, cas: CompileCAS, cc_bin: str,
     name: str, srcs: list[Path], out_bin: Path, flags: list[str],
@@ -1159,6 +1166,7 @@ def add_cc_test(
 def add_swift_test(
     dag: DAGRunner, cas: CompileCAS, name: str, srcs: list[Path], out_bin: Path,
     priority: int = 15, flags: list[str] | None = None, arguments: list[str] | None = None,
+    deps: list[str] | None = None,
 ) -> None:
     """Register compile + run nodes for a Darwin Swift host test."""
     # Shared receipt and transport types used by their production owners.
@@ -1182,7 +1190,7 @@ def add_swift_test(
         ok, err, _ = cas.compile_swift(srcs, out_bin, flags=flags)
         return ok, err
 
-    dag.add(comp_name, do_compile, priority=priority)
+    dag.add(comp_name, do_compile, deps=deps or [], priority=priority)
 
     def do_run() -> tuple[bool, str]:
         if not dag.results[comp_name][0]:
@@ -1832,6 +1840,12 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         deps=["prep:bearssl"], priority=12,
     )
 
+    # Phone Internet's encrypted link (targets/moto-g-pure/ip/relay_link.c).
+    relay_link_flags = ["-std=gnu11", "-Wall", "-Wextra", "-O1", "-I", str(bearssl_dir / "inc"), "-I", str(bearssl_dir / "src")]
+    relay_link_bearssl = [bearssl_dir / "src" / name for name in RELAY_LINK_BEARSSL]
+    add_cc_test(dag, cas, cc_bin, "relay_link", [REPO / "targets/moto-g-pure/ip/test/test_relay_link.c", *relay_link_bearssl],
+                REPO / "build/tests/netcaps/relay_link", relay_link_flags, deps=["prep:bearssl"])
+
     # --- Python tests: every test_*.py, found by name ---
     took = last_durations()
     for name, path in discover_python_tests():
@@ -1953,6 +1967,22 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         swift_specs.append(("HermeticToolchainHost", [va / "HermeticToolchain.swift", ts / "HermeticToolchainHost.swift"], REPO / "build/tests/companion-hermetic/host", 8))
     for sname, srcs, out_bin, prio in swift_specs:
         add_swift_test(dag, cas, sname, srcs, out_bin, priority=prio)
+    # Phone Internet's link: the phone's C against the iPhone app's server.
+    link_lib = REPO / "build/tests/companion-shield/librelaylink.a"
+    ip = REPO / "targets/moto-g-pure/ip"
+    bear = REPO / "build/sel4/bearssl-0.6"
+    dag.add(
+        "prep:librelaylink",
+        lambda: cas.archive_c(shutil.which("cc") or "cc", [(src, ["-O2", "-I", str(bear / "inc"), "-I", str(bear / "src")]) for src in (
+            *(bear / "src" / name for name in RELAY_LINK_BEARSSL), ip / "relay_link.c", ip / "test/relay_link_client.c")], link_lib)[:2],
+        deps=["prep:bearssl"], priority=8,
+    )
+    shield_sources = next(srcs for name, srcs, _, _ in swift_specs if name == "ShieldMultiDeviceHost")
+    add_swift_test(dag, cas, "PhoneInternetLinkHost",
+                   [*(src for src in shield_sources if src.name != "ShieldMultiDeviceHost.swift"),
+                    REPO / "companion/ios/App/RelayLink.swift", ts / "PhoneInternetLinkHost.swift"],
+                   REPO / "build/tests/companion-shield/PhoneInternetLinkHost", priority=8,
+                   flags=["-import-objc-header", str(ip / "test/relay_link_client.h"), str(link_lib)], deps=["prep:librelaylink"])
     # Exercise restart delivery through MacChat without starting a provider.
     chat_sources = next(srcs for name, srcs, _, _ in swift_specs if name == "MacChatHost")
     restart_sources = [file for file in chat_sources if file.name != "MacChatHost.swift"]

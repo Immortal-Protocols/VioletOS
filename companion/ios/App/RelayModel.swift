@@ -128,6 +128,8 @@ final class RelayModel: ObservableObject {
     private var needsNewLease = false
     private let launchedAt = Date()
     private var hotspotMessage: String?
+    /// Why VioletOS was turned away, until it gets in.
+    private var problem: ClientProblem?
     private var cellularAvailable = false
     private let cellMonitor = NWPathMonitor(requiredInterfaceType: .cellular)
     private var tick = 0
@@ -144,7 +146,8 @@ final class RelayModel: ObservableObject {
 
     init() {
         RelayConfig.dropOpenPairing()
-        server = RelayServer(port: RelayConfig.port, username: "violet", password: RelayConfig.pairing?.passphrase ?? "")
+        // Nobody gets in with an empty key: it is replaced before the listener starts (`serve`).
+        server = RelayServer(port: RelayConfig.port, link: { LinkStream($0, psk: Data()) })
         status = RelayStatus(updatedAt: Date(), launchedAt: launchedAt, listenerState: "stopped", port: 0, requestedPort: RelayConfig.port,
                              wifiIPv4: [], allIPv4: [:], cellularAvailable: false, activeConnections: 0,
                              totalConnections: 0, failedConnections: 0, authFailures: 0, bytesUp: 0, bytesDown: 0)
@@ -183,7 +186,8 @@ final class RelayModel: ObservableObject {
     }
 
     private func serve(_ pairing: RelayPairing) {
-        server.setPassword(pairing.passphrase)
+        let key = pairing.linkKey
+        server.setLink { LinkStream($0, psk: key) }
         guard !serving else { return }
         serving = true
         server.start()
@@ -305,6 +309,7 @@ final class RelayModel: ObservableObject {
 
     private var connectionMessage: String? {
         if let hotspotMessage { return hotspotMessage }
+        if let problem { return problem.message }
         guard let targetSSID else { return nil }
         switch RelayWiFiStatus.observed(targetSSID: targetSSID, currentSSID: currentSSID, unencrypted: unencrypted,
                                         wifiIPv4: needsNewLease ? [] : wifiIPv4) {
@@ -391,6 +396,7 @@ final class RelayModel: ObservableObject {
             c.lastError = s.lastError; c.lastErrorAt = s.lastErrorAt; c.listenerState = s.listenerState
             c.recentErrors = s.recentErrors
             c.boundPort = s.boundPort
+            c.clientProblem = s.clientProblem
             return c
         }
         let ifs = Self.ipv4Addresses()
@@ -406,6 +412,7 @@ final class RelayModel: ObservableObject {
             needsNewLease = false
         }
         observeSSID()
+        problem = snapshot.clientProblem
         status = RelayStatus(updatedAt: Date(), launchedAt: launchedAt, listenerState: snapshot.listenerState,
                              port: snapshot.boundPort ?? 0, requestedPort: RelayConfig.port, wifiIPv4: wifiIPv4, allIPv4: ifs,
                              cellularAvailable: cellularAvailable,
