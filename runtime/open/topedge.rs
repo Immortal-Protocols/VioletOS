@@ -429,6 +429,11 @@ impl Runtime {
                 let (x, y) = (at(), at());
                 String::from(self.top_gives(x, y))
             }
+            // Talk was touched there: she is to hear, and is started if she does not run.
+            Some("calls") => {
+                self.agent_behind();
+                String::from("ok\n")
+            }
             // Home: there is room at its foot for what may sit there, or there is not.
             Some("foot") if self.home == Some(i) => {
                 let free = words.next() == Some("1");

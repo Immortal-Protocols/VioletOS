@@ -7,6 +7,7 @@
 //! edge.rs is what it says and does, liquid.rs and cloth.rs its shape, draw.rs what stands in it, phone.rs what it asks the phone.
 mod arrange;
 mod beside;
+mod carried;
 mod card;
 mod cloth;
 mod controls;
@@ -70,6 +71,14 @@ enum In {
 struct Pictures {
     /// Whose card each holds (when it came), and what of it is old.
     cards: Vec<(f64, bool, Canvas)>,
+    /// How often one of them was drawn; and the last of that for each.
+    drawn: u32,
+    drawn_of: Vec<u32>,
+    /// The last two, and what stands in the island, smaller: for the way (carried.rs).
+    small: [carried::Smaller; 2],
+    /// The one that came where another stood, and what of it was the same.
+    turned: (f64, Vec<Rect>),
+    isle_small: Option<carried::Smaller>,
     panel: Canvas,
     /// So many rows of it hold anything: what is gone from it must not stay in the black under the keys, where her ring is.
     panel_rows: i32,
@@ -85,7 +94,7 @@ struct Pictures {
     soft_of: [(f64, usize); 2],
     half: draw::Half,
     /// `panel` out of focus, a little, more and as far as it ever is; how many of the three are made of it as it is drawn now, and how many rows of the next one.
-    calm: [Canvas; 3],
+    calm: Vec<Canvas>,
     calms: usize,
     calm_rows: usize,
     /// How far out of focus it is in this picture (device pixels; 0: it is clear).
@@ -135,12 +144,16 @@ struct Pictures {
     thumb: Option<thumb::Within>,
     /// Her sign beside a word, and where it lies (its middle, in device pixels, and how far from that, a part of one); and what stands in the island when it is opened, and of what that was made.
     sign: Canvas,
+    /// How far a finger has it; and how large it is as long as it goes with the black.
+    pressed: f32,
+    sign_size: f32,
     sign_at: Option<[i32; 4]>,
     isle: Canvas,
     isle_of: String,
-    /// The same as it goes along with the edge, and how far off its place that is.
+    /// The same on its way with the black, and where that has it; and the how manyeth picture it is.
     isle_on: Canvas,
-    isle_off: [f32; 2],
+    isle_by: Option<carried::Carried>,
+    isle_drawn: u32,
     /// What stands in the volume at the side, and what that took of the glass in the last frame.
     loud: (Canvas, Rect),
     /// What the mark of a touch took in the last frame, and how far down anything reaches.
@@ -167,7 +180,9 @@ impl Aside {
         let mut gone = [0; 3];
         for ((away, at), gone) in self.0.iter_mut().zip(STANDS).zip(&mut gone) {
             *away = will > at - CLEAR || *away && reaches > at - PALER.0;
-            *gone = if *away { part(at - PALER.0, at - PALER.1, reaches) } else { 0 }.max(part(0.0, 15.0, deep(at)));
+            // (where the black goes back to beside it, all of it is there again: beside "Speaking", after "Connecting", the time stood a little paler for as long as that)
+            let from = if will > at - CLEAR { at - PALER.0 } else { (at - PALER.0).max(will) };
+            *gone = if *away { part(from, at - PALER.1, reaches) } else { 0 }.max(part(0.0, 15.0, deep(at)));
         }
         // (where a finger is the edge's own: beside something small, or over all of the band)
         let kind = if self.0[0] || tip > 26.0 { 2 } else if self.0[2] { 4 } else { 1 };
@@ -185,15 +200,13 @@ const PIECE: i32 = 200;
 /// How far out of focus the three pictures of it are that it comes through, all of it at once, by how far it is pulled and by nothing else (591 of the canvas, and its measure: 9 points of a soft light, which are 11 of these; device pixels). (Two next to each other are laid as one: farther apart one would see
 /// both.)
 const CALM: [f32; 3] = [5.0, 12.0, 22.0];
-/// The page behind what is pulled down: how far out of focus it is (of `see::DEEP`), how much milk is in a light one (of 256), and in how many steps it goes there. (It got darker:
-/// "I don't think we need the black shadow when scrolling the control center down", 27 December.)
-const BEHIND: (f32, f32, f32) = (740.0, 76.0, 18.0);
-
 /// How much lighter the page behind is (of 256) while something black is out there over it, `much` of all its way (0 to 1): one share for every page and everything of the edge's (runtime/open/toplayer.rs `lighten`). A black page is #060606
 /// then: one hardly sees that it is, and nothing runs along the edge. (It was a tenth, #191919, for a day: "just leaving it black over black is better, without any edge ... it gets a weird grey colour and too much contrast. Maybe slightly
 /// off from the black, just very slightly", the owner, 28 December.) It goes in steps of two: each is the whole glass composed again.
-const LIGHTER: f32 = 7.0;
+const LIGHTER: f32 = fp::shade::LIGHTER;
 const AT_ONCE: i32 = 2;
+/// The page's light may wait for the next picture as long as it is no more behind than this (of 256).
+const SOON: i32 = 12;
 fn lighter(much: f32) -> i32 {
     (2 * (0.5 * LIGHTER * much.clamp(0.0, 1.0)).round() as i32).min(LIGHTER as i32)
 }
@@ -204,17 +217,19 @@ const READ: u32 = 8;
 const COMES: f32 = 9.0;
 
 /// How a picture is seen: whose it is (since when it stands there), how much of it, how far out of focus (how much of the soft picture of it is laid, of 256; what is pulled down has its own way with that); how many rows of it are
-/// its own; and how much there is yet of its foot (`card::answers_yet`).
+/// its own; and where the black has it, as long as that is on its way.
 #[derive(Clone, Copy, PartialEq)]
 struct Look {
     since: f64,
     much: u32,
     soft: u32,
     rows: i32,
-    foot: (i32, u32),
+    by: Option<carried::Carried>,
 }
 /// What stands in a card comes from so far out of focus (device pixels), and goes there. The nearest soft picture there is of it is this far: from there on it lies between that and the clear one.
 const CARD_SOFT: f32 = 18.0;
+/// A word a finger is on has so much less light.
+const PRESSED: f32 = 0.42;
 const NEARLY: f32 = 2.0;
 
 /// What stands there, which of those are on, and whether they are being arranged. (What one has not put there is no other picture.)
@@ -253,7 +268,7 @@ impl Pictures {
             soft: [small(), small()],
             soft_of: [(f64::MIN, 0); 2],
             half: draw::Half::new(CALM_ROWS),
-            calm: std::array::from_fn(|_| Canvas::new(720, CALM_ROWS)),
+            calm: Vec::new(),
             calms: 0,
             calm_rows: 0,
             blur: 0.0,
@@ -286,11 +301,19 @@ impl Pictures {
             revealed: None,
             thumb: None,
             sign: Canvas::new((her::ROOM * SCALE) as usize, (her::ROOM * SCALE) as usize),
+            pressed: 0.0,
+            sign_size: 1.0,
             sign_at: None,
             isle: Canvas::new(720, isle::ROWS),
             isle_of: String::new(),
             isle_on: Canvas::new(720, isle::ROWS),
-            isle_off: [0.0; 2],
+            isle_by: None,
+            isle_drawn: 0,
+            isle_small: None,
+            drawn: 0,
+            drawn_of: Vec::new(),
+            small: std::array::from_fn(|_| carried::Smaller::new(CARD_ROWS)),
+            turned: (f64::MIN, Vec::new()),
             loud: (beside::Beside::picture(), Rect::new(0, 0, 0, 0)),
             seen: Rect::new(0, 0, 0, 0),
             reach: 0,
@@ -346,27 +369,79 @@ impl Pictures {
                 }
             };
             let pressed = !e.open && e.touch.alive().next().is_some();
-            let again = self.cards[at].1 || standing && (e.panel.stale || volume || pressed || e.check_comes(c) || e.liquid.isle.moving() || beaten && (card::beat(&c.stands, now - c.since).is_some() || e.second.as_ref().is_some_and(|s| card::beat(&edge::Stands::Small(s.1.clone()), f64::MAX).is_some())));
+            let again = self.cards[at].1 || standing && (e.panel.stale || volume || pressed || e.check_comes(c) || (if e.liquid.isle.is_speech() { e.liquid.isle.on_its_way() } else { e.liquid.isle.moving() }) || beaten && (card::beat(&c.stands, now - c.since).is_some() || e.second.as_ref().is_some_and(|s| card::beat(&edge::Stands::Small(s.1.clone()), f64::MAX).is_some())));
+            self.drawn_of.resize(self.cards.len(), 0);
             if again {
+                self.drawn += 1;
+                self.drawn_of[at] = self.drawn;
                 let other = e.second.as_ref().filter(|_| standing && c.stands.small()).map(|s| &s.1);
                 card::draw(&mut self.cards[at].2, f, &t, c, other, &e.touch, (&e.volume, e.silent()), now, (now - c.shines, if standing { e.liquid.isle.wide() } else { 0.0 }));
                 self.cards[at].1 = false;
+                // (nor is any picture of it out of focus the same: one from when the island was open stood beside the word for two pictures as that went)
+                self.soft_of.iter_mut().filter(|s| s.0 == c.since).for_each(|s| *s = (f64::MIN, 0));
             }
             let here = c.here.value.clamp(0.0, 1.0);
+            // (a finger is on the word)
+            let pressed = if standing && c.stands.small() { 1.0 - PRESSED * e.touch.of(&draw::Hit::Word).tone } else { 1.0 };
             // it gets clear where it stands, and goes out of focus there: nothing of it ever moves. (It came 9 points down as it did, by whole pixels in the end: "before settling, icons and text shift position by a few pixels",
             // the owner, 27 December, late)
-            let far = if e.still || i > 1 { 0.0 } else { (1.0 - here) * CARD_SOFT };
-            let high = card::shape(&c.stands, f).h;
+            // (the last two have a place for that: the one that stands there now the first)
+            let place = e.old.len() + usize::from(e.card.is_some()) - 1 - i;
+            let far = if e.still || place > 1 { 0.0 } else { (1.0 - here) * CARD_SOFT };
+            // where the black is not at its place yet, or not any more, what is written in it goes with it: on a card, and a word beside the camera
+            let (open, small) = (card::shape(&c.stands, f), c.stands.small());
+            let by = (place < 2 && e.liquid.isle.wide() <= 0.0 && !e.still)
+                .then(|| {
+                    // (beside something else it has another place, and that is where the black goes)
+                    let by = if small { carried::Carried::word(&l.own(), &if standing { l.aims_at() } else { open }) } else { carried::Carried::by(&l.own(), &open, carried::HEAD, card::written(&c.stands, &open)) };
+                    by.or((here < 1.0).then(|| carried::Carried::stands(small)))
+                })
+                .flatten();
+            let high = open.h;
             let rows = (((high + 8.0) * SCALE) as usize).min(CARD_ROWS);
-            let look = Look { since: c.since, much: (here * 256.0) as u32, soft: (256.0 * far / NEARLY).min(256.0) as u32, rows: rows as i32, foot: card::answers_yet(&c.stands, f, e.liquid.h.value) };
+            // (what stands in the island begins right under the word, and what she says goes up under it as the black closes)
+            let isle = &e.liquid.isle;
+            let rows = if isle.is_speech() { rows.min((isle::speech::WORD_ENDS * SCALE) as usize) } else if isle.light() > 0.0 { rows.min((card::BEAD * SCALE) as usize) } else { rows };
+            // (as all of the glass becomes hers the word goes out with her ring and with what stands under it)
+            let there = here * if standing { 1.0 - isle.goes_out() } else { 1.0 };
+            let look = match &by {
+                Some(by) => Look { since: c.since, much: (there.min(by.light()) * pressed * 256.0) as u32, soft: 256, rows: rows as i32, by: Some(*by) },
+                None => Look { since: c.since, much: (there * pressed * 256.0) as u32, soft: (256.0 * far / NEARLY).min(256.0) as u32, rows: rows as i32, by: None },
+            };
             if again || !self.looks.contains(&look) {
                 add(Rect::new(20, 0, 700, (((high + 4.0) * SCALE) as i32).min(low)));
             }
             looks.push(look);
+            if let Some(by) = by.filter(|_| look.much > 0) {
+                self.small[place].lay(&mut self.soft[place], &self.cards[at].2, (c.since, self.drawn_of[at]), rows, &by, by.soft().max(1.0 - here));
+                self.soft_of[place] = (f64::MIN, 0);
+                continue;
+            }
             let of = (c.since, draw::runs(far));
-            if look.soft > 0 && look.much > 0 && (again || self.soft_of[i] != of) {
-                draw::soften(&self.cards[at].2, &mut self.soft[i], &mut self.half, rows, far);
-                self.soft_of[i] = of;
+            if look.soft > 0 && look.much > 0 && (again || self.soft_of[place] != of) {
+                draw::soften(&self.cards[at].2, &mut self.soft[place], &mut self.half, rows, far);
+                self.soft_of[place] = of;
+            }
+        }
+        // (one that becomes another where it stands: "Downloading" and then "On your phone". What is the same in both is not touched, until the new one is all there; all of it went out of focus and came again, the sign and the name, too)
+        let still = Some(carried::Carried::stands(false));
+        if let (Some(new), Some(b)) = (e.card.as_ref().filter(|_| looks.last().is_some_and(|b| b.by == still)), looks.len().checked_sub(1)) {
+            let find = |since: f64| self.cards.iter().find(|(s, ..)| *s == since).map(|(_, _, cv)| cv);
+            let goes = b.checked_sub(1).filter(|a| looks[*a].by == still && looks[*a].much > 0);
+            if let (Some(_), Some(old)) = (goes.filter(|_| self.turned.0 != new.since), e.old.last()) {
+                if let (Some(parts), Some(was), Some(is)) = (card::parts(&old.stands, &new.stands, f), find(old.since), find(new.since)) {
+                    let one = |cv: &Canvas, r: &Rect, y: i32| (y * 720 + r.x0) as usize..(y * 720 + r.x1.min(cv.w as i32)) as usize;
+                    let same = parts.into_iter().enumerate().filter(|(n, r)| *n == 0 && old.sign() == new.sign() || (r.y0..r.y1).all(|y| was.px[one(was, r, y)] == is.px[one(is, r, y)])).map(|p| p.1).collect();
+                    self.turned = (new.since, same);
+                }
+            }
+            if let Some(is) = find(new.since).filter(|_| self.turned.0 == new.since && !self.turned.1.is_empty()) {
+                // (what is another comes once next to nothing is left of what stood there: no word over another)
+                let goes = goes.map_or(0, |a| std::mem::take(&mut looks[a].much));
+                let comes = looks[b].much * (256 - (3 * goes).min(256)) / 256;
+                let [soft_new, soft_old] = &mut self.soft;
+                draw::turn(soft_new, soft_old, is, [comes, goes], &self.turned.1, looks[b].rows as usize);
+                looks[b].much = 256;
             }
         }
         if looks.len() + 1 != self.looks.len() {
@@ -380,11 +455,13 @@ impl Pictures {
             if of != self.isle_of || beaten || isle.moving() && !isle.on_its_way() {
                 isle.draw(&mut self.isle, f, &t, now - e.card.as_ref().map_or(0.0, |c| c.shines));
                 self.isle_of = of;
-                add(Rect::new(0, 100, 720, low));
+                self.isle_drawn += 1;
+                add(Rect::new(0, isle.first_row(), 720, low));
             }
-            self.isle_off = isle.off(e.liquid.word());
-            if self.isle_off != [0.0; 2] {
-                isle.carried(&mut self.isle_on, &self.isle, self.isle_off);
+            self.isle_by = isle.by(&l.shape());
+            if let Some(by) = &self.isle_by {
+                let small = self.isle_small.get_or_insert_with(|| carried::Smaller::new(isle::ROWS));
+                small.lay(&mut self.isle_on, &self.isle, (0.0, self.isle_drawn), isle.rows_of_it(), by, by.soft());
             }
         }
         // what is pulled down
@@ -438,12 +515,12 @@ impl Pictures {
         });
         // (where they are not made yet, as a pull begins: one with each picture, as long as hardly anything of them is seen. Later it only gets its light, or loses it: all three in one frame on the way up
         // were three frames left out)
-        if e.liquid.cloth.soft() && e.panel.drawn && self.owes_calm() && e.stands() < 0.2 {
+        if e.liquid.cloth.soft() && e.panel.drawn && self.owes_calm(e) && e.stands() < 0.2 {
             self.calm(e, CALM_ROWS);
         }
-        let blur = if self.owes_calm() { 0.0 } else { CALM[CALM.len() - 1] * (1.0 - e.stands()) };
+        let blur = if !e.see.blurs || self.owes_calm(e) { 0.0 } else { CALM[CALM.len() - 1] * (1.0 - e.stands()) };
         let sharper = std::mem::replace(&mut self.blur, blur) != blur;
-        looks.push(Look { since: -1.0, much: (e.stands() * 256.0).round() as u32, soft: u32::from(pulled), rows: 1600, foot: draw::ALL_ROWS });
+        looks.push(Look { since: -1.0, much: (e.stands() * 256.0).round() as u32, soft: u32::from(pulled), rows: 1600, by: None });
         // (the last of its way into focus is less than one of 256 parts of its light, and is another picture still)
         if self.looks.last() != looks.last() || sharper && pulled {
             add(Rect::new(0, 0, 720, low));
@@ -499,17 +576,27 @@ impl Pictures {
         }
         // her sign beside the word: it goes along between two pixels, too
         let sign = e.her.is().then(|| {
-            let (x, y) = (e.her.x() + (isle::sign() - e.her.x()) * e.liquid.isle.wide(), liquid::CAMERA_Y);
+            // (it goes with the black's end, and is as small as there is room for it)
+            let s = l.shape();
+            let (x, size) = carried::sign(e.her.x() + (isle::sign() - e.her.x()) * e.liquid.isle.wide(), cloth::LINE * her::RING, card::AIR_OUT, [s.x - s.w, s.x + s.w]);
+            let size = if e.still { 1.0 } else { size };
+            if size != self.sign_size {
+                (self.sign_size, self.sign_at) = (size, None);
+                add(Rect::new(0, 0, 720, (card::BEAD * SCALE) as i32));
+            }
+            let y = liquid::CAMERA_Y;
             [(x * SCALE).round() as i32, (y * SCALE).round() as i32, part(x), part(y)]
         });
-        if sign != self.sign_at || sign.is_some() && (beaten || e.her.moving() || e.grows()) {
+        let pressed = e.touch.of(&draw::Hit::Word).tone;
+        if sign != self.sign_at || sign.is_some() && (beaten || e.her.moving() || e.grows() || pressed != self.pressed) {
+            self.pressed = pressed;
             let half = self.sign.w as i32 / 2;
             let square = |[x, y, ..]: [i32; 4]| Rect::new(x - half, y - half, x + half, y + half).intersect(Rect::new(0, 0, 720, low.max(self.low)));
             self.sign_at.into_iter().chain(sign).for_each(|a| add(square(a)));
             if let Some([.., right, down]) = sign {
                 // (as the black of a word that flows open runs over it, it goes out)
-                let there = if e.pours() { e.liquid.cloth.ring().3 } else { 1.0 - e.liquid.isle.goes_out() };
-                e.her.draw(&mut self.sign, [right, down].map(|n| n as f32 / 16.0), there, now);
+                let there = if e.pours() { e.liquid.cloth.ring().3 } else { 1.0 - e.liquid.isle.goes_out() } * (1.0 - PRESSED * pressed);
+                e.her.draw(&mut self.sign, [right, down].map(|n| n as f32 / 16.0), (there * fp::spring::smoothstep(0.10, 0.50, self.sign_size), self.sign_size), now);
             }
             self.sign_at = sign;
         }
@@ -547,31 +634,41 @@ impl Pictures {
         // (beside a word the signal steps aside, beside a wider one Wi-Fi too; where the time has no room either, all of it)
         let deep = |from: f32| l.cloth.at(liquid::HALF_W - from).max(l.cloth.at(liquid::HALF_W + from));
         let band = if low == 0 { 0 } else { self.aside.band(l.reaches(), if l.cloth.on() { b.tip } else { 0.0 }, deep) };
-        // (all of it down, the page goes out of focus in so many steps, not with every frame: each is the whole screen composed again)
-        // (behind her at the thumb there is only a shade)
-        let keep = e.thumb.keeps(e.liquid.night).min(e.liquid.isle.keeps(e.liquid.night)).min(e.see.keeps(now, e.liquid.night));
+        // what is over a page takes of its light, all by one shade (violet::faceplate::afar): what somebody pulled or opened, that is Violet at the thumb, the island and the control center; and the breath as she begins to look or to hear. No card that comes by itself, whatever it asks:
+        // nobody called it, and Home would stand dark until it is answered. (A question that has to be answered before one goes on is Display's, and that brings the same shade: system/compositor/ui.rs)
+        let night = e.liquid.night;
+        let keep = e.thumb.keeps(night).min(e.liquid.isle.keeps(night)).min(e.see.keeps(now, night));
+        // (for whoever has it out of focus, the page behind the control center goes there, and gets a veil: both together)
+        let veiled = e.see.blurs && (depth > 0.0 || e.pulls());
+        let fog = if veiled { Some(see::veil(0.0).1) } else { e.see.fog(now, night).filter(|_| !e.thumb.on()) };
         // (her page comes out of the black: that is taken from it)
         let revealed = e.revealed();
-        let keep = revealed.map_or(keep, |k| (256.0 * k).round() as i32);
-        let behind = (BEHIND.2 * depth).round() / BEHIND.2;
-        let behind = (behind > 0.0 && revealed.is_none()).then(|| see::Fog { at: see::ALL, deep: (behind * BEHIND.0) as u32, milk: if e.liquid.night { 0 } else { (behind * BEHIND.1) as u32 } });
-        let fog = behind.or_else(|| e.see.fog(now, e.liquid.night).filter(|_| !e.thumb.on()));
+        let fog = fog.filter(|_| revealed.is_none());
         // (the runtime reads the page a part with each frame that says so, and makes it soft: only then anything of it is seen. What was wanted by then came all at once, from sharp to half out of focus in one picture:
         // as she opened under a finger, and with a fast pull. So it is said that it begins, and it goes from there)
         self.hazed = if fog.is_some() { self.hazed + 1 } else { 0 };
-        let fog = fog.map(|f| f.at_most(self.hazed.saturating_sub(READ) as f32 / COMES));
-        // (and with every second picture at the most: two of them on end are a frame too few. The last one is said at once)
-        let fog = if self.fogged && e.busy() && fog.is_some() && self.fog.is_some() { self.fog } else { fog };
+        let ready = self.hazed.saturating_sub(READ) as f32 / COMES;
+        let (keep, fog) = if veiled && revealed.is_none() {
+            let (light, fog) = see::veil(depth.min(ready));
+            (keep.min(light), Some(fog))
+        } else {
+            (keep.min(fp::afar::keeps(if e.see.blurs { 0.0 } else { depth }, night)), fog.map(|f| f.at_most(ready)))
+        };
+        let keep = revealed.map_or(keep, |k| (256.0 * k).round() as i32);
+        // (and with every second picture at the most: each of these is all of the glass composed again, and two of them on end are a frame too few. The last one is said at once)
+        let waits = self.fogged && e.busy();
+        let fog = if waits && fog.is_some() && self.fog.is_some() { self.fog } else { fog };
+        let keep = if waits && (veiled && self.fog.is_some() || (keep - self.keep).abs() < SOON && keep != 256) { self.keep } else { keep };
         // (whatever black is out there; her page that comes out of it is as it is)
-        let lighter = if revealed.is_some() { 0 } else { lighter(e.out_there()) };
+        let lighter = if revealed.is_some() || veiled { 0 } else { lighter(e.out_there()) };
         // (as the fog: not with two pictures on end, and never all at once, however fast a hand is)
         let lighter = if !e.busy() || revealed.is_some() { lighter } else if self.fogged { self.lighter } else { lighter.clamp(self.lighter - AT_ONCE, self.lighter + AT_ONCE) };
-        self.fogged = fog != self.fog || lighter != self.lighter;
+        self.fogged = fog != self.fog || lighter != self.lighter || keep != self.keep;
         if revealed != self.revealed {
             // (what was black is not any more; from then on the page only gets its light back)
             add(if self.revealed.is_none() || revealed.is_none() { Rect::new(0, 0, 720, 1600) } else { Rect::new(358, 0, 362, 2) });
         }
-        let all = (e.open || e.thumb.runs() || e.liquid.isle.is()) && revealed.is_none();
+        let all = (e.open || e.thumb.runs() || e.liquid.isle.takes_all()) && revealed.is_none();
         let grip = if all { [0, 0, 720, 1600] } else { e.grip() };
         if band != self.band || keep != self.keep || fog != self.fog || lighter != self.lighter || grip != self.grip || all != self.all || reach != self.reach || foot != self.foot || revealed != self.revealed {
             (self.band, self.keep, self.fog, self.lighter, self.grip, self.all, self.reach, self.foot, self.revealed) = (band, keep, fog, lighter, grip, all, reach, foot, revealed);
@@ -615,16 +712,17 @@ impl Pictures {
 
     /// What a pull would bring now is not what `panel` shows, or its pictures out of focus.
     fn owes(&self, e: &Edge) -> bool {
-        self.ready.as_deref() != Some(&made_of(e)) || self.owes_calm()
+        self.ready.as_deref() != Some(&made_of(e)) || self.owes_calm(e)
     }
-    /// Not all of them are made of what `panel` shows.
-    fn owes_calm(&self) -> bool {
-        self.calms < CALM.len()
+    /// Not all of them are made of what `panel` shows. (Only whoever has the page behind it out of focus has what stands in it come into focus, too: for all others it gets its light, and is sharp from the first moment on.)
+    fn owes_calm(&self, e: &Edge) -> bool {
+        e.see.blurs && self.calms < CALM.len()
     }
     /// The next of them is made, or no more than so many rows of it. (All of one takes as long as a frame.)
     fn calm(&mut self, e: &Edge, most: usize) {
         let rows = (((reaches(e) + 28.0) * SCALE) as usize).min(CALM_ROWS);
         let (from, to) = (self.calm_rows, (self.calm_rows + most).min(rows));
+        self.calm.resize_with(CALM.len(), || Canvas::new(720, CALM_ROWS));
         draw::soften_some(&self.panel, &mut self.calm[self.calms], &mut self.half, rows, from..to, CALM[self.calms]);
         self.calm_of = made_of(e);
         (self.calms, self.calm_rows) = if to < rows { (self.calms, to) } else { (self.calms + 1, 0) };
@@ -719,18 +817,22 @@ impl Pictures {
         // (the word's own rows lie over it)
         let isle = &e.liquid.isle;
         if isle.light() > 0.0 {
-            let cv = if self.isle_off == [0.0; 2] { &self.isle } else { &self.isle_on };
-            layers.push(Layer { cv, much: (256.0 * isle.light()) as u32, soft: None, rim: None, rows: isle::ROWS as i32, foot: draw::ALL_ROWS });
+            let cv = if self.isle_by.is_none() { &self.isle } else { &self.isle_on };
+            layers.push(Layer { cv, much: (256.0 * isle.light()) as u32, soft: None, rim: None, rows: isle::ROWS as i32, carried: self.isle_by.is_some() });
         }
         let n = self.looks.len();
-        for (i, &Look { since, much, soft, rows, foot }) in self.looks.iter().enumerate() {
+        for (i, &Look { since, much, soft, rows, by }) in self.looks.iter().enumerate() {
             if i + 1 == n {
                 if much > 0 {
                     let (cv, soft) = self.between();
-                    layers.push(Layer { cv, much, soft, rim: self.rim.as_ref(), rows, foot });
+                    layers.push(Layer { cv, much, soft, rim: self.rim.as_ref(), rows, carried: false });
                 }
             } else if let Some((_, _, cv)) = self.cards.iter().find(|(s, ..)| *s == since) {
-                layers.push(Layer { cv, much, soft: (soft > 0).then(|| (&self.soft[i], soft)), rim: None, rows, foot });
+                let place = n - 2 - i;
+                match by {
+                    Some(_) => layers.push(Layer { cv: &self.soft[place], much, soft: None, rim: None, rows, carried: true }),
+                    None => layers.push(Layer { cv, much, soft: (soft > 0 && place < 2).then(|| (&self.soft[place], soft)), rim: None, rows, carried: false }),
+                }
             }
         }
         if self.revealed.is_some() {
@@ -820,7 +922,7 @@ fn main() {
             }
             // (what a pull brings is drawn a moment after the last thing came: several come one after the other. Then the three pictures of it are made on end, and a finger that comes meanwhile
             // waits for one of them at the most. With as long a wait before each it was not there yet when something that is tried came down by itself, 0.8 s after it was chosen: 86 ms stood still)
-            let owes = e.may_be_laid_out() && p.owes(&e) || e.open && p.owes_calm();
+            let owes = e.may_be_laid_out() && p.owes(&e) || e.open && p.owes_calm(&e);
             let calm = (AFTER - (now() - heard)).clamp(0.002, AFTER);
             match rx.recv_timeout(Duration::from_secs_f64(if owes { wait.min(calm) } else { wait })) {
                 Ok(m) => got.push(m),
@@ -865,10 +967,11 @@ fn main() {
                 e.liquid.cloth.wave = fp::look().settings.is("control", "wave");
             }
             e.loud_card = fp::look().settings.is("volume", "card");
-            e.see.shade = fp::look().settings.is("sees", "shade");
-            e.at_thumb = fp::look().settings.is("violet", "thumb");
-            e.from_below = fp::look().settings.is("violet", "below");
-            e.thumb.lights(lit::of(fp::look().settings.get("button")), fp::look().settings.dark_appearance());
+            e.see.blurs = fp::look().settings.is("behind", "focus");
+            if !e.see.blurs {
+                (p.calm, p.calms, p.calm_rows) = (Vec::new(), 0, 0);
+            }
+            e.wears(fp::look());
             for line in violet::top::all("top take").lines() {
                 e.news(line);
                 if let Some(on) = line.strip_prefix("screen ") {

@@ -944,13 +944,21 @@ impl Runtime {
         let paired = agent && self.agent_paired();
         let standalone = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
         let running = (0..MAX_APPS).any(|n| self.started_from(n, super::appstore::INSTALLER));
-        if super::lifecycle::start_agent(agent, paired, standalone, running)
-            && self.fs.stat(super::appstore::INSTALLER).is_some() {
-            match self.launch(super::appstore::INSTALLER, &[], None) {
-                Ok(_) => crate::log!("started the agent in the background"),
-                Err(e) => crate::log!("could not start the agent: {}", e),
-            }
+        if super::lifecycle::start_agent(agent, paired, standalone, running) {
+            self.agent_behind();
         }
+    }
+    /// The agent runs, behind whatever is in front: it is started if it did not. False: it cannot be.
+    pub fn agent_behind(&mut self) -> bool {
+        const AGENT: &str = super::appstore::INSTALLER;
+        if self.apps.iter().flatten().any(|a| a.path == AGENT) || self.fs.stat(AGENT).is_none() {
+            return true;
+        }
+        let started = self.launch(AGENT, &[], None);
+        if let Err(e) = &started {
+            crate::log!("could not start the agent: {}", e);
+        }
+        started.is_ok()
     }
     /// Show the Home app when nothing else is in front (or the list without one).
     pub fn show_home(&mut self) {

@@ -198,6 +198,10 @@ impl Beside {
 
 /// A body of liquid with a picture in it, whose left upper corner is at `from` (device pixels; beside the picture it is black), over whatever is in the edge's picture (premultiplied), within `r`.
 pub fn lay(l: &Liquid, cv: &Canvas, from: (i32, i32), out: &mut [Color], r: Rect) {
+    lay_in(l, cv, from, BLACK, out, r);
+}
+/// The same, and beside the picture it is `beyond`.
+pub fn lay_in(l: &Liquid, cv: &Canvas, from: (i32, i32), beyond: Color, out: &mut [Color], r: Rect) {
     let on = Rect::new(from.0, from.1, from.0 + cv.w as i32, from.1 + cv.h as i32);
     let part = |c: Color, a: u32| {
         let rb = ((c & 0x00ff_00ff) * a + 0x0080_0080 >> 8) & 0x00ff_00ff;
@@ -221,11 +225,11 @@ pub fn lay(l: &Liquid, cv: &Canvas, from: (i32, i32), out: &mut [Color], r: Rect
             let to = &mut out[py as usize * 720..][a as usize..b as usize];
             let (p, q) = if (on.y0..on.y1).contains(&py) { (a.max(on.x0), b.min(on.x1)) } else { (b, b) };
             if p >= q {
-                to.fill(BLACK);
+                to.fill(beyond);
                 continue;
             }
-            to[..(p - a) as usize].fill(BLACK);
-            to[(q - a) as usize..].fill(BLACK);
+            to[..(p - a) as usize].fill(beyond);
+            to[(q - a) as usize..].fill(beyond);
             let row = (py - on.y0) as usize * cv.w;
             to[(p - a) as usize..(q - a) as usize].copy_from_slice(&cv.px[row + (p - on.x0) as usize..row + (q - on.x0) as usize]);
         }
@@ -250,7 +254,7 @@ pub fn lay(l: &Liquid, cv: &Canvas, from: (i32, i32), out: &mut [Color], r: Rect
                     continue;
                 }
                 let within = px >= on.x0 && px < on.x1 && py >= on.y0 && py < on.y1;
-                let c = if within { cv.px[(py - on.y0) as usize * cv.w + (px - on.x0) as usize] } else { BLACK };
+                let c = if within { cv.px[(py - on.y0) as usize * cv.w + (px - on.x0) as usize] } else { beyond };
                 over(&mut out[py as usize * 720 + px as usize], part(c, a));
             }
         }

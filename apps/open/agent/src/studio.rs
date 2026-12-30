@@ -223,7 +223,9 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     let top = if a.phone_overlay() { crate::standalone::TRAY_TOP as f32 / fp::SCALE } else { edit.plate_y(rows.len()) };
     let tools_y = edit.tool_y();
     let field_y = edit.field_y(rows.len());
-    if !has_talk(a) {
+    if live_caption(a, cv, f, now, top) {
+        // Keep the normal controls below the caption.
+    } else if !has_talk(a) {
         let h = hello(top);
         let window = (0., LOG_TOP, tokens::device::HANDSET.width, (h.foot - LOG_TOP).max(0.));
         cv.set_clip(fp::bounds(window.0, window.1, window.2, window.3));

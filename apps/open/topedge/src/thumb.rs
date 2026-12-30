@@ -51,7 +51,7 @@ use violet::{
 };
 
 /// What it holds: the word, its sign, and the word the agent is told it by (`ui.agent`, agent/src/told.rs). (Other has a keyboard: what one gets is said at once.)
-pub const HOLDS: [(&str, &str, &str); 4] = [("Talk", "mic", "talk"), ("Build", "build", "build"), ("Mod", "pen", "mod"), ("Other", "keys", "write")];
+pub const HOLDS: [(&str, &str, &str); 4] = [("Talk", "mic", "talk"), ("Build", "build", "build"), ("Mod", "fork", "mod"), ("Other", "keys", "write")];
 /// Where each stands, between its sign and its word: on one arc (its middle 864 down, 216 from there), as far from one to the next everywhere.
 const AT: [(f32, f32); 4] = [(64.5, 681.5), (139.5, 652.0), (220.5, 652.0), (295.5, 681.5)];
 /// The round of the inner two and of the outer two: how large, and where its middle is from there, outwards and down; how softly all of it runs together; the body (its middle, how wide, how high), and her ring in it.
@@ -323,7 +323,13 @@ impl Thumb {
             if still { m.set(0.0) } else { m.aim(0.0) }
         }
     }
-    /// A finger comes down on the drop: it opens under it at once, and the same finger may slide on.
+    /// Return to the page immediately when Talk starts in place.
+    pub fn goes_back(&mut self, still: bool) {
+        self.chose = None;
+        self.all.set(0.0);
+        self.goes(still);
+    }
+    /// Return to the page immediately when Talk starts in place.
     pub fn taken(&mut self, x: f32, y: f32, still: bool) -> bool {
         // (caught as it sinks back it is in the hand again)
         let high = self.pull.map_or(0.0, |p| p.at());

@@ -34,6 +34,7 @@ mod secure;
 mod standalone;
 mod twin;
 mod voice;
+mod said;
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
@@ -336,6 +337,8 @@ struct Agent {
     os_files: os_install::Files,
     /// When this process started: the phone was just unlocked (runtime/open/device.rs `start_home`).
     started: Instant,
+    /// The live voice caption tracks speaker playback independently of chat.
+    said: said::Said,
     /// The agent's words so far this turn, shown as they arrive.
     partial: Option<String>,
     install: Option<Install>,
@@ -453,6 +456,7 @@ pub(crate) fn test_agent() -> Agent {
         os_looked: None,
         os_files: os_install::Files::test(),
         started: Instant::now(),
+        said: Default::default(),
         partial: None,
         install: None,
         bundle_install: None,
@@ -955,6 +959,7 @@ impl Agent {
             0x21 if body.len() >= 4 => {
                 if self.allow_incoming_speech() {
                     let seg = u32::from_le_bytes(body[..4].try_into().unwrap());
+                    if self.header_voice_active() { self.said.sound(seg, body[4..].len() / 2); }
                     let _ = self.speech.send(voice::Speech::Pcm(seg, body[4..].to_vec()));
                 }
             }
@@ -962,6 +967,7 @@ impl Agent {
             0x24 if body.len() >= 4 => {
                 if self.allow_incoming_speech() {
                     let seg = u32::from_le_bytes(body[..4].try_into().unwrap());
+                    if self.header_voice_active() { self.said.sound(seg, body[4..].len()); }
                     let _ = self.speech.send(voice::Speech::Pcm(seg, voice::unmulaw(&body[4..])));
                 }
             }
@@ -1203,10 +1209,21 @@ impl Agent {
             "os_install" => self.receive_os_install(&v),
             "os_cancel" => self.receive_os_cancel(&v),
             "os_ack" => self.receive_os_ack(&v),
+            "voice" => {
+                let (Some(turn), Some(seg)) = (v["turn"].as_u64(), v["seg"].as_u64()) else { return };
+                if self.header_voice_active() && !text("text").trim().is_empty() {
+                    let long: Vec<f32> = v["long"].as_array().map_or(Vec::new(), |a| a.iter().take(2000).filter_map(|n| n.as_f64()).map(|n| n as f32).collect());
+                    self.said.piece(turn, seg as u32, &text("text").chars().take(2000).collect::<String>(), &long);
+                }
+            }
             "transcript" => {
+                if !self.chat_packet_current(&v) { return }
+                if self.header_voice_active() {
+                    if v["who"] == "user" { self.said.clear(); }
+                    else { self.said.text(&text("text")); }
+                }
                 // Final voice turns also arrive through the authoritative timeline.
                 if self.chat.timeline.is_some() && v["final"].as_bool().unwrap_or(true) { return }
-                if !self.chat_packet_current(&v) { return }
                 let user = v["who"] == "user";
                 let mut words = text("text");
                 if words.len() > 16384 {
@@ -1244,6 +1261,7 @@ impl Agent {
                 } else if !self.allow_incoming_speech() {
                     return;
                 }
+                if kind == "end" { self.said.end(v["ctl"]["seg"].as_u64().unwrap_or(0) as u32); }
                 let _ = self.speech.send(voice::Speech::Control(kind, gain));
             }
             "store_python_result" => {
@@ -1663,6 +1681,7 @@ impl Agent {
     /// End the active live voice session completely: clear state, stop speaker and mic capture,
     /// optionally notify the paired Mac, and release any wake lock immediately.
     pub(crate) fn end_voice_session(&mut self, tell_mac: bool) {
+        self.said.clear();
         self.home_session = false;
         self.pending_mic_wake = false;
         self.pending_mic_since = None;
@@ -2812,7 +2831,8 @@ fn main() {
     let play_log = Arc::new(voice::PlayLog::default());
     let mut route = voice::Route::parse(&violet::sys("status")).unwrap_or(voice::Route::Speaker(15));
     let mut route_read = Instant::now();
-    voice::speaker(speech_rx, played_tx, playing.clone(), play_log.clone());
+    let timeline = Arc::new(std::sync::Mutex::new(voice::Timeline::default()));
+    voice::speaker(speech_rx, played_tx, playing.clone(), play_log.clone(), timeline.clone());
     {
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -2902,6 +2922,7 @@ fn main() {
         os_looked: None,
         os_files: os_install::Files::phone(),
         started: Instant::now(),
+        said: Default::default(),
         partial: None,
         install: None,
         bundle_install: None,
@@ -3009,6 +3030,7 @@ fn main() {
     let mut last_voice_muted = true;
     let mut last_voice_connecting = false;
     let mut last_edge = None;
+    let mut shown_words = 0;
     let mut last_ui_pub = String::new();
     let mut last_isle = String::new();
     let mut last_home_build: Option<String> = None;
@@ -3297,10 +3319,27 @@ fn main() {
             };
             let building = a.session.is_some() && (a.builds.building(Instant::now())
                 || (a.builds.unknown() && a.activity == Activity::Building));
-            let edge = edge_status(phase, a.activity, building);
+            let live = !on_phone && a.header_voice_active();
+            if live {
+                for (key, action) in violet::top::answers() {
+                    if key == "agent" && action == "end" { a.handle_agent_cmd("end"); }
+                }
+            }
+            let caption = if live && phase == "speaking" {
+                a.said.step(&timeline.lock().unwrap(), Instant::now());
+                a.said.told()
+            } else { (String::new(), 0) };
+            if caption.1 != shown_words {
+                shown_words = caption.1;
+                a.dirty = true;
+            }
+            let edge = edge_status(phase, a.activity, building).map(|(word, sign)| {
+                let say = violet::top::Say::word(word, sign).opens("/apps/agent").talks(live);
+                if !a.focused && caption.1 > 0 { say.says(&caption.0, caption.1) } else { say }
+            });
             if edge != last_edge {
-                let ok = match edge {
-                    Some((word, sign)) => violet::top::say("agent", &violet::top::Say::word(word, sign).opens("/apps/agent")),
+                let ok = match &edge {
+                    Some(say) => violet::top::say("agent", say),
                     None => violet::sys("top say agent") == "ok",
                 };
                 if ok { last_edge = edge; }

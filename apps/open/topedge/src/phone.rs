@@ -137,7 +137,7 @@ pub fn look(drain: &mut Drain) -> Facts {
         volume: (number(&sound, "volume").max(0), number(&sound, "max").max(1)),
         time: if time.is_empty() { "–:––".into() } else { time },
         day,
-        mac: mac(&sys("get agent.mac")),
+        mac: paired(&sys("get agent.mac"), st.get("paired").is_some_and(|v| v == "1")),
         night: matches!(sys("get fp.nightLight").trim(), "1" | "on") && sys("get fp.nightPause").trim() != "1",
         warm: sys("get fp.nightWarm").trim().parse().unwrap_or(50).clamp(0, 100),
         dark: sys("get fp.appearance").trim() == "dark",
@@ -148,6 +148,10 @@ pub fn look(drain: &mut Drain) -> Facts {
 pub fn mac(word: &str) -> Option<(String, bool)> {
     let (name, there) = word.trim().rsplit_once('|')?;
     (!name.is_empty() && matches!(there, "0" | "1")).then(|| (name.replace('~', " "), there == "1"))
+}
+/// Whether there is a Mac for her: as she says it, and where she has not said anything since the phone was started (she does not run yet) as the phone itself knows it.
+pub fn paired(word: &str, known: bool) -> Option<(String, bool)> {
+    mac(word).or_else(|| known.then(|| ("Your Mac".into(), false)))
 }
 /// 16:43 as one says it of something that is only about: 16:45.
 fn five(at: i64) -> i64 {

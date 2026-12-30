@@ -141,8 +141,7 @@ pub fn gives_way(sp: f32, go: f32) -> f32 {
 }
 
 /// How far what was found has taken the tiles' place under a pull (0 to 1), with the finger's
-/// travel: the four come in as the tiles go, one in the measure the other leaves (never both at
-/// full, a double exposure), over the field's whole way down from a sixth of it, eased in and
+/// travel: first the tiles go, then the four come (`swap`: never both, a double exposure), over the field's whole way down from a sixth of it, eased in and
 /// out, all in once the field stands in its place; a release past the mark where letting go
 /// opens search carries the rest on the spring (round 4, the owner: "the suggestions just
 /// appear"; then, 3 December: the swap over a sixth of the pull "feels too instant").
@@ -153,6 +152,20 @@ pub fn reveal(sp: f32) -> f32 {
 
 /// Where in the field's way down the four begin to come in.
 const REVEAL_FROM: f32 = 0.15;
+
+/// How much is still seen of the tiles, and how much already of what was found, once search is so far there: first the ones go, then the others come, and in the middle both are as good as nothing. (Version 28, the audit of every movement: until
+/// then both were half there at once, and names were read through names. And both are even over a way that itself sets off and lands softly: eased once more they stood for three pictures and then went in two.)
+pub fn swap(k: f32) -> (f32, f32) {
+    (1.0 - ramp(0.0, 0.6, k), ramp(0.55, 1.0, k))
+}
+/// The same for search that opens in its place (`under_the_edge`), and its field: that has to stand before the black's edge is at it.
+fn swap_in_place(k: f32) -> (f32, f32, f32) {
+    let comes = ramp(0.34, 1.0, k);
+    (1.0 - ramp(0.0, 0.28, k), ramp(0.22, 0.5, k), comes * (2.0 - comes))
+}
+fn ramp(from: f32, to: f32, v: f32) -> f32 {
+    ((v - from) / (to - from)).clamp(0.0, 1.0)
+}
 
 /// How fast Home is drawn down for a finger's speed when it is drawn down `sp`: one to one
 /// until the field is down (with the field always there, from the start), then the rubber
@@ -1180,7 +1193,8 @@ impl Pull {
         }
         // the field: with "pull" it comes down from under the top edge with the pull
         let pull = !always();
-        let bar_alpha = if in_place { (256.0 * (1.0 - (1.0 - g).powi(3))).round() as u32 } else if pull { (256.0 * smoothstep(0.0, 0.4, vf)).round() as u32 } else { 256 };
+        let (tiles_there, bar_there, found_there) = swap_in_place(g);
+        let bar_alpha = if in_place { (256.0 * bar_there).round() as u32 } else if pull { (256.0 * smoothstep(0.0, 0.4, vf)).round() as u32 } else { 256 };
         let bar_shift = if pull && !in_place { fp::px(y - reach()) } else { shift };
         // (all of it: the lowest 8 of a field in Studio, which is 56 high, came with what was found)
         let (bar_top, bar_bottom) = (fp::px(FIELD_Y), crate::bento::field().y1.max(fp::px(FIELD_Y + size::CONTROL_MD)));
@@ -1189,23 +1203,22 @@ impl Pull {
         let (c, p) = if in_place { (g, 0.0) } else { (gives_way(vf, g), reveal(vf)) };
         // the tiles are drawn down with the field, one to one (iOS: the icons follow the
         // pull); they step back, drop away or are cut
+        let (tiles_there, found_there) = if in_place { (tiles_there, found_there) } else { swap(p.max(if pull { g } else { c })) };
         let mode = look.settings.get("searchMove");
         let (scale, tiles_shift, tile_alpha) = match mode {
             "cut" => (1.0, shift, if c > 0.5 { 0 } else { 256 }),
             "drop" => (1.0, shift + fp::px(smoothstep(0.1, 1.0, g) * (device::HANDSET.height - 88.0)), 256),
             _ => {
-                // (in its place: they are gone by half of the way, slower and slower, and what was found comes as they leave: `comes`)
-                let gone = if in_place { 1.0 - (1.0 - c / 0.55).max(0.0).powi(2) } else { p.max(smoothstep(0.05, 0.6, if pull { g } else { c })) };
                 let sink = if pull { 0 } else { fp::px(14.0 * c) };
-                (1.0 - 0.06 * c, shift + sink, (256.0 * (1.0 - gone)).round() as u32)
+                (1.0 - 0.06 * c, shift + sink, (256.0 * tiles_there).round() as u32)
             }
         };
         let tile_alpha = if c > 0.995 || self.tiles.w != W { 0 } else { tile_alpha };
         // what is found hangs under the field and goes where the field goes, from the first
         // pixel of the pull: down past its place when Home is pulled far, up and away with it
         // when search closes
-        let comes = ((c - 0.3) / 0.7).max(0.0);
-        let found_alpha = (256.0 * if in_place { comes * (2.0 - comes) } else { p.max(smoothstep(0.25, 0.85, if pull { g } else { c })) }).round() as u32;
+        let comes = ramp(0.34, 1.0, c);
+        let found_alpha = (256.0 * found_there).round() as u32;
         let found_shift = if in_place { fp::px((1.0 - comes) * (1.0 - comes) * 16.0) + bar_shift } else if pull { bar_shift } else { fp::px((1.0 - smoothstep(0.2, 1.0, c)) * 16.0) + bar_shift };
         let kb_top = violet::keyboard::TOP;
         let kb_shift = self.kb_shift();
@@ -2097,7 +2110,7 @@ pub(crate) mod tests {
     /// Round 4 (the owner: "the 4 suggested icons to move also smoothly physically ... with
     /// real physics down"): the field comes from under the band at the very top of the glass,
     /// no edge at 36; what was found hangs the seam under it from the first pixel and rides
-    /// down with it, seen from a quarter of the way.
+    /// down with it, seen once the tiles are as good as gone (version 28: they were read through each other until then).
     #[test]
     fn the_field_comes_from_the_top_and_what_was_found_rides_under_it() {
         let _look = violet::faceplate::look::hold_worn();
@@ -2129,16 +2142,14 @@ pub(crate) mod tests {
                 }
             }
             // what was found: exactly the seam under the field, wherever it is
-            let a = reveal(sp);
+            let (tiles, a) = swap(reveal(sp));
+            assert!(tiles.min(a) < 0.12, "{d}: names are read through names: {tiles} {a}");
             if a > 0.02 {
                 let found = first_row_in(&cv, field.x1, field.x1 + 4).unwrap_or_else(|| panic!("{d}: nothing found"));
                 assert!((found - (field_top + seam)).abs() <= 1, "{d}: found at {found}, field {field_top}");
             }
             assert!(a >= last_found_alpha, "only ever more as the finger goes on");
             last_found_alpha = a;
-            if d >= 10.5 {
-                assert!(a > 0.0, "{d}: seen from a sixth of the way");
-            }
         }
         assert_eq!(last_found_alpha, 1.0);
     }

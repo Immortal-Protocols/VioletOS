@@ -9,6 +9,7 @@ use crate::{
     signs,
 };
 use violet::{
+    canvas::mix_w,
     faceplate::{self as fp, dark, marks, ring, touch::Pressed, Style, Typography, SCALE},
     Canvas, Color, Rect,
 };
@@ -41,6 +42,8 @@ pub const TONES: Tones = Tones { soft: dark::SECOND, key: dark::KEY, key_down: d
 pub enum Hit {
     /// A card's keys, from the left.
     Key(usize),
+    /// The word beside the camera, all of it: what it leads to opens once the finger lets go.
+    Word,
     /// The other one of two things at once, right of the camera.
     Second,
     /// 0 the brightness, 1 the volume, 2 how warm the night light is.
@@ -215,17 +218,15 @@ pub struct Layer<'a> {
     pub rim: Option<&'a Rim>,
     /// So many of its rows are its own: under them lies what was drawn there before. (As a question closed to a word, the question and its white key came back for six pictures.)
     pub rows: i32,
-    /// From this row of it on there is only so much of it (of 256) yet: the keys of a question.
-    pub foot: (i32, u32),
+    /// It goes with the black, and is well within that: no edge of it is near.
+    pub carried: bool,
 }
 impl Layer<'_> {
     /// Every pixel of this row is as it was drawn.
     fn shows_all(&self, y: i32) -> bool {
-        self.much == 256 && self.soft.is_none_or(|(_, k)| k == 0) && y >= 0 && y < self.rows.min(self.cv.h as i32) && y < self.foot.0 && self.rim.is_none_or(|rim| y < rim.all_free)
+        self.much == 256 && self.soft.is_none_or(|(_, k)| k == 0) && y >= 0 && y < self.rows.min(self.cv.h as i32) && self.rim.is_none_or(|rim| y < rim.all_free)
     }
 }
-/// All of a picture is there.
-pub const ALL_ROWS: (i32, u32) = (i32::MAX, 256);
 /// So near the edge of black that moves (device pixels) nothing that stands in it is there yet, and all of it once it is this far in. What
 /// stands there at rest is never nearer than that. (A white key was seen in the edge before there was black round it, and was cut by it.)
 const SHOWS: (i32, i32) = (3, 21);
@@ -462,13 +463,13 @@ pub fn compose(rows: &Rows, layers: &[Layer], low: Option<i32>, out: &mut [Color
                 if y < 0 || y >= l.rows.min(l.cv.h as i32) {
                     continue;
                 }
-                let much = if y < l.foot.0 { l.much } else { l.much * l.foot.1 >> 8 };
+                let much = l.much;
                 if much > 0 {
                     let (dst, src) = (&mut row[a..b], &l.cv.px[at + a..at + b]);
                     let (far, k) = l.soft.filter(|(cv, _)| y < cv.h as i32).map_or((src, 0), |(cv, k)| (&cv.px[at + a..at + b], k));
                     match (l.rim, low) {
                         (Some(rim), _) => rim.lay(dst, [src, far], k, much, a, y),
-                        (None, Some(low)) => lay_within(dst, [src, far], k, much * shows(low - y) >> 8, a as i32, piece),
+                        (None, Some(low)) if !l.carried => lay_within(dst, [src, far], k, much * shows(low - y) >> 8, a as i32, piece),
                         _ => lay(dst, [src, far], k, much),
                     }
                 }
@@ -484,6 +485,22 @@ pub fn compose(rows: &Rows, layers: &[Layer], low: Option<i32>, out: &mut [Color
             }
         }
         row[to as usize..r.x1 as usize].fill(0);
+    }
+}
+
+/// One picture becomes another where it stands, `new` out of `old`, both on their way in and out of focus and so much of each there (of 256): into `new`. Within `same` there is nothing another: that is as `clear` is, all the time.
+pub fn turn(new: &mut Canvas, old: &Canvas, clear: &Canvas, [comes, goes]: [u32; 2], same: &[Rect], rows: usize) {
+    for y in 0..rows.min(new.h) {
+        let row = y * 720..(y + 1) * 720;
+        for (d, o) in new.px[row.clone()].iter_mut().zip(&old.px[row]) {
+            *d = mix_w(mix_w(BLACK, *o, goes), *d, comes);
+        }
+    }
+    for r in same {
+        for y in r.y0 as usize..(r.y1 as usize).min(rows).min(new.h) {
+            let row = y * 720 + r.x0 as usize..y * 720 + r.x1 as usize;
+            new.px[row.clone()].copy_from_slice(&clear.px[row]);
+        }
     }
 }
 

@@ -590,6 +590,10 @@ pub const DISPLAY_COMPONENT: u32 = 5;
 /// Edge (0), Bars, Wave, Gauge, Lamp, Glow. Bit 6 reduces motion, bit 7 indicates connecting.
 /// data[31] bit 7 selects the three-row Edge ramp.
 pub const SCREEN_SYNC: u32 = 0x5c01;
+/// From this byte of its answer on: how the last movement of a question, the lock or the pad went (0 pictures: none ended since the last SYNC): pictures and how many
+/// came over 20 ms after the one before, a byte each; then all of it in ms, and in tenths of a ms the average and the longest time between two, and how long Display
+/// was at work for one, on average and at the most: two bytes each.
+pub const SYNC_MOVED: usize = 20;
 /// A frame is drawn: data[0] the surface it is in (0 or 1, the Open
 /// Runtime's two; the Moto G Play 2024 has a third, 2), of which rows changed: value x0 | y0 << 16, arg x1 | y1
 /// << 16. Reply arg: what the composition took, in microseconds. DENIED:

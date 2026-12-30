@@ -306,6 +306,81 @@ fn nothing_in_it_shifts_as_it_comes() {
     look::wear(look::Settings::default());
 }
 
+/// (28 December: it came up empty, and was empty for a picture where a list became a question and where something could not be done.) What is written in it is there from its first picture to its last, and in
+/// every picture of a turn there is something of it; the sign of what could not be done stays as it is.
+#[test]
+fn it_is_never_empty() {
+    let _held = look::hold_worn();
+    look::wear(look::settings_from(&[("form", "studio")]));
+    let f = Typography::load();
+    // how much of the box is not its ground: as far as it is on the glass
+    let page = |a: &Ask| {
+        let mut cv = Canvas::new(crate::W, crate::H);
+        cv.fill(cv.bounds(), Tones::of(false).ground);
+        a.draw_box(&mut cv, &f);
+        cv
+    };
+    let ink = |cv: &Canvas, r: Rect| {
+        let ground = (Tones::of(false).ground & 255) as i64;
+        (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))).map(|(x, y)| (ground - (cv.get(x, y) & 255) as i64).abs()).sum::<i64>()
+    };
+    let head = |a: &Ask, off: i32| { let (x, y, w, _) = a.place(); let r = st::rect(x + 20.0, y + 20.0, w - 40.0, 120.0); Rect::new(r.x0, r.y0 + off, r.x1, (r.y1 + off).min(crate::H as i32)) };
+    // (a question; a list that becomes one; a choice that has more to choose from)
+    let choice = |n: usize| (0..n).map(|n| Row::new(format!("Headphones {n}")).check(n == 1)).collect::<Vec<_>>();
+    for what in 0..3 {
+        let list = what > 0;
+        let made = || match what {
+            0 => ask(&f, false),
+            1 => Ask::list(false, (0..5).map(|n| Row::new(format!("Row {n}"))).collect()),
+            _ => Ask::list(false, choice(3)).over("Play sound on"),
+        };
+        let mut a = made();
+        let mut now = crate::frame::time();
+        a.step(now);
+        let mut shares = Vec::new();
+        let rest = { let mut a = made(); run(&mut a, now, 900); page(&a) };
+        for _ in 0..40 {
+            now += Duration::from_micros(16_667);
+            a.step(now);
+            let off = ((a.height() + st::POP_IN) * (1.0 - a.rise.value) * SCALE).round() as i32;
+            let r = head(&a, off);
+            if r.height() > 100 {
+                let there = ink(&page(&a), r) as f32 / ink(&rest, Rect::new(r.x0, r.y0 - off, r.x1, r.y1 - off)) as f32;
+                shares.push(there);
+            }
+        }
+        assert!(shares.len() > 30 && shares.iter().all(|s| (0.96..1.04).contains(s)), "{shares:?}");
+        // it becomes the question; or it says that it could not be done
+        let before = ink(&page(&a), Rect::new(0, 0, 720, 1600));
+        match what {
+            0 => a.failed(&f, "Could not delete it", "The phone's storage did not answer."),
+            1 => a.turns(ask(&f, false)),
+            _ => a.says(choice(5)),
+        }
+        let sign = { let (_, y, ..) = a.place(); st::rect(180.0 - SIGN / 2.0, y + TOP, SIGN, SIGN) };
+        let stays = ink(&page(&a), sign);
+        let (mut seen, mut over) = (Vec::new(), 0);
+        for _ in 0..40 {
+            now += Duration::from_micros(16_667);
+            a.step(now);
+            let cv = page(&a);
+            seen.push(ink(&cv, Rect::new(0, 0, 720, 1600)));
+            assert!(list || (ink(&cv, sign) - stays).abs() < 200, "its sign stays");
+            if what == 2 {
+                // the words over it stay at its top as they are, wherever that is by now
+                let top = ((a.place().1 + OVER_AT) * SCALE).round() as i32;
+                let words = ink(&cv, Rect::new(40, top - 4, 640, top + 36));
+                assert!(over == 0 || (words - over).abs() * 12 < over, "{over}, then {words}");
+                over = words;
+            }
+        }
+        let least = before.min(*seen.last().unwrap());
+        assert!(seen.iter().all(|s| *s * 5 > least * 2), "{before}: {seen:?}");
+        assert!(a.was.is_none() && a.there == 1.0);
+    }
+    look::wear(look::Settings::default());
+}
+
 /// Under Reduce motion it is there, and away, at once.
 #[test]
 fn it_does_not_move_for_somebody_who_wants_none() {
@@ -318,6 +393,45 @@ fn it_does_not_move_for_somebody_who_wants_none() {
     assert_eq!(tap(&mut a, 1), Some(Said::Yes));
     run(&mut a, now, 16);
     assert!(a.gone());
+    look::wear(look::Settings::default());
+}
+
+/// `ASK_FILM=DIR`: every picture of it, light and dark: it comes and is said yes to, a list becomes the question, and it could not be done.
+#[test]
+fn a_film() {
+    let Ok(dir) = std::env::var("ASK_FILM") else { return };
+    let _held = look::hold_worn();
+    look::wear(look::settings_from(&[("form", "studio")]));
+    let f = Typography::load();
+    for dark in [false, true] {
+        let mut film = |name: &str, mut a: Ask, n: usize, then: &dyn Fn(&mut Ask, usize)| {
+            let mut now = crate::frame::time();
+            for i in 0..n {
+                then(&mut a, i);
+                now += Duration::from_micros(16_667);
+                a.step(now);
+                let mut cv = Canvas::new(crate::W, crate::H);
+                cv.fill(cv.bounds(), if dark { dark::BLACK } else { st::GROUND });
+                (0..12).for_each(|n| st::tile(&mut cv, 12.0 + 170.0 * (n % 2) as f32, 100.0 + 116.0 * (n / 2) as f32, 166.0, 112.0, if dark { dark::BOX } else { st::TILE }));
+                if !a.gone() {
+                    a.draw(&mut cv, &f);
+                }
+                let mut out = format!("P6 {} {} 255\n", cv.w, cv.h).into_bytes();
+                out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+                std::fs::write(format!("{dir}/film-ask-{name}{}-{i:03}.ppm", if dark { "-dark" } else { "" }), out).expect("a picture");
+            }
+        };
+        let rows = || vec![Row::new("Rename"), Row::new("On Home").switch(true), Row::new("Permissions"), Row::new("In the App Store").at("Since Sunday"), Row::new("Delete")];
+        film("comes", ask(&f, dark), 70, &|a, i| if i == 40 { tap(a, 1); });
+        film("turns", Ask::list(dark, rows()), 70, &|a, i| if i == 40 { a.turns(ask(&f, dark)) });
+        let choice = |n: usize| (0..n).map(|n| Row::new(["This phone", "Studio Headphones", "Kitchen", "Car"][n]).check(n == 1)).collect::<Vec<_>>();
+        film("choice", Ask::list(dark, choice(2)).over("Play sound on"), 110, &|a, i| match i { 36 => a.says(choice(4)), 74 => a.says(choice(3)), _ => {} });
+        film("failed", ask(&f, dark), 90, &|a, i| match i {
+            36 => { tap(a, 1); a.busy() }
+            44 => a.failed(&f, "Could not delete it", "The phone's storage did not answer."),
+            _ => {}
+        });
+    }
     look::wear(look::Settings::default());
 }
 

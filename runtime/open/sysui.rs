@@ -502,7 +502,7 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         // applications say something there themselves (any other notifies).
         // (the search in what is pulled down there is Home's own: over whatever is in front)
         ("home", Some("search")) if c.edge => SYSTEM | NOT_LOCKED | NOT_COVERED,
-        ("top", Some("take" | "tell" | "ground" | "gives")) => return if c.edge { Ok(()) } else { Err("error not allowed\n") },
+        ("top", Some("take" | "tell" | "ground" | "gives" | "calls")) => return if c.edge { Ok(()) } else { Err("error not allowed\n") },
         // What an application plays, under its own name and sign, and what was answered to it: anyone's to say of itself.
         ("top", Some("playing" | "live" | "answers")) => return Ok(()),
         // That something was copied: one word of the phone's own, from whichever application is on screen (topedge.rs; no text comes along).

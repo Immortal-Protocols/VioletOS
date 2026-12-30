@@ -11,7 +11,7 @@ use super::{caret::{caret, WIDE}, letter::{letter, Shows}, take::{Menu, Word, HE
 use crate::{
     canvas::{blend_slice_w, mix_toward, mix_w},
     dusk,
-    faceplate::{self as fp, carried::Mask, dark, glass::{self, At, Lens, Under}, glint, spring::Motion, Typography, SCALE},
+    faceplate::{self as fp, carried::Mask, dark, glass::{self, At, Under}, glint, loupe::{self, Loupe}, spring::Motion, Typography, SCALE},
     Canvas, Color, Rect,
 };
 use std::cell::RefCell;
@@ -42,6 +42,8 @@ impl Ground {
         self.tones().ink
     }
 }
+/// The caret at the letter another one that a finger leads would fall to: so much of it, and from so far beside that on (points).
+const PALE: (f32, f32) = (0.28, 2.5);
 /// White as it is: a look that is worn by day has a white of its own, and that is its page's.
 const WHITE: Color = dusk::own(0xFF_FFFF);
 
@@ -49,17 +51,24 @@ const WHITE: Color = dusk::own(0xFF_FFFF);
 const REACH: (f32, f32, f32) = (0.45, 26.0, 60.0);
 const LIT: f32 = 0.33;
 
-/// The lens: so large, so far over the line it stands for, and in it everything is `LARGE` times as large. It is as high as shows one line of 24 in the clear; the ones over and under it run together in its rim. It keeps
-/// this far from the sides of the glass.
-const LENS: (f32, f32) = (128.0, 48.0);
-const OVER: f32 = 15.0;
-const LARGE: f32 = 1.25;
+/// The magnifier (faceplate/loupe.rs): its middle so far over the middle of the line it stands for, and this far from the sides of the glass. What is under the finger is over it in the glass, no nearer to its side than so.
+const OVER: f32 = 68.0;
 const SIDES: f32 = 6.0;
-/// Over it the clock stands. A field at the very top of the glass has the lens lower for it, nearer to the line and not as high.
+const INSIDE: f32 = 12.0;
+/// It comes out of the caret as a round drop, so large at first (of all of it) and half there, and is long from here on (of its way).
+const DROP: f32 = 0.24;
+const LONG: f32 = 0.30;
+/// A fast finger draws it out: by so much along its way and so much less high.
+const DRAWN: (f32, f32) = (0.23, 0.17);
+/// A letter instead of it (letter.rs; whoever has that from the OS Store): so large, its foot so far over the line, and in it everything is `LARGE` times as large.
+const LENS: (f32, f32) = (128.0, 48.0);
+const OVER_LETTER: f32 = 15.0;
+const LARGE: f32 = 1.25;
+/// Over it the clock stands. A field at the very top of the glass has it lower for that, nearer to the line, and the letter not as high.
 const CLOCK: f32 = 20.0;
 const NEAR: f32 = 2.0;
 const LEAST: f32 = 30.0;
-/// It comes out of the place it stands for, so large at first and nothing enlarged in it, and goes back into that; from this share of the way on all of it is there.
+/// The letter comes out of the place it stands for, so large at first and nothing enlarged in it, and goes back into that; from this share of the way on all of it is there.
 const LENS_SMALL: f32 = 0.30;
 const LENS_THERE: f32 = 0.35;
 
@@ -272,7 +281,16 @@ impl Take {
         self.caret.drawn = self.seen();
         let c = &self.caret;
         if let Some(q) = t.lines.get(c.own.line()).filter(|_| c.there.value > 0.02) {
-            caret(cv, f, t.style, q.x + c.own.x(), q.y, tones.ink, c.drawn * c.there.value.clamp(0.0, 1.0));
+            let (x, there) = (q.x + c.own.x(), c.there.value.clamp(0.0, 1.0));
+            if self.free.on {
+                // it is with the finger; and at the letter it would fall to a pale one stands, as soon as there is room for the two beside each other
+                let (fx, fy) = (self.free.x.value, self.free.y.value);
+                let apart = (((fx - x).abs().max((fy - q.y).abs()) - PALE.1) / PALE.1).clamp(0.0, 1.0);
+                caret(cv, f, t.style, x, q.y, tones.ink, PALE.0 * apart * there);
+                caret(cv, f, t.style, fx, fy, tones.ink, there);
+            } else {
+                caret(cv, f, t.style, x, q.y, tones.ink, c.drawn * there);
+            }
         }
         // (an end that is not clear any more goes with its line. Of the others a lens shows where they stand in its own line, not the heads that are over it and under it)
         let (seen, lens, line) = (self.fill.value.clamp(0.0, 1.0), self.letter.there.value > 0.0, t.lines.first().map_or(0.0, |l| l.y) + self.letter.y.value);
@@ -304,7 +322,7 @@ impl Take {
             menu.draw(cv, &mut self.under, smoky, night);
         }
         if let Some((lens, seen)) = lens {
-            as_one(cv, glass::covers(lens.at), seen, |cv| if plain { letter(cv, f, t, &self.in_letter(), lens.at, lens.times, night) } else { self.under.lens(cv, &lens, night) });
+            as_one(cv, glass::covers(lens.at), seen, |cv| if plain { letter(cv, f, t, &self.in_letter(), lens.at, lens.times, night) } else { lens.draw(cv, &self.under, night) });
         }
     }
     /// Something of it lies on the page: it is taken, or still goes.
@@ -342,22 +360,43 @@ impl Take {
         Shows { n, at: self.letter.x.value, taken, ends }
     }
 
-    /// The lens over the finger, and how much of it is there. What it shows is always the place in the line it stands for.
-    pub(super) fn lens(&self, t: &Text) -> Option<(Lens, f32)> {
+    /// The magnifier over the finger, and how much of it is there. What it shows is always the place in the line it stands for.
+    pub(super) fn lens(&self, t: &Text) -> Option<(Loupe, f32)> {
         let k = self.letter.there.value.clamp(0.0, 1.0);
         let q = t.lines.get(self.letter.line).filter(|_| k > 0.0)?;
         let (x, top) = (q.x + self.letter.x.value, t.lines[0].y + self.letter.y.value);
-        let over = OVER.min((top - CLOCK - LENS.1).max(NEAR));
+        let of = (x, top + t.high() / 2.0);
+        if fp::look().is("lens", "letter") {
+            return Some(self.letter_box(of, top, k));
+        }
+        let (w, h) = loupe::SIZE;
+        // (it follows the finger by its own weight, and stays on the glass whole)
+        let middle = self.letter.glass.value.clamp(SIDES + w / 2.0, 360.0 - SIDES - w / 2.0);
+        let over = (of.1 - OVER).max(CLOCK + h / 2.0);
+        // it rises as it gets larger: round at first, then long
+        let fast = self.letter.fast * k;
+        let high = h * mixed(DROP, 1.0, fp::branch::smooth(0.0, 1.0, (k * 1.2).min(1.0)));
+        let wide = high * mixed(1.0, w / h, fp::branch::smooth(LONG, 1.0, k));
+        let (wide, high) = (wide * (1.0 + DRAWN.0 * fast), high * (1.0 - DRAWN.1 * fast));
+        let (mx, my) = (mixed(x, middle, k), mixed(of.1, over, k));
+        let within = (wide / 2.0 - INSIDE).max(0.0);
+        let on = (x.clamp(mx - within, mx + within), my);
+        let at = [mx - wide / 2.0, my - high / 2.0, mx + wide / 2.0, my + high / 2.0].map(|v| v * SCALE);
+        // (half there as it leaves the caret; and as it is in that again nothing of it is left)
+        let seen = (0.4 + 2.2 * k).min(1.0).min(k / 0.08);
+        Some((Loupe { at, on: (on.0 * SCALE, on.1 * SCALE), of: (of.0 * SCALE, of.1 * SCALE), times: mixed(1.0, loupe::TIMES, k) }, seen))
+    }
+    /// Where the letter stands that somebody has instead of it.
+    fn letter_box(&self, of: (f32, f32), top: f32, k: f32) -> (Loupe, f32) {
+        let over = OVER_LETTER.min((top - CLOCK - LENS.1).max(NEAR));
         let (size, foot) = (mixed(LENS_SMALL, 1.0, k), top - over);
         let high = LENS.1.min((foot - CLOCK).max(LEAST));
         let (w, h) = (LENS.0 * size, high * size);
         // (at the side of the glass it stands still and looks further: the place that is meant is under the finger all the same)
-        let middle = x.clamp(SIDES + LENS.0 / 2.0, 360.0 - SIDES - LENS.0 / 2.0);
-        // (it grows out of the place it stands for, and goes to its own as it does)
-        let of = (x, top + t.high() / 2.0);
+        let middle = of.0.clamp(SIDES + LENS.0 / 2.0, 360.0 - SIDES - LENS.0 / 2.0);
         let (mx, my) = (mixed(of.0, middle, k), mixed(of.1, foot - high / 2.0, k));
         let at = [mx - w / 2.0, my - h / 2.0, mx + w / 2.0, my + h / 2.0].map(|v| v * SCALE);
-        Some((Lens { at, of: (of.0 * SCALE, of.1 * SCALE), times: mixed(1.0, LARGE, k) }, (k / LENS_THERE).min(1.0)))
+        (Loupe { at, on: (mx * SCALE, my * SCALE), of: (of.0 * SCALE, of.1 * SCALE), times: mixed(1.0, LARGE, k) }, (k / LENS_THERE).min(1.0))
     }
 
     /// Where an end stands on the glass: beside the letters.
@@ -392,6 +431,9 @@ impl Take {
             if self.caret.there.value > 0.0 {
                 if let Some(q) = t.lines.get(self.caret.own.line()) {
                     add(fp::bounds(q.x + self.caret.own.x() - 3.0, q.y - 1.0, 6.0, h + 2.0));
+                    if self.free.on {
+                        add(fp::bounds(self.free.x.value - 3.0, self.free.y.value - 2.0, 6.0, h + 4.0));
+                    }
                 }
             }
             out.extend(all);
@@ -416,7 +458,7 @@ impl Take {
         // (at either end of its way it is there whole, or gone whole)
         let (is, was) = (self.seen(), self.caret.drawn);
         let changes = (is - was).abs() > 0.02 || is != was && (is == 0.0 || is == 1.0);
-        let t = self.shown(texts).filter(|_| self.caret.there.value > 0.0 && !self.led() && changes)?;
+        let t = self.shown(texts).filter(|_| self.caret.there.value > 0.0 && !self.led() && !self.free.on && changes)?;
         let q = t.lines.get(self.caret.own.line())?;
         Some(fp::bounds(q.x + self.caret.own.x() - 3.0, q.y - 1.0, 6.0, t.high() + 2.0))
     }

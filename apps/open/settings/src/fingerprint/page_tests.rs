@@ -135,3 +135,33 @@ fn touch_clear(app: &mut Phone) {
     app.touch(TOUCH_UP, at.0, at.1, 0);
     app.tick();
 }
+
+/// The keyboard of this page has its own time (28 December: nobody gave it that, and a menu of it stood still as it opened): its menu comes and goes, and a held space bar leads the caret and writes nothing.
+#[test]
+fn the_keyboard_of_a_name_moves_by_itself() {
+    let _look = look::hold_worn();
+    look::wear(look::settings_from(look::PHONE_BASE));
+    let (_, mut app) = phone(&[1], "1:Thumb", true);
+    app.names(1, "Left thumb".into());
+    rest(&mut app);
+    let goes = |app: &mut Phone, ms: u64| { let end = Instant::now() + Duration::from_millis(ms); while Instant::now() < end { app.tick(); std::thread::sleep(Duration::from_millis(8)); } };
+    let px = |v: f32| (v * fp::SCALE) as i32;
+    app.touch(TOUCH_DOWN, px(322.0), px(764.0), 0);
+    app.touch(TOUCH_UP, px(322.0), px(764.0), 0);
+    goes(&mut app, 700);
+    assert!(app.keyboard.reaches_over());
+    app.touch(TOUCH_DOWN, px(60.0), px(200.0 + violet::keyboard::BELOW), 0);
+    app.touch(TOUCH_UP, px(60.0), px(200.0 + violet::keyboard::BELOW), 0);
+    goes(&mut app, 700);
+    drawn(&app);
+    assert!(!app.keyboard.reaches_over() && app.rename_text == "Left thumb");
+    let (x, y) = (180.0, violet::keyboard::TOP as f32 / fp::SCALE + 211.0);
+    app.touch(TOUCH_DOWN, px(x), px(y), 0);
+    goes(&mut app, 650);
+    app.touch(TOUCH_MOVE, px(x - 60.0), px(y), 0);
+    goes(&mut app, 60);
+    app.touch(TOUCH_UP, px(x - 60.0), px(y), 0);
+    goes(&mut app, 300);
+    assert!(app.field.at(&app.rename_text) < 7 && app.rename_text == "Left thumb", "{} {:?}", app.field.at(&app.rename_text), app.rename_text);
+    look::wear(look::Settings::default());
+}

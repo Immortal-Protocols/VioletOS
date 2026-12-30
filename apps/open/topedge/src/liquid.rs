@@ -220,6 +220,10 @@ impl Liquid {
     pub fn shape(&self) -> Shape {
         self.isle.shape(self.word())
     }
+    /// The same but for how a slider in it leans on its sides.
+    pub fn own(&self) -> Shape {
+        Shape { x: self.x.value, w: self.w.value, h: self.h.value, r: self.r.value, k: self.k.value }
+    }
     /// The same before any of it is opened.
     pub fn word(&self) -> Shape {
         let ([left, right], w) = (self.leans, self.w.value);
@@ -305,6 +309,11 @@ pub struct Field {
     both: bool,
 }
 
+/// Under the glass's round corner its side is farther and farther away, so far down from there: slowly, or what is left beside the black has a shoulder there.
+fn leaves(down: f32) -> f32 {
+    down * down / (down + LEAVES)
+}
+const LEAVES: f32 = 60.0;
 fn smin(a: f32, b: f32, k: f32) -> f32 {
     let (low, d) = if a < b { (a, b - a) } else { (b, a - b) };
     if d >= k {
@@ -386,14 +395,15 @@ impl Field {
     /// How far from the edge of the glass itself. Its corner is only there for what hangs near it: far from that nothing is drawn in it.
     fn edge(&self, c: &Column, py: f32, body: f32, drop: Option<(f32, f32)>) -> f32 {
         let top = (py - c.deep) * c.lean;
-        if c.round <= 0.0 || py >= GLASS {
+        if c.round <= 0.0 || py >= GLASS && self.sheet.is_some() {
             return top;
         }
         let near = drop.map_or(body - self.k, |(d, k)| (d - k).min(body - self.k));
         let near = self.slim(c, py).map_or(near, |(d, k)| near.min(d - k));
         // (it leaves the round softly: a bend in this would be one in the edge)
         let far = near.max(0.0);
-        top.min(GLASS - self.glass.length(c.round, GLASS - py) + 0.3 * far * far / (far + 12.0))
+        // (and it leaves the glass's side as softly under its round. That ended with the round: what was left of the page beside black that was nearly as wide as the glass had a square end there, for one picture)
+        top.min(GLASS - self.glass.length(c.round, (GLASS - py).max(0.0)) + 0.3 * far * far / (far + 12.0) + leaves((py - GLASS).max(0.0)))
     }
     /// The slim one where it comes down over something else, or goes up from it, and how softly it runs into that and the edge. (Less and less as it gets as small as the camera: when it is gone nothing is another.)
     fn slim(&self, c: &Column, py: f32) -> Option<(f32, f32)> {
@@ -429,7 +439,13 @@ impl Field {
         }
         let from = self.k + 6.0;
         let from = self.belly.map_or(from, |b| from.max(b.tip().max(b.at(0.0)) + self.k + 6.0));
-        let from = if self.corners { from.max(GLASS) } else { from };
+        let from = if self.corners {
+            // (where the side is so far away that nothing runs into it any more)
+            let need = (self.k - (HALF_W - (self.x - HALF_W).abs() - self.w)).clamp(6.0, self.k);
+            from.max(GLASS + (need + (need * need + 4.0 * LEAVES * need).sqrt()) / 2.0)
+        } else {
+            from
+        };
         let from = if self.drop.is_some() { from.max(2.0 * DROP + 1.0) } else { from };
         (from, self.h - self.r - self.bow.abs() - 2.0)
     }

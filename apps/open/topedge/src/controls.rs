@@ -55,7 +55,7 @@ pub const ALL: [Control; 17] = [
     of(b'r', "voice", "Recorder", Does::Opens("/apps/recorder")),
     of(b'c', "build", "Build", Does::Violet("build")),
     of(b'k', "lock", "Lock", Does::Lock),
-    of(b'p', "pen", "Mod", Does::Violet("mod")),
+    of(b'p', "fork", "Mod", Does::Violet("mod")),
     of(b'o', "keys", "Write", Does::Violet("write")),
     of(b'a', "needle", "Compass", Does::Opens("/apps/compass")),
 ];

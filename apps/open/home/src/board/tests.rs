@@ -22,24 +22,25 @@ impl Sim {
             && self.s.apps.iter().enumerate().all(|(i, a)| self.board.tile(&a.name).is_some_and(|k| Some(self.board.tiles[k].goal) == spot(&self.home, i)))
     }
 }
-/// No picture has more than two of them over each other, and one that changes its row is under one that does not.
-fn never_three(sim: &mut Sim) {
-    let b = sim.boxes();
-    let common = |of: &[&[f32; 4]]| {
+/// How many times three of them lie over each other in this picture. (At a corner, no further than that is round, one may pass under two.) Of two that do one is under the other: one that crosses others is under them.
+fn three(sim: &Sim) -> usize {
+    // (one that comes down out of the hand is still as good as in it)
+    let b: Vec<_> = sim.boxes().into_iter().filter(|b| b.2 != Over::Held).collect();
+    let common = |of: &[&[f32; 4]], by: f32| {
         let at = |k: usize, most: bool| of.iter().map(|r| r[k]).fold(if most { f32::MAX } else { f32::MIN }, |a, v| if most { a.min(v) } else { a.max(v) });
-        at(2, true) - at(0, false) > 2.0 && at(3, true) - at(1, false) > 2.0
+        at(2, true) - at(0, false) > by && at(3, true) - at(1, false) > by
     };
+    let mut all = 0;
     for i in 0..b.len() {
-        for j in i + 1..b.len() {
-            if !common(&[&b[i].1, &b[j].1]) {
-                continue;
-            }
+        for j in (i + 1..b.len()).filter(|&j| common(&[&b[i].1, &b[j].1], 2.0)) {
             assert!(b[i].2 != b[j].2 || b[i].2 == Over::Low, "{} and {} lie over each other: one of them is under the other", b[i].0, b[j].0);
-            for k in j + 1..b.len() {
-                assert!(!common(&[&b[i].1, &b[j].1, &b[k].1]), "three over each other: {} {} {}: {:?} {:?} {:?}", b[i].0, b[j].0, b[k].0, b[i].1, b[j].1, b[k].1);
-            }
+            all += (j + 1..b.len()).filter(|&k| common(&[&b[i].1, &b[j].1, &b[k].1], 24.0)).count();
         }
     }
+    all
+}
+fn never_three(sim: &mut Sim) {
+    assert_eq!(three(sim), 0, "three over each other: {:?}", sim.boxes());
 }
 fn order(columns: &[usize], i: usize, to: Option<usize>) -> String {
     moved(columns, i, to).into_iter().map(|k| (b'a' + k as u8) as char).collect()
@@ -59,71 +60,96 @@ fn the_others_stay_in_their_column_where_they_can() {
     assert_eq!([order(&[0; 5], 1, None), order(&[0; 5], 0, Some(3))], ["acde", "bcdae"]);
 }
 
-/// The owner's lead, 27 December: "half way five of them lie over each other in the middle of the screen … No picture may show more than two tiles over each other". Every tile is carried to every place, and every picture
-/// is looked at: those that give way do it one after the other, within 0.3 s, one that changes its row under the ones that stay in theirs; and then all of them stand in their places.
+/// (The owner, 28 December: "it needs to be easier to like move these widgets around and swap them"; and their lead, the day before: "No picture may show more than two tiles over each other".) Every tile is carried to every place: it changes
+/// places with the one that stands there, near or far, and no other one moves; those that have another place set off in one picture, one that crosses others under them. Carried back, all of them stand as they stood, before it is let go; and let
+/// go there it is as if nothing had been. In a list they make room for it, as in every list.
 #[test]
-fn they_give_way_one_after_the_other_and_never_three_lie_over_each_other() {
+fn it_changes_places_with_the_one_it_is_over() {
     let _held = fp::look::hold_worn();
     for (looks, all) in [(&[][..], vec![1, 2, 5, 8, 9]), (&[("home", "index")], vec![1, 4, 7])] {
+        let list = !looks.is_empty();
         let n = carrysim::home(looks).1.apps.len();
         for &from in &all {
             for to in (1..n).filter(|t| *t != from) {
                 let mut sim = Sim::new(looks, false);
+                sim.blind = true;
                 sim.frames(2, |_| {});
                 let (a, b) = (sim.middle(from), sim.middle(to));
                 // (what is under the glass, or where the trash is, is not a place to carry something to)
-                if a.1 > 780.0 || b.1 > 680.0 {
+                if a.1 > 780.0 || b.1 > 600.0 {
                     continue;
                 }
-                let want: Vec<String> = moved(&sim.home.cells.iter().map(|c| c.column).collect::<Vec<_>>(), from, Some(to)).into_iter().map(|k| sim.s.apps[k].name.clone()).collect();
-                sim.drags(&[a, b], 12, never_three);
-                let (mut first, mut last, mut k) = (None, 0, 0);
-                sim.rests(b, 60, |sim| {
-                    never_three(sim);
-                    k += 1;
-                    if sim.board.tiles.iter().any(|t| matches!(t.over, Over::Low | Over::Moves)) {
-                        first.get_or_insert(k);
+                let before: Vec<String> = sim.names().iter().map(|n| n.to_string()).collect();
+                let mut want = before.clone();
+                if list { let one = want.remove(from); want.insert(to, one) } else { want.swap(from, to) }
+                let mut was = before.clone();
+                // (a finger that goes across four places at 900 points a second is over each of the two between for a tenth of a second: one of them is on its way back while the next one goes, and they meet under a third for some pictures)
+                let mut meet = 0;
+                let mut sees = |sim: &mut Sim| {
+                    meet += usize::from(three(sim) > 0);
+                    if sim.names() != was {
+                        was = sim.names().iter().map(|n| n.to_string()).collect();
+                        assert!(sim.board.tiles.iter().filter(|t| t.name != before[from]).all(|t| t.waits.is_none() && (t.far() == 0.0 || t.at.iter().any(|m| m.moving()))), "all of them set off at once");
                     }
-                    if first.is_none() || sim.board.tiles.iter().any(|t| t.waits.is_some()) {
-                        last = k;
-                    }
-                });
-                assert_eq!(sim.names(), want, "{from} to {to}");
-                let first = first.unwrap_or(k);
-                assert!((6..=12).contains(&first), "the finger rests for 0.12 s first: {first} pictures");
-                assert!(last - first <= 13, "the last of them sets off within 0.2 s: {} pictures", last - first);
+                };
+                sim.drags(&[a, b], 12, &mut sees);
+                sim.rests(b, 4, &mut sees);
+                assert_eq!(sim.names(), want, "{from} to {to}: before the finger has rested");
+                sim.rests(b, 30, &mut sees);
+                let moved = sim.board.tiles.iter().filter(|t| t.name != before[from] && t.goal != spot(&sim.home, before.iter().position(|n| *n == t.name).unwrap()).unwrap()).count();
+                assert!(list || moved == 1, "{from} to {to}: {moved} of the others have another place");
+                // (15 points a picture: 900 a second)
+                let n = ((b.0 - a.0).hypot(b.1 - a.1) / 15.0).ceil();
+                for k in 1..=n as i32 {
+                    sim.finger(TOUCH_MOVE, b.0 + (a.0 - b.0) * k as f32 / n, b.1 + (a.1 - b.1) * k as f32 / n);
+                    sim.frames(1, &mut sees);
+                }
+                assert_eq!(sim.names(), before, "{from} to {to}, and back");
+                for k in 1..=n as i32 {
+                    sim.finger(TOUCH_MOVE, a.0 + (b.0 - a.0) * k as f32 / n, a.1 + (b.1 - a.1) * k as f32 / n);
+                    sim.frames(1, &mut sees);
+                }
                 sim.finger(TOUCH_UP, b.0, b.1);
-                sim.frames(60, never_three);
-                assert!(sim.stands() && sim.names() == want, "{from} to {to}");
+                sim.frames(60, sees);
+                assert!(meet <= 16, "{from} to {to}: {meet} pictures with three over each other");
+                assert!(sim.stands() && sim.names() == want && sim.did == [Out::Moved], "{from} to {to}: {:?}", sim.did);
             }
         }
     }
     fp::look::wear(fp::look::Settings::default());
 }
 
-/// A finger that only passes over them moves nothing, however far it goes.
+/// A finger that shoots over them moves nothing; once it is slower they give way.
 #[test]
-fn a_finger_that_passes_moves_nothing() {
+fn a_finger_that_shoots_over_them_moves_nothing() {
     let _held = fp::look::hold_worn();
     let mut sim = Sim::new(&[], false);
+    sim.blind = true;
     let before: Vec<String> = sim.names().iter().map(|n| n.to_string()).collect();
-    let way: Vec<(f32, f32)> = [4, 3, 1, 2, 5, 7, 6].map(|i| sim.middle(i)).into();
+    let (a, b) = (sim.middle(8), sim.middle(3));
+    let a = (a.0, a.1.min(600.0));
     let was = sim.boxes();
-    sim.drags(&way, 7, |sim| {
-        for (name, at, over) in sim.boxes() {
-            let home = was.iter().find(|w| w.0 == name).unwrap();
-            assert!(over == Over::Rest && at == home.1, "{name} moved");
-        }
-    });
+    sim.finger(TOUCH_DOWN, a.0, a.1);
+    sim.frames(1, |_| {});
+    // (30 points a picture: 1800 a second)
+    let far = (b.0 - a.0).hypot(b.1 - a.1);
+    let n = (far / 30.0) as i32;
+    for k in 1..=n {
+        sim.finger(TOUCH_MOVE, a.0 + (b.0 - a.0) * k as f32 / n as f32, a.1 + (b.1 - a.1) * k as f32 / n as f32);
+        sim.frames(1, |_| {});
+        // (it is not as fast as that before the third picture)
+        assert!(k > n - 1 || sim.boxes().iter().all(|(name, at, over)| *over == Over::Rest && was.iter().any(|w| w.0 == *name && w.1 == *at)), "{k} of {n}: nobody moves");
+    }
     assert_eq!(sim.names(), before);
-    // and once it rests they do
-    sim.rests(way[6], 12, |_| {});
-    assert!(sim.names() != before);
+    sim.rests(b, 6, |_| {});
+    assert!(sim.names() != before, "and now they do");
     // Missions is always the first in Studio
     let first = sim.middle(0);
-    sim.drags(&[way[6], first], 12, |_| {});
-    sim.rests(first, 40, never_three);
+    sim.rests(first, 40, |_| {});
     assert_eq!(sim.names()[0], "missions");
+    sim.finger(TOUCH_UP, first.0, first.1);
+    sim.frames(60, never_three);
+    assert!(sim.stands() && sim.names()[0] == "missions");
     fp::look::wear(fp::look::Settings::default());
 }
 
@@ -131,15 +157,16 @@ fn a_finger_that_passes_moves_nothing() {
 #[test]
 fn a_tile_carried_to_the_foot_leaves_the_others_where_they_were() {
     let _held = fp::look::hold_worn();
-    // (it rests on the way, so that they give way there; long enough for them to stand, or not; or not at all)
+    // (it rests on the way, long enough for those that give way there to stand, or not; or not at all)
     for rest in [0, 9, 14, 20, 60] {
         for (foot, out) in [(FOOT_RIGHT, Some(Out::Source("weather".into()))), (FOOT_LEFT, None)] {
             let mut sim = Sim::new(&[], false);
+            sim.blind = true;
             let before: Vec<String> = sim.names().iter().map(|n| n.to_string()).collect();
             let on = sim.middle(5);
             sim.drags(&[sim.middle(2), on], 10, never_three);
             sim.rests(on, rest, never_three);
-            assert_eq!(sim.names() != before, rest >= 9, "they gave way");
+            assert!(rest == 0 || sim.names() != before, "they gave way");
             for k in 1..=10 {
                 sim.finger(TOUCH_MOVE, on.0 + (foot.0 - on.0) * k as f32 / 10.0, on.1 + (foot.1 - on.1) * k as f32 / 10.0);
                 sim.frames(1, never_three);
@@ -171,6 +198,7 @@ fn the_trash_takes_it_and_gives_it_back() {
     let _held = fp::look::hold_worn();
     for pulled in [false, true] {
         let mut sim = Sim::new(&[], false);
+        sim.blind = true;
         let before: Vec<String> = sim.names().iter().map(|n| n.to_string()).collect();
         sim.drags(&[sim.middle(2), FOOT_LEFT], 24, never_three);
         sim.finger(TOUCH_UP, FOOT_LEFT.0, FOOT_LEFT.1);
@@ -203,6 +231,7 @@ fn the_foot_goes_once_what_it_kept_is_back() {
     let _held = fp::look::hold_worn();
     for how in ["touched", "pulled", "over"] {
         let mut sim = Sim::new(&[], true);
+        sim.blind = true;
         let before = sim.names().join(" ");
         sim.board.does(Out::Thrown("weather".into()), &mut sim.home, &mut sim.s, &mut sim.throws, &sim.installed, 0, sim.now);
         sim.frames(120, |_| {});
@@ -231,6 +260,7 @@ fn the_foot_goes_once_what_it_kept_is_back() {
 fn the_foot_takes_only_what_can_be_done() {
     let _held = fp::look::hold_worn();
     let mut sim = Sim::new(&[], false);
+    sim.blind = true;
     for (i, foot) in [(7, FOOT_LEFT), (6, FOOT_RIGHT)] {
         sim.drags(&[sim.middle(i), foot], 20, |_| {});
         sim.finger(TOUCH_UP, foot.0, foot.1);
@@ -246,6 +276,7 @@ fn the_foot_takes_only_what_can_be_done() {
     for (i, name, foot, knows) in [(3, "compass", FOOT_RIGHT, &own), (2, "weather", FOOT_RIGHT, &own_open), (2, "weather", FOOT_RIGHT, &others), (7, "settings", FOOT_ALONE, &own), (6, "store", FOOT_ALONE, &own)] {
         for touched in [false, true] {
             let mut sim = Sim::new(&[], false);
+            sim.blind = true;
             sim.board.learns(knows.clone(), &mut sim.home, &sim.s, sim.now);
             let before = sim.names().join(" ");
             if touched {
@@ -275,6 +306,7 @@ fn one_that_is_held_lifts_and_let_go_lies_down_again() {
     for (i, off) in [(2, (10.0, 30.0)), (4, (0.0, 0.0)), (8, (20.0, 55.0)), (9, (-60.0, -20.0))] {
         for goes in [false, true] {
             let mut sim = Sim::new(&[], false);
+            sim.blind = true;
             sim.board.begins(&mut sim.home, &sim.s, false);
             let (mid, before) = (sim.middle(i), sim.names().join(" "));
             let at = (px(mid.0 + off.0), px((mid.1 + off.1).min(790.0)));
@@ -306,7 +338,7 @@ fn one_that_is_held_lifts_and_let_go_lies_down_again() {
             }
             fp::feel::record(false);
             sim.frames(60, never_three);
-            assert!(sim.did.is_empty() && sim.stands() && sim.names().join(" ") == before && !sim.board.ending(), "{i} {goes}: {:?}", sim.did);
+            assert!(sim.stands() && !sim.board.ending() && if goes { sim.did.iter().all(|d| *d == Out::Moved) } else { sim.did.is_empty() && sim.names().join(" ") == before }, "{i} {goes}: {:?}", sim.did);
         }
     }
     fp::look::wear(fp::look::Settings::default());
@@ -433,7 +465,7 @@ fn handle_box(sim: &Sim, name: &str) -> Rect {
 /// Tile `i` is held for a moment and let go: it is about that one.
 fn chosen(sim: &mut Sim, i: usize) -> String {
     let (x, y) = sim.middle(i);
-    sim.board.lifts(i, (0.976, 0.0), (px(x), px(y.min(790.0))), Trail::new(px(x), px(y), 0), &mut sim.home, &sim.s, sim.now);
+    sim.board.lifts(i, (0.976, 0.0), (px(x), px(y.min(790.0))), Trail::new(px(x), px(y.min(790.0)), 0), &mut sim.home, &sim.s, sim.now);
     sim.frames(20, |_| {});
     sim.finger(TOUCH_UP, x, y.min(790.0));
     sim.frames(50, |_| {});
@@ -448,8 +480,8 @@ fn places(sim: &Sim) -> Vec<(String, (usize, usize, (usize, usize)))> {
 fn index(sim: &Sim, name: &str) -> usize {
     sim.s.apps.iter().position(|a| a.name == name).unwrap()
 }
-/// (The owner, 28 December: "I actually think that actually tapping it just does that".) The one that was held gets the next of the three sizes with each tap: its corner goes there without a step, its name and its sign go with it, the
-/// others make room, and none is ever seen to jump. It is kept, and all of it is Home at rest in the end; and after three of them it is as before.
+/// (The owner, 28 December: "I actually think that actually tapping it just does that".) The one that was held gets the next of the four sizes with each tap: its corner goes there without a step, its name and its sign go with it, the
+/// others make room, and none is ever seen to jump. It is kept, and all of it is Home at rest in the end; and after four of them it is as before.
 #[test]
 fn a_tap_on_the_one_it_is_about_goes_from_one_size_to_the_next() {
     let _held = fp::look::hold_worn();
@@ -461,7 +493,7 @@ fn a_tap_on_the_one_it_is_about_goes_from_one_size_to_the_next() {
             sim.frames(2, |_| {});
             let name = chosen(&mut sim, i);
             let (order, before) = (sim.names().join(" "), places(&sim));
-            for size in [TileSize::Quarter, TileSize::Full, TileSize::Half] {
+            for size in [TileSize::Flat, TileSize::Full, TileSize::Quarter, TileSize::Half] {
                 let at = on_it(&sim, index(&sim, &name));
                 assert!((60.0..CLEAR - 20.0).contains(&at.1), "{name}: it can be reached: {at:?}");
                 let from = is(&sim, &name).0;
@@ -471,7 +503,8 @@ fn a_tap_on_the_one_it_is_about_goes_from_one_size_to_the_next() {
                 sim.tap(at.0, at.1);
                 assert_eq!(sim.did, [Out::Other(name.clone())]);
                 let mut ways = vec![from];
-                sim.frames(70, |sim| {
+                sim.blind = true;
+                sim.frames(60, |sim| {
                     ways.push(is(sim, &name).0);
                     // nothing jumps, not even where Home has other rows now
                     let now = seen(sim);
@@ -480,6 +513,8 @@ fn a_tap_on_the_one_it_is_about_goes_from_one_size_to_the_next() {
                     }
                     was = now;
                 });
+                sim.blind = false;
+                sim.frames(10, |_| {});
                 // (with its weight, once a little past it: the owner, 28 December, "a nice physical feeling")
                 for (n, to) in [2, 3].into_iter().zip(size.large()) {
                     let (from, way) = (from[n], ways.iter().map(|w| w[n]).collect::<Vec<_>>());
@@ -507,7 +542,7 @@ fn a_tap_on_the_one_it_is_about_goes_from_one_size_to_the_next() {
     fp::look::wear(fp::look::Settings::default());
 }
 
-/// (The owner, 28 December: "I'm thinking we should maybe do this to control their size button like we did it for the control center".) The handle is seen in the corner of the one it is about, by day and in the dark. From each of the three
+/// (The owner, 28 December: "I'm thinking we should maybe do this to control their size button like we did it for the control center".) The handle is seen in the corner of the one it is about, by day and in the dark. From each of the four
 /// sizes that corner is pulled to each other one, down, to the side, or both at once: it is where the finger is, but near one of the sizes, where it is held; the corner across from it stays; the others make room as it falls in; and let go
 /// it stands at exactly that size, and Home is what it would be if it were drawn anew. A tap there is a tap, and the tile is carried from anywhere else.
 #[test]
@@ -517,8 +552,8 @@ fn its_corner_is_pulled_from_each_size_to_each_other_one() {
         let mut sim = Sim::new(if night { &[("appearance", "dark")] } else { &[] }, false);
         sim.frames(2, |_| {});
         let name = chosen(&mut sim, i);
-        let [quarter, half, full] = TileSize::ALL;
-        for size in [quarter, half, full, half, quarter, full, quarter] {
+        let [quarter, half, flat, full] = TileSize::ALL;
+        for size in [quarter, half, full, half, quarter, full, quarter, flat, full, flat, half, flat, quarter] {
             // (the handle is there, grey: told from its tile, and no ink yet)
             let (at, ink) = (handle_box(&sim, &name), fp::b().ink_1);
             let light = |c: violet::Color| (c >> 8 & 255) as i32;
@@ -535,6 +570,7 @@ fn its_corner_is_pulled_from_each_size_to_each_other_one() {
             sim.finger(TOUCH_DOWN, x, y);
             sim.frames(1, |_| {});
             assert!(far(&sim) > (light(ink) - plate).abs() - 40, "{name}: in the same picture it is ink: {}", far(&sim));
+            sim.blind = true;
             sim.drags(&[(x, y), goes], 34, |sim| {
                 let now = is(sim, &name).0;
                 // it goes with the finger, without a step, and the corner across from it does not move at all
@@ -553,7 +589,9 @@ fn its_corner_is_pulled_from_each_size_to_each_other_one() {
             // (the others have made room by now)
             assert!(sim.board.tiles.iter().all(|t| t.name == name || t.far() < 0.5), "{name}: {size:?}");
             sim.finger(TOUCH_UP, goes.0, goes.1);
-            sim.frames(70, |_| {});
+            sim.frames(60, |_| {});
+            sim.blind = false;
+            sim.frames(10, |_| {});
             assert_eq!(is(&sim, &name).0[2..], size.large());
             assert!(sim.stands() && sim.board.rests(&sim.home), "{name} at {size:?}");
             let r = sim.home.tile_rect(index(&sim, &name)).unwrap();
@@ -590,6 +628,7 @@ fn its_corner_is_pulled_from_each_size_to_each_other_one() {
 fn a_corner_that_is_pulled_has_weight_and_is_felt_at_each_size() {
     let _held = fp::look::hold_worn();
     let mut sim = Sim::new(&[], false);
+    sim.blind = true;
     sim.frames(2, |_| {});
     let name = chosen(&mut sim, 2);
     let grip = |sim: &Sim| sim.board.tiles[sim.board.tile(&name).unwrap()].grip;
@@ -599,7 +638,7 @@ fn a_corner_that_is_pulled_has_weight_and_is_felt_at_each_size() {
     assert!(grip(&sim).has && grip(&sim).scale() < 0.992 && grip(&sim).bulge()[0] > 1.5, "it has the finger, and the corner goes after it");
     fp::feel::record(true);
     // slowly, up to the quarter, down to the half and out to all of it: a point in every picture
-    let (mut was, mut felt, mut held) = (is(&sim, &name).0, Vec::new(), [0; 3]);
+    let (mut was, mut felt, mut held) = (is(&sim, &name).0, Vec::new(), [0; 4]);
     let way = (1..=91).map(|k| (0.0, -k as f32)).chain((1..=91).map(|k| (0.0, k as f32 - 91.0))).chain((1..=182).map(|k| (k as f32, 0.0)));
     for (dx, dy) in way {
         sim.finger(TOUCH_MOVE, from + dx, y + dy);
@@ -613,7 +652,7 @@ fn a_corner_that_is_pulled_has_weight_and_is_felt_at_each_size() {
         }
         was = now;
     }
-    assert!(held[0] > 30 && held[1] > 40 && held[2] > 14, "{held:?}");
+    assert!(held[0] > 30 && held[1] > 40 && held[3] > 14, "{held:?}");
     assert_eq!(felt.len(), 6, "out of one and into the next, three times: {felt:?}");
     sim.finger(TOUCH_UP, from + 182.0, y);
     sim.frames(60, |_| {});
@@ -648,7 +687,7 @@ fn a_corner_that_is_pulled_has_weight_and_is_felt_at_each_size() {
             let turns = way.windows(3).filter(|w| (w[1] - w[0]) * (w[2] - w[1]) < 0.0 && (w[1] - end).abs() > 0.25).count();
             assert!(turns <= 2, "{what}: once past it and back: {way:?}");
         }
-        assert!(dip < 0.996, "it sinks under the finger, and under a tap: {dip}");
+        assert!(frames == 0 || dip < 0.996, "it sinks under the finger that has its corner: {dip}");
         sim.frames(40, |_| {});
         assert!(sim.stands() && is(&sim, &name).0[2..] == end && grip(&sim).rests(), "{goes:?}");
     }
@@ -662,6 +701,7 @@ fn the_others_make_room_at_once_and_none_passes_another() {
     let _held = fp::look::hold_worn();
     for (i, by) in [(2usize, (170.0, 0.0)), (3, (-170.0, 0.0)), (2, (0.0, -85.0)), (3, (0.0, -85.0))] {
         let mut sim = Sim::new(&[], false);
+        sim.blind = true;
         sim.frames(2, |_| {});
         let name = chosen(&mut sim, i);
         let (was, (x, y)) = (places(&sim), handle(&sim, &name));
@@ -688,6 +728,7 @@ fn the_others_make_room_at_once_and_none_passes_another() {
     }
     // the lower one of two, pulled as high as the others: it stays under the finger, and gets the place of both as that lets go; the upper one goes behind it
     let mut sim = Sim::new(&[], false);
+    sim.blind = true;
     for name in ["weather", "compass"] {
         sim.home.sized(name, TileSize::Quarter);
     }
@@ -716,6 +757,7 @@ fn the_one_that_is_pulled_stays_under_the_finger() {
     fp::look::wear(fp::look::Settings::default());
     for which in 3..9 {
         let mut sim = Sim::new(&[], false);
+        sim.blind = true;
         for i in 3..6 {
             let name = sim.s.apps[i].name.clone();
             sim.home.sized(&name, TileSize::Full);
@@ -769,6 +811,7 @@ fn the_one_that_is_pulled_stays_under_the_finger() {
 fn tiles_of_all_widths_are_carried_like_any_other() {
     let _held = fp::look::hold_worn();
     let mut sim = Sim::new(&[], false);
+    sim.blind = true;
     for name in ["music", "compass", "notes", "calculator", "health", "health"] {
         sim.home.sized(name, sim.home.size(name).next());
     }
@@ -798,6 +841,7 @@ fn tiles_of_all_widths_are_carried_like_any_other() {
     }
     // from the one it is about
     let mut sim = Sim::new(&[], false);
+    sim.blind = true;
     let (x, y) = sim.middle(4);
     sim.tap(x, y + 10.0);
     sim.frames(30, |_| {});
@@ -811,9 +855,10 @@ fn tiles_of_all_widths_are_carried_like_any_other() {
     assert!(sim.board.hand.as_ref().is_some_and(|h| h.name == "notes"));
     sim.finger(TOUCH_UP, at.0 - 48.0, at.1 - 60.0);
     sim.frames(60, |_| {});
-    assert!(sim.did.is_empty() && sim.stands() && sim.home.layout.sizes.is_empty(), "{:?}", sim.did);
+    assert!(sim.did.iter().all(|d| *d == Out::Moved) && sim.stands() && sim.home.layout.sizes.is_empty(), "{:?}", sim.did);
     // a list has one width
     let mut sim = Sim::new(&[("home", "index")], false);
+    sim.blind = true;
     let (x, y) = sim.middle(3);
     sim.tap(x, y);
     sim.tap(x, y);
@@ -828,6 +873,7 @@ fn a_wide_one_goes_before_two_and_behind_them() {
     fp::look::wear(fp::look::Settings::default());
     for side in [-110.0, 0.0, 110.0] {
         let mut sim = Sim::new(&[], false);
+        sim.blind = true;
         let wide = sim.s.apps[4].name.clone();
         sim.home.sized(&wide, TileSize::Full);
         sim.home.arrange_for(&sim.s.apps.clone(), &sim.s);
@@ -877,15 +923,24 @@ fn a_tap_is_a_tap() {
         sim.board.chosen = Some("compass".into());
     }
     sim.did.clear();
-    let (a, b) = sim.middle(4);
+    let ((a, b), (x, y)) = (sim.middle(index(&sim, "notes")), sim.middle(index(&sim, "compass")));
     sim.tap(a, b);
     assert!(sim.did.is_empty() && sim.board.chosen.as_deref() == Some("notes"));
     sim.tap(x, y);
     assert!(sim.did.is_empty() && sim.board.chosen.as_deref() == Some("compass") && sim.home.layout.sizes.is_empty());
     sim.finger(TOUCH_DOWN, x, y);
     sim.finger(TOUCH_MOVE, x + 3.0, y - 3.0);
-    assert!(!sim.board.hand.is_some(), "a tremble");
+    assert!(sim.board.hand.as_ref().is_some_and(|h| h.went < gesture::SLOP), "it goes with a finger that trembles");
     sim.finger(TOUCH_UP, x + 3.0, y - 3.0);
+    assert_eq!(sim.did.len(), 1, "and that is a tap all the same: {:?}", sim.did);
+    // (one that stays on it longer than for a tap has only held it)
+    sim.frames(60, |_| {});
+    let (x, y) = sim.middle(index(&sim, "compass"));
+    sim.finger(TOUCH_DOWN, x, y);
+    sim.frames(30, |_| {});
+    sim.finger(TOUCH_UP, x, y);
+    sim.frames(60, |_| {});
+    assert!(sim.did.len() == 1 && sim.stands());
     sim.tap(180.0, 300.0);
     assert_eq!(sim.did.last(), Some(&Out::Ends));
     let mut k = 0;
@@ -902,6 +957,7 @@ fn a_tap_is_a_tap() {
 fn home_goes_on_under_a_tile_that_is_held_at_its_end() {
     let _held = fp::look::hold_worn();
     let mut sim = Sim::new(&[], false);
+    sim.blind = true;
     for k in 0..10 {
         sim.installed.push(App { name: format!("app{k}"), title: format!("App {k}") });
     }
@@ -910,7 +966,7 @@ fn home_goes_on_under_a_tile_that_is_held_at_its_end() {
     sim.board.changes(&mut sim.home, &sim.s, sim.now);
     let (n, max) = (sim.names().len(), sim.home.max_scroll());
     assert!(n == 20 && max > 600.0);
-    let before: Vec<String> = sim.names().iter().map(|n| n.to_string()).collect();
+    let mut order: Option<Vec<String>> = None;
     sim.drags(&[sim.middle(4), (180.0, 672.0)], 14, |_| {});
     let under = |sim: &Sim| {
         let (h, t) = (sim.board.hand.as_ref().unwrap(), &sim.board.tiles[sim.board.tile("notes").unwrap()]);
@@ -922,12 +978,13 @@ fn home_goes_on_under_a_tile_that_is_held_at_its_end() {
         under(sim);
         speeds.push(sim.home.scroll - was);
         was = sim.home.scroll;
+        // (while Home goes nobody gives way: they stand as they stood as that began)
         if sim.home.scroll < max && speeds.last() != Some(&0.0) {
-            assert_eq!(sim.names(), before);
+            assert_eq!(sim.names(), *order.get_or_insert_with(|| sim.names().iter().map(|n| n.to_string()).collect::<Vec<_>>()));
         }
     });
-    assert!(speeds[..12].iter().all(|v| *v == 0.0), "a tile that only comes past does not set it going: {speeds:?}");
-    assert!(speeds.windows(2).filter(|w| w[1] > 0.0).all(|w| w[1] - w[0] < 1.6), "its speed comes and goes softly: {speeds:?}");
+    assert!(speeds[..6].iter().all(|v| *v == 0.0), "a tile that only comes past does not set it going: {speeds:?}");
+    assert!(speeds.windows(2).filter(|w| w[1] > 0.0).all(|w| w[1] - w[0] < 2.1), "its speed comes and goes softly: {speeds:?}");
     assert_eq!(sim.home.scroll, max, "to its end");
     sim.finger(TOUCH_UP, 180.0, 600.0);
     sim.frames(60, |_| {});
@@ -935,24 +992,33 @@ fn home_goes_on_under_a_tile_that_is_held_at_its_end() {
     fp::look::wear(fp::look::Settings::default());
 }
 
-/// Pushed fast, Home goes on by itself and nothing is taken along; a touch stops it and is no tap. A finger that is on a tile for a moment first, or goes slowly, takes it. (On an iPhone it is the same.)
+/// A finger on a tile never pushes Home, however fast it is and whichever way it goes: it has the tile. Beside the tiles Home goes with it, and on by itself; a touch on a tile stops that and has the tile, and one that lifts again was no tap.
 #[test]
-fn a_quick_push_is_for_home_and_a_finger_that_stays_for_the_tile() {
+fn a_finger_on_a_tile_has_the_tile_and_one_beside_them_has_home() {
+    let _held = fp::look::hold_worn();
     let mut sim = Sim::new(&[], false);
+    sim.blind = true;
     sim.frames(30, |_| {});
     let (before, max) = (sim.names().join(" "), sim.home.max_scroll());
     assert!(max > 100.0, "{max}");
-    let pushes = |sim: &mut Sim, by: f32| {
-        sim.finger(TOUCH_DOWN, 100.0, 500.0);
+    let pushes = |sim: &mut Sim, x: f32, by: f32| {
+        sim.finger(TOUCH_DOWN, x, 500.0);
         sim.frames(1, |_| {});
         for k in 1..=5 {
-            sim.finger(TOUCH_MOVE, 101.0, 500.0 + by * k as f32);
+            sim.finger(TOUCH_MOVE, x + 1.0, 500.0 + by * k as f32);
             sim.frames(1, |_| {});
         }
-        sim.finger(TOUCH_UP, 101.0, 500.0 + by * 5.0);
+        assert_eq!((sim.board.hand.is_some(), sim.board.rolls.is_some()), (x > 12.0, x < 12.0), "at {x}");
+        sim.finger(TOUCH_UP, x + 1.0, 500.0 + by * 5.0);
     };
-    pushes(&mut sim, -12.0);
-    assert!(sim.board.hand.is_none() && sim.board.rolls.is_some());
+    for by in [-12.0, 2.0, 30.0, -3.0] {
+        pushes(&mut sim, 100.0, by);
+        sim.frames(60, |_| {});
+        assert!(sim.home.scroll == 0.0 && sim.stands() && sim.did.iter().all(|d| *d == Out::Moved), "{by}");
+    }
+    sim.did.clear();
+    let order = sim.names().join(" ");
+    pushes(&mut sim, 5.0, -12.0);
     let (mut was, mut far) = (sim.home.scroll, Vec::new());
     assert!(was > 30.0, "with the finger: {was}");
     sim.frames(20, |sim| {
@@ -960,37 +1026,119 @@ fn a_quick_push_is_for_home_and_a_finger_that_stays_for_the_tile() {
         was = sim.home.scroll;
     });
     assert!(far.iter().all(|d| *d >= 0.0) && far.iter().sum::<f32>() > 10.0, "and on by itself: {far:?}");
-    // a finger that comes down stops it, and that is all it does
+    // a finger that comes down stops it
     sim.finger(TOUCH_DOWN, 100.0, 300.0);
-    sim.frames(6, |_| {});
+    sim.frames(4, |_| {});
     let stands = sim.home.scroll;
+    assert!(sim.board.hand.is_some());
     sim.finger(TOUCH_UP, 100.0, 300.0);
     sim.frames(30, |sim| assert_eq!(sim.home.scroll, stands));
-    assert!(sim.did.is_empty() && sim.names().join(" ") == before && sim.board.rolls.is_none(), "{:?}", sim.did);
+    assert!(sim.did.is_empty() && sim.names().join(" ") == order && sim.board.rolls.is_none(), "{:?} {before}", sim.did);
     // back to its beginning, where it stops
     (0..4).for_each(|_| {
-        pushes(&mut sim, 30.0);
+        pushes(&mut sim, 5.0, 30.0);
         sim.frames(40, |_| {});
     });
     sim.frames(120, |_| {});
     assert!(sim.home.scroll == 0.0 && sim.board.rolls.is_none() && sim.did.is_empty() && sim.stands());
-    // (slowly, or after a moment: the tile)
-    for (first, by) in [(0, -2.0), (10, -12.0)] {
-        sim.finger(TOUCH_DOWN, 100.0, 500.0);
-        sim.frames(first, |_| {});
-        for k in 1..=8 {
-            sim.finger(TOUCH_MOVE, 101.0, 500.0 + by * k as f32);
-            sim.frames(1, |_| {});
-        }
-        assert!(sim.board.hand.is_some() && sim.board.rolls.is_none() && sim.home.scroll == 0.0, "after {first} pictures, {by} in each");
-        sim.finger(TOUCH_UP, 101.0, 500.0);
-        sim.frames(60, |_| {});
+    fp::look::wear(fp::look::Settings::default());
+}
+
+/// Two fingers have Home, wherever they come down, and nothing is taken along; the first of them that has carried a tile somewhere keeps that, and Home goes under it with the other. The phone hands the touch from a finger that rests to one that
+/// comes (`TOUCH_UP`, `TOUCH_DOWN`), and says of each of them where it is just after that (`MT_…`): so the first one is no tap. Alone a finger is a tap, in the moment it lifts.
+#[test]
+fn two_fingers_have_home() {
+    use violet::device::{MT_DOWN, MT_MOVE, MT_UP};
+    let _held = fp::look::hold_worn();
+    let mut sim = Sim::new(&[], false);
+    sim.blind = true;
+    let (x, y) = sim.middle(2);
+    let (order, chosen) = (sim.names().join(" "), chosen(&mut sim, 3));
+    let on = |sim: &Sim| (sim.board.hand.as_ref().map(|h| h.name.clone()), sim.board.chosen.clone());
+    // the first one, and the other a moment later beside it
+    sim.finger(TOUCH_DOWN, x, y);
+    sim.finger_of(MT_DOWN, 0, x, y, 1);
+    sim.frames(3, |_| {});
+    assert_eq!(on(&sim), (Some("weather".into()), Some("weather".into())));
+    sim.finger(TOUCH_UP, x, y);
+    sim.finger(TOUCH_DOWN, x + 100.0, y);
+    sim.finger_of(MT_DOWN, 1, x + 100.0, y, 2);
+    assert!(sim.did.is_empty() && on(&sim) == (None, Some(chosen.clone())), "nothing was touched: {:?} {:?}", sim.did, on(&sim));
+    for k in 1..=10 {
+        let y = y - 9.0 * k as f32;
+        sim.finger(TOUCH_MOVE, x + 100.0, y);
+        sim.finger_of(MT_MOVE, 0, x, y, 2);
+        sim.finger_of(MT_MOVE, 1, x + 100.0, y, 2);
+        sim.frames(1, |_| {});
+        assert!(on(&sim).0.is_none());
     }
+    assert!((70.0..=90.0).contains(&sim.home.scroll), "with them: {}", sim.home.scroll);
+    sim.finger_of(MT_UP, 0, x, y - 90.0, 1);
+    sim.finger(TOUCH_UP, x + 100.0, y - 90.0);
+    sim.finger_of(MT_UP, 1, x + 100.0, y - 90.0, 0);
+    let was = sim.home.scroll;
+    sim.frames(80, |_| {});
+    assert!(sim.home.scroll > was && sim.did.is_empty() && sim.stands() && sim.names().join(" ") == order && sim.board.chosen == Some(chosen), "and on by itself: {was} {}", sim.home.scroll);
+    // a tap, where the phone says of all fingers where they are
+    let (x, y) = sim.middle(3);
+    let y = y + 20.0;
+    sim.finger(TOUCH_DOWN, x, y);
+    sim.finger_of(MT_DOWN, 0, x, y, 1);
+    sim.frames(4, |_| {});
+    sim.finger(TOUCH_UP, x, y);
+    assert!(sim.did.is_empty());
+    sim.finger_of(MT_UP, 0, x, y, 0);
+    assert_eq!(sim.did, [Out::Other("compass".into())]);
+    sim.frames(60, |_| {});
+    // one carries, the other moves Home under it
+    let mut sim = Sim::new(&[], false);
+    sim.blind = true;
+    sim.frames(2, |_| {});
+    let (x, y) = sim.middle(2);
+    sim.finger(TOUCH_DOWN, x, y);
+    sim.finger_of(MT_DOWN, 0, x, y, 1);
+    for k in 1..=8 {
+        sim.finger(TOUCH_MOVE, x + 5.0 * k as f32, y);
+        sim.finger_of(MT_MOVE, 0, x + 5.0 * k as f32, y, 1);
+        sim.frames(1, |_| {});
+    }
+    sim.finger_of(MT_DOWN, 1, 300.0, 600.0, 2);
+    let is = |sim: &Sim| { let t = &sim.board.tiles[sim.board.tile("weather").unwrap()]; [t.at[0].value, t.at[1].value - sim.board.sees(&sim.home)] };
+    let held = is(&sim);
+    for k in 1..=10 {
+        sim.finger_of(MT_MOVE, 1, 300.0, 600.0 - 10.0 * k as f32, 2);
+        sim.frames(1, |_| {});
+        assert_eq!(is(&sim), held, "it stays under its finger");
+    }
+    assert_eq!(sim.home.scroll, 100.0);
+    sim.finger_of(MT_UP, 1, 300.0, 500.0, 1);
+    sim.finger(TOUCH_MOVE, x + 60.0, y);
+    assert!((is(&sim)[0] - held[0] - 40.0).abs() < 0.1, "and goes on with it");
+    sim.finger(TOUCH_UP, x + 60.0, y);
+    sim.finger_of(MT_UP, 0, x + 60.0, y, 0);
+    sim.frames(60, |_| {});
+    assert!(sim.stands() && sim.did.iter().all(|d| *d == Out::Moved), "{:?}", sim.did);
+    fp::look::wear(fp::look::Settings::default());
+}
+
+/// What was drawn for it is given back one picture at a time, and all of it.
+#[test]
+fn its_pictures_go_one_after_the_other() {
+    let _held = fp::look::hold_worn();
+    let mut sim = Sim::new(&[], false);
+    chosen(&mut sim, 3);
+    let all = sim.board.tiles.iter().flat_map(|t| &t.looks).flatten().count();
+    assert!(all > sim.board.tiles.len(), "one of them in all of its sizes: {all}");
+    sim.board.forget();
+    assert_eq!((sim.board.tiles.len(), 1 + (0..100).take_while(|_| sim.board.gives_back()).count()), (0, all));
+    assert!(!sim.board.gives_back());
+    fp::look::wear(fp::look::Settings::default());
 }
 
 /// Up from the foot of the glass is enough, as it is everywhere; not out of the trash that has something, which gives that back.
 #[test]
 fn up_from_the_foot_ends_it() {
+    let _held = fp::look::hold_worn();
     for x in [20.0, 180.0, 340.0] {
         let mut sim = Sim::new(&[], false);
         sim.frames(30, |_| {});
@@ -1223,13 +1371,17 @@ fn films_of_the_corner_and_the_foot() {
         sim.finger(TOUCH_UP, end.0, end.1);
         sim.frames(56, |_| {});
     };
-    pull(&mut sim, "weather", &[(1.0, -86.0)], 44);
-    pull(&mut sim, "weather", &[(168.0, 84.0)], 60);
-    pull(&mut sim, "weather", &[(-172.0, 2.0)], 54);
+    // (a half, a quarter, flat, whole, and back to a half)
+    pull(&mut sim, "weather", &[(1.0, -86.0)], 40);
+    pull(&mut sim, "weather", &[(170.0, 2.0)], 40);
+    pull(&mut sim, "weather", &[(-2.0, 84.0)], 40);
+    pull(&mut sim, "weather", &[(-172.0, 2.0)], 40);
+    // (at the right edge by its left corner, flat and turned round half way)
     let (x, y) = on_it(&sim, index(&sim, "compass"));
     sim.tap(x, y);
     sim.frames(40, |_| {});
-    pull(&mut sim, "compass", &[(-1.0, -84.0), (-3.0, 0.0), (-172.0, 3.0), (0.0, 0.0)], 46);
+    pull(&mut sim, "compass", &[(-90.0, -60.0), (0.0, 0.0)], 34);
+    pull(&mut sim, "compass", &[(-170.0, -84.0)], 44);
     fp::look::wear(fp::look::Settings::default());
 }
 

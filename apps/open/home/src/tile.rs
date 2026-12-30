@@ -32,9 +32,10 @@ pub struct Face<'a> {
     pub bare: bool,
 }
 
-/// A tile half as high as the others (version 27): its sign at the left, its name beside that, both on one middle line. (In the looks before Studio it is a row like those of a list.)
+/// A tile half as high as the others (version 27), half as wide as the glass or all of it (version 28): its sign at the left, its name beside that, both on one middle line, and the rest of it air. (In the looks before Studio it is a row like
+/// those of a list; and where Home is a list, all of them are.)
 pub fn flat(dims: (usize, usize)) -> bool {
-    dims == (2, 1) && fp::look().settings.studio()
+    dims.1 == 1 && fp::look().settings.studio() && (dims.0 == 2 || !fp::look().is("home", "index"))
 }
 /// A row: its picture stands at its end, in the middle of its height.
 pub fn bar(dims: (usize, usize)) -> bool {
@@ -78,7 +79,7 @@ pub fn short(fonts: &Typography, style: fp::Style, name: &str, w: f32) -> Vec<St
 #[allow(dead_code)] // (the Arcade's tiles have no other name)
 pub fn on_name(fonts: &Typography, name: &str, dims: (usize, usize), [w, h]: [f32; 2], [x, y]: [f32; 2]) -> bool {
     const ROUND: f32 = 12.0;
-    let style = if dims.0 == 4 { fp::t().title } else { fp::t().heading };
+    let style = if dims.0 == 4 && !flat(dims) { fp::t().title } else { fp::t().heading };
     if flat(dims) {
         let lines = short(fonts, style.into(), name, w);
         let wide = lines.iter().map(|l| fonts.width(style, l)).fold(0.0, f32::max);
@@ -215,7 +216,7 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     let (bar, flat) = (bar((width, height)), flat((width, height)));
     let style = if face.index {
         fp::t().readout_sm
-    } else if !bar && width == 4 {
+    } else if !bar && !flat && width == 4 {
         fp::t().title
     } else {
         fp::t().heading

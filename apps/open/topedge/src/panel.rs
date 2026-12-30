@@ -263,6 +263,7 @@ pub fn switched(e: &Edge) -> [bool; ALL.len()] {
         Does::Dark => e.facts.dark,
         Does::Silent => e.volume.level() <= 0.0,
         Does::Timer(_) => e.times(),
+        Does::Violet("talk") => e.talks(),
         _ => false,
     })
 }

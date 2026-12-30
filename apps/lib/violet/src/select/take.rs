@@ -29,11 +29,18 @@ const STICKS: f32 = 0.22;
 /// Near an edge of what can be seen the text runs on: from here on, and so many times as fast as the finger is far in.
 const EDGE: f32 = 26.0;
 const RUNS: f32 = 9.0;
-/// The space bar: the caret goes so many times as far as the finger, and a line for so many points up or down. A thumb that goes across goes in a bow: another line is meant
-/// only so much of one beyond the half of the way to it.
-const LEADS: f32 = 1.9;
-const LEAD_LINE: f32 = 17.0;
+/// The space bar: the caret goes as far as the finger does, for so many points; and from there on so many times as far, so a thumb reaches the other end of a line. Up and down it goes so many times as far all the way. (28 December, the owner: "when I
+/// press the space bar and then want to move, like on Apple iOS, to move between the letters". Until then it sprang from letter to letter, 1.9 times as far as the finger.)
+const LEADS: (f32, f32) = (36.0, 1.8);
+const LEADS_UP: f32 = 1.4;
+/// A thumb that goes across goes in a bow: another line is meant only so much of one beyond the half of the way to it, and what it goes beyond the first or the last one is forgiven for so many points.
 const LEAD_STICKS: f32 = 0.35;
+const LEAD_BOW: f32 = 14.0;
+fn leads(by: f32) -> f32 {
+    by + by.signum() * (by.abs() - LEADS.0).max(0.0) * (LEADS.1 - 1.0)
+}
+/// A caret a finger has let go of is at its letter in so long.
+const FALLS: Spring = spring(0.16, 1.0);
 /// Two keys typed one after the other are taken back together, unless so much time lies between them.
 const PAUSE: f32 = 1.2;
 const KEPT: usize = 40;
@@ -52,6 +59,14 @@ const AFTER: Duration = Duration::from_millis(120);
 const MENU: Spring = spring(0.15, 1.0);
 const MENU_GOES: Spring = spring(0.10, 1.0);
 const LENS: Spring = spring(0.18, 1.0);
+/// The magnifier rises out of the caret in 20 pictures and is back in it after 10; and it has a little weight: it is some 10 points behind a fast finger.
+const LOUPE: Spring = spring(0.33, 1.0);
+const LOUPE_GOES: Spring = spring(0.16, 1.0);
+/// And the menu waits until so little of it is left.
+const CLEARED: f32 = 0.06;
+const WEIGHT: Spring = spring(0.13, 1.0);
+/// A finger is fast at so many points a second.
+const FAST: f32 = 1100.0;
 const FOLLOWS: Spring = spring(0.06, 1.0);
 /// The lens waits until so little of the menu is left: one at a time stands there.
 const ROOM: f32 = 0.35;
@@ -176,8 +191,8 @@ enum Hand {
     Words { first: Range<usize>, whole: bool, fine: bool, since: Instant, rested: Instant },
     /// It leads the caret, which stands this far from it.
     Caret { off: (f32, f32), line: usize },
-    /// The space bar leads it: from this far along that line, so many lines further down by now.
-    Lead { x: f32, line: usize, down: f32 },
+    /// The space bar leads it, from this place on the glass (the upper edge of its line); and the line it is in by now.
+    Lead { from: (f32, f32), line: usize },
     Menu(Option<usize>),
 }
 
@@ -205,6 +220,23 @@ pub(super) struct Caret {
     /// Where its line begins on the glass.
     pub left: f32,
 }
+/// The caret while a finger leads it, and until it is at its letter again: anywhere, as the finger is. (Where it would fall to, a pale one stands meanwhile: that is `Caret`.) A place on the glass: its middle, and the upper edge of the line it would be in.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Free {
+    pub on: bool,
+    pub x: Motion,
+    pub y: Motion,
+}
+impl Free {
+    fn goes(&mut self, (x, y): (f32, f32), from: (f32, f32), now: Instant) {
+        if !std::mem::replace(&mut self.on, true) {
+            self.x.set(from.0);
+            self.y.set(from.1);
+        }
+        go(&mut self.x, x, now);
+        go(&mut self.y, y, now);
+    }
+}
 /// The letter over the finger.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Letter {
@@ -212,6 +244,10 @@ pub(super) struct Letter {
     pub y: Motion,
     pub line: usize,
     pub there: Motion,
+    /// The middle of the magnifier, on the glass; how far that is from the caret under it; and how much a fast finger draws it out (0 to 1).
+    pub glass: Motion,
+    off: f32,
+    pub fast: f32,
 }
 pub(super) struct Menu {
     /// Each word, where its field begins, and how wide that is: it ends in the middle between two of them. And each as it is drawn.
@@ -276,6 +312,7 @@ pub struct Take {
     pub(super) ends: [End; 2],
     pub(super) fill: Motion,
     pub(super) caret: Caret,
+    pub(super) free: Free,
     pub(super) letter: Letter,
     pub(super) menu: Option<Menu>,
     /// The one that goes.
@@ -319,6 +356,7 @@ impl Default for Take {
             ends: Default::default(),
             fill: Motion::at(0.0),
             caret: Caret::default(),
+            free: Free::default(),
             letter: Letter::default(),
             menu: None,
             gone: None,
@@ -420,9 +458,13 @@ impl Take {
     pub fn has_finger(&self) -> bool {
         !matches!(self.hand, Hand::No | Hand::Tap { .. } | Hand::Beside | Hand::Lead { .. })
     }
+    /// The space bar leads the caret.
+    pub fn leads(&self) -> bool {
+        matches!(self.hand, Hand::Lead { .. })
+    }
     /// An application that draws its caret itself leaves it out: something of that text is taken, or a finger leads it.
     pub fn draws_caret(&self, id: u64) -> bool {
-        self.on.is_some_and(|o| o.id == id && (o.a != o.b || matches!(self.hand, Hand::Caret { .. } | Hand::Lead { .. }) || self.letter.there.value > 0.02))
+        self.on.is_some_and(|o| o.id == id && (o.a != o.b || self.led() || self.free.on || self.letter.there.value > 0.02))
     }
     /// Where one writes in a text of this name: behind what is taken, or at its end if nobody was in it.
     pub fn caret_in(&self, id: u64, text: &str) -> usize {
@@ -782,19 +824,36 @@ impl Take {
                 let Some(t) = on else { return true };
                 let (at, line) = self.means(f, t, x + off.0, y + off.1, Some(line));
                 self.hand = Hand::Caret { off, line };
-                self.lands(t, at);
+                // (it goes along its line as the finger does, and from line to line)
+                self.flies(t, (x + off.0, t.lines.get(line).map_or(y, |l| l.y)), now);
+                self.lands(at);
             }
         }
         true
     }
-    fn lands(&mut self, t: &Text, at: usize) {
+    /// The place it would fall to is another letter's: that is felt, at each of them.
+    fn lands(&mut self, at: usize) {
         if let Some(o) = &mut self.on {
             if (o.a, o.b) != (at, at) {
-                passes(t.text, o.b, at);
+                felt();
                 (o.a, o.b) = (at, at);
             }
             self.stale = true;
         }
+    }
+    /// Where the caret stands on the glass by its letter: its middle, and the upper edge of its line.
+    fn caret_place(&self, t: &Text) -> (f32, f32) {
+        t.lines.get(self.caret.own.line()).map_or((0.0, 0.0), |l| (l.x + self.caret.own.to(), l.y))
+    }
+    /// The caret goes to this place of the glass with the finger, as far as the text has room for it. Where that is.
+    fn flies(&mut self, t: &Text, (x, y): (f32, f32), now: Instant) -> (f32, f32) {
+        let (Some(first), Some(last)) = (t.lines.first(), t.lines.last()) else { return (x, y) };
+        let left = t.lines.iter().map(|l| l.x).fold(f32::MAX, f32::min).max(t.seen[0]);
+        // (a text that can run on under it is as high as what is seen of it)
+        let (top, foot) = (first.y.max(t.seen[1]), last.y.min(t.seen[3] - t.high()));
+        let to = (x.clamp(left, (t.seen[2] - 4.0).max(left)), y.clamp(top, foot.max(top)));
+        self.free.goes(to, self.caret_place(t), now);
+        to
     }
 
     /// It lifted: what came of it.
@@ -1055,20 +1114,29 @@ impl Take {
             self.hide();
             let at = self.on.filter(|o| o.id == t.id).map_or(t.caret.unwrap_or(t.text.len()), |o| o.b);
             self.set(t, at, at);
-            let line = t.line_of(at, false);
-            self.hand = Hand::Lead { x: self.rule.x(f, t, line, at), line, down: 0.0 };
+            // (it leaves the place it stands at)
+            let (line, x) = self.caret_stands(f, t, at);
+            self.caret.own.stands(x, line, now);
+            self.free.on = false;
+            self.hand = Hand::Lead { from: self.caret_place(t), line };
             fp::feel::haptic("press");
         }
-        let Hand::Lead { x, line, down } = &mut self.hand else { return None };
-        if (dy / LEAD_LINE - *down).abs() > 0.5 + LEAD_STICKS {
-            *down = (dy / LEAD_LINE).round();
+        let Hand::Lead { from, line } = self.hand else { return None };
+        // (a thumb that only rests there means the letter the caret stands at)
+        if (dx, dy) == (0.0, 0.0) && !self.free.on {
+            return self.at(id);
         }
-        let (x, n) = (*x, (*line as f32 + *down).clamp(0.0, t.lines.len().saturating_sub(1) as f32) as usize);
-        let at = self.rule.near(f, t, n, x + dx * LEADS);
-        let l = t.lines.get(n).copied().unwrap_or_default();
-        self.at = (l.x + x + dx * LEADS, l.y);
-        self.lands(t, at);
-        let _ = now;
+        let to = (from.0 + leads(dx), from.1 + dy * LEADS_UP);
+        let there = self.flies(t, to, now);
+        // (at an edge it waits, and comes back with the finger: not only when that is back where it left it)
+        let beyond = there.1 - to.1;
+        let from = (from.0 + there.0 - to.0, from.1 + beyond.signum() * (beyond.abs() - LEAD_BOW).max(0.0));
+        let middle = there.1 + t.high() / 2.0;
+        let line = Some(line).filter(|&n| t.lines.get(n).is_some_and(|l| (l.y - there.1).abs() < t.high() * (0.5 + LEAD_STICKS))).unwrap_or_else(|| t.line_at(middle));
+        let at = self.rule.near(f, t, line, there.0 - t.lines.get(line).map_or(0.0, |l| l.x));
+        self.hand = Hand::Lead { from, line };
+        self.at = (there.0, middle);
+        self.lands(at);
         Some(at)
     }
 
@@ -1092,8 +1160,12 @@ impl Take {
             || self.rows.iter().any(|r| r.l.moving() || r.r.moving())
             || self.ends.iter().any(|e| e.x.moving() || e.y.moving())
             || self.caret.own.moving()
-            || [&self.fill, &self.caret.there, &self.letter.x, &self.letter.y, &self.letter.there].iter().any(|m| m.moving())
+            || self.free.on && !self.led()
+            || self.free.x.moving()
+            || self.free.y.moving()
+            || [&self.fill, &self.caret.there, &self.letter.x, &self.letter.y, &self.letter.there, &self.letter.glass].iter().any(|m| m.moving())
             || self.menu.as_ref().is_some_and(|m| m.there.moving() || m.touch.alive().next().is_some())
+            || self.letter.fast > 0.0
             || self.gone.is_some()
             || self.answers.is_some()
     }
@@ -1105,6 +1177,7 @@ impl Take {
             let held = match self.hand {
                 Hand::End { moved, .. } => moved,
                 Hand::Words { .. } | Hand::Caret { .. } => self.far > 4.0,
+                Hand::Lead { .. } => true,
                 _ => false,
             };
             if !held { 0.0 } else if y > foot - EDGE { ((y - foot + EDGE) * RUNS).min(720.0) } else if y < top + EDGE { ((y - top - EDGE) * RUNS).max(-720.0) } else { 0.0 }
@@ -1119,7 +1192,7 @@ impl Take {
 
     /// One frame further: once before each frame that is drawn, with the texts as they will stand in it.
     pub fn step(&mut self, f: &Typography, texts: &[Text], now: Instant) -> Step {
-        self.now = Some(now);
+        let dt = self.now.replace(now).map_or(0.0, |was| since(was, now)).min(0.05);
         self.sync(texts);
         let mut out = Step::default();
         // ---- a finger that stays
@@ -1155,7 +1228,7 @@ impl Take {
         let on = self.on.and_then(|o| texts.iter().find(|t| t.id == o.id));
         self.edge = on.filter(|t| t.lines.len() > 1).map(|t| [t.seen[1], t.seen[3]]);
         // ---- the words
-        if self.comes.is_some_and(|at| now >= at) {
+        if self.comes.is_some_and(|at| now >= at) && self.letter.there.value < CLEARED {
             self.comes = None;
             if let Some(t) = on {
                 let words = self.words(t);
@@ -1198,8 +1271,37 @@ impl Take {
         self.fill.advance(now, &COMES, 0.004);
         self.caret.own.step(now);
         self.caret.there.advance(now, &COMES, 0.004);
+        // (a caret nobody leads any more falls to its letter)
+        if self.free.on && !self.led() {
+            if let Some((x, y)) = shows.map(|t| self.caret_place(t)) {
+                go(&mut self.free.x, x, now);
+                go(&mut self.free.y, y, now);
+            }
+        }
+        let how = if self.led() { &FOLLOWS } else { &FALLS };
+        self.free.x.advance(now, how, 0.02);
+        self.free.y.advance(now, how, 0.02);
         self.letter.x.advance(now, &FOLLOWS, 0.02);
-        self.letter.there.advance(now, &LENS, 0.004);
+        self.letter.glass.advance(now, &WEIGHT, 0.02);
+        let there = self.letter.there.value;
+        if self.led() {
+            self.letter.off = (self.letter.glass.value - self.free.x.value) / there.max(0.05);
+        } else if let Some(t) = shows.filter(|t| self.free.on && there > 0.0 && !t.lines.is_empty()) {
+            // (the magnifier goes back into the caret, and hangs on that as it falls to its letter: it goes neither into the place the finger left nor ahead of the caret or after it)
+            self.letter.line = self.caret.own.line().min(t.lines.len() - 1);
+            self.letter.x.set(self.free.x.value - t.lines[self.letter.line].x);
+            self.letter.y.set(self.free.y.value - t.lines[0].y);
+            self.letter.glass.set(self.free.x.value + self.letter.off * there);
+        }
+        let fast = fp::branch::smooth(0.0, 1.0, self.letter.glass.velocity.abs() / FAST);
+        self.letter.fast += (fast - self.letter.fast) * (1.0 - (-dt / 0.045).exp());
+        // (it is itself again to the last pixel, and that is drawn: `moving`)
+        if fast == 0.0 && self.letter.fast < 0.002 {
+            self.letter.fast = 0.0;
+        }
+        self.free.on &= self.led() || self.free.x.moving() || self.free.y.moving();
+        let plain = fp::look().is("lens", "letter");
+        self.letter.there.advance(now, if plain { &LENS } else if self.letter.there.target > 0.5 { &LOUPE } else { &LOUPE_GOES }, 0.004);
         if let Some(m) = &mut self.menu {
             m.there.advance(now, &MENU, 0.002);
             m.grows();
@@ -1254,11 +1356,11 @@ impl Take {
     }
     /// How much of the caret is there now: it goes and comes, and stands still under a finger.
     pub(super) fn seen(&self) -> f32 {
-        if self.led() { 1.0 } else { self.caret.own.there(self.moment()) }
+        if self.led() || self.free.on { 1.0 } else { self.caret.own.there(self.moment()) }
     }
     /// How long until the caret is another picture, as it goes and comes. None: there is none, or it stands.
     pub fn blinks(&self, now: Instant) -> Option<Duration> {
-        if self.led() || self.caret.there.value <= 0.0 { None } else { self.caret.own.due(now) }
+        if self.led() || self.free.on || self.caret.there.value <= 0.0 { None } else { self.caret.own.due(now) }
     }
     /// The line the caret is in, and how far along it.
     pub(super) fn caret_at(&mut self, f: &Typography, t: &Text) -> (usize, f32) {
@@ -1375,6 +1477,8 @@ impl Take {
 
     /// The letter stands over what moves: the end, the caret, or the finger that takes words.
     fn letter(&mut self, f: &Typography, t: &Text, now: Instant) {
+        // (a finger that only rests on the space bar has not moved it yet)
+        let flies = if self.free.on { (self.free.x.target, self.free.y.target) } else { self.caret_place(t) };
         let place = self.on.filter(|o| o.id == t.id).and_then(|o| {
             let along = |line: usize, x: f32| Some((line, x - t.lines.get(line)?.x));
             match &self.hand {
@@ -1383,22 +1487,25 @@ impl Take {
                     Some((line, self.rule.x(f, t, line, o.b)))
                 }
                 Hand::Words { since: from, .. } if since(*from, now) >= STAYS => along(t.line_of(o.b, o.b > o.a), self.at.0),
-                Hand::Caret { off, line } => along(*line, self.at.0 + off.0),
-                Hand::Lead { .. } => along(t.line_of(o.b, false), self.at.0),
+                Hand::Caret { line, .. } | Hand::Lead { line, .. } => along(*line, flies.0),
                 _ => None,
             }
         });
         let Some((line, x)) = place.filter(|p| p.0 < t.lines.len()) else {
             return go(&mut self.letter.there, 0.0, now);
         };
-        let end = self.rule.steps(f, t, line).last().map_or(0.0, |s| s.1);
-        let (x, y) = (x.clamp(0.0, end), t.lines[line].y - t.lines[0].y);
+        // (a caret is anywhere, beyond the end of its line too; what is taken ends where the letters do)
+        let end = if self.led() { f32::MAX } else { self.rule.steps(f, t, line).last().map_or(0.0, |s| s.1) };
+        let top = if self.leads() { flies.1 } else { t.lines[line].y };
+        let (x, y) = (x.clamp(0.0, end), top - t.lines[0].y);
         if self.letter.there.target < 0.5 {
             self.letter.x.set(x);
             self.letter.y.set(y);
+            self.letter.glass.set(t.lines[line].x + x);
         }
         self.letter.line = line;
         go(&mut self.letter.x, x, now);
+        go(&mut self.letter.glass, t.lines[line].x + x, now);
         go(&mut self.letter.y, y, now);
         if self.gone.as_ref().is_none_or(|m| m.there.value < ROOM) {
             go(&mut self.letter.there, 1.0, now);
