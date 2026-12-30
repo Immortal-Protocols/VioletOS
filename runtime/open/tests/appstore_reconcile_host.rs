@@ -40,8 +40,15 @@ mod memory {
 mod wire;
 
 mod policy {
-    pub use super::wire::{declared_caps, CAPS, PRIVILEGED, MANIFEST_MAX, envelope, image_manifest, owns_data, shared_by_image, split_manifest, STAGED};
+    pub use super::wire::{AccessMode, Action, AppId,declared_caps, CAPS, PRIVILEGED, MANIFEST_MAX, envelope, image_manifest, owns_data, shared_by_image, split_manifest, STAGED};
 }
+
+#[path = "../../../system/sentinel/engine.rs"]
+mod capability_engine;
+#[path = "../shield.rs"]
+mod shield;
+#[path = "../loopback.rs"]
+mod loopback;
 
 #[path = "../sort.rs"]
 mod sort;
@@ -954,4 +961,57 @@ fn support_versions_are_shared_by_slots_and_rollback_selects_the_old_bytes_offli
         assert!(store.bundle_digest("vvo111111111").starts_with("ok "));
         assert!(store.bundle_digest("vvo222222222").starts_with("ok "));
     }
+}
+
+
+#[test]
+fn signed_support_aliases_keep_browser_permissions_and_worker_identity() {
+    use capability_engine::decide::{self, Cap, Decision, Grants, Origin, Profile};
+    let image = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"", 0o100644)]);
+    let mut fs = fs::Fs::new(image);
+    let mut medium = HostMedium::new(8192);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    let mut pins = Vec::new();
+    for (role, package, manifest, entrypoint) in [
+        ("violet-auth", "vau111111111", "caps: net\nserve: apps\nmin-api: 3\n", "bin/ladybird"),
+        ("native-tools", "vnt222222222", "caps:\nmin-api: 2\n", "bin/native-build"),
+    ] {
+        let raw = bundle::encode_with(entrypoint, manifest, &[(entrypoint, 0o755, b"#!/bin/python3\n")], true).unwrap();
+        let end = bundle::parse_header(&raw).unwrap().metadata_end().unwrap() as usize;
+        let pin = sha256(&raw[..end]);
+        pins.push((role, package, pin, &[][..]));
+        store.push_bundle_chunk(&mut fs, &mut medium, package, role, 0, &raw, 1).unwrap();
+        store.push_bundle_finish_verified(&mut fs, &mut medium, package, raw.len() as u32, sha256(&raw), 1).unwrap();
+    }
+    store.mount_support(&mut fs, &mut medium, &pins);
+    for (role, package, _, _) in &pins {
+        let selected = store.entry_for_owner_with(role, &pins).expect("canonical alias must find its selected manifest");
+        assert_eq!(selected.name, *package);
+        let profile = Profile::parse(&selected.manifest, Origin::Installed);
+        let program = if *role == "violet-auth" { "bin/ladybird" } else { "bin/native-build" };
+        let path = format!("/apps/{role}/{program}");
+        assert!(fs.bundle_file(&path).is_some());
+        let owner = shield::owner_of(&path, None, [0; 4]);
+        assert_eq!(owner, *role, "versioned storage must preserve canonical process/data ownership");
+        if *role == "violet-auth" {
+            assert_eq!(decide::ask(&profile, &Grants::default(), &owner, Cap::Net), Decision::Ask);
+            assert!(profile.has(Cap::Net));
+            assert_eq!(loopback::serve_words(&selected.manifest), loopback::SERVE_APPS);
+            assert!(selected.manifest.contains("min-api: 3"));
+            assert!(loopback::auth_browser(&owner, true));
+            assert!(!loopback::auth_browser(package, true));
+        } else {
+            assert_eq!(profile.caps, 0);
+            assert_eq!(decide::ask(&profile, &Grants::default(), &owner, Cap::Net), Decision::Deny);
+            assert_eq!(shield::owner_of("/apps/native-tools/bin/rustc", Some(&owner), [0; 4]), owner);
+            assert!(decide::path_rule(&owner, &profile, "/data/native-tools/build/main.rs", true).is_ok());
+            assert!(decide::path_rule(&owner, &profile, "/data/agent.projects/private", false).is_err());
+        }
+    }
+    assert!(store.entry_for_owner_with("violet-auth", &[]).is_none(), "unpinned alias cannot claim a versioned package's powers");
+    assert!(store.entry_for_owner_with("violet-auth-extra", &pins).is_none());
+    assert!(store.entry_for_owner_with("native", &pins).is_none());
+    let wrong = [("violet-auth", "vau111111111", [0xab; 32], &[][..])];
+    assert!(store.entry_for_owner_with("violet-auth", &wrong).is_none(), "wrong sealed digest must not resolve");
+    assert!(store.entry_for_owner_with("notes", &pins).is_none());
 }

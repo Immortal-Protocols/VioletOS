@@ -525,6 +525,18 @@ impl Store {
             .or_else(|| self.entries.iter().find(|e| e.bundle && e.name == row.0
                 && (e.hash == row.2 || row.3.contains(&e.hash)) && !self.revoked(e)))
     }
+    /// Capabilities and API requirements follow the same image-selected entry
+    /// as the canonical mount. An arbitrary similar package name grants no alias.
+    pub fn entry_for_owner(&self, owner: &str) -> Option<&Entry> {
+        self.entry_for_owner_with(owner, image_support())
+    }
+    pub(crate) fn entry_for_owner_with(&self, owner: &str, rows: &[SupportRow]) -> Option<&Entry> {
+        if let Some(row) = rows.iter().find(|r| r.0 == owner) {
+            self.selected_support(row)
+        } else {
+            self.entries.iter().find(|e| e.name == owner && !e.package)
+        }
+    }
     pub fn trusted_auth_browser(&self) -> bool {
         let Some(pin) = option_env!("VIOLET_AUTH_BROWSER_SHA256").and_then(parse_hex32) else { return false };
         let entry = image_support().iter().find(|r| r.0 == "violet-auth")
