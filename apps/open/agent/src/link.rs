@@ -327,6 +327,13 @@ fn open_stream(url: &str, timeout: Duration) -> io::Result<Stream> {
 /// A relay that refused the WebSocket upgrade (a proxy in front of it).
 const REFUSED: &str = "relay refused";
 
+/// Whether an answer to the upgrade says "not now" rather than "no WebSockets
+/// here": Cloud Run's 429 while it has no instance to give, or a front end's
+/// 5xx. Those retry the WebSocket; polling would last until the app restarts.
+fn temporary(code: u16) -> bool {
+    code == 429 || ((500..600).contains(&code) && code != 501)
+}
+
 fn connect(url: &str, path: &str) -> io::Result<Stream> {
     let (_, host, _, base) = split(url).ok_or_else(bad)?;
     let mut s = open_stream(url, Duration::from_secs(15))?;
@@ -346,7 +353,10 @@ fn connect(url: &str, path: &str) -> io::Result<Stream> {
     }
     let status = String::from_utf8_lossy(&head);
     if !status.starts_with("HTTP/1.1 101") {
-        return Err(io::Error::other(format!("{REFUSED}: {}", status.lines().next().unwrap_or(""))));
+        let line = status.lines().next().unwrap_or("");
+        let code = line.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let why = if temporary(code) { "relay busy" } else { REFUSED };
+        return Err(io::Error::other(format!("{why}: {line}")));
     }
     Ok(s)
 }
@@ -804,6 +814,41 @@ mod tests {
         assert_eq!(split("https://a.example.com").unwrap(), (true, "a.example.com".into(), 443, "".into()));
         assert_eq!(split("http://192.168.1.4:8787/").unwrap(), (false, "192.168.1.4".into(), 8787, "".into()));
         assert_eq!(split("ws://h:1/base/").unwrap(), (false, "h".into(), 1, "/base".into()));
+    }
+    /// The first two request paths a phone sends to a relay that answers the first with `status`.
+    fn paths_after(status: &str) -> (Vec<String>, Vec<Net>) {
+        let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", relay.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _out = spawn(url, [7u8; 16], "phone", tx);
+        let mut paths = Vec::new();
+        for _ in 0..2 {
+            let (mut c, _) = relay.accept().unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                assert_eq!(c.read(&mut b).unwrap(), 1);
+                head.push(b[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            paths.push(head.split(' ').nth(1).unwrap().split('/').nth(2).unwrap().to_string());
+            c.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        }
+        (paths, rx.try_iter().collect())
+    }
+    #[test]
+    fn a_busy_relay_is_asked_for_a_websocket_again() {
+        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+            let (paths, events) = paths_after(status);
+            assert_eq!(paths, ["pipe", "pipe"], "{status}");
+            assert!(matches!(&events[0], Net::Lost(why) if why.contains(status)));
+        }
+    }
+    #[test]
+    fn a_proxy_without_websockets_is_polled() {
+        for status in ["403 Forbidden", "501 Not Implemented"] {
+            assert_eq!(paths_after(status).0, ["pipe", "send"], "{status}");
+        }
     }
     #[test]
     fn frames_parse() {
