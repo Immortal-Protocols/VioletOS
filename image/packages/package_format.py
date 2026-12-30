@@ -106,6 +106,7 @@ def package_window(identity):
 # it always had (1, 2 for Runtime, 3 or 4 for Radio); AArch64 sets 0x64.
 ARCH_ABI = {"aarch32": 0, "aarch64": 0x64 << 24}
 ARCH_MASK = 0xFF << 24
+PURE_OPEN_ABI = 7 | ARCH_ABI["aarch64"]  # Reads both VLZ1 and legacy VGZ1.
 
 
 def selected_arch(arch=None):
@@ -119,7 +120,9 @@ def selected_arch(arch=None):
     return violet_arch.selected(os.environ)
 
 
-def package_abi(identity, arch="aarch32"):
+def package_abi(identity, arch="aarch32", target=None):
+    if identity == 24 and target == "moto" and arch == "aarch64":
+        return PURE_OPEN_ABI
     # Runtime also boots as service workers using the supervisor's mailbox ABI.
     return (2 if identity == 3 else 1) | ARCH_ABI[arch]
 
@@ -170,6 +173,8 @@ def inspect(blob, keys=None, target=None, arch=None):
     if (
         magic != b"VPK2"
         or (abi != package_abi(identity, arch)
+            and not (identity == 24 and abi == PURE_OPEN_ABI and target in (None, "moto")
+                     and blob[12 - TRAILER:16 - TRAILER] == b"MOTO")
             and not (identity == 4 and abi == touch_assets_abi(arch))
             and not (identity == 7 and abi in (radio_abi(3, arch), radio_abi(4, arch)))
             and not (identity == 7 and arch == "aarch64" and abi == radio_abi(5, arch)))

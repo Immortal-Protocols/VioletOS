@@ -296,6 +296,23 @@ class Format(unittest.TestCase):
         with self.assertRaises(ValueError):
             package_format.selected_arch("arm64")
 
+    def test_vlz1_only_changes_the_aarch64_pure_open_runtime_abi(self):
+        abi = package_format.package_abi(24, "aarch64", "moto")
+        self.assertEqual(abi, 0x64000007)
+        self.assertEqual(package_format.package_abi(24, "aarch32", "moto"), 1)
+        for target in ("qemu", "fogona"):
+            self.assertEqual(package_format.package_abi(24, "aarch64", target), 0x64000001)
+        moto = sign.Signer("moto", 2, self.keys.points, private=self.keys.developer)
+        current = moto.sign(unsigned(24, abi=abi), 2)
+        # Catalog readers can still inspect a previous boot image.
+        legacy = moto.sign(unsigned(24, arch="aarch64"), 2)
+        for record in (legacy, current):
+            self.assertEqual(inspect(record, self.keys.points, "moto", arch="aarch64"), 24)
+            self.assertEqual(inspect(record, arch="aarch64"), 24)
+        for wrong in (self.keys.dev.sign(unsigned(24, abi=abi), 2), moto.sign(unsigned(5, abi=abi), 2)):
+            with self.assertRaisesRegex(ValueError, "ABI"):
+                inspect(wrong, arch="aarch64")
+
     def test_touch_board_asset_contract(self):
         for arch in ("aarch32", "aarch64"):
             abi = package_format.touch_assets_abi(arch)

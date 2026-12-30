@@ -708,7 +708,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         fogona_radio = bool(radio_objects) and name == "radio"
         moto_radio = (target == "moto" and name == "radio") or fogona_radio
         version = int(test_versions.get(name, item.get("version", 1)))
-        abi = radio_abi(5 if fogona_radio else 4, arch) if moto_radio else package_abi(item["id"], arch)
+        abi = radio_abi(5 if fogona_radio else 4, arch) if moto_radio else package_abi(item["id"], arch, target)
         if target == "moto" and name == "touch":
             abi = touch_assets_abi(arch)
         extra_hashes = []
