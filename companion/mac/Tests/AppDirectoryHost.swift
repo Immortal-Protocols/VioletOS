@@ -245,6 +245,27 @@ enum AppDirectoryHost {
             let body = try JSONSerialization.data(withJSONObject: doc)
             return try .init(body: body, signature: index.signature(for: body), etag: "test")
         }
+        let sources: [[String: Any]] = (1...12).map { n in
+            ["repo_id": n + 100, "owner_id": 42, "owner": "source", "repo": "meter-\(n)",
+             "title": "Sound meter", "description": "Decibel display", "topics": ["audio"],
+             "stars": n, "language": "Rust", "releases": [] as [String]]
+        }
+        let projects = try replaceApps(sources, sequence: 2)
+        var requests = 0
+        let directory = AppDirectoryStore(cache: nil, keys: keys, bundled: nil) { _ in
+            requests += 1
+            await Task.yield()
+            return projects
+        }
+        let opening = Task { @MainActor in await directory.refresh() }
+        await Task.yield()
+        let results = await directory.search("SOUND  rust AUDIO decibel")
+        await opening.value
+        precondition(results?.count == 10 && results?.first?["repo"] as? String == "source/meter-12")
+        let narrowed = await directory.search("source/meter-7")
+        precondition(narrowed?.count == 1 && requests == 1 && directory.gallery.isEmpty)
+        precondition(directory.rank?.search("no-match")?.isEmpty == true)
+        precondition(directory.rank?.search("", now: later) == nil)
         let original = try JSONSerialization.jsonObject(with: snapshot.body) as! [String: Any]
         var row = (original["apps"] as! [[String: Any]])[0]
         row["name"] = "radio"
@@ -349,6 +370,7 @@ enum AppDirectoryHost {
         precondition((try? DirectoryRank(.init(body: snapshot.body + Data([32]), signature: snapshot.signature), keys: keys)) == nil)
         for block in [repoID + Data(count: 32), Data(count: 8) + hash] {
             let revoked = try DirectoryRank(signed(2, 2, block: block), keys: keys)
+            precondition(revoked.search("radio")?.isEmpty == true)
             precondition(revoked.accepts(after: rank, now: now) && !revoked.includes(app))
             precondition(!rank.accepts(after: revoked, now: now))
             let rollback = try DirectoryRank(signed(3, 3), keys: keys)

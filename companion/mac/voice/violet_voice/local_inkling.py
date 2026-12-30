@@ -198,7 +198,7 @@ MAX_HISTORY_TURNS = 24
 VIOLET_LOCAL_TOOLS = [
     {"type": "function", "function": {
         "name": "find_apps",
-        "description": "Search GitHub for public VioletOS apps tagged with violetos.",
+        "description": "Search the signed VioletOS catalog for public projects, including source-only projects.",
         "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
     }},
     {"type": "function", "function": {
