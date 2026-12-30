@@ -516,6 +516,9 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     if not bearssl.is_dir():
         sys.exit(f"{bearssl} is missing: run `make qemu-image` once to fetch BearSSL")
 
+    if wlan_firmware is not None:
+        module("violet_kernel_build", REPO / "kernel/sel4/build.py").fetch_radio()
+
     kernel = build_kernel(out, timeout_sec=timeout_sec, cores=cores)
     qemu64 = module("qemu64_image_build", REPO / "targets/qemu64/build.py")
     packages = module("violet_package_build", REPO / "image/packages/build.py")
