@@ -21,17 +21,20 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::serve::ListenerExt;
 use axum::Router;
-use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::stream::{Peekable, SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use rooms::{Event, Forwarded, Rooms, Seat, State, Who};
 use std::collections::HashMap;
 use std::future::IntoFuture;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{timeout, Instant};
 use tokio_util::sync::CancellationToken;
 
+/// How long a new WebSocket waits for Redis to come back.
+const AWAIT_REDIS: Duration = Duration::from_secs(10);
 const MAX_MESSAGE: usize = 1 << 20;
 /// A recv is held this long: some proxies end a request after about 12 s.
 const WAIT: Duration = Duration::from_secs(8);
@@ -111,8 +114,8 @@ async fn pipe(
 ) -> Response {
     let Some(who) = place(&room, &query) else { return StatusCode::NOT_FOUND.into_response() };
     match upgrade {
-        // Accepted even while Redis is away, then closed: the clients take an
-        // HTTP error here for a proxy that refuses WebSockets, and poll from then on.
+        // Accepted even while Redis is away: older clients take an HTTP error here
+        // for a proxy that refuses WebSockets, and poll from then on.
         // Small buffers: most sockets idle, and the default takes 128 KiB each.
         Ok(up) => up.read_buffer_size(8 << 10).max_message_size(MAX_MESSAGE).max_frame_size(MAX_MESSAGE).on_upgrade(move |socket| async move {
             app.sockets.fetch_add(1, Relaxed);
@@ -125,9 +128,29 @@ async fn pipe(
 
 async fn serve_socket(app: &Arc<App>, socket: WebSocket, mut who: Who) {
     let (mut sink, stream) = socket.split();
+    let mut stream = stream.peekable();
+    let accepted = Instant::now();
+    // Redis is often back in seconds; the client keeps its socket meanwhile.
+    let back = async {
+        while !app.rooms.ready() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    // A client that leaves meanwhile must not join and replace its next connection.
+    let left = async {
+        if matches!(Pin::new(&mut stream).peek().await, Some(Ok(message)) if !matches!(message, Message::Close(_))) {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = timeout(AWAIT_REDIS, back) => {}
+        _ = app.stopping.cancelled() => {}
+        _ = left => return,
+    }
     let seat = match app.rooms.seat('w') {
         Some(seat) if !app.stopping.is_cancelled() => seat,
-        _ => return close(&mut sink, close_code::RESTART).await,
+        _ => return turn_away(&mut sink, accepted).await,
     };
     who.conn = seat.name.clone();
     match app.rooms.join(&who).await {
@@ -136,7 +159,7 @@ async fn serve_socket(app: &Arc<App>, socket: WebSocket, mut who: Who) {
             note(&who, &format!("cannot join: {e}"));
             // It may have joined all the same.
             let _ = app.rooms.leave(&who).await;
-            return close(&mut sink, close_code::RESTART).await;
+            return turn_away(&mut sink, accepted).await;
         }
     }
     let lost = seat.lost.clone();
@@ -152,12 +175,19 @@ async fn serve_socket(app: &Arc<App>, socket: WebSocket, mut who: Who) {
     close(&mut sink, code).await;
 }
 
+/// Closes a socket that never joined, but not right after its upgrade: Google's
+/// front end then answers the client 502 in place of the 101.
+async fn turn_away(sink: &mut SplitSink<WebSocket, Message>, accepted: Instant) {
+    tokio::time::sleep_until(accepted + Duration::from_secs(1)).await;
+    close(sink, close_code::RESTART).await;
+}
+
 async fn close(sink: &mut SplitSink<WebSocket, Message>, code: u16) {
     let _ = timeout(Duration::from_secs(1), sink.send(Message::Close(Some(CloseFrame { code, reason: "".into() })))).await;
 }
 
 /// The client's messages to its peer, until the client goes.
-async fn read(app: &App, who: &Who, mut stream: SplitStream<WebSocket>, lost: tokio::sync::mpsc::UnboundedSender<Event>) {
+async fn read(app: &App, who: &Who, mut stream: Peekable<SplitStream<WebSocket>>, lost: tokio::sync::mpsc::UnboundedSender<Event>) {
     while let Ok(Some(Ok(message))) = timeout(IDLE, stream.next()).await {
         let data = match message {
             Message::Binary(data) => data,

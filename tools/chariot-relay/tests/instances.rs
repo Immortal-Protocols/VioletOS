@@ -291,12 +291,18 @@ async fn losing_redis_closes_connections_and_they_come_back_with_it() {
     w.redis.signal("-KILL");
     assert!(p.next().await.is_none() && m.next().await.is_none());
     w.a.healthy(503).await;
-    // Still a WebSocket, closed at once: an HTTP error would make the clients poll for good.
-    assert!(Socket::open(w.a.1, "phone").await.next().await.is_none());
+    // Still a WebSocket, held until Redis is back: an HTTP error would make older clients
+    // poll for good, and Google's front end makes one of a socket closed at once.
+    let gone = Socket::open(w.a.1, "phone").await;
+    let mut p = Socket::open(w.a.1, "phone").await;
+    p.quiet().await;
+    drop(gone);
     assert_eq!(recv(w.a.1, "phone", "00000001").await.0, 503);
     w.redis = Process::redis(&redis_server().unwrap(), &w.socket);
     tokio::join!(w.a.healthy(200), w.b.healthy(200));
-    let (mut p, mut m) = pair(w.a.1, w.b.1).await;
+    let mut m = Socket::open(w.b.1, "mac").await;
+    p.text(r#"{"peer":"up"}"#).await;
+    m.text(r#"{"peer":"up"}"#).await;
     p.send(*b"back").await;
     assert_eq!(m.data().await, b"back");
 }
