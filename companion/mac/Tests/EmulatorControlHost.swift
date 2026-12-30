@@ -14,6 +14,7 @@ import UniformTypeIdentifiers
 enum EmulatorControlHost {
     static func main() throws {
         try testCPIOAndVBDL1()
+        try testCheckoutImageBuild()
         try testOSStoreLifecycle()
         try testProcessGuardAndSupervisorSIGKILL()
         try testRAMInspectorAgentIsolationAndVioletGlass()
@@ -399,6 +400,19 @@ enum EmulatorControlHost {
     }
 
     // MARK: - 2. EmulatorOSStore Precedence, VBM1 & Boot Watchdog
+
+    private static func testCheckoutImageBuild() throws {
+        let repo = try makeTempDir(tag: "checkout with spaces")
+        defer { try? FileManager.default.removeItem(at: repo) }
+        let makefile = repo.appendingPathComponent("Makefile")
+        let log = repo.appendingPathComponent("build.log")
+        try Data("qemu-image:\n\t@echo failed-build >&2; exit 1\n".utf8).write(to: makefile)
+        try check(try CheckoutImageBuild.run(repo: repo, log: log) != 0, "lost make failure")
+        try check(try String(contentsOf: log, encoding: .utf8).contains("failed-build"), "missing stderr")
+        try Data("qemu-image:\n\t@echo $(VIOLET_HERMETIC_TOOLCHAIN)\n".utf8).write(to: makefile)
+        try check(try CheckoutImageBuild.run(repo: repo, log: log) == 0, "retry failed")
+        try check(try String(contentsOf: log, encoding: .utf8) == "0\n", "retry did not use host tools or reset log")
+    }
 
     private static func testOSStoreLifecycle() throws {
         let tmp = try makeTempDir(tag: "osstore")
