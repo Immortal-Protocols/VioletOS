@@ -106,12 +106,28 @@ fn wrap(f: &Typography, style: fp::Style, text: &str, width: f32) -> Vec<String>
         let mut line = String::new();
         for word in p.split_whitespace() {
             let next = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if !line.is_empty() && f.width(style, &next) > width {
-                out.push(std::mem::take(&mut line));
-                line = word.into()
-            } else {
-                line = next
+            if f.width(style, &next) <= width {
+                line = next;
+                continue;
             }
+            if !line.is_empty() {
+                out.push(std::mem::take(&mut line));
+            }
+            if f.width(style, word) <= width {
+                line.push_str(word);
+                continue;
+            }
+            // Split long URLs at glyph boundaries without changing the message.
+            let mut start = 0;
+            f.steps(style, word, |end, _| {
+                let previous = line.len();
+                line.push_str(&word[start..end]);
+                if previous > 0 && f.width(style, &line) > width {
+                    let rest = line.split_off(previous);
+                    out.push(std::mem::replace(&mut line, rest));
+                }
+                start = end;
+            });
         }
         out.push(line)
     }
@@ -350,7 +366,7 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
 
 /// The conversation in Studio: your words in a tile at the right, its words as the page's text;
 /// the ring above the newest answer (alone where the answer will be while it thinks, with
-/// "Thinking" beside it), and the three keys under that answer once it is said. Short, it rests
+/// "Thinking" beside it). Short, it rests
 /// at its foot over the composer; long, it scrolls and stays at its end while words come.
 fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) {
     let body = body();
@@ -694,6 +710,23 @@ pub(super) fn pair_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_links_fit_both_sides_of_chat_without_losing_text() {
+        let _look = crate::faceplate::classic();
+        let f = Typography::load();
+        let url = format!("https://example.com/{}?a=1&b=2", "café-東京-".repeat(20));
+        for width in [WORDS_W, YOU_MAX - 2. * YOU_PAD.1] {
+            let rows = wrap(&f, body(), &url, width);
+            assert!(rows.len() > 1);
+            assert_eq!(rows.concat(), url);
+            assert!(rows.iter().all(|r| !r.is_empty() && f.width(body(), r) <= width));
+            let message = format!("See this\n\n{url} later");
+            let rows = wrap(&f, body(), &message, width);
+            assert_eq!(&rows[..2], ["See this", ""]);
+            assert!(rows.iter().all(|r| f.width(body(), r) <= width));
+        }
+    }
 
     fn near(port: f32, design: f32, what: &str) {
         assert!((port - design).abs() < 0.6, "{what}: {port} against the design's {design}");
