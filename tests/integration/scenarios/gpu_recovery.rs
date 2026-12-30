@@ -386,6 +386,8 @@ fn only_its_own_jobs_count_against_an_app() {
     // Its own, however sent: an answer names the client once.
     let client = p.game.client;
     let mut s = p.s.borrow_mut();
+    #[cfg(fogona_gpu_governor)]
+    Gpu::wake(); // (straight to the GPU, not in a turn)
     s.gpu.recovery.serving = client;
     let _ = s.gpu.stop_play();
     s.gpu.recovery.serving = 0;
@@ -522,6 +524,8 @@ impl Service {
         self.gpu.generation = gen;
         self.turns = process::Turns::new();
         self.signals = self.gpu.signals; // only a signal of the new start counts
+        #[cfg(fogona_gpu_governor)]
+        Gpu::wake();
         self.gpu.init_after_fault();
         if self.gpu.signals != self.signals {
             self.signals = self.gpu.signals;

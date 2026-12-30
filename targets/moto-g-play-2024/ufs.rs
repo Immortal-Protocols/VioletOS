@@ -15,6 +15,8 @@ const DMA: usize = 0x0a008000;
 #[cfg(fogona_backup)]
 const DMA: usize = DMA_PA as usize;
 const DMA_PA: u32 = 0xc5008000;
+/// Auto-Hibernate Idle Timer (UFSHCI 3.0 5.3.9), if CAP bit 23 has it.
+const AHIT: usize = HCI + 0x18;
 const BLOCK: usize = 4096;
 const UCD: usize = DMA + 1024;
 const RESPONSE: usize = UCD + 512;
@@ -77,6 +79,19 @@ fn dme_get(attr: u16) -> Option<u32> {
     (read(HCI + 0x98) & 0xff == 0).then(|| read(HCI + 0x9c))
 }
 
+/// Lets the controller put the link to sleep by itself after 150 ms without a
+/// request, and wake it when the next doorbell rings: the time Linux uses. The
+/// link kept awake was the largest single draw of a resting phone (85 mA,
+/// services/power/README.md). Last in `open`: no UIC command may follow it.
+#[cfg(not(fogona_backup))]
+fn hibernate() {
+    const MS: u32 = 3 << 10;
+    if read(HCI) & (1 << 23) != 0 {
+        write(AHIT, MS | 150);
+        barrier();
+    }
+}
+
 pub struct Host {
     lun: u8,
     usable: bool,
@@ -96,6 +111,9 @@ impl Host {
         {
             return Err(b"UFS HOST STATE");
         }
+        // A Storage before this one may have left it on (`hibernate`). The
+        // INQUIRY below then wakes the link for what `measure_link` asks.
+        write(AHIT, 0);
         write(HCI + 0x60, 0);
         barrier();
         if read(HCI + 0x60) & 1 != 0 {
@@ -121,6 +139,8 @@ impl Host {
             .map_err(|_| b"UFS INQUIRY" as &[u8])?;
         host.capacity = host.read_capacity().map_err(|_| b"UFS CAPACITY" as &[u8])?;
         host.link = host.measure_link();
+        #[cfg(not(fogona_backup))]
+        hibernate();
         Ok(host)
     }
 
