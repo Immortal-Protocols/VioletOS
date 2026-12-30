@@ -2,6 +2,7 @@ import Darwin
 import dnssd
 import Foundation
 import Network
+import OSLog
 
 /// The Shield the shared server talks to on a Mac loads no model here.
 final class ShieldModel: @unchecked Sendable {
@@ -62,6 +63,11 @@ struct PhoneInternetLinkHost {
             copy: while true {
                 let got = read(connection, &bytes, bytes.count)
                 guard got > 0 else { break }
+                if bytes.starts(with: Array("reset".utf8)) {
+                    var now = linger(l_onoff: 1, l_linger: 0)
+                    setsockopt(connection, SOL_SOCKET, SO_LINGER, &now, socklen_t(MemoryLayout<linger>.size))
+                    break
+                }
                 var at = 0
                 while at < got {
                     let put = bytes.withUnsafeBytes { write(connection, $0.baseAddress! + at, got - at) }
@@ -111,6 +117,7 @@ struct PhoneInternetLinkHost {
         recorded(port, server, echo)
         // One each from exchange, turnedAway and recorded: nobody else got out, however late.
         check(echo.count == 3, "\(echo.count) connections reached the internet, not 3")
+        namesNoHost(port, server, echo)
         leaves(server, port)
         passwordIsForThisComputer(echo)
         print("PhoneInternetLinkHost: passed")
@@ -285,6 +292,29 @@ struct PhoneInternetLinkHost {
         usleep(200_000)
         check(echo.count == before, "a recording reached the internet")
         relay_client_close(client)
+    }
+
+    /// What VioletOS visits is in no public log line and in no error the app keeps.
+    static func namesNoHost(_ port: Int32, _ server: RelayServer, _ echo: Echo) {
+        let errors = server.queue.sync { server.counters.recentErrors.count }
+        // One that nobody listens for, and one that is reset.
+        for (to, data) in [(UInt16(1), nil), (echo.port, Array("reset".utf8))] {
+            let client = connect(port)
+            check(link(client, key) == RELAY_UP, "no link")
+            send(client, socks("localhost", to))
+            if let data { send(client, data) }
+            while let more = receive(client), !more.isEmpty {}
+            relay_client_close(client)
+        }
+        wait("no two errors") { server.queue.sync { server.counters.recentErrors.count } >= errors + 2 }
+        let kept = server.queue.sync { server.counters.recentErrors + [server.counters.lastError ?? ""] }
+        for line in kept { check(!line.contains("localhost"), "an error names a host: \(line)") }
+
+        let store = try! OSLogStore(scope: .currentProcessIdentifier)
+        let lines = try! store.getEntries(matching: NSPredicate(format: "subsystem == 'com.immortal.violet.relay'")).map(\.composedMessage)
+        check(lines.contains { $0.hasPrefix("connected ") } && lines.contains { $0.hasPrefix("connect: ") }
+              && lines.contains { $0.hasPrefix("receive error") }, "the log misses what this looks for: \(lines)")
+        for line in lines { check(!line.contains("localhost"), "the public log names a host: \(line)") }
     }
 
     /// The Mac's own relay keeps its password, on loopback. The link's first byte ends the connection there as it

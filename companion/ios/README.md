@@ -16,7 +16,7 @@ On VioletOS, turn on **Phone Internet** in **Settings › Phone Link**. In Viole
 - **Reach.** The app listens and advertises only while the iPhone holds VioletOS's lease, `192.168.77.2`, and only at that address on the Wi-Fi interface. On any other network, or when iOS reports another network's name, nothing listens.
 - **Cellular only.** Outbound connections set `requiredInterfaceType = .cellular`.
 - **Joining.** Relay watches for VioletOS’s Wi-Fi address and checks the network name when iOS makes it available. The status updates automatically when you return from Settings. **Reconnect** reuses the saved code. iOS saves the network and rejoins it by itself. If it does not join, **Copy Wi-Fi Password** gives the password for iPhone Wi-Fi Settings.
-- **Status.** `Documents/status.json` is updated every 2 s, and the app logs under the subsystem `com.immortal.violet.relay`.
+- **Status.** `Documents/status.json` is updated every 2 s, and the app logs under the subsystem `com.immortal.violet.relay`. Neither shows what VioletOS visits: hosts are private in the log and left out of the errors.
 
 `./run.sh` builds and installs the app, then runs a UI test that accepts the Local Network and Wi-Fi prompts. Other modes:
 - `./run.sh launch`: restart the app.

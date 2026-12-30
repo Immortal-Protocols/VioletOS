@@ -20,12 +20,14 @@ final class RelayCounters {
     /// Why VioletOS was last turned away, until it gets in.
     var clientProblem: ClientProblem?
 
-    func noteError(_ message: String) {
+    /// `message` is public: it goes to the log and to the app's shared Documents. What VioletOS
+    /// visits is not for either, so a host belongs in `target`, which only the private log gets.
+    func noteError(_ message: String, target: String = "") {
         lastError = message
         lastErrorAt = Date()
         recentErrors.append("\(ISO8601DateFormatter().string(from: Date())) \(message)")
         if recentErrors.count > 20 { recentErrors.removeFirst(recentErrors.count - 20) }
-        relayLog.error("\(message, privacy: .public)")
+        relayLog.error("\(message, privacy: .public) \(target, privacy: .private)")
     }
 }
 
@@ -443,7 +445,7 @@ final class Socks5Session {
         case "handshake" where idle > Self.handshakeTimeout:
             finish("handshake timeout")
         case "connecting" where idle > Self.connectTimeout:
-            fail(.ttlExpired, "connect to \(target) timed out")
+            fail(.ttlExpired, "connect timed out")
         case "evidence" where idle > Self.handshakeTimeout, "relay" where idle > Self.idleTimeout:
             finish(nil)  // quiet idle close
         default:
@@ -608,7 +610,7 @@ final class Socks5Session {
             switch state {
             case .ready:
                 guard self.phase == "connecting" else { return }
-                relayLog.info("connected \(self.target, privacy: .public) via \(up.currentPath?.availableInterfaces.first?.name ?? "?", privacy: .public)")
+                relayLog.info("connected \(self.target, privacy: .private) via \(up.currentPath?.availableInterfaces.first?.name ?? "?", privacy: .public)")
                 self.phase = "relay"
                 self.write(self.successReply(up)) {
                     self.pump(from: self.client, to: stream, up: true)
@@ -617,13 +619,13 @@ final class Socks5Session {
             case .waiting(let err):
                 // .waiting means NWConnection will retry; give up now on definitive errors.
                 if self.phase == "connecting", let code = Self.definitiveReply(err) {
-                    self.fail(code, "connect \(self.target): \(err)")
+                    self.fail(code, "connect: \(err)")
                 }
             case .failed(let err):
                 // Once it relays, pump hears of this in its turn, after the last bytes. A connection that has ended
                 // both ways also "fails" (ENETDOWN), while VioletOS is still being sent the rest.
                 if self.phase == "connecting" {
-                    self.fail(Self.definitiveReply(err) ?? .hostUnreachable, "connect \(self.target): \(err)")
+                    self.fail(Self.definitiveReply(err) ?? .hostUnreachable, "connect: \(err)")
                 }
             default:
                 break
@@ -735,7 +737,7 @@ final class Socks5Session {
         guard !finished else { return }
         if let message {
             counters.failedConnections += 1
-            counters.noteError(message)
+            counters.noteError(message, target: target)
         }
         phase = "failed"
         client.send(Data([0x05, code.rawValue, 0x00, 0x01, 0, 0, 0, 0, 0, 0])) { [weak self] _ in self?.finish(nil) }
@@ -756,12 +758,12 @@ final class Socks5Session {
                 #endif
                 dst.send(data) { [weak self] sendErr in
                     guard let self, !self.finished else { return }
-                    if let sendErr { return self.finish("send error (\(up ? "up" : "down")) \(self.target): \(sendErr)") }
+                    if let sendErr { return self.finish("send error (\(up ? "up" : "down")): \(sendErr)") }
                     if isComplete { self.halfClose(dst, up: up) } else { self.pump(from: src, to: dst, up: up) }
                 }
                 return
             }
-            if let error { return self.finish("receive error (\(up ? "up" : "down")) \(self.target): \(error)") }
+            if let error { return self.finish("receive error (\(up ? "up" : "down")): \(error)") }
             if isComplete { self.halfClose(dst, up: up) } else { self.pump(from: src, to: dst, up: up) }
         }
     }
@@ -779,7 +781,7 @@ final class Socks5Session {
         guard !finished else { return }
         finished = true
         if let id = observationID { server.endFlow(id) }
-        if let error { counters.noteError(error) }
+        if let error { counters.noteError(error, target: target) }
         #if os(macOS)
         if let id = flowId { Shield.shared.flowEnded(id) }
         #endif
