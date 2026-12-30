@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
-import datetime
 import fcntl
 import hashlib
 import hmac
@@ -22,7 +21,6 @@ import io
 import json
 import os
 import plistlib
-import shutil
 import stat
 import struct
 import subprocess
