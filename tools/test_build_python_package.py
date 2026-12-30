@@ -13,6 +13,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_initfs
+import build_python
 import build_python_package as pkg
 
 MAGIC_SOURCE = "MAGIC_NUMBER = (3531).to_bytes(2, 'little') + b'\\r\\n'\n"
@@ -63,6 +64,16 @@ class PythonBytecode(unittest.TestCase):
             build_initfs.include_python_bytecode({}, self.root)
             pack.assert_not_called()
 
+    def test_pure_and_standard_interpreters_do_not_share_cached_builds(self):
+        normal = build_python.target("aarch64")
+        pure = build_python.target("aarch64", compact=True)
+        self.assertEqual(normal.sysroot, pure.sysroot)
+        self.assertNotEqual(normal.pyroot, pure.pyroot)
+        self.assertNotEqual(normal.python_build, pure.python_build)
+        self.assertNotEqual(normal.wrapper, pure.wrapper)
+        self.assertIs(build_python.target("aarch64"), normal)
+        self.assertIs(build_python.target("aarch32", compact=True), build_python.target("aarch32"))
+
     def host(self):
         candidate = os.environ.get('VIOLET_HOST_PYTHON312', pkg.HOST_PYTHON)
         if not Path(candidate).is_file():
@@ -78,20 +89,28 @@ class PythonBytecode(unittest.TestCase):
         (self.lib / 'turtle.py').write_text('value = 17\n')
         first = pkg.stdlib_zip(self.root)
         self.assertEqual(first, pkg.stdlib_zip(self.root))
+        stored = pkg.stdlib_zip(self.root, store_modules=True)
         with zipfile.ZipFile(io.BytesIO(first)) as z:
             self.assertIn('sample.pyc', z.namelist())
             self.assertNotIn('violet.pyc', z.namelist())
             self.assertNotIn('turtle.pyc', z.namelist())
             self.assertTrue(all(z.read(n)[:4] == bytes.fromhex('cb0d0d0a') for n in z.namelist()))
             self.assertNotIn(str(self.root).encode(), z.read('sample.pyc'))
+            with zipfile.ZipFile(io.BytesIO(stored)) as pure:
+                self.assertEqual(pure.namelist(), z.namelist())
+                for name in z.namelist():
+                    self.assertEqual(z.getinfo(name).compress_type, zipfile.ZIP_DEFLATED)
+                    self.assertEqual(pure.getinfo(name).compress_type, zipfile.ZIP_STORED)
+                    self.assertEqual(pure.read(name), z.read(name))
         archive = self.root / 'python312.zip'
-        archive.write_bytes(first)
         (self.lib / 'sample.py').write_text('value = 99\n')
         script = ('import sys; sys.path[:0]=sys.argv[1:]; import sample,turtle; '
                   'assert sample.value==42 and turtle.value==17; '
                   'assert sample.__file__.startswith(sys.argv[1]); '
                   'assert sample.__spec__.loader.get_code("sample").co_filename=="/lib/python3.12/sample.py"')
-        subprocess.run([host, '-S', '-c', script, str(archive), str(self.lib)], check=True)
+        for data in (first, stored):
+            archive.write_bytes(data)
+            subprocess.run([host, '-S', '-c', script, str(archive), str(self.lib)], check=True)
 
     def test_preview_archive_preserves_all_packages_and_source_optimization(self):
         host = self.host()

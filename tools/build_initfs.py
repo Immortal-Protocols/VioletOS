@@ -319,8 +319,12 @@ def speaker_aec_enabled(arch, board, skip=()):
 # of its pace. For speed it is 4 MB more: too much for the slot of the 32-bit system.
 QUICK = ("agent", "settings", "store", "myviolet", "missions", "arcade", "music", "recorder", "notes")
 
+# The apps workspace builds these crates at -O3. On Pure use -Os, retaining
+# vectorization. Leave the speech and matrix kernels at their normal speed.
+PURE_SIZE = ("violet", "home", "topedge", "hypernova", "moonlander", "meld", "chess", "community", "violet3d")
 
-def build_cargo(work, arch="aarch32", board=None, skip=()):
+
+def build_cargo(work, arch="aarch32", board=None, skip=(), *, compact=False):
     from agent_support import configure
     configure(os.environ, arch, board, skip)
     cargo, env = cargo_build_env(arch)
@@ -335,9 +339,15 @@ def build_cargo(work, arch="aarch32", board=None, skip=()):
     from agent_support import enabled
     if enabled(arch, board, skip):
         features.append("agent/phone-live")
-    quick = arch == "aarch64" and board != "pure"
-    speed = [arg for name in QUICK if quick for arg in ("--config", f"profile.release.package.{name}.opt-level=3")]
-    subprocess.run([cargo, "build", *speed, "--release", "--target", TARGET, "--features", ",".join(features), *chosen], cwd=ROOT / "apps", env=env, check=True)
+    profile = []
+    if compact:
+        # Compile shared crates once. Per-executable LTO makes duplicate
+        # code less alike and the compressed archive considerably larger.
+        env.update(CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1")
+        profile = [arg for name in PURE_SIZE for arg in ("--config", f'profile.release.package.{name}.opt-level="s"')]
+    elif arch == "aarch64" and board != "pure":
+        profile = [arg for name in QUICK for arg in ("--config", f"profile.release.package.{name}.opt-level=3")]
+    subprocess.run([cargo, "build", *profile, "--release", "--target", TARGET, "--features", ",".join(features), *chosen], cwd=ROOT / "apps", env=env, check=True)
     return ROOT / "build/open-cargo" / TARGET / "release"
 
 
@@ -371,7 +381,7 @@ def ladybird_toolchain(version, TARGET=TARGET):
                      f"rustup toolchain install {version} --target {TARGET}")
 
 
-def build_ladybird(folder, arch="aarch32"):
+def build_ladybird(folder, arch="aarch32", *, compact=False):
     """The Ladybird browser: its own Cargo workspace on Ladybird's Rust HTML
     parser, fetched at a pinned commit, built with Ladybird's Rust version."""
     import shutil
@@ -429,8 +439,15 @@ def build_ladybird(folder, arch="aarch32"):
         if sdk and not env.get("SDKROOT"):
             env["SDKROOT"] = str(sdk)
     _cargo_dev_profile_env(env)
+    if compact:
+        # Its separate workspace defaults to -O3. Like the other apps,
+        # Ladybird aborts on panic and needs no unwind tables.
+        env.update(CARGO_PROFILE_RELEASE_OPT_LEVEL="z", CARGO_PROFILE_RELEASE_LTO="true",
+                   CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1")
     build = ["rustc", "--release", "--locked", "--target", TARGET, "--bin", "ladybird", "--", *map(str, pie_flags(rustc, seal=seal, arch=arch))] if pie() \
         else ["build", "--release", "--locked", "--target", TARGET]
+    if compact and pie():
+        build.extend(["-C", f"link-arg=-T{ROOT / 'tools/no-unwind.ld'}"])
     subprocess.run([cargo, *build], cwd=folder, env=env, check=True)
     return ROOT / "build/ladybird-cargo" / TARGET / "release/ladybird"
 
@@ -949,6 +966,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     arch = arch_of(arch)
     sys.path.insert(0, str(ROOT / "tools"))
     import build_python
+    compact = uses_vlz1(compress, arch, board)
     # Preview also ships this builder without the release operator tools.
     pin = None
     if "VIOLET_RELEASE_SOURCE" in os.environ:
@@ -1032,7 +1050,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             return ("bin", app.name, symbols.app_image(binary, arch), False)
         if app.name == "ladybird":
             try:
-                return ("bin", app.name, symbols.app_image(build_ladybird(app, arch), arch), False)
+                return ("bin", app.name, symbols.app_image(build_ladybird(app, arch, compact=compact), arch), False)
             except (SystemExit, subprocess.CalledProcessError) as e:
                 if release_strict:
                     raise
@@ -1080,7 +1098,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
         certs_fut = pool.submit(root_certificates)
         font_futs = [pool.submit(_load_asset, asset) for asset in font_assets]
-        cargo_fut = pool.submit(build_cargo, work, arch, board, skip) if need_cargo else None
+        cargo_fut = pool.submit(build_cargo, work, arch, board, skip, compact=compact) if need_cargo else None
         app_futs = [(app, pool.submit(_build_one, app)) for app in active_apps if not (app / "Cargo.toml").exists() or app.name in standalone]
 
         for ff in font_futs:
@@ -1197,12 +1215,14 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             files["lib/python3.12/violet_font.bin"] = (font(), 0o100644)
     if bundle_python and python:
         from build_python_package import runtime_files
-        target = build_python.TARGETS[arch]
+        target = build_python.target(arch, compact=compact)
         binary = target.pyroot / "bin/python3"
         if (not build_python.runtime_current(target) or not build_python.has_https(binary)
                 or build_python.stale(binary, not allow_fixed)):
             build_python.build_python(target)
-        files.update(runtime_files(arch))
+        # VLZ1 can share matches across Python modules if zipimport reads
+        # stored members. Other images and the downloadable package use deflate.
+        files.update(runtime_files(arch, compact=compact))
     # musl's dynamic loader, for dynamically linked programs (make test-abi).
     if os.environ.get("VIOLET_OPEN_LDSO") == "1":
         files[ARCHES[arch]["loader"]] = (stripped(musl_loader(arch)), 0o100755)
