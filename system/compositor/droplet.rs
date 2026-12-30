@@ -197,6 +197,7 @@ impl Spr {
 /// the body.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Outline {
+    guide: f32,
     o: f32,
     half: f32,
     cy: f32,
@@ -215,7 +216,7 @@ fn joined(a: f32, b: f32) -> f32 {
 
 impl Outline {
     /// Nowhere.
-    pub const ZERO: Outline = Outline { o: 0.0, half: 0.0, cy: 0.0, sh: 0.0, edge: belly::SIDE, belly: Belly { tip: 0.0, off: 0.0, more: 0.0 }, line: belly::Line::NONE };
+    pub const ZERO: Outline = Outline { guide: 0., o: 0.0, half: 0.0, cy: 0.0, sh: 0.0, edge: belly::SIDE, belly: Belly { tip: 0.0, off: 0.0, more: 0.0 }, line: belly::Line::NONE };
 
     /// How far in from its edge it reaches at `a` along it (points; 0: not there).
     pub fn at(&self, a: f32) -> f32 {
@@ -231,7 +232,18 @@ impl Outline {
         if d <= self.half {
             return self.o;
         }
-        self.o * shoulder_at(1.0 - (d - self.half) / self.sh.max(0.01))
+        let u = (d - self.half) / self.sh.max(0.01);
+        let shoulder = self.o * shoulder_at(1.0 - u);
+        if self.guide == 0. || u >= 1. {
+            return shoulder;
+        }
+        // A long drop needs a level edge along the words. Round its head
+        // and its join to the bezel with opposing quarter circles.
+        let radius = (self.sh * 0.5).min(self.o * 0.5);
+        let t = 2. * u.min(1. - u);
+        let inset = radius * (1. - super::super::sqrtf(1. - t * t));
+        let extended = if u < 0.5 { self.o - inset } else { inset };
+        shoulder + (extended - shoulder) * self.guide
     }
 
     /// The same with its shoulders `k` × longer, carried on smoothly under the edge past its foot (os/edge.js, round 37 p and q): what the
@@ -758,12 +770,13 @@ impl Droplet {
     pub fn outline(&self) -> Outline {
         let (o, half, cy, sh) = self.drop_shape();
         let (edge, belly) = (self.edge(), self.belly(self.tip));
-        let mut outline = Outline { o, half, cy, sh, edge, belly, line: edge.line(&belly) };
+        let mut outline = Outline { guide: 0., o, half, cy, sh, edge, belly, line: edge.line(&belly) };
         if self.guide != 0 {
             let t = (self.guide as u8) as f32 / 255.0;
             // Leave the dots where the key is. Make space for both lines
             // next to them, or under them on a top-edge drop.
-            let (depth, span, shoulder) = if self.top { (93., 82., 29.) } else { (193., 21., 31.) };
+            outline.guide = t;
+            let (depth, span, shoulder) = if self.top { (93., 74., 36.) } else { (193., 9., 42.) };
             outline.o += (depth - o) * t;
             outline.half += (span - half) * t;
             outline.sh += (shoulder - sh) * t;
