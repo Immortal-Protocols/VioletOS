@@ -1417,6 +1417,11 @@ pub fn dots_box(d: &droplet::Droplet) -> Option<(u32, u32, u32, u32)> {
     if !d.visible() || d.alpha() <= 0.0 {
         return None;
     }
+    // The guide is ink inside the drop too. Repaint its interior even
+    // when only the dots or the voice action change.
+    if d.guide != 0 {
+        return Some(d.bounds());
+    }
     let mut b = (W, super::H, 0, 0);
     d.dots(|cx, cy, r| {
         b = (
@@ -1441,6 +1446,59 @@ mod night_light {
         assert_eq!(super::in_light(0xff80_8080, warm), 0xff80_5023);
         for ink in [0xffff_ffff, 0xff17_1717, 0x8012_3456] {
             assert_eq!(super::in_light(ink, 0x00ff_ffff), ink);
+        }
+    }
+}
+
+const TIP_TEXT: &[u8] = include_bytes!("lock-tip.alpha");
+
+pub fn tip_moving(ns: u64, reduced: bool) -> bool {
+    !reduced && (ns < 360_000_000 || (3_700_000_000..4_000_000_000).contains(&ns))
+}
+
+/// Low byte opens the drop. Bit 8 selects the action of the next single press.
+pub fn tip_frame(ns: u64, reduced: bool, active: bool) -> u16 {
+    if ns >= 4_000_000_000 { return 0; }
+    let ms = ns as f32 / 1_000_000.;
+    let t = if reduced { 1. } else { (ms / 360.).min((4000. - ms) / 300.).min(1.) };
+    let open = (255. * t * t * (3. - 2. * t)) as u16;
+    if open == 0 { 0 } else { open | ((active as u16) << 8) }
+}
+
+/// Print both actions in the agent's liquid. Without an overlay the same
+/// words use the separate system band, leaving privacy lamps priority.
+pub fn lock_tip(p: &mut Pen<impl Hardware>, frame: u16, top: Option<bool>) {
+    let open = frame as u8 as u32;
+    if open == 0 { return; }
+    if top.is_none() {
+        p.rect(0, 0, W, BAND_H, 0xff000000);
+    }
+    let alpha = if top.is_some() { open.saturating_sub(230) * 255 / 25 } else { open };
+    if alpha == 0 { return; }
+    let y0 = match top {
+        Some(true) => 92,
+        Some(false) => (droplet::KEY_Y * 2.) as u32 - 36,
+        None => 0,
+    };
+    let mut at = 0;
+    for i in 0..3 {
+        let w = u16::from_le_bytes([TIP_TEXT[at], TIP_TEXT[at + 1]]) as u32;
+        at += 2;
+        let mask = &TIP_TEXT[at..at + (w * 18) as usize];
+        at += mask.len();
+        if i != 2 && i != frame >> 8 { continue; }
+        let x0 = if top == Some(false) { W - 352 } else { (W - w) / 2 };
+        let y = y0 + if i == 2 { 36 } else { 0 };
+        let ink = if i == 2 { 0xffffffff } else { 0xffbdbdbd };
+        for row in y.max(p.clip.y0)..(y + 36).min(p.clip.y1) {
+            let Some((start, pixels)) = p.span(row, x0, x0 + w) else { continue };
+            let first = ((row - y) * w + start - x0) as usize;
+            for (k, px) in pixels.iter_mut().enumerate() {
+                let n = first + k;
+                let byte = mask[n / 2];
+                let a = if n % 2 == 0 { byte >> 4 } else { byte & 15 };
+                *px = source_over(*px, ink, a as u32 * alpha / 15);
+            }
         }
     }
 }

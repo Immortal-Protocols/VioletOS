@@ -26,6 +26,7 @@ const KEY_ANSWER_NS: u64 = 8_000_000;
 pub struct Power {
     key: lock::Key,
     taps: lock::Taps,
+    pub(super) lock_tip: lock::LockTip,
     polled_ns: u64,
     /// Power does not answer for the key (no Power service): ask rarely.
     quiet: bool,
@@ -44,6 +45,9 @@ impl Runtime {
     #[inline(never)]
     pub fn power_tick(&mut self, now: u64) {
         let blocked = trusted_ui::locked() || self.power.asleep;
+        if blocked || trusted_ui::covers() {
+            self.power.lock_tip.clear();
+        }
         if blocked && !self.power.phone_blocked && matches!(self.voice_route(),Some("ptt"|"phone-live")) {
             self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("lock{now}:end"));
             self.finish_hold(true);
@@ -80,6 +84,7 @@ impl Runtime {
                 };
                 let enabled = context.awake && !context.covered && context.mac && context.shortcut;
                 if let Some(press) = self.power.taps.update(press, down, asked, enabled) {
+                    self.power.lock_tip.observe(press, enabled, context.voice_on, now);
                     match lock::action(press, context) {
                         lock::KeyAction::Wake => { self.power.waking_press=true; self.screen_on(); }
                         lock::KeyAction::Sleep => self.screen_off(),

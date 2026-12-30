@@ -2657,6 +2657,47 @@ fn with_the_top_edge_the_agent_still_has_its_droplet_at_the_power_key() {
 }
 
 #[test]
+fn lock_tip_repaints_and_restores_the_app() {
+    let (mut d, mut p) = phone(None);
+    if cfg!(band_over_app) {
+        p.surface.fill(ui::HOME_BAND_BG);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    }
+    let flags = SYNC_FOCUSED | SYNC_APP;
+    let y = if cfg!(band_over_app) { 595 } else { 1 };
+    sync_voice(&mut d, &mut p, flags, "Home", 0, 0, 0);
+    let before = p.pixel(360, y);
+    sync_voice(&mut d, &mut p, flags, "Home", LOCK_TIP, 0, 0);
+    p.now += 1_000_000_000;
+    sync_voice(&mut d, &mut p, flags, "Home", LOCK_TIP, 0, 0);
+    assert_eq!(p.pixel(360, y), 0xff000000);
+    // The first line follows voice. The lock instruction stays in place.
+    let first = if cfg!(band_over_app) { 559 } else { 0 };
+    let line = |p: &Phone, start: u32| {
+        (start..start + 36).flat_map(|r| (200..672).map(move |x| p.pixel(x, r))).collect::<Vec<_>>()
+    };
+    let idle = line(&p, first);
+    let lock = line(&p, first + 36);
+    assert!(lock.iter().any(|&pixel| pixel == 0xffffffff));
+    p.now += 50_000_000;
+    sync_voice(&mut d, &mut p, flags, "Home", LOCK_TIP | VOICE_ACTIVE, 0, 0);
+    assert_ne!(line(&p, first), idle);
+    assert_eq!(line(&p, first + 36), lock);
+    if !cfg!(band_over_app) {
+        // A standalone band has no room beside a privacy lamp.
+        sync_voice(&mut d, &mut p, flags | SYNC_MIC, "Home", LOCK_TIP, 0, 0);
+        assert_eq!(p.pixel(360, y), before);
+        assert_ne!(p.pixel(190, 32), before);
+        sync_voice(&mut d, &mut p, flags, "Home", LOCK_TIP, 0, 0);
+    }
+    assert_eq!(ui::tip_frame(100_000_000, true, false), 255);
+    assert_ne!(ui::tip_frame(100_000_000, false, false), 255);
+    p.now += 3_100_000_000;
+    sync_voice(&mut d, &mut p, flags, "Home", 0, 0, 0);
+    assert_eq!(p.pixel(360, y), before);
+}
+
+#[test]
 fn faceplate_band_shows_live_voice_bars_and_routes_short_taps() {
     let (mut d, mut p) = phone(None);
     if cfg!(band_over_app) {

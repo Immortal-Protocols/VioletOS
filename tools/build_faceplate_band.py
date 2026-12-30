@@ -1,7 +1,7 @@
 """Rasterize the trusted band's tiny status glyphs without a font engine in Display.
 
-Usage: python3 tools/build_faceplate_band.py   (writes system/compositor/faceplate-band.alpha;
-status_band.rs reads its header).
+Usage: python3 tools/build_faceplate_band.py   (writes faceplate-band.alpha and lock-tip.alpha in system/compositor;
+status_band.rs reads the former’s header).
 
 (Version 23, 27 December, late, the owner: "having the percentage inside the bar would be better; besides, either inside or no number, and then lines, not this weird thing with blobs", and of a large
 time: "why is it always in this mono font": companion/mac/taste/os-store, 765) The time is in the size of the system's words (14/20, weight 400, tracking -0.0095 em) with figures as they are written, each as
@@ -469,6 +469,14 @@ def main():
         print(f"small {c!r}: ink {ink_box(cell, small_w, small_h)}")
     print(f"advances {' '.join(f'{a:.2f}' for a in advs)}, cell {w}x{line}, baseline {base:.3f}; small {' '.join(f'{a:.2f}' for a in small_advs)}, cell {small_w}x{small_h}; LTE {lte_adv:.3f}, No SIM {nosim_adv:.3f}; {len(atlas)} bytes")
     (ROOT / "system/compositor/faceplate-band.alpha").write_bytes(atlas)
+    # Two lines inside the agent's drop. Store each row at four bits per pixel.
+    tip = bytearray()
+    for text, px in (("One press to talk to Violet", 24), ("One press to stop Violet", 24), ("Two presses to lock", 30)):
+        width, _, mask = word_strip(small, text, px, -0.35, 36, baseline_in(small, px, 36))
+        assert width <= 304
+        tip.extend(struct.pack("<H", width))
+        tip.extend((a & 0xf0) | (b >> 4) for a, b in zip(mask[::2], mask[1::2]))
+    (ROOT / "system/compositor/lock-tip.alpha").write_bytes(tip)
 
 
 if __name__ == "__main__":

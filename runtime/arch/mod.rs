@@ -261,7 +261,21 @@ pub fn internal_call(abi: &Abi, number: Word) -> Option<(u32, linux::Layout)> {
     if number == signal64::FORK_NR {
         return Some((FORK_NR32, linux::Layout::Same));
     }
-    linux::aarch64(number).map(|call| (u32::from(call.aarch32), call.layout))
+    // The dispatcher needs no names. Derive its compact index from the same
+    // sorted ABI table at compile time so the strings stay out of the image.
+    const COUNT: usize = linux::CALLS[linux::CALLS.len() - 1].aarch64 as usize + 1;
+    static DISPATCH: [Option<(u16, linux::Layout)>; COUNT] = {
+        let mut index = [None; COUNT];
+        let mut i = 0;
+        while i < linux::CALLS.len() {
+            let call = &linux::CALLS[i];
+            index[call.aarch64 as usize] = Some((call.aarch32, call.layout));
+            i += 1;
+        }
+        index
+    };
+    let (n, layout) = DISPATCH.get(usize::try_from(number).ok()?).copied()??;
+    Some((u32::from(n), layout))
 }
 
 /// A virtual-memory fault: where, at which instruction, and what the thread was doing.
