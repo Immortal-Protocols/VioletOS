@@ -48,7 +48,7 @@ pub const CAP_PAIR: u32 = 1 << 8;
 pub const CAP_INSTALL_APPS: u32 = 1 << 9;
 /// Code memory it writes itself (a JavaScript JIT): policy.rs `Cap::Jit`.
 pub const CAP_JIT: u32 = 1 << 10;
-/// Requests to the paired Agent's model: policy.rs `Cap::Llm`.
+/// Requests to the configured Agent model (paired or standalone): policy.rs `Cap::Llm`.
 pub const CAP_LLM: u32 = 1 << 12;
 /// The phone's position, from the app in front only: policy.rs `Cap::Location`.
 pub const CAP_LOCATION: u32 = 1 << 13;
@@ -89,7 +89,7 @@ pub fn cap_words(cap: u32) -> Option<&'static str> {
         CAP_CAMERA => "use the camera",
         CAP_BLUETOOTH => "use Bluetooth",
         CAP_JIT => "run code it writes",
-        CAP_LLM => "use the paired agent",
+        CAP_LLM => "use the Agent model",
         CAP_USB_SERIAL => "read and write the serial port",
         CAP_LOCATION => "use where you are",
         CAP_SCREEN_ONCE => "share this screen once",

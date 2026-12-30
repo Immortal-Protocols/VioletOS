@@ -1999,10 +1999,11 @@ fn every_question_is_a_sentence_as_the_design_asks_it() {
         (CAP_BLUETOOTH, "use Bluetooth"),
         (CAP_INSTALL_APPS, "install apps"),
         (CAP_JIT, "run code it writes"),
-        (CAP_LLM, "use the paired agent"),
+        (CAP_LLM, "use the Agent model"),
     ] {
         assert_eq!(cap_words(cap), Some(words));
     }
+    assert_eq!(format!("Allow qaorbit to {}?", cap_words(CAP_LLM).unwrap()), "Allow qaorbit to use the Agent model?");
     // no word in capitals, in any question the trusted UI asks
     for bit in 0..32 {
         if let Some(w) = cap_words(1 << bit) {

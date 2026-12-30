@@ -625,13 +625,13 @@ def ask(cap, timeout=120):
         time.sleep(0.2)
 
 
-# ---- The paired Agent's model ----
+# ---- The configured Agent model ----
 
 class AgentError(Exception):
     """A request to the Agent's model failed. `code`: 'unavailable' (no model
-    on the Mac, or no Agent), 'offline' (the phone is not connected to the
-    Mac), 'busy', 'denied' (the user said no to `llm`), 'too_large',
-    'invalid', 'timeout' or 'failed'."""
+    configured, or no running Agent), 'offline' (the model connection closed), 'busy', 'denied' (the user said no to `llm`), 'too_large',
+    'invalid', 'unsupported' (the configured backend cannot handle that input),
+    'cancelled', 'timeout' or 'failed'."""
 
     def __init__(self, code, message):
         super().__init__(message)
@@ -688,12 +688,14 @@ def _image(img):
 
 
 def llm(prompt, system=None, images=None, schema=None, max_tokens=None, on_status=None):
-    """Ask the paired Mac's model (the one Violet Agent builds apps with).
+    """Ask the configured Violet Agent model (paired Mac or standalone phone).
     Needs `caps: llm` in manifest.txt; call violet.ask("llm") first.
 
     prompt: the question. system: extra instructions for this app's requests.
     images: JPEG/PNG bytes or (width, height, rgb_bytes) tuples, at most 4;
-    keep them small, they travel to the Mac. schema: a JSON Schema (a dict);
+    keep them small. Standalone currently supports text and web search only;
+    images or schema requests raise AgentError("unsupported", ...).
+    With a supporting paired backend, schema is a JSON Schema (a dict);
     the answer is then the parsed JSON value matching it, else the text.
     on_status(message) hears progress. Raises AgentError.
 

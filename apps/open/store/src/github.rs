@@ -2458,3 +2458,13 @@ mod tests {
     }
 
 }
+
+/// The owner's explicit Store selection is carried in the existing draft handoff.
+/// Agent still imports the pinned source and asks before installing a distinct copy.
+pub fn private_mod_request(pkg: &str, title: &str, expected_repo: &str) -> Result<String,String> {
+    let receipt=versions::load_receipt(pkg).ok_or("This installed app has no exact source receipt. Choose a pinned Store release first.")?;
+    if !receipt.verified || receipt.repo!=expected_repo || !receipt.commit.as_deref().is_some_and(versions::is_commit) {
+        return Err("The selected app has no verified immutable source revision. Keep the original intact.".into());
+    }
+    Ok(format!("Make a new private local mod of the selected Store app {title}. Keep the original package {pkg} and its saved data intact. Do not publish a fork. Import the exact source and read its license before building. Selected source: author={}, repository={}, commit={}, release={}, original_artifact_sha256={}. Source availability does not prove artifact/source equivalence. Ask what I want to change.",receipt.repo.split('/').next().unwrap_or(""),receipt.repo,receipt.commit.unwrap(),receipt.version,receipt.digest))
+}

@@ -1,4 +1,4 @@
-//! The Mac owns model selection. The phone displays authenticated snapshots.
+//! Mac services come from authenticated snapshots. Phone models belong to the local session.
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use violet::faceplate as fp;
@@ -7,6 +7,9 @@ pub const IDS: [&str; 4] = ["local", "codex", "claude", "antigravity"];
 pub const REQUIRED_IDS: [&str; 2] = ["local", "codex"];
 pub fn label(id: &str) -> &'static str {
     match id {
+        "phone" => "ChatGPT · Phone",
+        "mac" => "Use Mac",
+        "account" => "ChatGPT account",
         "local" => "Inkling",
         "bro" => "Unavailable",
         "codex" => "ChatGPT",
@@ -46,6 +49,7 @@ pub struct ModelOption {
     pub level: Option<String>,
 }
 mod list;
+mod badge;
 pub struct ModelPicker {
     offset: f32,
     drag: Option<(f32,f32)>,
@@ -73,6 +77,21 @@ impl ModelPicker {
             pending: None,
             uncertain: false,
         }
+    }
+    fn local_option(id:&str)->ModelOption{
+        ModelOption{id:id.into(),available:true,reason:String::new(),models:vec![],model:None,level:None}
+    }
+    pub fn phone_menu(&mut self) {
+        self.options=["phone","mac","account"].map(Self::local_option).to_vec();
+        self.selected=Some("phone".into());
+        self.ready=true;
+    }
+    fn show_list(&self, studio: bool) -> bool {
+        self.models_include_phone() || (studio && self.detailed())
+    }
+    pub(crate) fn models_include_phone(&self)->bool{self.options.iter().any(|o|o.id=="phone")}
+    pub fn offer_phone(&mut self) {
+        if !self.options.iter().any(|o|o.id=="phone") {self.options.insert(0,Self::local_option("phone"));}
     }
     pub fn disconnected(&mut self) {
         self.uncertain = self.pending.is_some() || self.uncertain;
@@ -237,14 +256,14 @@ impl ModelPicker {
     // Keep the right edge clear of the mic, with room for every full provider name.
     pub(super) fn button(studio: bool) -> (f32, f32) {
         let right = if studio { 244. } else { 260. };
-        (right - 132., 132.)
+        let left = if studio { 68. } else { 60. };
+        (left, right - left)
     }
     fn visible_ids(&self) -> Vec<&'static str> {
         if self.options.is_empty() {
             return IDS.to_vec();
         }
-        IDS.iter()
-            .copied()
+        ["phone","mac","account","local","codex","claude","antigravity"].into_iter()
             .filter(|id| self.options.iter().any(|o| o.id == *id))
             .collect()
     }
@@ -266,36 +285,17 @@ impl ModelPicker {
             let d = fp::look().opposite;
             (d.ink_1, d.ink_2, d.key_well)
         };
-        let (x, width) = ModelPicker::button(studio);
-        // Center the model control on the same axis as the round voice and send keys.
-        let (center, height) = if studio { (tools_y + 22., 36.) } else { (tools_y + 19., 32.) };
-        fp::plate(cv, fp::bounds(x, center - height / 2., width, height), key);
-        let caption = self.caption();
-        let text = if self.pending() {
-            "Changing"
-        } else {
-            &caption
-        };
-        f.label_mid(
-            cv,
-            fp::t().caption,
-            &f.fit(fp::t().caption, text, width - 24.),
-            x + 4.,
-            x + width - 20.,
-            center - 9.,
-            if self.ready { ink } else { dim },
-        );
-        fp::icon(cv, "chevron-down", x + width - 18., center - 5., 10., dim);
+        self.draw_badge(cv, f, tools_y, studio, ink, dim, key);
         if !self.open { return; }
-        if studio && self.detailed() { return self.paint_list(cv,f,tools_y); }
+        if self.show_list(studio) { return self.paint_list(cv,f,tools_y); }
         let (top, height, row_h, visible) = self.popup_layout(tools_y);
         fp::plate(cv, fp::bounds(20., top, 320., height), key);
         f.label(cv, fp::t().label, "Choose model", 32., top + 12., ink);
         for (i, id) in visible.iter().enumerate() {
             let y = top + 44. + i as f32 * row_h;
             let option = self.options.iter().find(|option| option.id == *id);
-            let available = self.ready && option.is_some_and(|option| option.available);
-            let title = label(id);
+            let available = (self.ready || *id=="phone") && option.is_some_and(|option| option.available);
+            let title = if *id=="codex" && self.models_include_phone(){ "ChatGPT · Mac" } else {label(id)};
             if self.selected.as_deref() == Some(*id) {
                 fp::icon(cv, "check", 312., y + 4., 12., ink);
             }
@@ -335,7 +335,7 @@ impl ModelPicker {
         let status = if self.pending() {
             "Waiting for your Mac…"
         } else if !self.ready && self.error.is_empty() {
-            "Connect your Mac to choose a model."
+            if self.models_include_phone() { "Mac offline · Phone is available" } else { "Connect your Mac to choose a model." }
         } else if self
             .options
             .iter()
@@ -362,6 +362,7 @@ impl super::Agent {
         if self.session.is_some() && self.models.receive(value) {
             // Picker failures belong to the open picker. Copying them into
             // the composer would hide a send error and survive dismissal.
+            if option_env!("VIOLET_CHATGPT_TRIAL")==Some("1"){self.models.offer_phone();}
             self.clear_model_wait_notice();
             self.dirty = true;
         }
@@ -377,6 +378,7 @@ impl super::Agent {
     pub(crate) fn invalidate_chat_models(&mut self) {
         self.clear_model_wait_notice();
         self.models.disconnected();
+        if option_env!("VIOLET_CHATGPT_TRIAL")==Some("1"){self.models.offer_phone();}
     }
     fn show_picker_error(&mut self, message: &str) {
         self.models.open = true;
@@ -412,12 +414,16 @@ impl super::Agent {
         }
     }
     pub(crate) fn model_tap(&mut self, x: f32, y: f32, tools_y: f32, studio: bool) -> bool {
-        if self.models.open && studio && self.models.detailed() {
+        if self.models.open && self.models.show_list(studio) {
             let choice = self.models.at(x,y,tools_y);
             self.models.open = false;
             self.models.error.clear();
             if let Some((id,model,level)) = choice {
-                if !self.chat.pending.is_empty() { self.show_picker_error("Wait for your messages to send."); }
+                if id == "phone" && self.phone.is_some() {
+                    if let Some(model) = model { self.choose_phone_model(&model); }
+                } else if matches!(id.as_str(), "phone" | "mac" | "account") {
+                    self.phone_menu(&id);
+                } else if !self.chat.pending.is_empty() { self.show_picker_error("Wait for your messages to send."); }
                 else if self.session.is_none() { self.show_picker_error("Connect your Mac to choose a model."); }
                 else {
                     match self.models.choose_detail(&id,model.as_deref(),level.as_deref(),Instant::now()) {
@@ -438,6 +444,10 @@ impl super::Agent {
             if (20. ..340.).contains(&x) && (top + 44. ..rows_end).contains(&y) {
                 let index = ((y - top - 44.) / row_h) as usize;
                 if let Some(id) = visible.get(index) {
+                    if matches!(*id,"phone"|"mac"|"account") {
+                        if self.models.selected.as_deref()!=Some(*id){self.phone_menu(id);}
+                        self.dirty=true;return true;
+                    }
                     if !self.chat.pending.is_empty() {
                         self.show_picker_error("Wait for your messages to send.");
                     } else if self.session.is_none() || !self.models.ready {
@@ -461,6 +471,7 @@ impl super::Agent {
         }
         let (left, width) = ModelPicker::button(studio);
         if (left..left + width).contains(&x) && (tools_y..tools_y + if studio { 44. } else { 38. }).contains(&y) {
+            self.retry_phone_models();
             self.models.center_selection(tools_y);
             self.models.open = true;
             self.composer.attachment_menu = false;

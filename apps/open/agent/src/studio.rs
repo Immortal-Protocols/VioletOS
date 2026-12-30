@@ -220,7 +220,7 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     edit.first_drawn.set(None);
     let up = edit.keyboard_at(now);
     let rows = edit.field_rows(f);
-    let top = edit.plate_y(rows.len());
+    let top = if a.phone_overlay() { crate::standalone::TRAY_TOP as f32 / fp::SCALE } else { edit.plate_y(rows.len()) };
     let tools_y = edit.tool_y();
     let field_y = edit.field_y(rows.len());
     if !has_talk(a) {
@@ -257,8 +257,10 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
         cv.reset_clip();
     } else {
         edit.first_ring.borrow_mut().hide();
-        draw_log(a, cv, f, top, now);
+        draw_log(a, cv, f, if a.offline_switch() { top - 56. } else { top }, now);
     }
+    if a.phone_overlay() { return; }
+    a.draw_offline_switch(cv, f, top);
     // the composer
     cv.round_rect(fp::studio::rect(PLATE_X, top, PLATE_W, tools_y + KEY_SIDE + KEY_INSET - top), PLATE_R * fp::SCALE, TILE);
     for (index, x, w) in edit.chips(f) {
@@ -295,11 +297,13 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     if edit.dictation.is_some() {
         round_key(cv, MIC_X, tools_y, if mic { WHITE_PRESSED } else { WHITE }, "check", BLACK, mic, 1.);
     } else {
-        round_key(cv, MIC_X, tools_y, grey(mic), "mic", WHITE, mic, 1.);
+        if a.phone.is_none() {round_key(cv, MIC_X, tools_y, grey(mic), "mic", WHITE, mic, 1.);}
     }
     // the white key: sends what is written, or speaks; while you talk here it stops
     let glyph = if !edit.draft.trim().is_empty() || !edit.attachments.is_empty() {
         "arrow-up"
+    } else if a.phone.is_some() {
+        if cfg!(feature = "phone-voice") { "mic" } else { "arrow-up" }
     } else if talking(a) {
         "stop"
     } else {
@@ -312,9 +316,10 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     let pop = edit.key_pop.get().1.map_or(1., |at| motion::key_pop(now.saturating_duration_since(at).as_secs_f32()));
     round_key(cv, SEND_X, tools_y, if send { WHITE_PRESSED } else { WHITE }, glyph, BLACK, send, pop);
     edit.grain_drawn.set(fp::parts::grain_step());
-    if !edit.message.is_empty() {
+    if !edit.message.is_empty() && !a.offline_switch() {
         f.label(cv, fp::t().caption, &f.fit(fp::t().caption, &edit.message, 312.), 24., top - 22., DIM)
     }
+    a.draw_installed_shortcut(cv, f, INK, KEY);
     a.models.draw(cv,f,tools_y,true);
     // the system's keyboard in its own (Studio) dress; under the agent's screen nothing of the
     // agent's edge goes round it (the owner, 8 Dec)
@@ -464,6 +469,11 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
             } else {
                 let words = if it.ring { y + RING + 10. } else { y };
                 for (i, row) in it.rows.iter().enumerate() {
+                    let top = words + body.line * i as f32;
+                    if a.phone.is_some() && n + 1 == said.len() && !row.trim().is_empty()
+                        && top + body.line > LOG_TOP && top < foot {
+                        crate::standalone::timing::visible();
+                    }
                     f.label(cv, body, row, WORDS_X, words + body.line * i as f32, INK);
                 }
                 if it.acts {

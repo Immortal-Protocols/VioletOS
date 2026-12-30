@@ -1320,6 +1320,8 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     if (fg_power_sample) p = fg_append_kv(dst, p, cap, "volume_keys  ", fg_power_sample[1]);
     p = fg_append_kv(dst, p, cap, "audio_blocks ", fg_wlan_status->audio_blocks);
     p = fg_append_kv(dst, p, cap, "audio_frames ", fg_wlan_status->audio_frames);
+    p = fg_append_kv(dst, p, cap, "voice_ack_tick ", fg_wifi_totals(fg_wlan_status)->voice_ack & 0xfffffu);
+    p = fg_append_kv(dst, p, cap, "voice_ack_frames ", fg_wifi_totals(fg_wlan_status)->voice_ack >> 20);
     p = fg_append_kv(dst, p, cap, "audio_peak   ", fg_wlan_status->audio_peak);
     p = fg_append_kv(dst, p, cap, "audio_errors ", fg_wlan_status->audio_errors);
 #endif

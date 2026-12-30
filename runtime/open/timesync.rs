@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 
 struct State {
     client: Client,
+    wifi: bool,
     slot: Option<usize>,
 }
 
@@ -23,7 +24,7 @@ struct State {
 static mut STATE: Option<State> = None;
 fn state() -> &'static mut State {
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
-    state.get_or_insert_with(|| State { client: Client::new(super::sys::build_epoch()), slot: None })
+    state.get_or_insert_with(|| State { client: Client::new(super::sys::build_epoch()), wifi: false, slot: None })
 }
 
 /// Has a network set the clock since the start?
@@ -96,14 +97,23 @@ impl Wire for Link<'_> {
 
 /// Called on every poll of Runtime. `random` draws 64 fresh bits from the
 /// random generator (None if it has none): one call for each request sent.
-pub fn tick(net: &mut Net, now_ns: u64, random: &mut dyn FnMut() -> Option<u64>) {
+pub fn tick(net: &mut Net, now_ns: u64, wifi: bool, random: &mut dyn FnMut() -> Option<u64>) {
     let s = state();
     // 1: a joined network, 3: the emulator's host. 2 is Phone Internet (no UDP).
     let online = matches!(net.online(), 1 | 3);
+    let active = s.slot.is_some();
     let mut link = Link { net, slot: &mut s.slot, random };
+    if wifi && !s.wifi {
+        if !s.client.wall.synced && active {
+            link.close();
+            s.client.abort(now_ns);
+        }
+        s.client.wifi_joined(now_ns);
+    }
+    s.wifi = wifi;
     if s.client.step(&mut link, now_ns, online) {
         let c = &s.client;
-        crate::log!("time: synced={} rounds {}/{} refused {}", c.wall.synced as u32, c.good, c.good + c.failed, c.rejected);
+        crate::log!("time: synced={} rounds {}/{} refused {} last {:?} wifi={}", c.wall.synced as u32, c.good, c.good + c.failed, c.rejected, c.last_reject, wifi);
     }
 }
 

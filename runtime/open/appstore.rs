@@ -512,6 +512,12 @@ fn restore_protection(m: &mut dyn Medium, entries: &mut [Entry], tagged: bool, s
 }
 
 impl Store {
+    /// The chunked bundle digest covers metadata, including the per-chunk hashes.
+    pub fn trusted_auth_browser(&self) -> bool {
+        let Some(pin) = option_env!("VIOLET_AUTH_BROWSER_SHA256").and_then(parse_hex32) else { return false };
+        self.entries.iter().any(|e| e.bundle && e.name == "violet-auth" && e.hash == pin)
+    }
+
     /// Verify before advancing. A failed write retains the stricter decision
     /// in RAM and a retry must actually persist it, even for the same bytes.
     pub fn accept_verdicts(&mut self, m: &mut dyn Medium, bytes: &[u8], signature: &[u8],

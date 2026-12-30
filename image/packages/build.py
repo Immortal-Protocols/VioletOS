@@ -701,6 +701,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         extra_hashes.extend(cas.sha256_file(o) for o in (radio_objects if name == "radio" else ()) )
         extra_hashes.extend(cas.sha256_file(o) for o in (fingerprint_objects if name == "fingerprint" else ()))
         extra_hashes.extend(cas.sha256_file(v) for v in modules.values())
+        if name == "open" and env_snapshot.get("VIOLET_CHATGPT_TRIAL") == "1":
+            extra_hashes.extend(["chatgpt-trial", env_snapshot.get("VIOLET_AUTH_BROWSER_SHA256", "")])
         if name == "open" and pixels_cmd:
             extra_hashes.append(cas.sha256_file(repo / "runtime/open/pixels.rs"))
             extra_hashes.append(hashlib.sha256(json.dumps([_norm_tok(x) for x in pixels_cmd if not str(x).startswith("--emit=")]).encode()).hexdigest())

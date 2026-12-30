@@ -70,7 +70,7 @@ pub struct Invitation {
     pub from_mac: bool,
 }
 
-fn unpercent(s: &str) -> String {
+pub(crate) fn unpercent(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;

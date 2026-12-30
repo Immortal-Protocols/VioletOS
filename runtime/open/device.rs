@@ -32,6 +32,8 @@ pub const BUFFER_BYTES: usize = (STRIDE * HEIGHT + 0xffff) & !0xffff;
 pub const RW_SLICE: u32 = 1 << 20;
 
 pub enum Kind {
+    /// AF_UNIX SOCK_SEQPACKET socketpair; bounded records, no ancillary rights.
+    Seqpacket(super::seqpacket::End),
     File { path: String },
     /// An open regular file after its last name was removed. Descriptions
     /// share the same contents but retain their access modes and positions.
@@ -936,10 +938,14 @@ impl Runtime {
             }
             Err(e) => crate::log!("could not start Home: {}", e),
         }
-        // A paired voice agent starts behind Home, so it hears the user without
-        // being opened first (its state is /data/agent; "peer" once paired).
+        // Use the existing background service for either configured backend.
+        // No authentication/account files are read by Runtime. An explicitly
+        // suppressed startup (recovery/resume) and an existing Agent stay put.
         let paired = agent && self.agent_paired();
-        if paired && self.fs.stat(super::appstore::INSTALLER).is_some() {
+        let standalone = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
+        let running = (0..MAX_APPS).any(|n| self.started_from(n, super::appstore::INSTALLER));
+        if super::lifecycle::start_agent(agent, paired, standalone, running)
+            && self.fs.stat(super::appstore::INSTALLER).is_some() {
             match self.launch(super::appstore::INSTALLER, &[], None) {
                 Ok(_) => crate::log!("started the agent in the background"),
                 Err(e) => crate::log!("could not start the agent: {}", e),
@@ -2085,10 +2091,24 @@ impl Runtime {
                 let r = self.read_now(i, *fd, *buf, *len);
                 (r != super::syscall::EAGAIN).then_some(r)
             }
-            Wait::RecvFrom { fd, buf, len, name, name_len } => {
-                let r = self.recv_from(i, *fd, *buf, *len, *name, *name_len);
+            Wait::RecvFrom { fd, buf, len, name, name_len, flags } => {
+                let r = self.recv_from(i, *fd, *buf, *len, *name, *name_len, *flags);
                 (r != super::syscall::EAGAIN).then_some(r)
             }
+            Wait::PacketVectors { fd, carrier, vectors, count, send } => {
+                if self.matching_carrier(i, *fd, carrier).is_none() { return Some(super::syscall::EBADF); }
+                match self.packet_vectors_call(i, *fd, *vectors, *count, *send, true) {
+                    super::syscall::Outcome::Done(r) if r != super::syscall::EAGAIN => Some(r),
+                    _ => None,
+                }
+            },
+            Wait::PacketMessage { fd, carrier, msg, flags, send } => {
+                if self.matching_carrier(i, *fd, carrier).is_none() { return Some(super::syscall::EBADF); }
+                match self.message_call(i, *fd, *msg, *flags | 0x40, *send) {
+                    super::syscall::Outcome::Done(r) if r != super::syscall::EAGAIN => Some(r),
+                    _ => None,
+                }
+            },
             Wait::RecvMsg { fd, msg, flags } => match self.message_call(i, *fd, *msg, *flags | 0x40, false) {
                 super::syscall::Outcome::Done(r) if r != super::syscall::EAGAIN => Some(r),
                 _ => None,
@@ -2182,6 +2202,7 @@ impl Runtime {
             Kind::Vpn { owner, claim } => {
                 if app.pid == *owner && self.vpn_service(i) { super::net::vpn_poll(*owner, *claim) } else { 0x18 }
             },
+            Kind::Seqpacket(end) => end.poll(),
             Kind::Udp { replies, slot, .. } => 4 | (!replies.is_empty() || slot.is_some_and(|s| self.net.rx_ready(s) > 0)) as u32,
             // A listener or a loopback connection (sockets.rs): a listener is
             // readable when a connection waits here or in Radio.
@@ -2292,6 +2313,10 @@ impl Runtime {
 
     /// Read without blocking; EAGAIN when nothing is available yet.
     pub fn read_now(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> i32 {
+        if self.is_packet(i, fd) {
+            if len == 0 { return 0; }
+            return self.packet_plain(i, fd, buf, len, false, 0).map_or_else(|e| e, |r| r.value as i32);
+        }
         use super::syscall::*;
         let f = match self.apps[i].as_ref().unwrap().fds.get(fd as usize) {
             Some(Some(f)) => f.clone(),
@@ -2765,6 +2790,8 @@ impl Runtime {
             }
             // Bring an app to the front, starting it if it is not running.
             Some("open") => match words.next() {
+                Some("/apps/violet-auth") if option_env!("VIOLET_CHATGPT_TRIAL") == Some("1")
+                    && !self.store.trusted_auth_browser() => String::from("error sign-in browser unavailable\n"),
                 Some(path) => {
                     // (a paired update that has put its app back in front has opened it already)
                     if self.apps[i].as_ref().is_some_and(|a| self.shell.replacement_open.as_ref()
@@ -4092,6 +4119,14 @@ impl Runtime {
             (" paired=", self.agent_paired_lately() as u64),
             (" emulator=", (!cfg!(any(moto_board, fogona_board))) as u64),
         ]);
+        if option_env!("VIOLET_CHATGPT_TRIAL") == Some("1") && self.home == Some(i) {
+            // Only the setup card needs this bit. Never report a Mac pairing
+            // for a text session or pass account identifiers to Home.
+            let signed_in = self.fs.with("/data/agent.openai-session", |d| {
+                d.windows(10).any(|w| w == b"\"refresh\":")
+            }).unwrap_or(false);
+            push_kv_u(&mut s, " chat=", signed_in as u64);
+        }
         if cfg!(band_over_app) {
             s.push_str(" band=over");
         }

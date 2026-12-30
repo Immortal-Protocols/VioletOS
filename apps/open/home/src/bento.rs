@@ -1271,6 +1271,9 @@ impl Home {
                 "Connect Wi-Fi",
                 "wifi",
             ),
+            crate::ui::Setup::Pair if option_env!("VIOLET_CHATGPT_TRIAL")==Some("1") => (
+                "STEP 2 OF 2", "Meet Violet", "Use ChatGPT or pair with your Mac", "Open Agent", "link",
+            ),
             crate::ui::Setup::Pair => (
                 "STEP 2 OF 2 · PAIR MAC",
                 "Pair your Mac",
@@ -1347,6 +1350,7 @@ impl Home {
         let joining = Self::setup_joining(state);
         let name = if state.wifi_name.is_empty() { "Wi-Fi" } else { state.wifi_name.as_str() };
         let (line, word) = match state.setup {
+            crate::ui::Setup::Pair if option_env!("VIOLET_CHATGPT_TRIAL")==Some("1") => ("ChatGPT or your Mac", "Open Violet Agent"),
             crate::ui::Setup::Pair => (first_run::lines::PAIR, first_run::keys::PAIR),
             _ if joining => (first_run::lines::JOINING, name),
             _ => (first_run::lines::WIFI, first_run::keys::WIFI),

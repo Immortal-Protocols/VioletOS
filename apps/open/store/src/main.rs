@@ -531,6 +531,7 @@ enum Target {
     PageBack,
     PageGet,
     PageAsk,
+    PageMod,
     PageUpdate,
     PageRemove,
     PageVersions,
@@ -1849,6 +1850,16 @@ impl Store {
                     self.ask(&format!("Tell me about {}", entry.title));
                 }
             }
+            Target::PageMod => {
+                if let Some(entry) = self.page_entry().cloned() {
+                    if let Some(repo) = self.page_repo(&entry) {
+                        match github::private_mod_request(&entry.id, &entry.title, &repo) {
+                            Ok(request) => { self.ask(&request); }
+                            Err(error) => self.tell(&error),
+                        }
+                    }
+                }
+            }
             Target::PageUpdate => {
                 if let Some(entry) = self.page_entry().cloned() {
                     self.update_installed(&entry);
@@ -2872,6 +2883,10 @@ impl Store {
                 r = r.caption("Removes this application and its data");
             }
             action_rows.push(r);
+        }
+        if entry.installed && !entry.built_in && self.page_repo(entry).is_some() {
+            action_targets.push(Target::PageMod);
+            action_rows.push(Row::new("Private mod with Violet").icon("mic"));
         }
         if !entry.built_in && self.page_repo(entry).is_some() {
             let word = if page.is_some_and(|p| p.versions_loading) { "Checking versions…" }
@@ -3901,10 +3916,11 @@ mod tests {
         s.page.as_mut().unwrap().scroll = scroll;
 
         let bands = s.page.as_ref().unwrap().action_bands.borrow().clone();
-        assert_eq!(bands.len(), 3);
+        assert_eq!(bands.len(), 4);
         assert_eq!(bands[0].0, Target::PageUpdate);
         assert_eq!(bands[1].0, Target::PageRemove);
-        assert_eq!(bands[2].0, Target::PageVersions);
+        assert_eq!(bands[2].0, Target::PageMod);
+        assert_eq!(bands[3].0, Target::PageVersions);
         let update_y = (bands[0].1 + bands[0].2) / 2.0 - scroll;
         let remove_y = (bands[1].1 + bands[1].2) / 2.0 - scroll;
         assert_eq!(s.hit(180.0, update_y), Target::PageUpdate);

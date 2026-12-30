@@ -1,0 +1,577 @@
+use super::*;
+use crate::{llm, Activity, Agent, Msg};
+
+pub(crate) struct Phone {
+    page: Page,
+    #[cfg(feature = "phone-voice")]
+    speech: Option<speech::Turn>,
+    #[cfg(feature = "phone-voice")]
+    playback: playback::Playback,
+    tx: mpsc::SyncSender<Update>,
+    rx: mpsc::Receiver<Update>,
+    cancel: Arc<AtomicBool>,
+    service: Option<app_model::Session>,
+    down: Option<(i32, i32)>,
+}
+impl Phone {
+    pub(crate) fn new(paired: bool) -> Self {
+        let (tx, rx) = mpsc::sync_channel(32);
+        Self {
+            #[cfg(feature = "phone-voice")]
+            speech: None,
+            #[cfg(feature = "phone-voice")]
+            playback: playback::Playback::default(),
+            page: Page::new(auth::account(), paired),
+            tx,
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            service: None,
+            down: None,
+        }
+    }
+    pub(crate) fn idle(&self) -> bool {
+        #[cfg(feature = "phone-voice")]
+        if self.speech.is_some() { return false; }
+        self.page.busy == Busy::Idle && self.page.action.is_none()
+    }
+    pub(crate) fn close(&mut self) {
+        #[cfg(feature = "phone-voice")]
+        { self.speech.take(); self.playback.close(); }
+        self.service.take();
+    }
+}
+pub(crate) struct Service {
+    _mac: Option<llm::Server>,
+}
+impl Service {
+    pub(crate) fn start(view: &mut Agent, owner: &llm::Owner) -> std::io::Result<Self> {
+        if let Some(phone) = view.phone.as_mut() {
+            phone.service = Some(app_model::Session::start(
+                owner,
+                phone.page.account.is_some(),
+            )?);
+            Ok(Self { _mac: None })
+        } else {
+            let (submit, cancel) = (view.tx.clone(), view.tx.clone());
+            Ok(Self {
+                _mac: Some(llm::serve(
+                    owner,
+                    move |r| submit.send(Msg::Llm(r)).is_ok(),
+                    move |id| {
+                        let _ = cancel.send(Msg::LlmCancel(id));
+                    },
+                )?),
+            })
+        }
+    }
+}
+impl Agent {
+    pub(crate) fn refresh_phone(&mut self) {
+        let Some(phone) = self.phone.as_mut() else {
+            return;
+        };
+        let page = &phone.page;
+        if let Some(option) = self.models.options.iter_mut().find(|o| o.id == "phone") {
+            let snapshot = page.models.snapshot();
+            let rows = snapshot.and_then(Result::ok).unwrap_or_default();
+            if option.models != rows {
+                option.models = rows.to_vec();
+            }
+            option.model = page.models.selected().map(String::from);
+            option.available = !matches!(snapshot, Some(Err(_)));
+            option.reason = snapshot.and_then(Result::err).unwrap_or("").into();
+        }
+        self.lines.clone_from(&page.lines);
+        self.partial = (!page.partial.is_empty()).then(|| page.partial.clone());
+        self.activity = if matches!(page.busy, Busy::Reply | Busy::Install) {
+            Activity::Thinking
+        } else {
+            Activity::Listening
+        };
+        if page.action.is_some() || page.retry { self.composer.typing = false; }
+        self.composer.message = page.notice.into();
+        #[cfg(feature = "phone-voice")]
+        if page.notice.is_empty() && phone.playback.active() {
+            self.composer.message = "Voice reply…".into();
+        }
+        if let Some(service) = &phone.service {
+            service.available(page.account.is_some() && page.busy != Busy::Logout);
+        }
+        self.dirty = true;
+    }
+    #[cfg(feature = "phone-voice")]
+    pub(crate) fn press_phone_mic(&mut self) {
+        let Some(phone) = self.phone.as_mut() else { return };
+        if !self.focused || !phone.idle() || phone.page.settings || phone.page.account.is_none()
+            || phone.page.retry || self.models.open || self.change_route {
+            self.composer.message = "Finish the current action first.".into();
+        } else {
+            phone.playback.stop();
+            match speech::Turn::start() {
+                Ok(turn) => {
+                    phone.speech = Some(turn);
+                    phone.playback.warm();
+                    self.composer.message = "Listening… Release to send.".into();
+                }
+                Err(e) => self.composer.message = e.into(),
+            }
+        }
+        self.dirty = true;
+    }
+    #[cfg(feature = "phone-voice")]
+    pub(crate) fn release_phone_mic(&mut self) {
+        if self.phone.as_ref().and_then(|p| p.speech.as_ref()).is_some_and(speech::Turn::release) {
+            timing::release();
+            self.composer.message = "Transcribing on phone…".into();
+            self.dirty = true;
+        }
+    }
+    #[cfg(feature = "phone-voice")]
+    pub(crate) fn cancel_phone_mic(&mut self) {
+        let Some(p) = self.phone.as_mut() else { return };
+        if p.playback.active() { self.composer.message = p.page.notice.into(); }
+        p.playback.close();
+        if p.speech.take().is_some() {
+            self.composer.message = "Recording cancelled.".into();
+            self.dirty = true;
+        }
+    }
+    #[cfg(feature = "phone-voice")]
+    fn poll_phone_mic(&mut self) {
+        let phone = self.phone.as_mut().unwrap();
+        let Some(result) = phone.speech.as_ref().and_then(speech::Turn::poll) else { return };
+        phone.speech.take();
+        if !self.focused || self.change_route || !phone.idle() || phone.page.settings
+            || phone.page.retry || self.models.open || phone.page.account.is_none()
+            || !self.composer.draft.trim().is_empty() || !self.composer.attachments.is_empty() {
+            self.composer.message = "Voice input cancelled.".into();
+        } else {
+            match result {
+                Ok(line) => {
+                    timing::mark("asr_done",0);
+                    self.phone_send(line);
+                    let p = self.phone.as_mut().unwrap();
+                    p.playback.waiting = p.page.conversation.current_ticket();
+                }
+                Err(e) => self.composer.message = e.into(),
+            }
+        }
+        self.dirty = true;
+    }
+    pub(crate) fn poll_phone(&mut self) {
+        #[cfg(feature = "phone-voice")]
+        self.poll_phone_mic();
+        let phone = self.phone.as_mut().unwrap();
+        let mut changed = false;
+        #[cfg(feature = "phone-voice")]
+        if let Some(result) = phone.playback.poll() {
+            if let Err(e) = result { phone.page.notice = e; }
+            changed = true;
+        }
+        while let Ok(event) = phone.rx.try_recv() {
+            if let Update::Tool(_ticket) = &event {
+                #[cfg(feature = "phone-voice")]
+                phone.playback.invalidate(*_ticket);
+                continue;
+            }
+            let terminal = matches!(&event, Update::Reply(ticket,_,_) if phone.page.conversation.accepts(*ticket));
+            #[cfg(feature = "phone-voice")]
+            let voice = match &event {
+                Update::Reply(ticket, reply, _) if phone.page.conversation.accepts(*ticket)
+                    && phone.playback.take(*ticket) => Some(matches!(reply, Ok(responses::Reply::Text(_)))),
+                _ => None,
+            };
+            #[cfg(feature = "phone-voice")]
+            let draft = match &event {
+                Update::Delta(ticket,_) if self.focused && !self.change_route
+                    && phone.page.conversation.accepts(*ticket) => Some(*ticket),
+                _ => None,
+            };
+            let partial = matches!(&event, Update::Delta(ticket,_) if phone.page.conversation.accepts(*ticket));
+            // The receipt offers Open without creating a pending action that would
+            // block further chat, handoffs or switching to the Mac.
+            match &event {
+                Update::Installed(Ok(()), name, title) => self.built = Some((name.clone(), title.clone())),
+                Update::Installed(Err(_), ..) | Update::Logout(_) | Update::Login(_) => self.built = None,
+                _ if terminal => self.built = None,
+                _ => {}
+            }
+            phone.page.update(event, &phone.tx);
+            if partial && timing::active() { timing::changed(phone.page.partial.len(),false); }
+            #[cfg(feature = "phone-voice")]
+            if let Some(ticket) = draft { phone.playback.prepare(ticket, &phone.page.partial); }
+            #[cfg(feature = "phone-voice")]
+            if let Some(is_text) = voice {
+                match phone.page.lines.last() {
+                    Some((false, text)) if self.focused && !self.change_route
+                        && !phone.page.retry && phone.page.busy == Busy::Idle => {
+                        timing::changed(text.len(),true);
+                        timing::mark("final_ui",text.len());
+                        if let Err(e) = phone.playback.play(text.clone(),is_text) { phone.page.notice = e; }
+                    }
+                    _ => phone.playback.stop(),
+                }
+            }
+            // Frame submission has its own pending mark. The first write can now
+            // precede later deltas, completed, and the final UI update.
+            if terminal { timing::end(); }
+            changed = true;
+        }
+        let page = &mut phone.page;
+        if page.account.is_some()
+            && !page.settings
+            && !page.loading_models
+            && page.models.snapshot().is_none()
+        {
+            page.loading_models = true;
+            let models = page.models.clone();
+            let tx = phone.tx.clone();
+            std::thread::spawn(move || {
+                let _ = models.load();
+                let _ = tx.send(Update::ModelsReady);
+            });
+        }
+        if changed {
+            self.refresh_phone();
+        }
+    }
+    pub(crate) fn phone_send(&mut self, request: String) {
+        let phone = self.phone.as_mut().unwrap();
+        if !phone.idle() || phone.page.account.is_none() || phone.page.settings {
+            self.composer.message = "Finish the current action first.".into();
+            self.dirty = true;
+            return;
+        }
+        #[cfg(feature = "phone-voice")]
+        phone.playback.stop();
+        self.built = None;
+        phone.page.draft = request;
+        phone.page.send(phone.tx.clone(), false);
+        self.composer.draft.clear();
+        self.composer.typing = false;
+        self.composer.mod_package = None;
+        self.composer.attachments.clear();
+        self.refresh_phone();
+    }
+    pub(crate) fn phone_handoff(&mut self) {
+        let phone = self.phone.as_mut().unwrap();
+        if !self.composer.draft.is_empty() {
+            return;
+        }
+        if let Some(auto) = phone
+            .page
+            .receive_handoff_from("/tmp/.faceplate-ask", violet::faceplate::AGENT_SEND)
+        {
+            if auto {
+                phone.page.send(phone.tx.clone(), false);
+            } else {
+                self.composer.draft = std::mem::take(&mut phone.page.draft);
+            }
+            self.refresh_phone();
+        }
+    }
+    pub(crate) fn choose_phone_model(&mut self, id: &str) {
+        let Some(phone) = self.phone.as_mut() else {
+            return;
+        };
+        if !phone.idle() {
+            self.composer.message = "Finish the current request first.".into();
+            return;
+        }
+        let page = &mut phone.page;
+        page.notice = page
+            .models
+            .check_account()
+            .and_then(|_| page.models.choose(id, std::path::Path::new("/data")))
+            .err()
+            .unwrap_or("");
+        self.refresh_phone();
+    }
+    pub(crate) fn retry_phone_models(&mut self) {
+        if let Some(phone) = self.phone.as_mut() {
+            if matches!(phone.page.models.snapshot(), Some(Err(_))) {
+                phone.page.models.invalidate();
+                self.refresh_phone();
+            }
+        }
+    }
+    pub(crate) fn phone_menu(&mut self, id: &str) {
+        self.dirty = true;
+        if (!self.chat.pending.is_empty() && self.session.is_some())
+            || self.home_session
+            || self.models.pending()
+            || self.phone.as_ref().is_some_and(|p| !p.idle())
+        {
+            self.composer.message = "Finish the current request first.".into();
+            return;
+        }
+        #[cfg(feature = "phone-voice")]
+        if let Some(p) = self.phone.as_mut() {
+            if p.playback.active() { self.composer.message = p.page.notice.into(); }
+            p.playback.stop();
+        }
+        match id {
+            "phone" | "mac" => self.change_route = true,
+            "account" => {
+                if let Some(phone) = self.phone.as_mut() {
+                    phone.page.settings = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    pub(crate) fn set_phone_paired(&mut self, paired: bool) {
+        if let Some(p) = &mut self.phone { p.page.paired = paired; }
+    }
+    pub(crate) fn phone_settings(&self) -> bool {
+        self.phone.as_ref().is_some_and(|p| p.page.settings)
+    }
+    pub(crate) fn phone_overlay(&self) -> bool {
+        self.phone
+            .as_ref()
+            .is_some_and(|p| p.page.settings || p.page.action.is_some() || p.page.retry)
+    }
+    pub(crate) fn draw_phone_overlay(&mut self, c: &mut Canvas, f: &Fonts) {
+        if self.phone_overlay() && !self.models.open {
+            self.phone.as_mut().unwrap().page.draw(c, f);
+        }
+    }
+    pub(crate) fn phone_overlay_event(&mut self, e: &violet::Event) -> bool {
+        if !self.phone_overlay() || self.models.open {
+            return false;
+        }
+        let phone = self.phone.as_mut().unwrap();
+        let (x, y) = (e.x, e.y);
+        if e.kind == device::TOUCH_DOWN
+            && (phone.page.settings
+                || ACTION.contains(x, y)
+                || CANCEL.contains(x, y)
+                || RETRY.contains(x, y))
+        {
+            phone.down = Some((x, y));
+        }
+        let Some((sx, sy)) = phone.down else {
+            return false;
+        };
+        if e.kind == device::TOUCH_UP {
+            phone.down = None;
+            if (x - sx).abs().max((y - sy).abs()) < 24 {
+                self.phone_action(x, y);
+                self.refresh_phone();
+            }
+        }
+        true
+    }
+    fn phone_action(&mut self, x: i32, y: i32) {
+        let phone = self.phone.as_mut().unwrap();
+        let tx = phone.tx.clone();
+        let page = &mut phone.page;
+        let cancel = &mut phone.cancel;
+        let hit = |r: Rect| r.contains(x, y);
+        if hit(violet::HOME_BOX) {
+            violet::sys("home");
+            return;
+        }
+        if page.busy == Busy::Login && hit(LOGIN) {
+            cancel.store(true, Ordering::Release);
+            return;
+        }
+        if page.busy != Busy::Idle {
+            return;
+        }
+        if page.settings {
+            if hit(MAC) {
+                self.change_route = true;
+                return;
+            }
+            if hit(LOGIN) {
+                if page.account.is_some() {
+                    page.settings = false;
+                    page.notice = "";
+                    return;
+                }
+                *cancel = Arc::new(AtomicBool::new(false));
+                let stop = cancel.clone();
+                page.notice = "";
+                page.busy = Busy::Login;
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(Update::Login(auth::login(&stop)));
+                });
+            } else if hit(DISCONNECT) && page.account.is_some() {
+                if let Some(models) = &phone.service {
+                    models.available(false);
+                }
+                page.conversation.discard_memory();
+                page.lines.clear();
+                page.partial.clear();
+                page.action = None;
+                page.models = ChatModels::default();
+                self.composer.draft.clear();
+                self.composer.attachments.clear();
+                self.composer.mod_package = None;
+                page.busy = Busy::Logout;
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(Update::Logout(auth::disconnect()));
+                });
+            }
+        } else if page.action.is_some() {
+            if hit(ACTION) {
+                match page.action.take().unwrap() {
+                    Action::Open(name, _) => {
+                        let ok = violet::sys(&format!("open /apps/{name}")).starts_with("ok");
+                        page.lines.push((
+                            false,
+                            if ok {
+                                format!("Opened {name}.")
+                            } else {
+                                format!("Couldn’t open {name}.")
+                            },
+                        ));
+                    }
+                    Action::OsNotes => {
+                        let _ = violet::sys("set ui.whatsnew open");
+                        let _ = violet::sys("home");
+                    }
+                    Action::Os(mut p) => {
+                        page.busy = Busy::Install;
+                        page.notice = "Waiting for trusted OS approval…";
+                        let updates = tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = updates.send(Update::OsTried(os::try_image(&mut p)));
+                        });
+                    }
+                    Action::Install(plan) => page.start_install(plan, tx),
+                }
+            } else if hit(CANCEL) {
+                page.action = None;
+            }
+        } else if page.retry && hit(CANCEL) {
+            page.retry = false;
+            page.notice = "";
+        } else if page.retry && hit(RETRY) {
+            page.send(tx.clone(), true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn installed_shortcut_opens_the_received_package_only_when_the_composer_is_empty() {
+        let mut a = crate::test_agent();
+        let mut phone = Phone::new(false);
+        phone.page.settings = false;
+        a.phone = Some(Box::new(phone));
+        a.built = Some(("counter".into(), "Counter".into()));
+        a.sys_hook = Box::new(|cmd| {
+            assert_eq!(cmd, "open /apps/counter explicit");
+            "ok".into()
+        });
+        a.composer.draft = "keep me".into();
+        assert!(a.installed_shortcut().is_none());
+        a.composer.draft.clear();
+        let r = a.installed_shortcut().unwrap();
+        a.compose_tap((r.x0+r.x1)/2, (r.y0+r.y1)/2, &violet::faceplate::Typography::load());
+        assert!(a.built.is_none());
+    }
+    #[test]
+    fn install_receipt_offers_open_without_blocking_chat_or_switching() {
+        let mut a = crate::test_agent();
+        a.phone = Some(Box::new(Phone::new(false)));
+        let tx = a.phone.as_ref().unwrap().tx.clone();
+        for (result, success) in [(Ok(()), true), (Err("storage full".into()), false)] {
+            tx.send(Update::Installed(result, "counter".into(), "Counter".into())).unwrap();
+            a.poll_phone();
+            assert_eq!(a.built.is_some(), success);
+            assert!(a.phone.as_ref().unwrap().idle());
+            assert_eq!(a.lines.last().unwrap().1.contains("Installed Counter"), success);
+        }
+    }
+    #[test]
+    fn phone_approvals_stay_below_the_transcript_and_account_returns_to_chat() {
+        let mut a = crate::test_agent();
+        a.phone = Some(Box::new(Phone::new(false)));
+        a.models.phone_menu();
+        let mut canvas = Canvas::new(720, 1600);
+        let fonts = Fonts::load();
+        a.draw_phone_overlay(&mut canvas, &fonts);
+        assert_eq!(canvas.get(116, 959), WHITE);
+        let page = &mut a.phone.as_mut().unwrap().page;
+        page.account = Some("Test account".into());
+        page.lines.push((true, "Keep this".into()));
+        a.phone_action(360, 980);
+        assert!(!a.phone_settings());
+        a.composer.draft = "draft".into();
+        a.composer.typing = true;
+        a.phone.as_mut().unwrap().page.action = Some(Action::Open("counter".into(),"Counter".into()));
+        a.refresh_phone();
+        assert!(!a.composer.typing);
+        canvas.fill(canvas.bounds(), 0xffabcdef);
+        a.draw_phone_overlay(&mut canvas, &fonts);
+        assert_eq!(canvas.get(360, TRAY_TOP-1), 0xffabcdef);
+        assert!(ACTION.y0 > TRAY_TOP && CANCEL.y0 > TRAY_TOP);
+        a.phone_action(100, 1480);
+        assert!(!a.phone_overlay());
+        assert_eq!(a.composer.draft, "draft");
+        assert_eq!(a.lines[0].1, "Keep this");
+        assert!(!a.models.options.iter().any(|o| o.id == "new-phone"));
+    }
+
+    #[test]
+    fn standalone_dropdown_selects_locally_in_both_layouts() {
+        for studio in [false, true] {
+            let mut a = crate::test_agent();
+            a.phone = Some(Box::new(Phone::new(false)));
+            a.models.phone_menu();
+            let page = &mut a.phone.as_mut().unwrap().page;
+            page.models.seed(&["first", "second"]);
+            a.refresh_phone();
+            a.composer.draft = "keep me".into();
+            assert!(a.model_tap(160., 610., 600., studio));
+            // Three rows ending at y=584, second row starts at 472.
+            assert!(a.model_tap(100., 480., 600., studio));
+            assert_eq!(a.models.options[0].model.as_deref(), Some("second"));
+            assert_eq!(
+                a.phone.as_ref().unwrap().page.models.selected(),
+                Some("second")
+            );
+            assert_eq!(a.composer.draft, "keep me");
+            assert!(!a.models.open && !a.models.pending() && !a.change_route);
+            assert!(a.model_tap(160., 610., 600., studio));
+            assert!(a.model_tap(220., 350., 600., studio));
+            assert!(a.change_route);
+        }
+    }
+    #[test]
+    fn phone_chat_does_not_create_a_pairing_or_use_mac_outbox() {
+        let mut a = crate::test_agent();
+        a.phone = Some(Box::new(Phone::new(false)));
+        a.models.phone_menu();
+        assert!(a.shows_chat());
+        assert!(!a.paired());
+        a.composer.draft = "unfinished".into();
+        a.phone.as_mut().unwrap().page.busy = Busy::Reply;
+        a.typed_key(violet::keyboard::Key::Go);
+        assert_eq!(a.composer.draft, "unfinished");
+        assert!(a.chat.pending.is_empty());
+        a.phone_menu("mac");
+        assert!(!a.change_route);
+        a.phone.as_mut().unwrap().page.busy = Busy::Idle;
+        a.phone_menu("mac");
+        assert!(a.change_route);
+    }
+    #[test]
+    fn local_option_is_owned_by_phone_and_does_not_require_mac() {
+        let mut a = crate::test_agent();
+        a.models.offer_phone();
+        a.models.offer_phone();
+        assert_eq!(a.models.options.len(), 1);
+        assert_eq!(a.models.options[0].id, "phone");
+        a.phone_menu("phone");
+        assert!(a.change_route);
+        assert!(a.models.pending.is_none());
+    }
+}
