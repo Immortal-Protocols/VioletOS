@@ -147,7 +147,7 @@ impl Agent {
     #[cfg(feature = "phone-voice")]
     fn release_phone_turn(&mut self, system: bool) {
         if self.phone.as_ref().filter(|p|p.system_hold == system).and_then(|p| p.speech.as_ref()).is_some_and(speech::Turn::release) {
-            timing::release();
+            timing::release(false);
             self.composer.message = "Transcribing on phone…".into();
             self.dirty = true;
         }
@@ -248,6 +248,7 @@ impl Agent {
                 self.dirty = true;
             }
             Some(Ok(live::Signal::Audio(pcm)))=>{
+                timing::release(true);
                 p.live.pause();p.system_hold=true;p.voice_turn=true;
                 match speech::Turn::transcribe(pcm){Ok(turn)=>p.speech=Some(turn),Err(e)=>{p.live.stop();p.page.notice=e;self.composer.message=e.into();}}
                 self.dirty=true;
@@ -301,6 +302,7 @@ impl Agent {
         }
         while let Ok(event) = phone.rx.try_recv() {
             if let Update::Tool(_ticket) = &event {
+                if timing::active() { timing::mark("tool", 0); }
                 #[cfg(feature = "phone-voice")]
                 phone.playback.invalidate(*_ticket);
                 continue;

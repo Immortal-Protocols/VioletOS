@@ -200,6 +200,7 @@ fn record(stop: &AtomicBool, tx: &mpsc::Sender<Result<Signal>>) -> Result<()> {
     let mut bytes = [0u8; 4096];
     let mut frame = [0.; FRAME];
     let mut used = 0;
+    let mut last_voice = None;
     while !stop.load(Ordering::Acquire) {
         let n = match mic.read(&mut bytes) {
             Ok(0) => return Err(FAILED),
@@ -216,11 +217,22 @@ fn record(stop: &AtomicBool, tx: &mpsc::Sender<Result<Signal>>) -> Result<()> {
             used += 1;
             if used == FRAME {
                 used = 0;
-                for event in listener.ingest(&frame) {
+                let events = listener.ingest(&frame);
+                if events.is_empty() && listener.quiet_frames() == 0 {
+                    last_voice = None;
+                }
+                if listener.quiet_frames() == 1 {
+                    last_voice = Some(violet::device::monotonic_us().saturating_sub(32_000));
+                }
+                for event in events {
                     if let Event::Committed(audio) = event {
                         // The descriptor closes before another request can be spoken.
                         drop(mic);
                         if !stop.load(Ordering::Acquire) {
+                            if let Some(us) = last_voice {
+                                super::timing::at("vad_end_est", us, 0);
+                            }
+                            super::timing::mark("turn_commit", audio.len());
                             let _ = tx.send(Ok(Signal::Audio(audio)));
                         }
                         return Ok(());

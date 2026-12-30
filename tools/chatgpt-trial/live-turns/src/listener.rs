@@ -89,6 +89,10 @@ impl Listener {
         }
         events
     }
+    /// Consecutive quiet frames since the last detected speech frame.
+    pub fn quiet_frames(&self) -> usize {
+        self.turns.quiet_frames()
+    }
     pub fn ingest(&mut self, frame: &[f32; FRAME]) -> Vec<Event> {
         let mut events = self.poll();
         let p = if self.turns.accepts_audio() && frame.iter().all(|x| x.is_finite()) {

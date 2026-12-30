@@ -28,6 +28,9 @@ pub struct Turns {
     probe: Option<u64>,
 }
 impl Turns {
+    pub(crate) fn quiet_frames(&self) -> usize {
+        self.quiet
+    }
     pub(crate) fn accepts_audio(&self) -> bool {
         self.enabled && !self.audible && self.tail == 0
     }
@@ -152,6 +155,7 @@ mod tests {
         t.enable(true);
         feed(&mut t, 10, 0.9);
         let g = probe(&mut t);
+        assert_eq!(t.quiet_frames(), PAUSE);
         assert!(t.decision(g, 0.2).is_none());
         let events = feed(&mut t, 31, 0.);
         assert!(events.iter().any(|e| matches!(e, Event::Committed(_))));

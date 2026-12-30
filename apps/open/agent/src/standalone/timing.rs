@@ -9,11 +9,19 @@ static PAINT:AtomicBool=AtomicBool::new(false);
 static BYTES:AtomicUsize=AtomicUsize::new(0);
 pub fn at(event:&str,us:u64,n:usize){println!("VT {event} {us} {n}");}
 pub fn mark(event:&str,n:usize){at(event,now(),n);}
-pub fn release(){
+pub fn release(live: bool){
     ACTIVE.store(true, Relaxed);
     NEW.store(false, Relaxed);
     SEEN.store(0, Relaxed);
-    mark("release",0);
+    mark("release",live as usize);
+    // Classify the surface without logging any other app identity.
+    let surface = match violet::sys("front").trim() {
+        "ok agent" => "from_chat",
+        "ok home" | "ok apps" => "from_home",
+        s if s.starts_with("ok ") => "from_other",
+        _ => "from_unknown",
+    };
+    mark(surface, live as usize);
 }
 pub fn active()->bool{ACTIVE.load(Relaxed)}
 pub fn changed(bytes:usize,done:bool){
