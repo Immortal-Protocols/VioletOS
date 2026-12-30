@@ -49,6 +49,7 @@ pub struct ModelOption {
     pub level: Option<String>,
 }
 mod list;
+mod badge;
 pub struct ModelPicker {
     offset: f32,
     drag: Option<(f32,f32)>,
@@ -255,7 +256,8 @@ impl ModelPicker {
     // Keep the right edge clear of the mic, with room for every full provider name.
     pub(super) fn button(studio: bool) -> (f32, f32) {
         let right = if studio { 244. } else { 260. };
-        (right - 132., 132.)
+        let left = if studio { 68. } else { 60. };
+        (left, right - left)
     }
     fn visible_ids(&self) -> Vec<&'static str> {
         if self.options.is_empty() {
@@ -283,30 +285,7 @@ impl ModelPicker {
             let d = fp::look().opposite;
             (d.ink_1, d.ink_2, d.key_well)
         };
-        let (x, width) = ModelPicker::button(studio);
-        // Center the model control on the same axis as the round voice and send keys.
-        let (center, height) = if studio { (tools_y + 22., 36.) } else { (tools_y + 19., 32.) };
-        fp::plate(cv, fp::bounds(x, center - height / 2., width, height), key);
-        let caption = if self.models_include_phone() {
-            let device = if self.selected.as_deref() == Some("phone") { "Phone" } else { "Mac" };
-            if self.ready { format!("{device} · {}", self.caption().trim_start_matches("GPT-")) }
-            else { "Mac offline".into() }
-        } else { self.caption() };
-        let text = if self.pending() {
-            "Changing"
-        } else {
-            &caption
-        };
-        f.label_mid(
-            cv,
-            fp::t().caption,
-            &f.fit(fp::t().caption, text, width - 24.),
-            x + 4.,
-            x + width - 20.,
-            center - 9.,
-            if self.ready { ink } else { dim },
-        );
-        fp::icon(cv, "chevron-down", x + width - 18., center - 5., 10., dim);
+        self.draw_badge(cv, f, tools_y, studio, ink, dim, key);
         if !self.open { return; }
         if self.show_list(studio) { return self.paint_list(cv,f,tools_y); }
         let (top, height, row_h, visible) = self.popup_layout(tools_y);

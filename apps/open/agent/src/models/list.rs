@@ -50,20 +50,17 @@ impl ModelPicker {
     }
     pub(super) fn caption(&self) -> String {
         let Some(id) = self.selected.as_deref() else {
-            return "Model".into();
+            return if self.models_include_phone() && !self.ready { "Offline" } else { "Model" }.into();
         };
-        if let Some(row) = self.rows().into_iter().find(|r| r.selected) {
-            if let Some(m) = row.model {
-                if id == "phone" { return m.name.clone(); }
-                let name = m.name.trim_start_matches("GPT-");
-                if let Some(l) = row.service.level.as_deref() {
-                    return format!("{name} {}", level(l));
-                }
-                return name.into();
-            }
-        }
-        if id == "phone" { return "Phone".into(); }
-        label(id).into()
+        let name = self.options.iter().find(|o| o.id == id)
+            .and_then(|o| o.models.iter().find(|m| Some(&m.id) == o.model.as_ref()))
+            .map(|m| m.name.as_str())
+            .unwrap_or_else(|| if id == "phone" { "ChatGPT" } else { label(id) });
+        match id {
+            "codex" | "phone" => name.trim_start_matches("GPT-"),
+            "claude" => name.trim_start_matches("Claude "),
+            _ => name,
+        }.into()
     }
     fn device_header(&self) -> f32 {
         if self.models_include_phone() { 84. } else { 0. }
@@ -262,7 +259,7 @@ mod tests {
         assert_eq!(packet["level"], "high");
         assert_eq!(packet["model"], "gpt-a");
         assert_eq!(packet["revision"], "r1");
-        assert_eq!(p.caption(), "A Low");
+        assert_eq!(p.caption(), "A");
         assert!(p.pending());
     }
     #[test]
