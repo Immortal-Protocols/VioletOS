@@ -169,8 +169,10 @@ def read_range(url, start, length, size):
 def manifest(asset, read):
     size = asset["size"]
     get = lambda pos, count: read(asset["url"], pos, count, size)
-    if asset["asset"].lower().endswith(".elf"):
-        require(6 < size <= 8 << 20, "Bad ELF size")
+    kind = asset["asset"].lower()
+    if kind.endswith((".elf", "-violet.py")):
+        maximum = (32 if kind.endswith(".elf") else 8) << 20
+        require(6 < size <= maximum, "Bad executable size")
         trailer = get(size - 6, 6)
         if trailer[2:] != b"VMF1":
             return [], ""
@@ -231,24 +233,40 @@ def repositories(api):
         require(page <= 10, "Incomplete search pagination")
 
 
-def release_window(api, rid, reviewed):
-    """Re-fetch reviewed tags outside the recent window, never carry stale URLs forward."""
-    releases, _ = api(f"{API}/repositories/{rid}/releases?per_page=8")
+def release_window(api, rid, reviewed, now, stats):
+    """Sample downloads once per UTC day using the existing release-list request."""
+    refresh = not stats or stats["sampled_at"] // 86400 != now // 86400
+    page, more = api(f"{API}/repositories/{rid}/releases?per_page={100 if refresh else 8}")
+    if refresh:
+        # Match the phone's native download totals. Never count checksums or policies.
+        totals = {}
+        for r in page:
+            if not r["draft"]:
+                totals[r["tag_name"]] = sum(a.get("download_count", 0) for a in r["assets"]
+                                            if a["name"].lower().endswith((".elf", ".vbdl")))
+        stats = dict(sampled_at=now, downloads=totals, truncated=more)
+    # The larger statistics sample must never widen the installable release window.
+    releases = page[:8]
     tags = {r["tag_name"] for r in releases}
     retained = {r["docker"]["tag"] for r in reviewed if r["repo_id"] == rid} - tags
+    sampled = {r["tag_name"]: r for r in page[8:]}
     for tag in sorted(retained):
-        try:
-            release, _ = api(f"{API}/repositories/{rid}/releases/tags/{quote(tag, safe='')}")
-        except HTTPError as error:
-            if error.code == 404:
-                continue
-            raise
+        release = sampled.get(tag)
+        if release is None:
+            try:
+                release, _ = api(f"{API}/repositories/{rid}/releases/tags/{quote(tag, safe='')}")
+            except HTTPError as error:
+                if error.code == 404:
+                    continue
+                raise
         require(release["tag_name"] == tag, "Release tag changed")
         # An upload replacing the reviewed bytes must not inherit a retained slot.
         digests = {"sha256:" + r["sha256"] for r in reviewed
                    if r["repo_id"] == rid and r["docker"]["tag"] == tag}
-        releases.append(dict(release, assets=[a for a in release["assets"] if a.get("digest") in digests]))
-    return sorted(releases, key=lambda r: r.get("published_at") or "", reverse=True)
+        keep = [a for a in release["assets"]
+                if a.get("digest") in digests or a.get("name") == "violet-install.json"]
+        releases.append(dict(release, assets=keep))
+    return sorted(releases, key=lambda r: r.get("published_at") or "", reverse=True), stats
 
 
 def verify_transition(old, verdicts, directory):
@@ -262,10 +280,13 @@ def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_ran
     verify_transition(old, verdicts, directory)
     names = json.loads((directory / "names.json").read_text())
     cached = {}
+    prior_stats = {}
     if old:
         for key, value in old["names"].items():
             require(names.setdefault(key, value) == value, "Name reassigned")
-        cached = {a["sha256"]: a for app in old["apps"] for a in app["releases"]}
+        prior_stats = {(a["repo_id"], a["owner_id"]): a.get("statistics") for a in old["apps"]}
+        cached = {(a["sha256"], Path(a["asset"]).suffix.lower(), a["size"]): a for app in old["apps"]
+                  for a in app["releases"] + app.get("mac_releases", [])}
     require(len(set(names.values())) == len(names) and all(re.fullmatch("[a-z0-9_-]{1,12}", name)
             and name not in RESERVED for name in names.values()), "Invalid or duplicate reserved name")
     apps = []
@@ -273,31 +294,42 @@ def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_ran
         rid, owner, slug = repo["id"], repo["owner"]["login"], repo["name"]
         full = f"{owner}/{slug}"
         require(re.fullmatch(r"[\w.-]+/[\w.-]+", full, re.ASCII) and full == repo["full_name"], "Invalid repository")
-        releases = release_window(api, rid, reviewed)
-        rows = []
+        owner_id = identity(repo["owner"]["id"])
+        releases, stats = release_window(api, rid, reviewed, now, prior_stats.get((rid, owner_id)))
+        rows, mac_rows = [], []
         for release in releases:
             if release["draft"] or release["prerelease"]:
                 continue
+            has_policy = any(a["name"] == "violet-install.json" for a in release["assets"])
             for asset in release["assets"]:
                 name, url = asset["name"], asset["browser_download_url"]
                 digest = (asset.get("digest") or "").removeprefix("sha256:")
-                if not (name.lower().endswith((".vbdl", ".elf")) and HEX.fullmatch(digest)
+                if not (name.lower().endswith((".vbdl", ".elf", "-violet.py")) and HEX.fullmatch(digest)
                         and asset["digest"] == "sha256:" + digest and url.startswith(f"https://github.com/{full}/releases/download/")):
                     continue
                 # A replacement upload can retain its release URL, name and byte count.
-                row = dict(tag=release["tag_name"], published_at=release.get("published_at") or "", asset=name, asset_id=identity(asset["id"]),
+                suffix = Path(name).suffix.lower()
+                row = dict(tag=release["tag_name"], release_id=identity(release["id"]),
+                           published_at=release.get("published_at") or "", has_install_policy=has_policy,
+                           asset=name, asset_id=identity(asset["id"]), updated_at=asset.get("updated_at") or "",
                            url=url, size=asset["size"], sha256=digest)
-                hit = cached.get(digest)
+                hit = cached.get((digest, suffix, row["size"]))
                 try:
-                    if hit and hit["size"] == row["size"] and hit["asset"].lower().endswith(".elf") == name.lower().endswith(".elf"):
+                    if hit:
                         caps, why = hit["caps"], hit["why"]
                     else:
                         caps, why = manifest(row, read)
                 except ValueError:
                     continue  # malformed publisher metadata, never invent a preview
-                rows.append(dict(row, caps=caps, why=why))
+                # Old phone readers must never consider Python or oversize ELF offers.
+                mac_only = suffix == ".py" or (suffix == ".elf" and row["size"] > 8 << 20)
+                target = mac_rows if mac_only else rows
+                target.append(dict(row, caps=caps, why=why))
         assigned = reserve(names, rid, slug)
-        apps.append(dict(repo_id=rid, owner_id=identity(repo["owner"]["id"]), owner=owner, repo=slug,
+        apps.append(dict(repo_id=rid, owner_id=owner_id, owner=owner, repo=slug,
+                         topics=repo.get("topics", []), language=repo.get("language") or "",
+                         pushed_at=repo.get("pushed_at") or "", forks=repo.get("forks_count", 0),
+                         statistics=stats, mac_releases=mac_rows,
                          name=assigned, title=assigned.replace("-", " ").title(), stars=repo["stargazers_count"],
                          description=" ".join((repo.get("description") or "").split())[:256], releases=rows))
     return dict(schema_version=1, sequence=identity(old["sequence"] + 1 if old else 1), generated_at=now,

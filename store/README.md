@@ -111,8 +111,9 @@ set survives restart. Older, conflicting or incomplete sets cannot lift a
 known block. Offline devices cannot know about a new block until refresh.
 
 The builder paginates public topic search and examines the latest eight
-release records plus reviewed tags outside that window. It fetches each
-extra tag again and retains only assets matching the documented digests.
+release records plus reviewed tags outside that window. It uses the current
+release response when available and fetches any other reviewed tag by name.
+Only matching reviewed digests can add offers outside the recent window.
 Signed rows include GitHub’s UTC publication date and are sorted newest
 first. It excludes drafts, prereleases, binaries without GitHub
 SHA-256 and malformed manifests. It reads only VMF1 or VBDL metadata and
@@ -124,6 +125,32 @@ limits. Watch the [Pages bandwidth limit](https://docs.github.com/en/pages/getti
 and [scheduled workflow inactivity](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
 The installer still resolves and verifies the downloaded artifact and its
 actual manifest. Listing metadata cannot grant an update or a capability.
+
+### Additive schema 1 fields
+
+The signed catalogue includes repository topics, primary language, push
+time and fork count. Each release row includes numeric release and asset
+IDs, publication time, asset modification time, SHA-256, size and URL.
+`has_install_policy` records the presence of `violet-install.json`,
+including for retained reviewed tags. It does not authorize an install.
+Resolve source commits and check policies and ownership live as before.
+
+`releases` remains the existing phone-compatible input. `mac_releases`
+adds standalone `-violet.py` uploads up to 8 MiB and ELF uploads over
+8 MiB through 32 MiB, the Mac publisher limit. Both arrays use the same
+digest and bounded manifest checks. A future Mac reader must merge them
+by publication time before applying package, architecture and review
+selection. Runtime checks still apply to the downloaded bytes.
+
+On the first discovery each UTC day, the existing releases request samples
+up to 100 records. `statistics` contains `sampled_at` (Unix seconds),
+`downloads` (native ELF and VBDL download counts by public, non-draft
+tag) and `truncated` (more pages existed). Missing counts are unknown.
+This never extends the eight-record selection window. Later discoveries
+reuse the sample only for the same numeric repository and owner. Readers
+must tolerate older catalogues without these additive fields.
+
+## Local verification
 
 Run `VIOLET_TEST_DOCKER=1 python3 tools/test_store_build.py` with Docker available
 to exercise the real publisher and reviewer with both the SDK fallback and
