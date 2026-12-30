@@ -245,9 +245,16 @@ impl Playback {
                 cached(&cache).ok();
             });
     }
+    #[cfg(feature="phone-live")]
+    pub(super) fn warm_on_home(&self, started:Instant) {
+        let cache=self.cache.clone();
+        super::warm_worker("zoey",7,started,move||cached(&cache).map(|_|()));
+    }
     pub(super) fn close(&mut self) {
         self.stop();
-        self.cache = Arc::default();
+        // Route switches stop playback but keep the same local voice ready.
+        #[cfg(not(feature="phone-live"))]
+        { self.cache = Arc::default(); }
     }
     pub(super) fn active(&self) -> bool {
         self.active.is_some() || self.pending.as_ref().is_some_and(|p| matches!(p.gate.load(Ordering::Acquire), EARLY | CONFIRMED))

@@ -22,6 +22,20 @@ mod os;
 mod store_source;
 mod projects;
 mod responses;
+mod phone_tools;
+
+// Only pre-load existing caches. No capture, playback or network request.
+// Loaders run off Home’s core on Fogona. A failed spawn or
+// missing package falls back to the same on-demand loaders on first use.
+#[cfg(feature="phone-live")]
+fn warm_worker(name:&'static str,core:usize,_started:std::time::Instant,load:impl FnOnce()->Result<()>+Send+'static) {
+    let _=std::thread::Builder::new().name(format!("warm-{name}")).spawn(move||{
+        live::pin(core);
+        let _result=load();
+        #[cfg(feature="phone-timing")]
+        println!("agent: warm {} ok={} elapsed_ms={}",name,_result.is_ok(),_started.elapsed().as_millis());
+    });
+}
 mod chat_models;
 use chat_models::ChatModels;
 use std::{
@@ -390,7 +404,7 @@ impl Page {
                             ready = self.offer(projects::prepare_restore(&name, &revision).map(AppPlan::Python), || false);
                         }
                     }
-                    Ok(responses::Reply::Read { .. }) => {
+                    Ok(responses::Reply::Read { .. } | responses::Reply::Device { .. }) => {
                         self.notice = "Tool request did not complete.";
                         self.retry = true;
                     }

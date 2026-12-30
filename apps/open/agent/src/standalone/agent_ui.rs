@@ -47,12 +47,22 @@ impl Phone {
             down: None,
         }
     }
+    #[cfg(feature="phone-live")]
+    pub(crate) fn warm_on_home(&self) {
+        let now=Instant::now();
+        #[cfg(feature="phone-timing")]
+        println!("agent: warm home {}",violet::device::monotonic_us());
+        super::warm_worker("live",5,now,live::warm);
+        super::warm_worker("asr",6,now,speech::warm);
+        self.playback.warm_on_home(now);
+    }
     pub(crate) fn idle(&self) -> bool {
         #[cfg(feature = "phone-voice")]
         if self.speech.is_some() { return false; }
         self.page.busy == Busy::Idle && self.page.action.is_none()
     }
     pub(crate) fn close(&mut self) {
+        phone_tools::stop_all();
         #[cfg(feature="phone-live")] self.live.stop();
         #[cfg(feature = "phone-voice")]
         { self.speech.take(); self.playback.close(); self.voice_turn=false; self.system_hold=false; self.hold_input.clear(); }
@@ -200,6 +210,7 @@ impl Agent {
         match action {
             Some(Action::Begin(_)) => {
                 if let Some(p)=self.phone.as_mut() {
+                    #[cfg(feature="phone-live")] p.live.stop();
                     p.speech.take(); p.playback.stop(); p.voice_turn=false;
                 }
                 self.begin_phone_turn(true);
@@ -350,6 +361,20 @@ impl Agent {
             if terminal { timing::end(); }
             changed = true;
         }
+        let mut available = phone.idle() && !self.change_route && !phone.page.settings && !phone.page.retry;
+        #[cfg(feature="phone-voice")]
+        { available &= !phone.playback.active() && phone.playback.waiting.is_none(); }
+        if available {
+            if let Some(note)=phone_tools::announcement(phone.page.conversation.scope()) {
+                #[cfg(feature="phone-live")]
+                if phone.live.enabled {
+                    phone.live.pause();
+                    if let Err(e)=phone.playback.play(note.clone(),false){phone.page.notice=e;}
+                }
+                phone.page.lines.push((false,note));
+                changed=true;
+            }
+        }
         let page = &mut phone.page;
         if page.account.is_some()
             && !page.settings
@@ -497,6 +522,28 @@ impl Agent {
         }
         true
     }
+    pub(crate) fn setup_login_state(&self) -> (bool, &'static str) {
+        let page = &self.phone.as_ref().unwrap().page;
+        (page.busy == Busy::Login, page.notice)
+    }
+    pub(crate) fn cancel_setup_login(&mut self) {
+        self.phone.as_ref().unwrap().cancel.store(true, Ordering::Release);
+    }
+    pub(crate) fn start_setup_login(&mut self) -> bool {
+        let Some(phone) = self.phone.as_mut() else { return false };
+        if !phone.idle() || phone.page.account.is_some() { return false; }
+        let page = &mut phone.page;
+        let cancel = &mut phone.cancel;
+        let tx = phone.tx.clone();
+        *cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        page.notice = "";
+        page.busy = Busy::Login;
+        std::thread::spawn(move || {
+            let _ = tx.send(Update::Login(auth::login(&stop)));
+        });
+        true
+    }
     fn phone_action(&mut self, x: i32, y: i32) {
         let phone = self.phone.as_mut().unwrap();
         let tx = phone.tx.clone();
@@ -525,18 +572,12 @@ impl Agent {
                     page.notice = "";
                     return;
                 }
-                *cancel = Arc::new(AtomicBool::new(false));
-                let stop = cancel.clone();
-                page.notice = "";
-                page.busy = Busy::Login;
-                let tx = tx.clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(Update::Login(auth::login(&stop)));
-                });
+                self.start_setup_login();
             } else if hit(DISCONNECT) && page.account.is_some() {
                 if let Some(models) = &phone.service {
                     models.available(false);
                 }
+                phone_tools::stop_all();
                 page.conversation.discard_memory();
                 page.lines.clear();
                 page.partial.clear();

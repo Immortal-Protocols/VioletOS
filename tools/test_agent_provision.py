@@ -155,6 +155,8 @@ class TargetBinding(unittest.TestCase):
                 state["calls"].append(args)
                 if args[0] == "ioreg":
                     out = '+-o VioletOS Fogona\\n "locationID" = ' + str(state["location"]) + '\n "USB Serial Number" = "' + state["serial"] + '"\n'
+                elif args[-1] == "log":
+                    out = state["boot_log"]
                 elif args[-1] == "status":
                     out = f'healthy 0x{state["health"]:x}\nusb_access 0x{state["access"]:x}\n'
                 elif "bundle-digest" in args:
@@ -166,6 +168,14 @@ class TargetBinding(unittest.TestCase):
                 return types.SimpleNamespace(stdout=out, returncode=0)
             backend = provision.HostBackend(host, "0x02100000", "ZLTEST", run)
             self.assertIsNone(backend.digest("vvo123456789"))
+            state["serial"] = "VIOLETFOGONA"
+            state["boot_log"] = "androidboot.serialno=ZLTEST"
+            self.assertIsNone(backend.digest("vvo123456789"))
+            for log in ("", "androidboot.serialno=OTHER", "androidboot.serialno=ZLTEST androidboot.serialno=OTHER"):
+                state["boot_log"] = log
+                with self.assertRaises(ValueError):
+                    backend.digest("vvo123456789")
+            state["serial"] = "ZLTEST"
             state["reply"] = "ok " + "b" * 64
             self.assertEqual(backend.digest("vvo123456789"), "b" * 64)
             for key, value in (("reply", "error not allowed"), ("serial", "OTHER"), ("location", 123), ("access", 0), ("health", 0)):

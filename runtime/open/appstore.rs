@@ -887,6 +887,15 @@ impl Store {
     }
 
     /// Keep /apps/.home's titles for installed apps in step with the directory.
+    // System support bundles are launched by the OS, never as Home apps.
+    // Include versions retained for rollback, even when absent from this image.
+    fn support_bundle_name(name: &str) -> bool {
+        matches!(name, "violet-auth" | "agent-zoey" | "native-tools" | "violet-sdk" | "os-inputs")
+            || matches!(name.as_bytes(), [b'v', b'a', b'u', ..] | [b'v', b'v', b'o', ..]
+                | [b'v', b'n', b't', ..] | [b'v', b's', b'k', ..] | [b'v', b'o', b's', ..])
+                && name.len() == 12 && name.bytes().skip(3).all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
     fn titles(&self, fs: &mut Fs, dropped: Option<&str>) {
         let old = fs.contents(TITLES).map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default();
         let mut text = String::new();
@@ -895,6 +904,7 @@ impl Store {
             for l in src.lines() {
                 let name = l.split('\t').next().unwrap_or("");
                 if !name.is_empty()
+                    && !Self::support_bundle_name(name)
                     && !is_listed(name)
                     && Some(name) != dropped
                     && (!dedup || !buf.lines().any(|existing| existing.split('\t').next() == Some(name)))
@@ -910,7 +920,7 @@ impl Store {
         if let Some(img) = fs.image_contents(TITLES).and_then(|d| core::str::from_utf8(d).ok()) {
             push_from(img, &mut text, true);
         }
-        for e in self.entries.iter().filter(|e| e.bundle && !e.package) {
+        for e in self.entries.iter().filter(|e| e.bundle && !e.package && !Self::support_bundle_name(&e.name)) {
             if !text.is_empty() {
                 text.push('\n');
             }

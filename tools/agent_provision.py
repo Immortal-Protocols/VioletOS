@@ -151,7 +151,8 @@ class HostBackend:
         if len(rows) != 1 or "VioletOS Fogona" not in rows[0]:
             raise ValueError("The selected Violet handset is not at that USB location")
         serials = re.findall(r'"USB Serial Number" = "([^"]+)"', rows[0])
-        if serials:
+        # Fogona advertises a shared USB descriptor. Only the boot log identifies that handset.
+        if serials and serials != ["VIOLETFOGONA"]:
             if serials != [self.serial]:
                 raise ValueError("The handset serial changed")
         else:

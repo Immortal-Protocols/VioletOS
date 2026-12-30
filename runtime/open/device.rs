@@ -945,7 +945,16 @@ impl Runtime {
         let standalone = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
         let running = (0..MAX_APPS).any(|n| self.started_from(n, super::appstore::INSTALLER));
         if super::lifecycle::start_agent(agent, paired, standalone, running) {
-            self.agent_behind();
+            // Only the first handset boot or an unfinished setup goes straight to Agent.
+            let setup = standalone && cfg!(any(moto_board, fogona_board)) && !paired
+                && self.fs.stat("/data/agent.openai-session").is_none()
+                && (self.fs.stat("/data/agent").is_none()
+                    || self.fs.with("/data/agent.setup", |d| d == b"pending").unwrap_or(false));
+            if self.agent_behind() && setup {
+                if let Some(i) = (0..MAX_APPS).find(|&n| self.started_from(n, super::appstore::INSTALLER)) {
+                    self.set_foreground(Some(i));
+                }
+            }
         }
     }
     /// The agent runs, behind whatever is in front: it is started if it did not. False: it cannot be.
@@ -2857,7 +2866,13 @@ impl Runtime {
                 }
                 // (`front before`: what one came from, so that the agent can step aside to it when a person wants it
                 // looked at; the picture itself is the paired agent's look at the glass: `screenshot display paired`)
-                let front = if words.next() == Some("before") {
+                let mode = words.next();
+                // Home publishes its tiles after presenting the first frame.
+                if mode == Some("home-ready") {
+                    let home = self.foreground.and_then(|f| self.apps[f].as_ref()).is_some_and(|a| a.name == "home");
+                    return String::from(if home && self.fs.with(HOME_TILES, |d| !d.is_empty()) == Some(true) { "ok ready\n" } else { "pending\n" });
+                }
+                let front = if mode == Some("before") {
                     let was = self.shell.before.and_then(|(n, pid)| self.apps[n].as_ref().filter(|a| a.pid == pid && Some(n) != self.foreground));
                     match was {
                         Some(a) => a.name.as_str(),
@@ -2976,6 +2991,14 @@ impl Runtime {
                 } else if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
                     String::from("error the open apps are not on screen\n")
                 } else {
+                    if words.clone().next() == Some("phone") {
+                        words.next();
+                        let target = words.next();
+                        if !self.phone_screen_allowed() || !self.foreground.and_then(|f| self.apps[f].as_ref())
+                            .is_some_and(|a| Some(a.name.as_str()) == target) {
+                            return String::from("error revoked\n");
+                        }
+                    }
                     self.sys_gesture(words)
                 }
             }
@@ -3930,8 +3953,7 @@ impl Runtime {
             let requester = self.apps[i].as_ref().unwrap().pid;
             return self.screenshot_display(requester, words);
         }
-        // Per-app and one-shot Agent screen approvals are retired: screen capture is governed
-        // solely by Settings > Agent > Allow screen access via `screenshot display paired <key>`.
+        // Both routes use Settings > Agent > Allow screen access.
         let _ = self.fs.unlink("/tmp/.agent-screen", false);
         super::trusted_ui::screen_share_revoke();
         String::from("error denied\n")
