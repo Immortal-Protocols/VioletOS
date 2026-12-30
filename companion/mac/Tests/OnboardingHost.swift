@@ -214,6 +214,17 @@ struct OnboardingHost {
             check(abs(part - 3.9 / (17.335 + 3.9)) < 0.001, "the voice models alone are their share of the whole")
         } else { check(false, "the voice models alone are measured") }
 
+        var spokenCloud = cloud
+        spokenCloud.voice = true
+        check(LocalWait.resumeUnits(record: spokenCloud, snapshot: snapshot(.idle)) == [.speechStack],
+              "a fresh checkout repairs ChatGPT speech without downloading Inkling")
+        check(LocalWait.resumes(record: spokenCloud, snapshot: snapshot(.idle), support: .needsMemory(haveGB: 16), fixture: false),
+              "voice alone does not require Inkling memory")
+        check(!LocalWait.resumes(record: spokenCloud, snapshot: snapshot(.ready), support: .supported, fixture: false),
+              "already installed voice stays installed")
+        spokenCloud.localPaused = true
+        check(!LocalWait.resumes(record: spokenCloud, snapshot: snapshot(.idle), support: .supported, fixture: false),
+              "deliberately removed or paused voice stays off")
         // taking the download up again at launch
         check(LocalWait.resumes(record: local, snapshot: snapshot(.idle), support: .supported, fixture: false), "a launch carries the download on")
         check(!LocalWait.resumes(record: local, snapshot: snapshot(.idle), support: .supported, fixture: true), "never under a fixture")

@@ -872,6 +872,8 @@ final class AgentModel: ObservableObject {
     private var recording: Data?
     private var micBytes = 0
     private var micSince = Date()
+    private var voiceRecovery = VoiceRecovery()
+    private var phoneVoiceRequest: Int?
     private var lastPhoneVoiceNotice: (text: String, uptime: TimeInterval)?
     private let logLock = NSLock()
     private let timingsLock = NSLock()
@@ -1102,6 +1104,10 @@ final class AgentModel: ObservableObject {
             }
         }
         speechState = speechEnabled ? (backendKind == .bro ? "Connecting to Bro (pixel-voice)…" : "Starting Violet…") : "No agent (--no-speech)"
+        if speechEnabled && backendKind != .bro && !voiceModelsDownloaded {
+            speechState = "Voice needs setup. Open Settings → Models → Repair Voice."
+            log(speechState)
+        }
         if speechEnabled && backendKind == .bro {
             startBro()
         }
@@ -1320,6 +1326,9 @@ final class AgentModel: ObservableObject {
         }
         let speechActive = snapshot.activeUnit == .speechStack || snapshot.queuedUnits.contains(.speechStack)
         downloadingVoiceModels = speechActive
+        if speechEnabled && isCloudBackend && !voiceModelsDownloaded {
+            self.speechState = speechActive ? "Setting up voice…" : "Voice needs setup. Open Settings → Models → Repair Voice."
+        }
         let speechState = snapshot.state(for: "voice-vad")
         if let err = speechState?.errorMessage {
             modelSetupMessage = err
@@ -1539,6 +1548,8 @@ final class AgentModel: ObservableObject {
         let wasReconciling = reconcilingBroAvailability
         reconcilingBroAvailability = true
         defer { reconcilingBroAvailability = wasReconciling }
+        rejectPhoneVoice("Voice changed on the Mac. Tap the mic to retry.")
+        voiceRecovery = VoiceRecovery()
         let previousAgent = agent
         needsNewChatFor = nil
         agent = VoiceAgent()
@@ -1680,8 +1691,17 @@ final class AgentModel: ObservableObject {
         target.onFailed = { [weak self, weak target] why in
             guard let self, let target, self.started, self.phone != nil, self.agent === target else { return }
             let wasReady = self.voiceReady
+            if target is VoiceAgent {
+                self.voiceRecovery.failed(ProcessInfo.processInfo.systemUptime, canRetry: why != VoiceAgent.ranOutOfMemory)
+                self.rejectPhoneVoice("Voice stopped. Tap the mic to retry or check Mac Settings → Models.")
+                // Ignore queued ready/exit events from this worker, including after a timeout.
+                self.agent = VoiceAgent()
+                target.terminate()
+            } else {
+                self.workerEnded()
+            }
+            self.modelStartupDetail = nil
             self.voiceReady = false
-            self.workerEnded()
             if wasReady {
                 self.sendPhoneVoiceNotice("Voice stopped. Check Violet on your Mac.")
             }
@@ -1730,6 +1750,7 @@ final class AgentModel: ObservableObject {
         wireBackend(voice, label: "Violet")
         speechState = backendKind == .codex ? "Starting ChatGPT…" : (backendKind == .claude ? "Starting Claude Code…" : (backendKind == .antigravity ? "Starting Google Antigravity…" : "Starting Violet (Local Inkling)…"))
         voiceStarting = true
+        voiceRecovery.starting(ProcessInfo.processInfo.systemUptime)
         let emulatorTools = host.hasEmulatorCapability || phone?.isEmulator == true || Emulator.shared.osWorkspaceURL != nil
         let accountBoundary = host.modelChoices.accountBoundary(for: activeCloudModelProvider)
         if voice.start(repo: repo, support: host.support, workspace: workspace, profile: voiceProfile, name: agentName, voice: phone?.voice,
@@ -1836,6 +1857,8 @@ final class AgentModel: ObservableObject {
             modelStartupDetail = nil
             voiceStarting = false
             voiceReady = true
+            voiceRecovery.ready(ProcessInfo.processInfo.systemUptime)
+            voiceFailureSaid = nil
             lastPhoneVoiceNotice = nil
             if backendKind != .bro { voiceModelsDownloaded = true }
             agent.setSpeakMacReplies(phoneSpeakMacReplies)
@@ -2016,7 +2039,7 @@ final class AgentModel: ObservableObject {
             let n = m["name"] as? String ?? agentName
             agentName = n
             updateProfile { $0.agentName = n }
-            link.send(["t": "hello", "name": Host.current().localizedName ?? "Mac", "agent_name": n, "shield": true, "typed_status": true,
+            link.send(["t": "hello", "name": Host.current().localizedName ?? "Mac", "agent_name": n, "voice_ack": true, "shield": true, "typed_status": true,
                        "chats": PhoneChats.version])
             log("the agent is now called \(n)")
         case "voice":
@@ -2048,6 +2071,10 @@ final class AgentModel: ObservableObject {
             modelPickerReplyInFlight = false
             failHandsetTexts(why ?? "The assistant could not finish this reply.")
             log("Voice: \(m["message"] ?? "") (\(m["code"] ?? "no code"))")
+            if !voiceReady, voiceStarting, agent is VoiceAgent {
+                agent.onFailed(why ?? "Violet could not start. Try again.")
+                return
+            }
             if !voiceReady {
                 voiceStarting = false
                 let said = why ?? "Violet could not start. Try again."
@@ -4012,6 +4039,16 @@ final class AgentModel: ObservableObject {
             }
             return false
         }
+        if backendKind != .bro, speechEnabled {
+            switch voiceRecovery.poll(ProcessInfo.processInfo.systemUptime) {
+            case .timeout where voiceStarting:
+                agent.onFailed("Voice startup timed out. Check Settings → Models.")
+            case .retry where online && !voiceReady && !voiceStarting:
+                log("Retrying the phone voice worker")
+                startVoiceModels()
+            default: break
+            }
+        }
         if online, !phoneHello, helloWatch.ask(at: Date()) {
             log("the phone's hello did not arrive: asking again")
             link.send(["t": "hello_again"])
@@ -4023,6 +4060,7 @@ final class AgentModel: ObservableObject {
         if !online, phone?.isPrimary != true, let idleSince, Date().timeIntervalSince(idleSince) > 600,
            building == nil, !locomoRunning, browserLogin == nil, !downloadingVoiceModels {
             started = false
+            voiceRecovery = VoiceRecovery()
             self.idleSince = nil
             agent.terminate()
             agent = VoiceAgent()
@@ -4090,6 +4128,7 @@ final class AgentModel: ObservableObject {
             }
             if online != up {
                 phoneHello = false
+                phoneVoiceRequest = nil
                 phoneSupportsAppBundleStream = false
                 phoneTakesBuilds = false
                 phoneHelloDone = false
@@ -4135,7 +4174,7 @@ final class AgentModel: ObservableObject {
                 chatModelRevision = UUID().uuidString
                 let locomoActive = Self.locomoFeatureEnabled && self.phone?.relay != PhoneLink.emulatorRelay && locomoApp != nil
                 var hello: [String: Any] = ["t": "hello", "name": Host.current().localizedName ?? "Mac",
-                                            "agent_name": agentName, "shield": true, "locomo": locomoActive, "typed_status": true,
+                                            "agent_name": agentName, "voice_ack": true, "shield": true, "locomo": locomoActive, "typed_status": true,
                                             "llm": appModelAvailable, "chats": PhoneChats.version]
                 if locomoActive {
                     hello["locomo_lan"] = LocomoServer.shared.urls
@@ -4169,12 +4208,13 @@ final class AgentModel: ObservableObject {
         case .dictationAudio(let id, let pcm):
             handsetDictation.append(id, pcm: pcm)
         case .mic(let pcm):
-            if let notice = phoneVoiceUnavailable {
-                sendPhoneVoiceNotice(notice, speech: pcm)
+            // Revoke an acknowledged session if speech or the selected model becomes unavailable.
+            if let reason = phoneVoiceUnavailable ?? speechRefusal {
+                if phoneVoiceRequest != nil { rejectPhoneVoice(reason) }
+                else { sendPhoneVoiceNotice(reason, speech: pcm) }
+            } else {
+                voiceSession.feed(pcm, to: agent)
             }
-            // words said to a model that cannot be used are refused, not answered by another
-            if let why = speechRefusal { sendPhoneVoiceNotice(why, speech: pcm) }
-            else { voiceSession.feed(pcm, to: agent) }
             micBytes += pcm.count
             if Date().timeIntervalSince(micSince) >= 10 {
                 log(String(format: "microphone: %.1f KB/s from the phone", Double(micBytes) / Date().timeIntervalSince(micSince) / 1000))
@@ -4647,20 +4687,35 @@ final class AgentModel: ObservableObject {
         }
     }
 
+    func retryPhoneVoice() {
+        guard started, online, !voiceReady, !voiceStarting, backendKind != .bro else { return }
+        voiceRecovery = VoiceRecovery()
+        voiceModelsDownloaded = SpeechInstalled.here(environment: VoiceAgent.environment(repo: repo, support: host.support), repo: repo)
+        startVoiceModels()
+    }
+
+    private func rejectPhoneVoice(_ reason: String) {
+        guard let request = phoneVoiceRequest else { return }
+        phoneVoiceRequest = nil
+        voiceSession.end()
+        log("Voice unavailable: " + reason)
+        link.send(["t": "voice_status", "request": request, "ready": false, "reason": reason])
+    }
+
     private var phoneVoiceUnavailable: String? {
         guard !voiceReady else { return nil }
         if inklingStartupError != nil { return "Inkling 2 Mini is unavailable. Check Violet on your Mac." }
         if backendKind == .codex && codexSignIn != .signedIn { return "Sign in to ChatGPT on your Mac." }
         if backendKind == .claude && claudeSignIn != .signedIn { return "Sign in to Claude Code on your Mac." }
         if backendKind == .antigravity && antigravitySignIn != .signedIn { return "Sign in to Google Antigravity on your Mac." }
+        if !speechEnabled { return "Voice replies are paused on your Mac." }
         if backendKind != .bro && !voiceModelsDownloaded {
             if downloadingVoiceModels { return "Downloading voice models on your Mac…" }
-            if modelSetupMessage != nil { return "Model download failed. Check Violet on your Mac." }
-            return "Voice models need setup. Open Violet on your Mac."
+            if modelSetupMessage != nil { return "Voice setup failed. Retry in Violet Settings → Models on your Mac." }
+            return "On your Mac, open Violet Settings → Models → Repair Voice."
         }
-        if !speechEnabled { return "Voice replies are paused on your Mac." }
         if voiceStarting { return "Violet is starting on your Mac. Try again shortly." }
-        return "Voice couldn’t start. Check Violet on your Mac."
+        return "On your Mac, open Violet Settings → Models → Retry."
     }
 
     private func sendPhoneVoiceNotice(_ text: String, speech: Data? = nil) {
@@ -5101,7 +5156,17 @@ final class AgentModel: ObservableObject {
             if let listening = o["listening"] as? Bool {
                 let endSession = o["end"] as? Bool ?? !listening
                 log("home mic listening=\(listening) end=\(endSession)")
-                if listening, let notice = phoneVoiceUnavailable { sendPhoneVoiceNotice(notice) }
+                phoneVoiceRequest = listening ? o["request"] as? Int : nil
+                if listening, let request = phoneVoiceRequest {
+                    if !voiceReady && !voiceStarting { retryPhoneVoice() }
+                    if let reason = phoneVoiceUnavailable ?? speechRefusal {
+                        rejectPhoneVoice(reason)
+                        return
+                    }
+                    link.send(["t": "voice_status", "request": request, "ready": true])
+                } else if listening, let notice = phoneVoiceUnavailable {
+                    sendPhoneVoiceNotice(notice)
+                }
                 let refusal = backendKind == .bro ? modelDecision.refusal : nil
                 if listening, let refusal { sendPhoneVoiceNotice(refusal) }
                 if listening && refusal == nil { captureInvocation() }

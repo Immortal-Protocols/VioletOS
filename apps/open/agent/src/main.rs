@@ -372,6 +372,11 @@ struct Agent {
     pending_mic_wake: bool,
     /// When `pending_mic_wake` started waiting for `session` to connect.
     pending_mic_since: Option<Instant>,
+    // A new link waits for the Mac's hello or an acknowledgement. Old Macs
+    // without voice_ack continue using the original fire-and-forget protocol.
+    voice_ack: bool,
+    voice_request: u32,
+    awaiting_voice: Option<Instant>,
     /// Whether this process currently holds a Power CPU wake lock (`wakelock 1`).
     wakelock_held: bool,
     /// When `wakelock 1` was last requested (for renewal before the 10-minute lapse).
@@ -489,6 +494,9 @@ pub(crate) fn test_agent() -> Agent {
         held_audio: None,
         pending_mic_wake: false,
         pending_mic_since: None,
+        voice_ack: false,
+        voice_request: 0,
+        awaiting_voice: None,
         wakelock_held: false,
         wakelock_at: None,
         wakelock_hook: Box::new(|_| true),
@@ -865,6 +873,8 @@ impl Agent {
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         let _ = violet::sys("app-api disconnect");
         self.session = Some(session);
+        self.voice_ack = true;
+        self.awaiting_voice = None;
         self.invalidate_chat_models();
         self.builds.lost(Instant::now());
         self.typed_status_supported = false;
@@ -881,7 +891,7 @@ impl Agent {
         self.os_session();
         if !self.muted && (self.pending_mic_wake || self.home_session) {
             println!("agent: waking Mac voice session after handshake");
-            self.send_json(json!({"t": "mic", "listening": true}));
+            self.request_voice(false);
         }
         self.pending_mic_wake = false;
         self.pending_mic_since = None;
@@ -1107,7 +1117,21 @@ impl Agent {
             "llm_delta" | "llm_status" | "llm_result" => self.llm.answer(&v),
             "glass_resp" | "glass_chunk" | "glass_end" => self.glass.answer(&v),
             "llm_available" => self.llm.available = v["enabled"] == true,
+            "voice_status" => {
+                if !self.voice_ack || self.muted || !self.home_session
+                    || v["request"].as_u64() != Some(self.voice_request as u64) { return }
+                match v["ready"].as_bool() {
+                    Some(true) if self.awaiting_voice.take().is_some() => {
+                        self.update_mic();
+                        self.dirty = true;
+                    }
+                    Some(false) => self.voice_unavailable(&text("reason")),
+                    _ => {}
+                }
+            }
             "hello" => {
+                self.voice_ack = v["voice_ack"] == true;
+                if !self.voice_ack && self.awaiting_voice.take().is_some() { self.update_mic(); }
                 if let Some(supported) = v["typed_status"].as_bool() { self.typed_status_supported = supported; }
                 self.typed_retry_at = None;
                 self.flush_pending_send();
@@ -1635,10 +1659,34 @@ impl Agent {
         self.connect();
     }
 
-    /// Listening whenever paired and not muted, in front or not: the runtime
-    /// keeps the agent's microphone on in the background (Home shows a mic).
+    fn request_voice(&mut self, barge: bool) {
+        if self.notice.as_ref().is_some_and(|n| n.heading == "Voice unavailable") {
+            self.notice = None;
+        }
+        let mut request = json!({"t":"mic", "listening":true});
+        if barge { request["barge"] = json!(true); }
+        if self.voice_ack {
+            self.voice_request = self.voice_request.wrapping_add(1);
+            self.awaiting_voice = Some(Instant::now());
+            request["request"] = json!(self.voice_request);
+        }
+        self.update_mic();
+        self.send_json(request);
+    }
+
+    fn voice_unavailable(&mut self, reason: &str) {
+        self.end_voice_session(true);
+        let reason: String = reason.chars().filter(|c| !c.is_control()).take(120).collect();
+        self.status = if reason.is_empty() { "Check Voice in Mac Settings > Models".into() } else { reason };
+        self.notice = Some(faceplate::Notice::new("Voice unavailable", &self.status, 6000));
+        violet::sys(&format!("notify Voice unavailable. {}", self.status));
+    }
+
+    /// Background calls need Mac readiness. Composer dictation uses its own handshake.
     fn update_mic(&mut self) {
-        let on = self.session.is_some() && (!self.muted || (self.focused && self.composer.dictation.as_ref().is_some_and(|d|d.ready)));
+        let call = !self.muted && self.awaiting_voice.is_none();
+        let dictation = self.focused && self.composer.dictation.as_ref().is_some_and(|d| d.ready);
+        let on = self.session.is_some() && (call || dictation);
         self.listening.store(on, Ordering::Relaxed);
     }
 
@@ -1690,6 +1738,7 @@ impl Agent {
         self.held_audio = None;
         self.mac_hold.clear();
         self.home_session = false;
+        self.awaiting_voice = None;
         self.pending_mic_wake = false;
         self.pending_mic_since = None;
         self.muted = true;
@@ -1708,6 +1757,10 @@ impl Agent {
     /// Abort a pending tap-to-talk attempt if the Mac session does not come up in time,
     /// so a failed start neither leaks a wake lock nor wakes capture unexpectedly later.
     pub(crate) fn check_pending_mic_timeout(&mut self, now: Instant) {
+        if self.awaiting_voice.is_some_and(|at| now.saturating_duration_since(at) >= PENDING_MIC_TIMEOUT) {
+            self.voice_unavailable("Mac did not respond. Tap the mic to retry.");
+            return;
+        }
         if self.session.is_none()
             && (self.pending_mic_wake || self.home_session)
             && self.pending_mic_since.is_some_and(|at| now.saturating_duration_since(at) >= PENDING_MIC_TIMEOUT)
@@ -1770,11 +1823,10 @@ impl Agent {
                 self.home_session = true;
                 self.muted = false;
                 self.speech_origin_mac = false;
-                self.update_mic();
                 if self.session.is_some() {
                     self.pending_mic_wake = false;
                     self.pending_mic_since = None;
-                    self.send_json(json!({"t": "mic", "listening": true}));
+                    self.request_voice(false);
                 } else {
                     self.pending_mic_wake = true;
                     self.pending_mic_since = Some(Instant::now());
@@ -1789,6 +1841,7 @@ impl Agent {
             "mute" => {
                 self.home_session = true;
                 self.muted = true;
+                self.awaiting_voice = None;
                 self.pending_mic_wake = false;
                 // Muting a pending call keeps its connection deadline. The handshake
                 // will stay muted, and failure to connect still ends the session.
@@ -1810,11 +1863,10 @@ impl Agent {
                 self.stop_speaking(true);
                 self.muted = false;
                 self.speech_origin_mac = false;
-                self.update_mic();
                 if self.session.is_some() {
                     self.pending_mic_wake = false;
                     self.pending_mic_since = None;
-                    self.send_json(json!({"t": "mic", "listening": true, "barge": true}));
+                    self.request_voice(true);
                 } else {
                     self.pending_mic_wake = true;
                     self.pending_mic_since = Some(Instant::now());
@@ -2573,7 +2625,7 @@ impl Agent {
             if self.session.is_some() {
                 self.pending_mic_wake = false;
                 self.pending_mic_since = None;
-                self.send_json(json!({"t": "mic", "listening": true}));
+                self.request_voice(false);
             } else {
                 self.pending_mic_wake = true;
                 self.pending_mic_since = Some(Instant::now());
@@ -3001,6 +3053,9 @@ fn main() {
         held_audio: None,
         pending_mic_wake: false,
         pending_mic_since: None,
+        voice_ack: false,
+        voice_request: 0,
+        awaiting_voice: None,
         wakelock_held: false,
         wakelock_at: None,
         wakelock_hook: Box::new(|on| violet::sys(if on { "wakelock 1" } else { "wakelock 0" }).starts_with("ok")),
@@ -3418,7 +3473,7 @@ fn main() {
                 "unpaired"
             } else if !a.home_session && a.muted && !a.speaking {
                 "idle"
-            } else if a.session.is_none() {
+            } else if a.session.is_none() || a.awaiting_voice.is_some() {
                 "connecting"
             } else if a.speaking || a.activity == Activity::Speaking {
                 "speaking"
@@ -3521,7 +3576,7 @@ fn main() {
             let voice_active = if on_phone { phone_phase != "idle" } else { a.header_voice_active() };
             let muted = !on_phone && a.muted;
             let interval = if voice_active { VOICE_LEVEL_EVERY } else { Duration::from_millis(500) };
-            let connecting = !on_phone && voice_active && a.session.is_none();
+            let connecting = !on_phone && voice_active && (a.session.is_none() || a.awaiting_voice.is_some());
             if voice_active != last_voice_active || muted != last_voice_muted
                 || connecting != last_voice_connecting || voice_command_token != last_voice_command_token
                 || (voice_active && last_voice_pub.elapsed() >= interval) {
@@ -3709,7 +3764,7 @@ pub(crate) mod tests {
     use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
 
-    use serde_json::Value;
+    use serde_json::{json, Value};
 
     use crate::{link, secure, Activity, Agent};
 
@@ -3809,6 +3864,51 @@ pub(crate) mod tests {
         })]);
         a.poll_bundle_install(now + super::bundle_install::PROGRESS_RETRY);
         assert!(drain_json(&rx, &mut mac_s).is_empty());
+    }
+
+    #[test]
+    fn voice_legacy_hello_releases_a_request_sent_during_handshake() {
+        let (mut a, ..) = connected_agent();
+        a.voice_ack = true;
+        a.handle_agent_cmd("talk");
+        assert!(!a.listening.load(Ordering::Relaxed));
+        a.on_json(json!({"t":"hello","typed_status":true}));
+        assert!(a.listening.load(Ordering::Relaxed) && a.awaiting_voice.is_none());
+    }
+
+    #[test]
+    fn voice_waits_for_this_request_and_recovers_after_a_worker_crash() {
+        let (mut a, rx, mut mac, ..) = connected_agent();
+        a.on_json(json!({"t":"hello", "voice_ack":true}));
+        a.handle_agent_cmd("talk");
+        let request = a.voice_request;
+        assert!(drain_json(&rx, &mut mac).iter().any(|m| m["t"] == "mic" && m["request"] == request));
+        assert!(!a.listening.load(Ordering::Relaxed) && a.wakelock_held);
+        a.on_json(json!({"t":"voice_status","request":request,"ready":true}));
+        assert!(a.listening.load(Ordering::Relaxed));
+        a.on_json(json!({"t":"voice_status","request":request,"ready":false,"reason":"Repair Voice on Mac"}));
+        assert!(!a.listening.load(Ordering::Relaxed) && !a.wakelock_held && a.notice.is_some());
+        assert_eq!(a.status, "Repair Voice on Mac");
+        a.handle_agent_cmd("talk");
+        a.on_json(json!({"t":"voice_status","request":request,"ready":true}));
+        assert!(!a.listening.load(Ordering::Relaxed));
+        a.on_json(json!({"t":"voice_status","request":a.voice_request,"ready":true}));
+        assert!(a.listening.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn unanswered_voice_request_times_out_and_late_ready_cannot_unmute() {
+        let (mut a, ..) = connected_agent();
+        a.voice_ack = true;
+        a.handle_agent_cmd("talk");
+        a.check_pending_mic_timeout(a.awaiting_voice.unwrap() + super::PENDING_MIC_TIMEOUT);
+        assert!(a.muted && !a.wakelock_held && a.status.contains("retry"));
+        a.on_json(json!({"t":"voice_status","request":a.voice_request,"ready":true}));
+        assert!(!a.listening.load(Ordering::Relaxed));
+        a.handle_agent_cmd("talk");
+        a.handle_agent_cmd("mute");
+        a.on_json(json!({"t":"voice_status","request":a.voice_request,"ready":true}));
+        assert!(a.muted && a.awaiting_voice.is_none() && !a.listening.load(Ordering::Relaxed));
     }
 
     #[test]
