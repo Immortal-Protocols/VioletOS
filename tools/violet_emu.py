@@ -191,7 +191,7 @@ def _run_build_app_in_subproc_if_env_needed(args: argparse.Namespace) -> int:
             "--target",
             target,
             "--features",
-            "violet/image-fonts",
+            build_initfs.violet_features(),
             "-p",
             pkg,
         ]

@@ -431,7 +431,7 @@ with tempfile.TemporaryDirectory(prefix=f"violet-rel-{app_name}-") as td:
     cmd = [
         str(cargo), "build", "--release", "--offline",
         "--target", target,
-        "--features", "violet/image-fonts",
+        "--features", build_initfs.violet_features(),
         "-p", pkg,
     ]
     proc = subprocess.run(cmd, cwd=tmp_ws, env=cenv)

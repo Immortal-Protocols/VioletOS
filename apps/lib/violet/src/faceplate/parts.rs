@@ -55,7 +55,10 @@ pub fn wrap(f: &Typography, style: Style, text: &str, width: f32) -> Vec<String>
         for end in crate::text::cluster_ends(paragraph) {
             let cluster = &paragraph[start..end];
             start = end;
-            if cluster.chars().all(|c| c.is_ascii_whitespace()) {
+            // Wide spaces (ideographic, em/en and friends) break like ordinary
+            // spaces, so they wrap instead of overflowing even without a
+            // Japanese font to measure them in. No-break spaces do not.
+            if cluster.chars().all(|c| c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}')) {
                 if !word.is_empty() {
                     raw.push((std::mem::take(&mut word), word_space));
                 }
@@ -1663,6 +1666,24 @@ mod tests {
         let lines = wrap(&f, style, "the quick brown fox jumps over", 80.0);
         assert!(lines.len() > 1);
         assert_eq!(lines.join(" "), "the quick brown fox jumps over");
+    }
+
+    #[test]
+    fn wide_spaces_wrap_instead_of_overflowing() {
+        use super::wrap;
+        use crate::faceplate::{t, Typography};
+        let f = Typography::load();
+        let style = t().body;
+        // Ideographic and em spaces break like ordinary spaces, with or
+        // without the Japanese font profile.
+        for text in ["hello\u{3000}world again", "one\u{2003}\u{2003}two three"] {
+            let lines = wrap(&f, style, text, 80.0);
+            assert!(lines.len() > 1, "{text:?} -> {lines:?}");
+            for line in &lines {
+                assert!(f.width(style, line) <= 80.0, "{line:?} overflows");
+                assert!(!line.starts_with(char::is_whitespace), "{line:?} starts with a space");
+            }
+        }
     }
 
     /// A key goes down on the spring `press` and comes back on it, not in one frame.
