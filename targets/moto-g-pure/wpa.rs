@@ -1,5 +1,5 @@
 //! The supplicant calls back synchronously on Radio's sole thread.
-use super::{passive_scan::AccessPoint, radio_io, station, wlan_axi::Axi};
+use super::{passive_scan::AccessPoint, phone_clock::PhoneClock, radio_io, station, wlan_axi::Axi};
 use crate::protocol::*;
 use core::slice;
 
@@ -372,32 +372,30 @@ unsafe extern "C" fn radio_l2_recv(p: *mut u8, n: usize) -> i32 {
         }
     }
 }
-/// Unix time from the phone, kept as (seconds, tick at those seconds). The 32-bit tick
-/// counter wraps every few minutes, so `tick_clock` re-anchors it on every loop pass.
-static mut PHONE_CLOCK: Option<(u32, u32)> = None;
+static mut PHONE_CLOCK: PhoneClock = PhoneClock::new();
+fn phone_clock() -> &'static mut PhoneClock {
+    unsafe { &mut *core::ptr::addr_of_mut!(PHONE_CLOCK) }
+}
 pub fn tick_clock() {
-    unsafe {
-        if let Some((secs, at)) = PHONE_CLOCK {
-            let per_s = ticks_per_ms * 1000;
-            let whole = radio_io::now().wrapping_sub(at) / per_s;
-            if whole > 0 {
-                PHONE_CLOCK = Some((secs + whole, at.wrapping_add(whole * per_s)));
-            }
-        }
-    }
+    phone_clock().tick(radio_io::now(), unsafe { ticks_per_ms } * 1000);
+}
+/// The Open Runtime says it is at least this late (0: it does not know).
+pub fn know_time(secs: u64) {
+    phone_clock().at_least(secs);
 }
 extern "C" {
     fn station_net_phone_time(out: *mut u32) -> i32;
     fn station_net_relay_fault() -> i32;
     static ticks_per_ms: u32;
 }
-/// Ask the phone's relay for the time. Returns true when it answered.
+/// Ask the phone's relay for the time, over the encrypted link. Returns true when it answered,
+/// also with a time that was refused: the relay works, whatever its clock says.
 pub unsafe fn phone_time() -> bool {
     let mut secs = 0u32;
-    if station_net_phone_time(&mut secs) != 1 || secs < 1_704_067_200 {
+    if station_net_phone_time(&mut secs) != 1 {
         return false;
     }
-    PHONE_CLOCK = Some((secs, radio_io::now()));
+    phone_clock().offer(secs, radio_io::now());
     true
 }
 /// Why the last `phone_time` got no link, as RELAY's failure code (0: it may still come).
@@ -421,7 +419,7 @@ extern "C" fn radio_unix_time() -> u32 {
         return r.value;
     }
     tick_clock();
-    unsafe { PHONE_CLOCK.map_or(0, |(secs, _)| secs) }
+    phone_clock().unix()
 }
 pub unsafe fn join_ip(dev: *mut Axi) -> bool {
     DEVICE = dev;

@@ -11,6 +11,8 @@
 pub mod passive_scan;
 #[path = "../../../targets/moto-g-pure/pmf.rs"]
 pub mod pmf;
+#[path = "../../../targets/moto-g-pure/phone_clock.rs"]
+pub mod phone_clock;
 #[path = "../../../targets/moto-g-pure/sae.rs"]
 pub mod sae;
 #[path = "../../../targets/moto-g-pure/eap.rs"]

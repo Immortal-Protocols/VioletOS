@@ -509,6 +509,15 @@ fn join_message(id: u32, pmk: Option<[u8; 32]>, wall_s: u64) -> Message {
     join
 }
 
+/// Turn Phone Internet on with this pairing code: with the wall clock, before which
+/// Radio takes no time from the iPhone (targets/moto-g-pure/phone_clock.rs).
+fn relay_message(code: &str, wall_s: u64) -> Message {
+    let mut m = Message::new(EXECUTE, RELAY, 1);
+    m.put_text(code.as_bytes());
+    m.tail = wall_s.to_le_bytes();
+    m
+}
+
 /// The largest credential (targets/moto-g-pure/credential.rs MAX).
 const CREDENTIAL_MAX: usize = 6144;
 
@@ -838,9 +847,7 @@ impl Wifi {
             if let (Some("on"), Some(code)) = (w.next(), w.next()) {
                 if valid_relay_code(code.as_bytes()) {
                     log!("phone internet: turning it back on");
-                    let mut m = Message::new(EXECUTE, RELAY, 1);
-                    m.put_text(code.as_bytes());
-                    self.queue.push_back((Step::Relay, m));
+                    self.queue.push_back((Step::Relay, relay_message(code, wall_s)));
                     self.poll();
                 } else if old_relay_code(code.as_bytes()) {
                     // Its network was open. Settings makes a new code and says so.
@@ -1144,8 +1151,7 @@ impl Wifi {
                 if self.job.is_some() {
                     return String::from("error busy\n");
                 }
-                let mut m = Message::new(EXECUTE, RELAY, 1);
-                m.put_text(code.as_bytes());
+                let m = relay_message(code, self.wall_s);
                 self.relay = Some((OK, RELAY_STARTING, 0));
                 self.queue.push_back((Step::Relay, m));
                 self.poll();

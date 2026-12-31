@@ -1124,6 +1124,34 @@ fn run_for(wifi: &mut Wifi, fs: &Fs, seconds: u64) {
 }
 
 #[test]
+fn phone_internet_turns_on_with_the_clock_radio_holds_the_iphones_against() {
+    // Restored at boot, and from Settings.
+    let code = "3FA94C0B17DEHJKMNPQR";
+    for restored in [true, false] {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let seen = sent.clone();
+        serve_through_runtime(move |m| {
+            if (m.op, m.key) == (EXECUTE, RELAY) {
+                seen.borrow_mut().push((m.value, m.data, u64::from_le_bytes(m.tail)));
+            }
+            Message::result(0)
+        });
+        let (mut wifi, mut fs) = (Wifi::default(), Fs::new(&[]));
+        if restored {
+            *fs.writable(crate::open::wifi::RELAY_SAVED, true, true, 0).unwrap() = format!("on {code}").into_bytes();
+        }
+        run_for(&mut wifi, &fs, 5);
+        if !restored {
+            assert_eq!(wifi.relay(true, &mut format!("on {code}").split_whitespace()), "ok\n");
+            run_for(&mut wifi, &fs, 1);
+        }
+        let mut text = [0; 32];
+        text[..code.len()].copy_from_slice(code.as_bytes());
+        assert_eq!(&*sent.borrow(), &[(1, text, 1_800_000_000)], "restored: {restored}");
+    }
+}
+
+#[test]
 fn saved_wpa3_and_enterprise_networks_rejoin_with_their_credentials() {
     // Two saved networks in range: Enterprise (most recent, but its join is
     // refused) and WPA3. Each goes with its own credential.

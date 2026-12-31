@@ -418,6 +418,7 @@ Radio can host a Wi-Fi network for a phone running the [companion relay](../../c
 - **WPA2.** [ap_wpa.c](ap_wpa.c) runs the 4-way handshake as the authenticator, using hostap's PTK, MIC and AES-wrap code.
 - **IP.** [client.c](ip/client.c) serves `192.168.77.0/24`. It leases `192.168.77.2` with no router or DNS option, so the phone keeps cellular as its default route. Broadcasts go to the phone as unicast frames.
 - **Relay.** Radio connects to the phone on port 1081 and starts the encrypted link in [relay_link.c](ip/relay_link.c): a Noise handshake keyed by the pairing code, then sealed records of up to 4,096 bytes. SOCKS5 runs inside it, without a password, and carries the hostname for the phone to resolve. TLS stays end to end on VioletOS. Without a link nothing is sent, and Settings says whether to update the iPhone or VioletOS, or to pair again.
+- **Clock.** Radio asks the iPhone for the time over the link. [phone_clock.rs](phone_clock.rs) refuses one from before the Open Runtime's clock, which RELAY's request carries.
 - **Staying up.** The access point runs from Radio's event loop and outlives individual requests. If the phone leaves or re-associates, Radio drops only the IP state. While the network is up, every `moto-package join-wifi` repeats the HTTPS test.
 
 Two supporting changes:

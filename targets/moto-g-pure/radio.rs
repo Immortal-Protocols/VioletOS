@@ -14,6 +14,7 @@ mod radio_io;
 mod softap;
 mod station;
 mod pmf;
+mod phone_clock;
 #[path = "wlan_axi.rs"]
 mod wlan_axi;
 #[path = "wlan_download.rs"]
@@ -216,6 +217,8 @@ pub fn run() -> ! {
         }
         let relay_request = (m.op, m.key, m.value) == (EXECUTE, RELAY, 1);
         if relay_request {
+            // The runtime's wall clock comes with the code, as with a join.
+            wpa::know_time(u64::from_le_bytes(m.tail));
             let (code, rest) = m.data.split_at(RELAY_CODE_LEN);
             if !valid_relay_code(code) || rest.iter().any(|b| *b != 0) {
                 return Message::error(INVALID);

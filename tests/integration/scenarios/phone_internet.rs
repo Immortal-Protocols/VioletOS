@@ -3,6 +3,7 @@
 //! keys, softap.rs and wlan_axi.rs's access point). There is no open network,
 //! and nothing passes before the WPA2 handshake.
 use crate::protocol::*;
+use crate::radio::phone_clock::{PhoneClock, OLDEST};
 use crate::radio::radio_io::{self, Air};
 use crate::radio::wlan_axi::Axi;
 use std::cell::RefCell;
@@ -166,4 +167,43 @@ fn the_phones_network_is_encrypted_and_closed_until_the_handshake() {
     assert_eq!(sent_data(), 1);
     let frame = radio_io::with(|m| m.commands.iter().find(|c| c[5] == 0x90).unwrap().clone());
     assert_eq!(frame[12] & 2, 2, "protected");
+}
+
+#[test]
+fn the_iphones_time_never_sets_the_clock_back_past_what_violetos_knows() {
+    const PER_S: u32 = 1000;
+    let mut clock = PhoneClock::new();
+    assert_eq!(clock.unix(), 0);
+    // Without a word from the runtime, no time from before this VioletOS existed.
+    assert!(!clock.offer(0, 0) && !clock.offer(OLDEST - 1, 0));
+    assert_eq!(clock.unix(), 0);
+    assert!(clock.offer(OLDEST, 0));
+
+    // With one, none from before that. The clock stays as it was.
+    let built = 1_790_000_000;
+    clock.at_least(built.into());
+    assert!(!clock.offer(built - 1, 5 * PER_S));
+    assert_eq!(clock.unix(), OLDEST);
+    assert!(clock.offer(built, 5 * PER_S));
+    assert_eq!(clock.unix(), built);
+
+    // The floor only rises, and only with what the runtime knows.
+    for unknown in [0, 1, u64::MAX] {
+        clock.at_least(unknown);
+        assert!(!clock.offer(built - 1, 5 * PER_S), "{unknown}");
+    }
+    // A wrong time from the future is not one the right time is refused for.
+    assert!(clock.offer(u32::MAX - 1, 5 * PER_S) && clock.offer(built + 60, 5 * PER_S));
+
+    // It runs across the tick counter's wrap, and stops at its end.
+    assert!(clock.offer(built, u32::MAX - 500));
+    clock.tick(499, PER_S);
+    assert_eq!(clock.unix(), built + 1);
+    clock.tick(1498, PER_S);
+    assert_eq!(clock.unix(), built + 1);
+    clock.tick(1500, PER_S);
+    assert_eq!(clock.unix(), built + 2);
+    assert!(clock.offer(u32::MAX, 0));
+    clock.tick(3 * PER_S, PER_S);
+    assert_eq!(clock.unix(), u32::MAX);
 }

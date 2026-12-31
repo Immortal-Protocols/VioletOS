@@ -461,7 +461,8 @@ pub const CELL_FLAG_SIM_KNOWN: u32 = 1 << 28;
 /// Phone internet: Radio hosts a Wi-Fi network for a phone running Violet Relay.
 /// GET: value is RELAY_OFF..=RELAY_ONLINE, arg the last failure code.
 /// EXECUTE 1 turns it on with the pairing code in the text (RELAY_CODE_LEN characters:
-/// the network's tag, then the secret); EXECUTE 0 turns it off; EXECUTE 2 returns
+/// the network's tag, then the secret) and the wall clock in tail (u64 Unix seconds, 0:
+/// unknown), before which Radio takes no time from the iPhone; EXECUTE 0 turns it off; EXECUTE 2 returns
 /// a new random pairing code. The launcher and the Open Runtime (for Settings) may send it.
 /// The network is always WPA2 and its password comes from the code
 /// (targets/moto-g-pure/ip/relay_link.c).
