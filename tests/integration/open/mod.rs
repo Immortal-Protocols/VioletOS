@@ -97,6 +97,8 @@ shipped! {
     sender = "../../../runtime/open/sender.rs";
     loopback = "../../../runtime/open/loopback.rs";
     seqpacket = "../../../runtime/open/seqpacket.rs";
+    // The closed list of ways between apps, and the gate of each (scenarios/channels.rs).
+    channels = "../../../runtime/open/channels.rs";
     sockaddr = "../../../runtime/open/sockaddr.rs";
     // The records apps hand the system calls, as bytes.
     decode = "../../../runtime/open/decode.rs";

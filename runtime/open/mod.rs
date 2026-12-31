@@ -19,6 +19,7 @@ pub mod confine;
 pub mod contain;
 pub mod appstore;
 pub mod bundle;
+pub mod channels;
 pub mod cmsg;
 /// The records apps hand the system calls, decoded from bytes already read.
 pub mod decode;
