@@ -152,7 +152,22 @@ impl Transfer {
         }
         result
     }
+    /// Standalone installs have no Mac transfer loop to resume a pending review.
     pub fn finish(
+        mut self,
+        now: Instant,
+        backend: &mut dyn Backend,
+    ) -> Result<Spec, (Spec, String)> {
+        match self.try_finish(now, backend) {
+            Ok(Finish::Committed) => Ok(self.spec),
+            Ok(Finish::Pending) => {
+                self.abort(backend);
+                Err((self.spec, "install approval pending".into()))
+            }
+            Err(why) => Err((self.spec, why)),
+        }
+    }
+    pub fn try_finish(
         &mut self,
         now: Instant,
         backend: &mut dyn Backend,

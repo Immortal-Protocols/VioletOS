@@ -1675,7 +1675,7 @@ impl Agent {
     fn try_bundle_commit(&mut self, now: Instant) {
         let Some(mut transfer) = self.bundle_install.take() else { return };
         let mut backend = RuntimeBundle { stage: &self.bundle_stage_path, sys: &mut *self.sys_hook };
-        match transfer.finish(now, &mut backend) {
+        match transfer.try_finish(now, &mut backend) {
             Ok(bundle_install::Finish::Pending) => {
                 self.status = format!("Waiting for approval of {}", transfer.spec.title);
                 self.bundle_install = Some(transfer);
