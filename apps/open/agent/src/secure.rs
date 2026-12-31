@@ -343,6 +343,10 @@ impl Session {
         self.kept.clear();
         self.kept_bytes = 0;
     }
+    /// Number of the last outgoing record, for tracking delivery across a resume.
+    pub fn sent(&self) -> u64 {
+        self.sent
+    }
     /// Everything up to this record arrived here.
     pub fn got(&self) -> u64 {
         self.window.low

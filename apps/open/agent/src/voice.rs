@@ -17,6 +17,20 @@ pub mod echo;
 /// 40 ms of microphone samples per message.
 pub const MIC_CHUNK: usize = 640;
 
+/// Mic timestamps mark the last sample. Drop a packet that straddles
+/// reauthentication even when its final sample is new.
+pub fn captured_after(end: Instant, cutoff: Instant) -> bool {
+    end.saturating_duration_since(cutoff) >= Duration::from_micros(MIC_CHUNK as u64 * 1_000_000 / 16_000)
+}
+
+#[test]
+fn voice_handoff_requires_a_whole_fresh_chunk() {
+    let cutoff = Instant::now();
+    assert!(!captured_after(cutoff - Duration::from_millis(1), cutoff));
+    assert!(!captured_after(cutoff + Duration::from_micros(39_999), cutoff));
+    assert!(captured_after(cutoff + Duration::from_millis(40), cutoff));
+}
+
 pub enum Mic {
     /// 16 kHz s16le samples, the chunk's peak, and when its last sample was read.
     Samples(Vec<u8>, u16, Instant, Vec<i16>),
@@ -506,6 +520,35 @@ pub enum Speech {
     Pcm(u32, Vec<u8>),
     /// A control from the Mac's speaker: duck, unduck, pause, resume, stop.
     Control(String, f32),
+    /// Discard the disconnected relay's samples without resuming a paused reply.
+    Handoff,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Playback {
+    Playing,
+    Paused,
+    CheckHeadphones,
+}
+
+impl Playback {
+    fn handoff(self, active: bool, was_private: bool, route: Option<Route>) -> Self {
+        if self == Self::Playing && active && (was_private || route == Some(Route::Headphones)) {
+            Self::CheckHeadphones
+        } else {
+            self
+        }
+    }
+
+    // A private output can disappear while there is no audio descriptor to
+    // report BrokenPipe. Check the new descriptor before its first write.
+    fn opened(self, route: Option<Route>) -> Self {
+        match self {
+            Self::CheckHeadphones if route == Some(Route::Headphones) => Self::Playing,
+            Self::CheckHeadphones => Self::Paused,
+            _ => self,
+        }
+    }
 }
 
 /// Reports for the Mac, in the form of Rose's browser player
@@ -583,11 +626,13 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
     std::thread::spawn(move || {
         use std::collections::VecDeque;
         let mut out: Option<File> = None;
+        let mut was_private = false;
         let mut last = 0i16;
         let mut come = (0u32, 0usize);
         let mut pieces: VecDeque<Piece> = VecDeque::new();
         let mut chunks: VecDeque<Chunk> = VecDeque::new();
-        let (mut gain, mut paused) = (1.0f32, false);
+        let (mut gain, mut playback) = (1.0f32, Playback::Playing);
+        let route = || Route::parse(&violet::sys("status"));
         let mut next_id = 0u64;
         let mut reported = Instant::now();
         let mut audible = false;
@@ -601,7 +646,12 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                 Err(_) => return,
             };
             let now = Instant::now();
+            let mut discard = false;
             match msg {
+                Some(Speech::Handoff) => {
+                    playback = playback.handoff(out.is_some() || !pieces.is_empty(), was_private, route());
+                    discard = true;
+                }
                 Some(Speech::Pcm(seg, bytes)) => {
                     let pcm: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
                     next_id += 1;
@@ -615,30 +665,35 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                 Some(Speech::Control(kind, g)) => match kind.as_str() {
                     "duck" => gain = g,
                     "unduck" => gain = 1.0,
-                    "pause" => paused = true,
+                    "pause" => playback = Playback::Paused,
                     "resume" => {
-                        paused = false;
+                        playback = Playback::Playing;
                         gain = 1.0;
                     }
                     "stop" => {
                         let head = pieces.iter().find(|p| played_of(&chunks, p.id, now) < p.pcm.len());
                         let (seg, at) = head.map_or((-1i64, 0), |p| (p.seg as i64, played_of(&chunks, p.id, now)));
                         let _ = played.send(Played::Report(format!("{{\"type\":\"stopped\",\"seg\":{seg},\"samples\":{at}}}")));
-                        line.lock().unwrap().cut(now);
-                        pieces.clear();
-                        chunks.clear();
-                        tail.clear();
-                        // What Audio already holds still plays: the gate's log keeps it.
-                        out = None;
-                        paused = false;
-                        gain = 1.0;
+                        playback = Playback::Playing;
+                        discard = true;
                     }
                     _ => {}
                 },
                 None => {}
             }
+            if discard {
+                line.lock().unwrap().cut(now);
+                pieces.clear();
+                chunks.clear();
+                tail.clear();
+                // What Audio already holds still plays: the gate's log keeps it.
+                out = None;
+                was_private = false;
+                last = 0;
+                gain = 1.0;
+            }
             // Keep about 140 ms written ahead while not paused.
-            if !paused {
+            if playback != Playback::Paused {
                 loop {
                     let ahead_until = chunks.back().map_or(now, |c| c.end.max(now));
                     if ahead_until > now + AHEAD {
@@ -649,6 +704,13 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                     let part: Vec<i16> = p.pcm[p.written..p.written + n].iter().map(|&v| (v as f32 * gain) as i16).collect();
                     if out.is_none() {
                         out = open_audio();
+                        let current = out.as_ref().and_then(|_| route());
+                        was_private = current == Some(Route::Headphones);
+                        playback = playback.opened(current);
+                        if playback == Playback::Paused {
+                            out = None;
+                            break;
+                        }
                     }
                     if let Some(f) = out.as_mut() {
                         if let Err(err) = f.write_all(&upsample(&part, &mut last)) {
@@ -657,7 +719,7 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                             // Reopening it for the next chunk would continue
                             // the same reply on the speaker without a resume.
                             if err.kind() == std::io::ErrorKind::BrokenPipe {
-                                paused = true;
+                                playback = Playback::Paused;
                                 last = 0;
                                 break;
                             }
@@ -696,6 +758,7 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                 tail.pop_front();
             }
             let heard = playing_level(&chunks, now).max(playing_level(&tail, now));
+            let paused = playback != Playback::Playing;
             level.store(if paused { 0 } else { u32::from(heard) }, Ordering::Relaxed);
             // Audible while anything is queued or still playing; quiet only after
             // half a second without (the gaps between synthesized pieces).
@@ -970,6 +1033,24 @@ mod tests {
         r.settle();
         assert_eq!(r.run(30, 8000, |i| if i == 15 { 9000 } else { 2000 }), 0);
     }
+    #[test]
+    fn handoff_does_not_resume_private_speech_on_the_speaker() {
+        use super::Playback::*;
+        let private = Some(Route::Headphones);
+        let speaker = Some(Route::Speaker(8));
+        // BrokenPipe arrived before the handoff.
+        assert_eq!(Paused.handoff(true, true, speaker).opened(private), Paused);
+        // The descriptor was private, but the route changed before the next write.
+        assert_eq!(Playing.handoff(true, true, speaker).opened(speaker), Paused);
+        // The headset disappeared during the gap, possibly across several retries.
+        let interrupted = Playing.handoff(true, false, private).handoff(false, false, speaker);
+        assert_eq!(interrupted.opened(speaker), Paused);
+        assert_eq!(interrupted.opened(None), Paused);
+        assert_eq!(interrupted.opened(private), Playing);
+        assert_eq!(Playing.handoff(false, true, private).opened(speaker), Playing);
+        assert_eq!(Playing.handoff(true, false, speaker).opened(speaker), Playing);
+    }
+
     #[test]
     fn route_from_status() {
         assert_eq!(Route::parse("battery=80 volume=8 headphones=0 focused=1"), Some(Route::Speaker(8)));
