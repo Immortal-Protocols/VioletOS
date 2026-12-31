@@ -1525,7 +1525,7 @@ impl Runtime {
         }
         // The capability policy (manifest.rs): after the Shield, so its
         // telemetry still sees the attempt; files by namespace, devices by capability.
-        if let Err(e) = self.open_allowed(i, &path, mode == AccessMode::Write) {
+        if let Err(e) = self.see_open(i, &path, mode == AccessMode::Write) {
             // The user is being asked (trusted_ui.rs): wait for the answer, then open again.
             let asking = super::policy::device_cap(&path).ok().flatten().and_then(|c| self.consent_wait(i, c));
             return match asking {
