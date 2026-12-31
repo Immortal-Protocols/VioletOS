@@ -3,6 +3,7 @@
 #include <string.h>
 #include "memory.h"
 #include "qmi_cellular.h"
+#include "../../../services/wipe.h"
 #ifdef FOGONA_RADIO
 #include "ipa_gsi.h"
 extern int fg_ipa_clock_vote(int enable);
@@ -1495,6 +1496,10 @@ static struct {
     struct QmiTxnWait dms_wait;
     uint8_t dms_ids_done;
     uint8_t resting; /* the screen is off: fg_cell_qmi_set_rest */
+    uint8_t wifi; /* Wi-Fi is joined and has an address: fg_cell_qmi_set_wifi */
+    uint8_t parked; /* the data sessions are given up for now: cell_tick_park */
+    uint8_t park_timing;
+    unsigned long park_since_ms;
     uint8_t dms_mode_known;
     uint8_t dms_we_onlined;
     uint8_t dms_last_target;
@@ -1840,7 +1845,7 @@ void fg_cell_set_apn(const char *apn, int ip_family)
 void fg_cell_set_pin(const char *pin)
 {
     if (!cell.send_fn) fg_cell_qmi_reset();
-    memset(cell.pin, 0, sizeof(cell.pin));
+    violet_wipe(cell.pin, sizeof(cell.pin));
     if (pin) {
         unsigned i = 0;
         for (; i + 1 < sizeof(cell.pin) && pin[i]; ++i) cell.pin[i] = pin[i];
@@ -2619,6 +2624,35 @@ static unsigned long cell_poll_ms(unsigned long awake_ms)
     return cell.st.nas_registered == 1u ? 30000ul : 10000ul;
 }
 
+void fg_cell_qmi_set_wifi(int has_address)
+{
+    cell.wifi = (uint8_t)(has_address != 0);
+}
+
+/* With the screen off and Wi-Fi carrying everything, the data sessions serve nobody, yet whatever
+ * the network sends to their addresses wakes the modem. They are stopped once both have lasted
+ * CELL_PARK_MS, and started again as soon as either ends. The modem stays registered. */
+enum { CELL_PARK_MS = 30000 };
+static void cell_tick_park(unsigned long now_ms)
+{
+    if (!cell.resting || !cell.wifi) {
+        cell.park_timing = 0;
+        if (!cell.parked) return;
+        cell.parked = 0;
+        for (unsigned k = 0; k < 2u; ++k) cell.wds_c[k].retry_ms = 0;
+        cell_log("cell: data wanted again ", 1u);
+        return;
+    }
+    if (cell.parked) return;
+    if (!cell.park_timing) {
+        cell.park_timing = 1;
+        cell.park_since_ms = now_ms;
+    } else if (now_ms - cell.park_since_ms >= CELL_PARK_MS) {
+        cell.parked = 1;
+        cell_log("cell: data parked on Wi-Fi ", 1u);
+    }
+}
+
 void fg_cell_qmi_set_rest(int rest)
 {
     if (cell.resting == (rest != 0)) return;
@@ -3119,10 +3153,12 @@ void fg_cell_qmi_tick(unsigned long now_ms)
     cell_tick_pdc(now_ms);
     cell_tick_nas(now_ms);
 
+    cell_tick_park(now_ms);
     int data_on = (cell.st.enabled == 1u && !cell.st.probe_only);
-    int want_v6 = data_on && (cell.st.ip_family == QMI_WDS_IP_FAMILY_IPV6 ||
+    int want_data = data_on && !cell.parked;
+    int want_v6 = want_data && (cell.st.ip_family == QMI_WDS_IP_FAMILY_IPV6 ||
                               cell.st.ip_family == QMI_WDS_IP_FAMILY_DUAL);
-    int want_v4 = data_on && (cell.st.ip_family == QMI_WDS_IP_FAMILY_IPV4 ||
+    int want_v4 = want_data && (cell.st.ip_family == QMI_WDS_IP_FAMILY_IPV4 ||
                               cell.st.ip_family == QMI_WDS_IP_FAMILY_DUAL);
     cell_tick_wds_one(&cell.wds_c[0], now_ms, want_v6);
     cell_tick_wds_one(&cell.wds_c[1], now_ms, want_v4);

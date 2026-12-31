@@ -109,14 +109,57 @@ struct Offer {
     }
 }
 
+/// Which counters arrived (the phone's `Window` in secure.rs). Each is accepted once: one higher than any
+/// seen, or one of the `size` below the highest that has not come yet: records cross when the path changes
+/// between the relay and the direct path, and those missed in a cut come after newer ones.
+struct ReplayWindow {
+    static let size: UInt64 = 4096
+    private(set) var top: UInt64 = 0
+    /// All up to here arrived (or are too old to be accepted).
+    private(set) var low: UInt64 = 0
+    private var bits = [UInt64](repeating: 0, count: Int(size / 64))
+
+    private func at(_ c: UInt64) -> (Int, UInt64) { (Int(c % Self.size / 64), 1 << (c % 64)) }
+    private func has(_ c: UInt64) -> Bool { let (i, bit) = at(c); return bits[i] & bit != 0 }
+
+    func accepts(_ c: UInt64) -> Bool { c > top || (c > low && top - c < Self.size && !has(c)) }
+
+    mutating func mark(_ c: UInt64) {
+        if c > top {
+            if c - top >= Self.size {
+                bits = [UInt64](repeating: 0, count: bits.count)
+            } else {
+                for skipped in (top + 1)..<(c + 1) { let (i, bit) = at(skipped); bits[i] &= ~bit }
+            }
+            top = c
+        }
+        let (i, bit) = at(c)
+        bits[i] |= bit
+        if top > Self.size { low = max(low, top - Self.size) }
+        while low < top, has(low + 1) { low += 1 }
+    }
+}
+
+/// An established session: one key per direction and the counters. It outlives a connection to the relay: what
+/// was sent is kept until the phone says it has it, so that after a cut each side can ask for exactly what it
+/// missed (docs/agent-protocol.md, Resuming).
 final class Session {
+    /// At most this much is kept. More than that unconfirmed cannot be resumed after a cut.
+    static let keepBytes = 16 << 20
+    /// Confirm at least every this many records or bytes.
+    static let tellRecords: UInt64 = 64
+    static let tellBytes = 128 << 10
     private let send: SymmetricKey
     private let recv: SymmetricKey
     private var sent: UInt64 = 0
-    /// The highest counter received, and which of the 64 below it arrived:
-    /// records may cross when the path changes (relay and direct).
-    private var received: UInt64 = 0
-    private var seen: UInt64 = 0
+    private var window = ReplayWindow()
+    /// Sealed records the phone has not confirmed, oldest first, and their size.
+    private var kept: [(counter: UInt64, message: Data)] = []
+    private var keptBytes = 0
+    private var keep = true
+    /// What the phone was last told arrived, and the bytes since.
+    private var told: UInt64 = 0
+    private var untold = 0
 
     /// Finish a handshake; `phone` and `mac` are the two Ed25519 keys.
     init?(ours: Offer, theirs: Hello, role: UInt8, room: Data, phone: Data, mac: Data) {
@@ -145,27 +188,69 @@ final class Session {
         withUnsafeBytes(of: sent.bigEndian) { out.append(contentsOf: $0) }
         out.append(box.ciphertext)
         out.append(box.tag)
+        if keep {
+            kept.append((sent, out))
+            keptBytes += out.count
+            if keptBytes > Self.keepBytes || kept.count >= ReplayWindow.size {
+                // Down to three quarters: not one at a time from the front of a long array.
+                var n = 0, bytes = keptBytes
+                while n < kept.count, bytes > Self.keepBytes / 4 * 3 || kept.count - n > Int(ReplayWindow.size) / 4 * 3 {
+                    bytes -= kept[n].message.count
+                    n += 1
+                }
+                forget(n)
+            }
+        }
         return out
+    }
+
+    private func forget(_ n: Int) {
+        guard n > 0 else { return }
+        for k in kept.prefix(n) { keptBytes -= k.message.count }
+        kept.removeFirst(n)
+    }
+
+    /// The phone cannot resume: keep nothing for it.
+    func keepNothing() {
+        keep = false
+        kept = []
+        keptBytes = 0
+    }
+
+    /// Everything up to this record arrived here.
+    var got: UInt64 { window.low }
+
+    /// The same, when it is time to tell the phone.
+    func tell() -> UInt64? {
+        guard window.low > told, window.low - told >= Self.tellRecords || untold >= Self.tellBytes else { return nil }
+        told = window.low
+        untold = 0
+        return told
+    }
+
+    /// The phone has everything up to `counter`.
+    func confirmed(_ counter: UInt64) {
+        forget(kept.firstIndex { $0.counter > counter } ?? kept.count)
+    }
+
+    /// What the phone, which has everything up to `counter`, may have missed, as it was sealed; nil when some
+    /// of it is no longer kept.
+    func missed(_ counter: UInt64) -> [Data]? {
+        guard keep, counter <= sent else { return nil }
+        confirmed(counter)
+        return UInt64(kept.count) == sent - counter ? kept.map(\.message) : nil
     }
 
     func open(_ m: Data) -> Data? {
         let b = [UInt8](m)
         guard b.count >= 25, b[0] == Wire.record else { return nil }
         let counter = b[1..<9].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
-        if counter <= received {
-            let back = received - counter
-            guard counter > 0, back > 0, back < 64, seen & (1 << (back - 1)) == 0 else { return nil }
-        }
+        guard window.accepts(counter) else { return nil }
         let body = Data(b[9...])
         guard let box = try? ChaChaPoly.SealedBox(nonce: Session.nonce(counter), ciphertext: body.dropLast(16), tag: body.suffix(16)),
               let plain = try? ChaChaPoly.open(box, using: recv) else { return nil }
-        if counter > received {
-            let shift = counter - received
-            seen = shift >= 64 ? 0 : (seen << shift) | (received > 0 ? 1 << (shift - 1) : 0)
-            received = counter
-        } else {
-            seen |= 1 << (received - counter - 1)
-        }
+        window.mark(counter)
+        untold += m.count
         return plain
     }
 }

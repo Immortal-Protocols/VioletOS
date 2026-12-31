@@ -297,6 +297,7 @@ pub(super) struct Session {
 impl Session {
     pub fn stop(&mut self) {
         self.enabled = false;
+        self.resume_after = None;
         self.capture.take();
     }
     pub fn pause(&mut self) {
@@ -324,7 +325,7 @@ mod tests {
         s.capture = Some(Capture::queued_for_test(Signal::Ready));
         let cancel = s.capture.as_ref().unwrap().stop.clone();
         s.stop();
-        assert!(!s.enabled && s.capture.is_none());
+        assert!(!s.enabled && s.capture.is_none() && s.resume_after.is_none());
         assert!(cancel.load(Ordering::Acquire));
     }
 }

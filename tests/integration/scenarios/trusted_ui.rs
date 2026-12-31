@@ -294,7 +294,7 @@ fn a_passcode_locks_the_next_boot_with_a_back_off() {
     assert!(w.locked());
     assert!((200..520).step_by(2).any(|x| (440..462).any(|y| w.screen.pixel(x, y) == INK)), "the lock screen does not show the notification count");
     crate::open::trusted_ui::with(|s| assert_eq!(s.notes.summary(), "1 NOTIFICATION"));
-    assert_eq!(w.app(probe).sys("notifications"), "error locked", "its text is not shown or handed out while locked");
+    assert_eq!(w.app(probe).sys("notifications"), "error not allowed (needs system)", "its text is not shown or handed out while locked");
     w.enter("1357");
     assert!(!w.locked());
     assert_eq!(w.logged("trusted ui: unlocked"), 3);

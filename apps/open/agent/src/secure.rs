@@ -221,34 +221,72 @@ impl hkdf::KeyType for Len {
     }
 }
 
-/// An established session: one key per direction and the counters.
+/// An established session: one key per direction and the counters. It outlives a connection to
+/// the relay: what was sent is kept until the peer says it has it, so that after a cut each side
+/// can ask for exactly what it missed (docs/agent-protocol.md, Resuming).
 pub struct Session {
     send: aead::LessSafeKey,
     recv: aead::LessSafeKey,
     sent: u64,
-    /// The highest counter received, and which of the 64 below it arrived.
-    received: u64,
-    seen: u64,
+    window: Window,
+    /// Sealed records the peer has not confirmed, oldest first, and their size.
+    kept: std::collections::VecDeque<(u64, Vec<u8>)>,
+    kept_bytes: usize,
+    keep: bool,
+    /// What the peer was last told arrived, and the bytes since.
+    told: u64,
+    untold: usize,
 }
 
-/// Records may arrive out of order when the path changes (relay and direct):
-/// a counter is accepted once, if it is newer than the highest seen or one of
-/// the 64 before it not yet seen.
-pub fn replay_ok(received: u64, seen: u64, counter: u64) -> bool {
-    if counter > received {
-        return true;
+/// At most this much is kept. More than that unconfirmed cannot be resumed after a cut.
+const KEEP_BYTES: usize = 2 << 20;
+/// Confirm at least every this many records or bytes.
+const TELL_RECORDS: u64 = 64;
+const TELL_BYTES: usize = 128 << 10;
+
+/// Which counters arrived. Each is accepted once: one higher than any seen, or one of the
+/// WINDOW below the highest that has not come yet (records cross when the path changes
+/// between the relay and the direct path, and those missed in a cut come after newer ones).
+struct Window {
+    top: u64,
+    /// All up to here arrived (or are too old to be accepted).
+    low: u64,
+    bits: [u64; (WINDOW / 64) as usize],
+}
+const WINDOW: u64 = 4096;
+
+impl Window {
+    fn new() -> Window {
+        Window { top: 0, low: 0, bits: [0; (WINDOW / 64) as usize] }
     }
-    let back = received - counter;
-    counter > 0 && back < 64 && back > 0 && seen & (1 << (back - 1)) == 0
-}
-
-fn replay_mark(received: &mut u64, seen: &mut u64, counter: u64) {
-    if counter > *received {
-        let shift = counter - *received;
-        *seen = if shift >= 64 { 0 } else { (*seen << shift) | if *received > 0 { 1 << (shift - 1) } else { 0 } };
-        *received = counter;
-    } else {
-        *seen |= 1 << (*received - counter - 1);
+    fn at(counter: u64) -> (usize, u64) {
+        ((counter % WINDOW / 64) as usize, 1 << (counter % 64))
+    }
+    fn has(&self, counter: u64) -> bool {
+        let (i, bit) = Window::at(counter);
+        self.bits[i] & bit != 0
+    }
+    fn ok(&self, counter: u64) -> bool {
+        counter > self.top || (counter > self.low && self.top - counter < WINDOW && !self.has(counter))
+    }
+    fn mark(&mut self, counter: u64) {
+        if counter > self.top {
+            if counter - self.top >= WINDOW {
+                self.bits = [0; (WINDOW / 64) as usize];
+            } else {
+                for c in self.top + 1..counter {
+                    let (i, bit) = Window::at(c);
+                    self.bits[i] &= !bit;
+                }
+            }
+            self.top = counter;
+        }
+        let (i, bit) = Window::at(counter);
+        self.bits[i] |= bit;
+        self.low = self.low.max(self.top.saturating_sub(WINDOW));
+        while self.low < self.top && self.has(self.low + 1) {
+            self.low += 1;
+        }
     }
 }
 
@@ -267,7 +305,7 @@ pub fn complete(ours: Offer, theirs: &Hello, role: u8, room: &[u8; 16], phone: &
     let key = |k: &[u8]| aead::LessSafeKey::new(aead::UnboundKey::new(&aead::CHACHA20_POLY1305, k).unwrap());
     let (to_mac, to_phone) = (key(&okm[..32]), key(&okm[32..]));
     let (send, recv) = if role == PHONE { (to_mac, to_phone) } else { (to_phone, to_mac) };
-    Some(Session { send, recv, sent: 0, received: 0, seen: 0 })
+    Some(Session { send, recv, sent: 0, window: Window::new(), kept: Default::default(), kept_bytes: 0, keep: true, told: 0, untold: 0 })
 }
 
 fn nonce(counter: u64) -> aead::Nonce {
@@ -285,20 +323,67 @@ impl Session {
         let mut body = plain.to_vec();
         self.send.seal_in_place_append_tag(nonce(self.sent), aead::Aad::empty(), &mut body).expect("seal");
         out.extend_from_slice(&body);
+        if self.keep {
+            self.kept_bytes += out.len();
+            self.kept.push_back((self.sent, out.clone()));
+            while self.kept_bytes > KEEP_BYTES || self.kept.len() as u64 >= WINDOW {
+                self.forget_oldest();
+            }
+        }
         out
+    }
+    fn forget_oldest(&mut self) {
+        if let Some((_, m)) = self.kept.pop_front() {
+            self.kept_bytes -= m.len();
+        }
+    }
+    /// The peer cannot resume: keep nothing for it.
+    pub fn keep_nothing(&mut self) {
+        self.keep = false;
+        self.kept.clear();
+        self.kept_bytes = 0;
+    }
+    /// Everything up to this record arrived here.
+    pub fn got(&self) -> u64 {
+        self.window.low
+    }
+    /// The same, when it is time to tell the peer.
+    pub fn tell(&mut self) -> Option<u64> {
+        if self.window.low <= self.told || (self.window.low - self.told < TELL_RECORDS && self.untold < TELL_BYTES) {
+            return None;
+        }
+        self.told = self.window.low;
+        self.untold = 0;
+        Some(self.told)
+    }
+    /// The peer has everything up to `counter`.
+    pub fn confirmed(&mut self, counter: u64) {
+        while self.kept.front().is_some_and(|k| k.0 <= counter) {
+            self.forget_oldest();
+        }
+    }
+    /// What the peer, which has everything up to `counter`, may have missed, as it was sealed;
+    /// None when some of it is no longer kept.
+    pub fn missed(&mut self, counter: u64) -> Option<Vec<Vec<u8>>> {
+        if !self.keep || counter > self.sent {
+            return None;
+        }
+        self.confirmed(counter);
+        (self.kept.len() as u64 == self.sent - counter).then(|| self.kept.iter().map(|k| k.1.clone()).collect())
     }
     pub fn open(&mut self, m: &[u8]) -> Option<Vec<u8>> {
         if m.len() < 25 || m[0] != RECORD {
             return None;
         }
         let counter = u64::from_be_bytes(m[1..9].try_into().unwrap());
-        if !replay_ok(self.received, self.seen, counter) {
+        if !self.window.ok(counter) {
             return None;
         }
         let mut body = m[9..].to_vec();
         let n = self.recv.open_in_place(nonce(counter), aead::Aad::empty(), &mut body).ok()?.len();
         body.truncate(n);
-        replay_mark(&mut self.received, &mut self.seen, counter);
+        self.window.mark(counter);
+        self.untold += m.len();
         Some(body)
     }
 }
@@ -367,10 +452,69 @@ mod tests {
         for r in &r {
             assert!(b.open(r).is_none(), "each record once");
         }
-        let far: Vec<_> = (0..70).map(|_| a.seal(b"x")).collect();
-        assert!(b.open(&far[69]).is_some());
+        let far: Vec<_> = (0..WINDOW as usize + 6).map(|_| a.seal(b"x")).collect();
+        assert!(b.open(far.last().unwrap()).is_some());
         assert!(b.open(&far[0]).is_none(), "too old");
         assert!(b.open(&far[10]).is_some());
+        assert!(b.open(&far[10]).is_none());
+        // far beyond the window: nothing older is left acceptable
+        for _ in 0..2 * WINDOW {
+            a.seal(b"lost");
+        }
+        assert!(b.open(&a.seal(b"new")).is_some());
+        assert!(b.open(&far[11]).is_none());
+    }
+
+    fn two() -> (Session, Session) {
+        let (phone, mac, room) = (Identity::from_seed([1; 32]), Identity::from_seed([2; 32]), [5u8; 16]);
+        let p = offer(&phone, PHONE, SESSION, &room, None);
+        let hp = parse_hello(&p.message, &room).unwrap();
+        let m = answer(&mac, MAC, SESSION, &room, None, &hp.x);
+        let hm = parse_hello(&m.message, &room).unwrap();
+        let (pk, mk) = (phone.public(), mac.public());
+        (complete(p, &hm, PHONE, &room, &pk, &mk).unwrap(), complete(m, &hp, MAC, &room, &pk, &mk).unwrap())
+    }
+
+    #[test]
+    fn what_a_cut_lost_is_sent_again_once_and_in_order() {
+        let (mut a, mut b) = two();
+        let r: Vec<_> = (0..200u8).map(|i| a.seal(&[i])).collect();
+        for m in &r[..100] {
+            b.open(m).unwrap();
+        }
+        // one crossed over before the cut; a newer record comes first after it
+        b.open(&r[150]).unwrap();
+        let first = a.seal(b"resume");
+        b.open(&first).unwrap();
+        assert_eq!(b.got(), 100);
+        let again: Vec<_> = a.missed(b.got()).unwrap().iter().filter_map(|m| b.open(m)).collect();
+        assert_eq!(again, (100..200u8).filter(|i| *i != 150).map(|i| vec![i]).collect::<Vec<_>>());
+        assert_eq!(b.got(), 201);
+        assert!(a.missed(201).unwrap().is_empty());
+        assert!(a.missed(500).is_none(), "records never sent");
+    }
+
+    #[test]
+    fn confirmed_records_are_forgotten_and_too_many_cannot_be_resumed() {
+        let (mut a, mut b) = two();
+        for i in 0..TELL_RECORDS {
+            assert!(b.tell().is_none(), "{i}");
+            b.open(&a.seal(b"x")).unwrap();
+        }
+        let got = b.tell().unwrap();
+        assert!(got == TELL_RECORDS && b.tell().is_none());
+        a.confirmed(got);
+        assert!(a.kept.is_empty() && a.kept_bytes == 0);
+        b.open(&a.seal(&vec![0; TELL_BYTES])).unwrap();
+        assert!(b.tell().is_some(), "a big one is confirmed at once");
+        for _ in 0..5 {
+            a.seal(&vec![0; KEEP_BYTES / 4]);
+        }
+        assert!(a.kept_bytes <= KEEP_BYTES);
+        assert!(a.missed(b.got()).is_none());
+        a.keep_nothing();
+        a.seal(b"x");
+        assert!(a.kept.is_empty() && a.missed(0).is_none());
     }
 
     #[test]

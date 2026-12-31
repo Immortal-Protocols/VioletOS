@@ -38,7 +38,7 @@ Unpairing on either side deletes the other's key and sends `{"t":"unpair"}` if c
 
 ## Handshake
 
-The phone leads. On `{"peer":"up"}`, and every 4 s while it has no session, it makes a new X25519 key and sends a HELLO. The Mac answers every phone HELLO with its own, naming the key it answers, and takes that session; the phone completes only with the answer to its latest offer, so crossed reconnects cannot leave the two with different keys. HELLO (binary):
+The phone leads. On `{"peer":"up"}` without a session to resume (below), and every 4 s while it has none, it makes a new X25519 key and sends a HELLO. The Mac answers every phone HELLO with its own, naming the key it answers, and takes that session; the phone completes only with the answer to its latest offer, so crossed reconnects cannot leave the two with different keys. HELLO (binary):
 
 | Bytes | |
 | --- | --- |
@@ -55,7 +55,11 @@ Keys: `HKDF-SHA256(salt = room, ikm = X25519(shared), info = "violet-agent v1" |
 
 ## Records
 
-After the handshake every message is `0x02 || counter (8 bytes, big-endian) || ChaCha20-Poly1305(key, nonce = 0x00000000 || counter, plaintext)`. Counters start at 1 for each direction and key. Each counter is accepted once: one higher than any seen, or one of the 64 below the highest not seen yet (records cross when the path changes between the relay and the direct path); anything else is dropped.
+After the handshake every message is `0x02 || counter (8 bytes, big-endian) || ChaCha20-Poly1305(key, nonce = 0x00000000 || counter, plaintext)`. Counters start at 1 for each direction and key. Each counter is accepted once: one higher than any seen, or one of the 4096 below the highest not seen yet (records cross when the path changes between the relay and the direct path, and those missed in a cut come after newer ones); anything else is dropped. Apps from before resuming (below) accept 64 below it.
+
+**Resuming.** A session outlives its connection to the relay when both `hello`s say `"resume": true`. Each side keeps the sealed records the other has not confirmed (the phone up to 2 MB, the Mac 16 MB, 4095 records), and says `{"t":"got","n":N}`, everything up to counter N arrived, after 64 records or 128 KB. When the relay or the peer goes away (`peer down`, or the socket), both keep the session, the conversation and the direct path, and send nothing through the relay. On the next `peer up` the phone sends `{"t":"resume","got":N}` instead of a HELLO; the Mac answers with its own `resume`, and each sends again, as they were sealed, the records after the other's N. A copy that arrives twice is dropped by its counter.
+
+A new handshake follows, and the conversation ends, when the Mac does not answer within 3 s (it started again), when too much was sent to keep, or when nothing reaches the other side for 25 s (30 s on the Mac). A session that ended this way never turns the microphone on again by itself. With the direct path open there is no such limit: the conversation goes on without the relay. A side whose `hello` lacks `resume` gets the earlier behavior: a cut ends the session at once.
 
 A plaintext is a kind byte and a body:
 
@@ -181,7 +185,7 @@ The Mac tags typed handset turns as `phone_text`. Violet and ChatGPT restore com
 
 A Mac and a phone that both say `"chats": 1` in their `hello` share the Mac's chats: the phone's Agent shows one of them, and what is typed there is a line of that chat. The Mac keeps every chat (`chats/<id>.json` in its support folder); the phone keeps a copy of what it last saw. Every message below is a JSON record that can be applied twice, and nothing is sent on a timer: the phone asks again when a list shows it lacks something, and at each `hello`.
 
-The phone's `hello` also carries `auto_apps` and `auto_system` (Settings > Agent > Installing), and it sends `{"t": "install_prefs", "apps": true, "system": false}` when either changes. A phone without them reads as `auto_apps: true`, `auto_system: false`. The Mac sends chat messages only to a phone whose `hello` had `chats == 1`; the phone sends them only after a Mac `hello` with `chats == 1` in the same session. A phone without `chats` (system 20) keeps `typed` and `typed_status` ([Handset typed conversations](#handset-typed-conversations)); a Mac without it gets them from a new phone too.
+The phone's `hello` also carries `auto_apps` and `auto_system` (Settings > Agent > Installing; `auto_apps` is false until the owner turns it on), and it sends `{"t": "install_prefs", "apps": true, "system": false}` when either changes. A phone without them reads as `auto_apps: true`, `auto_system: false`. The Mac sends chat messages only to a phone whose `hello` had `chats == 1`; the phone sends them only after a Mac `hello` with `chats == 1` in the same session. A phone without `chats` (system 20) keeps `typed` and `typed_status` ([Handset typed conversations](#handset-typed-conversations)); a Mac without it gets them from a new phone too.
 
 From the Mac:
 

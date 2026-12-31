@@ -103,6 +103,23 @@ fn put(disk: &TestDisk, first: usize, bytes: &[u8]) {
 }
 
 #[test]
+fn store_preflight_keeps_the_installed_copy_and_rechecks_available_space() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let notes = program("notes v1");
+    install(&mut w, &mut store, "notes", &notes);
+    let before = store.target_info(&w.rt.fs);
+    assert!(store.store_query(&w.rt.fs, "notes 131072 1 2 replace".split_whitespace()).starts_with("error "));
+    assert!(store.preflight_bundle(&w.rt.fs, "notes", 131072).is_ok());
+    let size = store.room().1 as u32;
+    assert!(store.preflight_bundle(&w.rt.fs, "notes", size - 65536).is_ok());
+    assert_eq!(store.target_info(&w.rt.fs), before);
+    install(&mut w, &mut store, "other", &[7; 131072]);
+    assert!(store.preflight_bundle(&w.rt.fs, "notes", size - 65536).is_err());
+    assert_eq!(app(&w, "notes"), Some(notes));
+}
+
+#[test]
 fn an_installed_app_comes_back_checked_against_its_sealed_directory() {
     let mut w = phone();
     let mut store = Store::load(&mut w.rt.fs, &mut Io);
@@ -176,10 +193,9 @@ fn an_app_store_put_back_from_an_older_state_is_refused() {
 }
 
 #[test]
-fn the_app_store_and_the_data_record_put_back_together_are_not_noticed() {
-    // The limit docs/encryption-at-rest.md states: the record is on the same
-    // eMMC. Put back with the app store, the older app store opens (the
-    // newer /data is taken as written by a build without integrity, seal.rs).
+fn the_app_store_and_the_data_record_put_back_together_keep_the_phone_locked() {
+    // An older record would let the older app store in, but /data's journal
+    // is newer than that record: refused, not sealed again (seal.rs).
     let mut w = phone();
     let mut store = Store::load(&mut w.rt.fs, &mut Io);
     install(&mut w, &mut store, "notes", &program("notes 1.0"));
@@ -191,10 +207,13 @@ fn the_app_store_and_the_data_record_put_back_together_are_not_noticed() {
     let (image, kept, disk) = off(w);
     put(&disk, APPS, &apps);
     put(&disk, RECORD, &record);
+    let before = disk.image();
     let mut w = on(&image, &kept, 8);
     Store::load(&mut w.rt.fs, &mut Io);
-    assert_eq!(crate::storage::seal_event(), Some(SealEvent::Reanchored));
-    assert_eq!(app(&w, "notes"), Some(program("notes 1.0")));
+    assert_eq!(crate::storage::diag(), "DATA NEWER THAN RECORD");
+    assert_eq!(w.logged("/data: volume closed (DATA NEWER THAN RECORD)"), 1, "{}", w.log());
+    assert_eq!(app(&w, "notes"), None);
+    assert!(crate::storage::disk().unwrap().image() == before, "nothing was written");
 }
 
 /// A directory as the builds before integrity wrote it (no table, no tag).
@@ -1147,6 +1166,8 @@ fn github_binding_survives_reboot_and_only_the_exact_manifest_change_can_commit(
     let mut w = on(&image, &kept, 2);
     let mut store = Store::load(&mut w.rt.fs, &mut Io);
     assert_eq!(store.entries[0].origin, Origin::Github { owner: 12, repo: 34 });
+    let digest: String = sha256(&next).iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(store.artifacts(), format!("demo\t{digest}\n"));
     for (owner, repo) in [(12,35), (15,34), (0,34)] {
         assert!(push(&mut w, &mut store, &next, owner, repo).is_err());
     }

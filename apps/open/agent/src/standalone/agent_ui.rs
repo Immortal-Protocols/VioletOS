@@ -288,7 +288,7 @@ impl Agent {
         if let Some(p)=self.phone.as_ref().filter(|p|p.live.enabled){
             if p.page.busy!=Busy::Idle {return "thinking";}
             // The speaker drain and mic reopen belong to the same live session.
-            if p.live.resume_after.is_some() { return "speaking"; }
+            if p.playback.active() || p.live.resume_after.is_some() { return "speaking"; }
             return if p.live.capture.as_ref().is_some_and(|c| c.ready) { "listening" } else { "connecting" };
         }
         "idle"
@@ -307,7 +307,9 @@ impl Agent {
             // Audio's hardware queue holds up to a third of a second. Keep
             // the mic closed until that queue and the room tail have drained.
             #[cfg(feature="phone-live")]
-            {phone.live.resume_after=Some(Instant::now()+Duration::from_millis(500));}
+            if phone.live.enabled {
+                phone.live.resume_after = Some(Instant::now() + Duration::from_millis(500));
+            }
             if let Err(e) = result { phone.page.notice = e; }
             changed = true;
         }

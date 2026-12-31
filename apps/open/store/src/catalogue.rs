@@ -98,12 +98,17 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn installed_status(&mut self, report: &str) {
+    pub fn installed_status(&mut self, report: &str, artifacts: &str) {
         if let Some(row) = report.lines().find(|row| row.split('\t').next() == Some(&self.id)) {
             let mut fields = row.split('\t').skip(1);
             let source = fields.next().unwrap_or("");
             self.revoked = fields.next() == Some("true");
             self.baseline = Some(fields.next().unwrap_or("").split_whitespace().map(String::from).collect());
+            if let Some(p) = self.preview.as_mut().filter(|p| source == p.source()) {
+                if let Some(digest) = github::index::artifact(artifacts, &self.id) {
+                    p.bind(digest, github::versions::load_receipt(&self.id).as_ref());
+                }
+            }
             if self.preview.as_ref().is_some_and(|p| source != "legacy" && source != p.source()) {
                 // A matching install name does not establish ownership.
                 self.preview = None;
@@ -113,10 +118,18 @@ impl Entry {
             }
         }
         if let Some(preview) = &self.preview {
-            self.uses = preview.release().map(|r| r.caps.clone()).unwrap_or_default();
+            self.uses = preview.offer().map(|r| r.caps.clone()).unwrap_or_default();
         } else if self.from.is_some() {
             self.uses.clear();
         }
+    }
+
+    pub fn unavailable(&self) -> Option<&str> {
+        if self.installed { return None; }
+        if self.from.is_some() && self.preview.is_none() && github::index::enabled() {
+            return Some("Compatibility unknown. Refresh Store.");
+        }
+        self.preview.as_ref()?.unavailable()
     }
 
     pub fn reviewed(&self) -> bool {
@@ -127,8 +140,15 @@ impl Entry {
         if self.revoked { return Some("Installed version revoked".into()); }
         if let Some(preview) = &self.preview {
             if preview.stale() { return Some("Catalogue out of date".into()); }
-            return Some(preview.summary(None, self.baseline.as_deref()));
+            if let Some(installed) = preview.installed_label() { return Some(installed); }
+            if let Some(why) = preview.unavailable() { return Some(why.into()); }
+            let details = preview.summary(None, self.baseline.as_deref());
+            return Some(match preview.offer() {
+                Some(r) => format!("{} · {details}", r.tag),
+                None => "No compatible release".into(),
+            });
         }
+        if let Some(why) = self.unavailable() { return Some(why.into()); }
         self.from.as_ref().filter(|_| github::index::enabled()).map(|_| "Not reviewed · Permissions unavailable".into())
     }
 

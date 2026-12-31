@@ -25,7 +25,12 @@ final class AgentModel: ObservableObject {
     /// Mac's chats, and Inkling never answers in it. A phone that shows the Mac's chats is answered by the one
     /// engine (MacChat.shared) and never uses this.
     private(set) lazy var typedChat: MacChat = {
-        let chat = MacChat.forDevice(codexHome: codexHome, deviceSupport: support, appSupport: host.support)
+        let chat = MacChat.forDevice(
+            codexHome: codexHome,
+            deviceSupport: support,
+            appSupport: host.support,
+            deviceTarget: { [weak self] in (self?.phone?.key, self?.phone?.isEmulator == true) }
+        )
         chat.onTurnEnded = { [weak self] in DispatchQueue.main.async { self?.drainHandsetTexts() } }
         return chat
     }()
@@ -409,6 +414,7 @@ final class AgentModel: ObservableObject {
 
     /// A worker that stopped or was replaced takes the reply it was writing and its phone tasks with it.
     private func workerEnded() {
+        cancelVoiceAppAPITasks()
         modelPickerReplyInFlight = false
         answeringRoute = nil
         clearReplies()
@@ -744,6 +750,7 @@ final class AgentModel: ObservableObject {
     private var phoneHello = false
     private var helloWatch = HelloWatch()
     @Published private(set) var phoneHelloDone = false
+    private(set) var storeTarget: StoreTarget?
     /// Whether the phone has Python (its hello says); nil until it says.
     private var phonePython: Bool?
     private var phonePythonHTTPS: Bool?
@@ -860,6 +867,24 @@ final class AgentModel: ObservableObject {
     private var opens: [String: (UUID, ([String: Any]) -> Void)] = [:]
     /// Pending phone commands (screenshots, touches, opening apps) waiting for the phone's answer.
     private var phoneCalls: [Int: ([String: Any]) -> Void] = [:]
+    private var appAPICallIDs: Set<Int> = []
+    private var appAPICancelHooks: [Int: (String) -> Void] = [:]
+    private var lateAppAPICancelIDs: Set<Int> = []
+    private var voiceAppAPITasks: [UUID: Task<Void, Never>] = [:]
+    private var builderAppAPITasks: [UUID: Task<Void, Never>] = [:]
+    private(set) var linkSessionEpoch: UInt64 = 0
+
+    private func cancelVoiceAppAPITasks() {
+        let tasks = voiceAppAPITasks.values
+        voiceAppAPITasks.removeAll()
+        for t in tasks { t.cancel() }
+    }
+
+    private func cancelBuilderAppAPITasks() {
+        let tasks = builderAppAPITasks.values
+        builderAppAPITasks.removeAll()
+        for t in tasks { t.cancel() }
+    }
     private var nextPhoneCall = 1
     private var timing: [String: Any] = [:]
     /// --say TEXT (repeatable): typed requests once online, --say-gap seconds apart (default 10).
@@ -2288,6 +2313,7 @@ final class AgentModel: ObservableObject {
     private func cancelBuilding() {
         guard let id = building?.id, building?.cancelled == false else { return }
         building?.cancelled = true
+        cancelBuilderAppAPITasks()
         // (the card loses its Stop key at once)
         tasksRevision &+= 1
         objectWillChange.send()
@@ -2321,6 +2347,7 @@ final class AgentModel: ObservableObject {
 
     /// The build in flight is over, unfinished: its mission goes back to the list and its slot is freed.
     private func interruptCurrentBuild() {
+        cancelBuilderAppAPITasks()
         guard let current = building else { return }
         building = nil
         chatVoiceBuild?.cancel(current.task)
@@ -2531,7 +2558,7 @@ final class AgentModel: ObservableObject {
                     }
                 case "emulator_screenshot", "emulator_status", "emulator_logs", "emulator_apps_list",
                      "emulator_input_tap", "emulator_input_touch", "emulator_input_swipe", "emulator_input_home",
-                     "emulator_ui_tree", "emulator_ui_region_color": break
+                     "emulator_ui_tree", "emulator_ui_region_color", "app_api": break
                 default: return done(CapabilityError.forbidden("This edit only allows building and testing the selected app.").aiToolPayload())
                 }
             }
@@ -2641,22 +2668,34 @@ final class AgentModel: ObservableObject {
                     }
                     normalizedArgs["format"] = "json"
                 }
-                let context = CapabilityExecutionContext(
+                let targetIsEmulator = spec.id == .appApi
+                    ? ((config.hasEmulator && !config.phoneOnly) || self.phone?.isEmulator == true)
+                    : true
+                var context = CapabilityExecutionContext(
                     caller: config.audience,
                     supportDirectory: Emulator.shared.supportDirectory,
                     activeWorkspace: self.building?.edit?.folder ?? self.workspace,
                     localRepo: osRootURL ?? self.host.writableOSRepo,
                     activePhoneKey: self.phone?.key,
-                    isEmulatorTarget: true
+                    isEmulatorTarget: targetIsEmulator
                 )
+                if spec.id == .appApi {
+                    context.appAPISession = Emulator.captureAppAPISession(
+                        isEmulatorTarget: targetIsEmulator,
+                        activePhoneKey: self.phone?.key
+                    )
+                    context.appAPIDeadlineUptimeNs = DispatchTime.now().uptimeNanoseconds &+ AppAPIWire.defaultTimeoutNs
+                }
                 let buildID = self.building?.id
                 let grant = (spec.id == .appsBuild || spec.id == .appsInstall) ? self.building?.voiceWorkspace : nil
-                Task { [normalizedArgs] in
+                let taskID = UUID()
+                let task = Task { [normalizedArgs, context] in
                     let result = await VoiceBuildHistory.$authoring.withValue(grant) {
                         await Emulator.shared.coordinator.executeCodexTool(
                             name: tool, arguments: normalizedArgs, context: context)
                     }
                     await MainActor.run {
+                        self.builderAppAPITasks.removeValue(forKey: taskID)
                         if let buildID, self.building?.id == buildID {
                             if tool == "emulator_apps_build", let package = normalizedArgs["name"] as? String {
                                 self.building?.record(package, failure: BuildFailure(toolResponse: result),
@@ -2675,6 +2714,9 @@ final class AgentModel: ObservableObject {
                         }
                         done(result)
                     }
+                }
+                if spec.id == .appApi {
+                    self.builderAppAPITasks[taskID] = task
                 }
                 return
             }
@@ -3862,6 +3904,7 @@ final class AgentModel: ObservableObject {
     }
 
     private func buildEnded(_ ok: Bool, expectsInstall: Bool = true) {
+        cancelBuilderAppAPITasks()
         guard let b = building else { return }
         building = nil
         if activity == "building" { setActivity("listening") }
@@ -4105,6 +4148,9 @@ final class AgentModel: ObservableObject {
 
     func detach() {
         guard let key = phone?.key else { return }
+        linkSessionEpoch &+= 1
+        cancelVoiceAppAPITasks()
+        cancelBuilderAppAPITasks()
         on(.online(false))
         LocomoServer.shared.revoke(key)
         phone = nil
@@ -4126,15 +4172,37 @@ final class AgentModel: ObservableObject {
                 log(up ? "phone online" : "phone offline")
                 lastPhoneVoiceNotice = nil
             }
+            if online != up || !up {
+                linkSessionEpoch &+= 1
+            }
             if online != up {
                 phoneHello = false
                 phoneVoiceRequest = nil
                 phoneSupportsAppBundleStream = false
                 phoneTakesBuilds = false
                 phoneHelloDone = false
+                storeTarget = nil
                 peer.autoApps = nil
             }
             online = up
+            if !up {
+                cancelVoiceAppAPITasks()
+                if !appAPICallIDs.isEmpty {
+                    let ids = appAPICallIDs
+                    appAPICallIDs.removeAll()
+                    for id in ids {
+                        appAPICancelHooks.removeValue(forKey: id)
+                        phoneCalls.removeValue(forKey: id)?(["result": ["status": "offline"]])
+                    }
+                }
+                if !lateAppAPICancelIDs.isEmpty {
+                    let lateIDs = lateAppAPICancelIDs
+                    lateAppAPICancelIDs.removeAll()
+                    for id in lateIDs {
+                        phoneCalls.removeValue(forKey: id)
+                    }
+                }
+            }
             if let key = phone?.key { host.ownerOS.linkChanged(key) }
             if up { helloWatch.connected(at: Date()) }
             idleSince = up ? nil : Date()
@@ -4981,6 +5049,7 @@ final class AgentModel: ObservableObject {
                 ownerOSPhone = OwnerOSPhone(hello: o)
                 phoneHello = true
                 let firstHello = helloWatch.heard()
+                storeTarget = (o["store_target"] as? String).flatMap(StoreTarget.init)
                 phoneHelloDone = true
                 phoneTakesBuilds = o["build_snapshot"] != nil
                 tellPhoneBuilds()
@@ -5224,7 +5293,12 @@ final class AgentModel: ObservableObject {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.refreshPhoneApps() }
             }
         case "phone_result":
-            if let id = o["id"] as? Int { phoneCalls.removeValue(forKey: id)?(o) }
+            if let id = o["id"] as? Int {
+                appAPICallIDs.remove(id)
+                appAPICancelHooks.removeValue(forKey: id)
+                lateAppAPICancelIDs.remove(id)
+                phoneCalls.removeValue(forKey: id)?(o)
+            }
         case "opened":
             let name = o["name"] as? String ?? ""
             opens.removeValue(forKey: name)?.1(o)
@@ -5248,6 +5322,42 @@ final class AgentModel: ObservableObject {
             return reply(["ok": false, "reason": "Phone controls are offline."])
         }
         worker.chatAction(action, arguments: arguments, reply: reply)
+    }
+
+    @MainActor private func reinstallSavedApp(_ package: String, answer: @escaping ([String: Any]) -> Void) async {
+        guard let key = phone?.key, key == host.physicalPhone?.key, online,
+              let draft = host.promotionService.activePromotion(kind: .app, targetName: package),
+              draft.state == .failed, draft.targetPhoneKey == key, let path = draft.artifactPath else {
+            return answer(["ok": false, "reason": "No failed saved update for this app and phone."])
+        }
+        do {
+            let manifest = try await host.phoneTwinSync.voiceManifest(phoneKey: key)
+            let entries = manifest.apps.filter { $0.safeAppName == package }
+            guard entries.count == 1, let entry = entries.first, online, phone?.key == key,
+                  host.physicalPhone?.key == key, phoneApps.contains(where: { $0.name == package && !$0.builtIn }),
+                  building == nil, host.promotionService.activePromotion(kind: .app, targetName: package)?.id == draft.id,
+                  host.promotionService.promotion(id: draft.id)?.state == .failed else { throw BuildCardHistory.Failure.staleBuild }
+            let file = URL(fileURLWithPath: path)
+            let history = BuildCardHistory(support: host.support, workspace: AgentIsolation.macBuildsDirectory(support: host.support),
+                                           gitExecutable: BuildCardHistory.bundledGit())
+            let data = try Data(contentsOf: file)
+            let receipt = try history.retryReceipt(package: package, phone: key, installedDigest: entry.sha256, bytes: data)
+            let source = PreviewToolBuild(buildID: receipt.buildID, projectID: receipt.projectID, package: package,
+                checkpoint: receipt.checkpoint, artifactSHA256: receipt.artifactSHA256, workspace: workspace, artifact: file)
+            if BuildPlace.decide(host.buildPlaceFacts(.handset(key))).delivery == .card {
+                host.promoteDraftToPhysicalPhone(id: draft.id, forceApprovalCard: true) { ok, text in
+                    answer(["ok": ok, "installed": false, "reason": ok ? BuildPlace.approvalWords : text])
+                }
+                return
+            }
+            log("retrying saved install of \(package), revision \(draft.revision)")
+            installArtifact(.init(name: package, title: draft.title), data: data, args: [:], fromBuilder: false,
+                            origin: nil, sourceBuild: source) { ok, detail in
+                answer(["ok": ok, "installed": ok, "name": package, "reason": detail])
+            }
+        } catch {
+            answer(["ok": false, "reason": "Could not verify the installed app and saved update. " + error.localizedDescription])
+        }
     }
 
     private func call(_ id: Int, _ name: String, _ args: [String: Any]) {
@@ -5289,9 +5399,64 @@ final class AgentModel: ObservableObject {
             return answer(["ok": false, "status": "failed",
                            "reason": "Keep the current app open. Use build_app for the edit or ask which project to use."])
         }
+        if name == "find_apps" {
+            let query = args["query"] as? String ?? ""
+            Task { @MainActor in
+                guard let apps = await AppDirectoryStore.shared.search(query) else {
+                    return answer(["ok": false, "error": "No current verified app catalog. Try again shortly."])
+                }
+                answer(["ok": true, "topic": "violetos", "apps": apps])
+            }
+            return
+        }
         if name == "publishing_allowed" {
             guard let phone, phone.allowPublishing != false else { return answer(["ok": false]) }
             return answer(["ok": true, "namespace": phone.key == host.legacyWorkspaceOwner ? "" : String(phone.key.prefix(12))])
+        }
+        if name == "app_api" {
+            let argsData: Data
+            do {
+                argsData = args.isEmpty
+                    ? Data()
+                    : try JSONSerialization.data(withJSONObject: args, options: [.sortedKeys])
+            } catch {
+                return answer(CapabilityError.invalidArgument("Invalid app_api arguments: \(error.localizedDescription)").httpJSON)
+            }
+            let targetIsEmulator = phone?.isEmulator == true
+            var context = CapabilityExecutionContext(
+                caller: .macChat,
+                supportDirectory: Emulator.shared.supportDirectory,
+                activeWorkspace: workspace,
+                localRepo: host.writableOSRepo,
+                activePhoneKey: phone?.key,
+                isEmulatorTarget: targetIsEmulator
+            )
+            context.appAPISession = Emulator.captureAppAPISession(
+                isEmulatorTarget: targetIsEmulator,
+                activePhoneKey: phone?.key
+            )
+            context.appAPIDeadlineUptimeNs = DispatchTime.now().uptimeNanoseconds &+ AppAPIWire.defaultTimeoutNs
+            let taskID = UUID()
+            let task = Task { @MainActor [weak self, context] in
+                defer { self?.voiceAppAPITasks.removeValue(forKey: taskID) }
+                do {
+                    let payload = try await Emulator.shared.coordinator.execute(
+                        capability: .appApi,
+                        argumentsData: argsData,
+                        context: context
+                    )
+                    if case .json(let data) = payload,
+                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        answer(obj)
+                    } else {
+                        answer(["ok": false, "status": "failed", "errorCode": "invalid_response"])
+                    }
+                } catch {
+                    answer(CapabilityError.from(error).httpJSON)
+                }
+            }
+            voiceAppAPITasks[taskID] = task
+            return
         }
         if name == "emulator_capability" {
             guard UnifiedBuilderPolicy.shouldAllowEmulatorCapabilityCall(
@@ -5372,6 +5537,9 @@ final class AgentModel: ObservableObject {
                 }, "free_kilobytes": (self.phoneAppsFreeBytes ?? 0) / 1024,
                    "python_installed": self.phoneAppsPythonInstalled ?? false])
             }
+        case "reinstall_app":
+            let package = args["name"] as? String ?? ""
+            Task { @MainActor in await self.reinstallSavedApp(package, answer: answer) }
         case "remove_app":
             let app = args["name"] as? String ?? ""
             removals[app] = { o in
@@ -6656,6 +6824,92 @@ final class AgentModel: ObservableObject {
         link.send(["t": "phone", "id": callId, "action": "gesture", "args": ["points": points]])
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
             self?.phoneCalls.removeValue(forKey: callId)?(["result": ["status": "timeout", "reason": "Gesture timed out"]])
+        }
+    }
+
+    /// Sends one `#315` `app_api` verb (`discover`, `call`, `result`, `cancel`) over this paired
+    /// phone's authenticated `link`, scoped strictly to `(expectedPhoneKey, expectedEpoch)`.
+    /// Cancellation-aware; if a `call` verb times out or is cancelled before `phone_result` arrives,
+    /// a late-arrival handler cancels any late-allocated request ID on the same device session.
+    @MainActor
+    func sendAppAPIVerb(
+        _ args: [String: Any],
+        expectedPhoneKey: String,
+        expectedEpoch: UInt64,
+        timeout: TimeInterval = 5
+    ) async -> [String: Any] {
+        guard online, phone?.key == expectedPhoneKey, linkSessionEpoch == expectedEpoch else {
+            return ["status": "offline"]
+        }
+        guard !Task.isCancelled else {
+            return ["status": "cancelled"]
+        }
+        let rpcID = nextPhoneCall
+        nextPhoneCall += 1
+        let isCallStart = (args["verb"] as? String) == "call"
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<[String: Any], Never>) in
+                if Task.isCancelled {
+                    cont.resume(returning: ["status": "cancelled"])
+                    return
+                }
+                guard self.online, self.phone?.key == expectedPhoneKey, self.linkSessionEpoch == expectedEpoch else {
+                    cont.resume(returning: ["status": "offline"])
+                    return
+                }
+                self.appAPICallIDs.insert(rpcID)
+                var settled = false
+                let finish: ([String: Any], Bool) -> Void = { [weak self] packet, installLateCancel in
+                    guard !settled else { return }
+                    settled = true
+                    self?.appAPICallIDs.remove(rpcID)
+                    self?.appAPICancelHooks.removeValue(forKey: rpcID)
+                    if installLateCancel, isCallStart, let self,
+                       self.online, self.phone?.key == expectedPhoneKey, self.linkSessionEpoch == expectedEpoch {
+                        self.lateAppAPICancelIDs.insert(rpcID)
+                        self.phoneCalls[rpcID] = { [weak self] latePacket in
+                            guard let self,
+                                  self.online,
+                                  self.phone?.key == expectedPhoneKey,
+                                  self.linkSessionEpoch == expectedEpoch,
+                                  let lateResult = latePacket["result"] as? [String: Any],
+                                  case let .started(lateReqID) = AppAPIWire.parsePhoneCall(lateResult) else { return }
+                            let cancelID = self.nextPhoneCall
+                            self.nextPhoneCall += 1
+                            self.link.send([
+                                "t": "phone",
+                                "id": cancelID,
+                                "action": "app_api",
+                                "args": ["verb": "cancel", "id": NSNumber(value: lateReqID)],
+                            ])
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                            guard let self, self.lateAppAPICancelIDs.remove(rpcID) != nil else { return }
+                            self.phoneCalls.removeValue(forKey: rpcID)
+                        }
+                    }
+                    let result = packet["result"] as? [String: Any] ?? ["status": "failed"]
+                    cont.resume(returning: result)
+                }
+                self.phoneCalls[rpcID] = { packet in
+                    finish(packet, false)
+                }
+                self.appAPICancelHooks[rpcID] = { [weak self] reason in
+                    self?.phoneCalls.removeValue(forKey: rpcID)
+                    finish(["result": ["status": reason]], true)
+                }
+                self.link.send(["t": "phone", "id": rpcID, "action": "app_api", "args": args])
+                DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                    guard let self else { return }
+                    self.appAPICancelHooks.removeValue(forKey: rpcID)?("timeout")
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.appAPICancelHooks.removeValue(forKey: rpcID)?("cancelled")
+            }
         }
     }
 

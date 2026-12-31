@@ -128,6 +128,28 @@ the starter listings, even on errors. Verify the combined site and the new
 client on the rollout image before deleting the old code and retiring the
 empty-pin build. Do not switch to an unsigned fallback on outages.
 
+## Choosing releases and updates
+
+Get offers the newest compatible Reviewed release first. If a newer
+developer release has different bytes and has not been reviewed, choose it
+on the app page to see its status before pressing Get. If no Reviewed build
+is available, Get offers the developer release with its own status.
+
+The Store saves the update preference after a successful install. Reviewed
+installs default to Reviewed releases only. Choosing an unreviewed release
+follows developer releases, including ones which later earn review. Changing
+Updates on the app page changes future suggestions without replacing the
+installed version. If the newest Reviewed release is older, the Store waits.
+An identical download gaining review changes its badge without a reinstall.
+
+Update is a manual action. Suggestions require a different digest and an
+increasing numeric tag (one to three components, optional leading v).
+When publication dates are available they must advance too. For ambiguous
+versions, use explicit version selection on the phone. The phone uses
+Runtime’s download digest to match Store receipts. The Mac keeps separate
+Preview receipts. Losing the signed catalog never authorizes a fallback
+update for an installation with a saved Store preference.
+
 ## Installation
 
 The Store's application page can browse up to eight recent GitHub releases from the
@@ -221,13 +243,23 @@ release runs on ([SDK and runtime policies](../README.md#sdk-and-runtime-policie
 }
 ```
 
-Use the number of the app manifest's `min-api:` line. On a phone whose API
-level is lower, the Store refuses the release before downloading it and says
-that it needs a newer VioletOS. A descriptor without `min_api` is offered to
-every phone. The Store does not then look for an older release that would
-run: the owner picks one on the application page. The Open Runtime applies
-the manifest's line itself when the app is started, so a release that leaves
-`min_api` out of its descriptor is still not run on a system below it.
+Use the same minimum API in the descriptor and the app manifest. Store
+checks both, including a manifest with no descriptor. It skips builds that
+cannot run on the target and applies the chosen review preference to the
+remaining releases. It never suggests a downgrade.
+
+Declare mandatory features on a separate manifest line, for example
+`requires: camera, gpu`. Use only features without which the app cannot
+work. The other supported names are `bluetooth`, `phone`, `preview`, `python`
+and `musl`. A camera permission in `caps` alone allows an optional feature.
+The requirement grants no permission. Python scripts and native programs
+using the musl loader also carry an implicit dependency on their interpreter.
+
+The phone and Mac gallery check the actual target before enabling Get.
+Preview and a connected handset can have different capabilities. Opening
+Preview, reconnecting the phone, refreshing the catalog or freeing space
+may change the result. The installer checks the staged program before
+replacing the installed copy.
 
 ## Credential-bound updates
 

@@ -1452,7 +1452,8 @@ mod responsiveness_tests {
         agent.on_json(json!({"t":"twin_manifest", "id":77}));
         entered.recv_timeout(Duration::from_secs(1)).unwrap();
         agent.bundle_stage_path = std::env::temp_dir().join(format!("combined-bundle-{}.stage", std::process::id())).display().to_string();
-        agent.sys_hook = Box::new(|_| "ok\n".into());
+        // Apps install without a question here (Settings), so the bundle streams at once.
+        agent.sys_hook = Box::new(|line| if line == "get fp.agentAutoApps" { "on\n" } else { "ok\n" }.into());
         let raw = crate::bundle_install::format::encode_with("bin/game", "", &[("bin/game",0o755,b"game")],true).unwrap();
         let digest = crate::secure::hex(&crate::secure::sha256(&[&raw]));
         agent.on_json(json!({"t":"install", "encoding":"vbdl1", "name":"game", "title":"Game", "request":"combined",

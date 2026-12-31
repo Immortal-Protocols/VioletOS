@@ -55,7 +55,7 @@ Then, from the repository root, first as `violet-relay-staging` and, once a phon
 ```sh
 gcloud run deploy violet-relay-staging --project=chariot-500921 --region=us-central1 \
   --source=tools/chariot-relay --port=8080 --min=2 --max=10 \
-  --no-cpu-throttling --concurrency=500 --timeout=600 --no-invoker-iam-check \
+  --no-cpu-throttling --concurrency=500 --timeout=3600 --no-invoker-iam-check \
   --service-account=violet-relay@chariot-500921.iam.gserviceaccount.com \
   --set-secrets=REDIS_URL=violet-relay-redis-url:latest \
   --network=default --subnet=default --vpc-egress=private-ranges-only
@@ -63,9 +63,11 @@ gcloud run deploy violet-relay-staging --project=chariot-500921 --region=us-cent
 
 Staging and production must not share a room, or a client on one would replace its other self on the other; a phone and a Mac paired on the staging URL have a room of their own.
 
-During a deploy, sockets stay on the old revision until they reach the timeout. Between two revisions of this service that does not matter. When moving from or back to `relay.py`, whose rooms are its own, a pair can be apart until both ends have reconnected, up to 10 minutes.
+During a deploy, sockets stay on the old revision until they reach the timeout. Between two revisions of this service that does not matter. When moving from or back to `relay.py`, whose rooms are its own, a pair can be apart until both ends have reconnected, up to the old revision's timeout.
 
-**Keep the timeout short and more than one instance.** On December 9 and 29, 2026 Cloud Run stopped sending connections to a healthy instance until its last WebSocket ended. With `--max=1` and a 60-minute timeout every new connection got 429 "Rate exceeded", for 43 minutes the first time. The cause is not known; [others have seen it](https://discuss.google.dev/t/cloud-run-stops-routing-requests-to-a-healthy-instance-after-an-abruptly-rejected-websocket-upgrade/402422) after a WebSocket upgrade that was dropped without an HTTP answer, so the service always gives one.
+**Keep the timeout at 60 minutes and more than one instance.** Cloud Run cuts every WebSocket at the timeout, 60 minutes at most, and apps from before [resuming](../../docs/agent-protocol.md#records) then end their voice conversation and their direct path; newer ones go on after a second or two. A 10-minute timeout did that to everyone on December 29 and 30, 2026. It was there because on December 9 and 29 Cloud Run stopped sending connections to a healthy instance until its last WebSocket ended: with `--max=1` every new connection got 429 "Rate exceeded", for 43 minutes the first time. With more instances the others should take new connections. The cause is not known; [others have seen it](https://discuss.google.dev/t/cloud-run-stops-routing-requests-to-a-healthy-instance-after-an-abruptly-rejected-websocket-upgrade/402422) after a WebSocket upgrade that was dropped without an HTTP answer, so the service always gives one.
+
+**Alerts.** Cloud Monitoring checks `/health` every minute from several regions (uptime check "Violet relay health"). The alert policy "Violet relay is down" sends mail when more than one region has failed for 2 minutes; add people under its notification channels.
 
 The custom domain mapping is `relay.chariots.sh`. It requires a CNAME named `relay` pointing to `ghs.googlehosted.com.` in the `chariots.sh` zone. To recreate or inspect the mapping:
 

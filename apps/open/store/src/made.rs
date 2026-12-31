@@ -1,9 +1,6 @@
-//! What its owner made, in figures (the page of one of "Made by me"). There is one source: GitHub counts how often each release's
-//! program is fetched. (Of what somebody else made it is asked and kept in the same way as long as that is on this phone: there may be a newer one of it.) What it said last is kept in
-//! /data with the time it is from, so the figures are there at once, without a
-//! network, and while GitHub answers no more questions (without an account it takes 60 an hour from one place). One count a day
-//! is kept too: what came since yesterday and in the last 7 days is worked out from that, and said only once there is something
-//! to compare with. Nothing here draws or asks the network, so all of it can be checked.
+//! Daily download counts and release history from the signed Store catalog.
+//! Repositories added separately by URL retain the legacy live reader.
+//! Daily comparisons use the sample time in the phone's local time zone.
 use crate::github::{json, pick_release_asset, versions, TargetArch};
 use std::collections::BTreeMap;
 
@@ -24,15 +21,25 @@ pub struct Release {
     /// When it came out, seconds since 1970.
     pub at: i64,
     /// How often its programs were fetched.
-    pub downloads: u64,
+    pub downloads: Option<u64>,
     /// There is a build of it for this phone, and it can still be had from here.
     pub fits: bool,
     /// What its maker says is new in it (`news`).
     pub news: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Sample {
+    #[default]
+    Live,
+    Daily(u64),
+    Truncated,
+    Unknown,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Figures {
+    pub sample: Sample,
     /// The newest first.
     pub releases: Vec<Release>,
     /// Of the program this phone would get; 0: there is none for it.
@@ -75,19 +82,28 @@ pub fn releases(raw: &[u8], id: &str) -> Option<Figures> {
     let release = |(n, r): (usize, &json::Val)| Release {
         tag: text(r, "tag_name").split_whitespace().collect(),
         at: seconds(&text(r, "published_at")),
-        downloads: fetched(r),
+        downloads: Some(fetched(r)),
         fits: n < versions::VERSION_LIMIT && versions::fits(r, id),
         news: news(&text(r, "body")),
     };
+    let all = grouped(live.map(release));
+    Some(Figures {
+        releases: all,
+        size: pick_release_asset(raw, id, TargetArch::current()).ok().flatten().map_or(0, |a| a.size),
+        ..Figures::default()
+    })
+}
+
+fn grouped(rows: impl Iterator<Item = Release>) -> Vec<Release> {
     // (what came out twice under one number, once for each kind of phone, is one version: fetched as often as both, and known by the one that fits this phone)
     let mut all: Vec<Release> = Vec::new();
-    for r in live.map(release).filter(|r| !r.tag.is_empty()) {
+    for r in rows.filter(|r| !r.tag.is_empty()) {
         match all.iter_mut().find(|a| crate::front::version(&a.tag) == crate::front::version(&r.tag)) {
             Some(a) => {
                 if r.fits && !a.fits {
                     (a.tag, a.fits) = (r.tag, true);
                 }
-                a.downloads += r.downloads;
+                a.downloads = a.downloads.zip(r.downloads).and_then(|(a, b)| a.checked_add(b));
                 if a.news.is_empty() {
                     a.news = r.news;
                 }
@@ -95,11 +111,49 @@ pub fn releases(raw: &[u8], id: &str) -> Option<Figures> {
             None => all.push(r),
         }
     }
-    Some(Figures {
-        releases: all,
-        size: pick_release_asset(raw, id, TargetArch::current()).ok().flatten().map_or(0, |a| a.size),
-        ..Figures::default()
-    })
+    all
+}
+
+/// Rates and history come from the daily sample. Only the current verified
+/// selection can supply an install action, including releases newer than the sample.
+pub fn signed<'a>(
+    stats: Option<&violet::store_index::Statistics>,
+    choices: impl Iterator<Item = (&'a str, &'a str, bool)>,
+    offer: Option<(&str, u64)>,
+) -> Figures {
+    let mut rows = BTreeMap::new();
+    let mut sample = Sample::Unknown;
+    let mut at = 0;
+    if let Some(stats) = stats {
+        at = stats.sampled_at as i64;
+        // The first schema-1 snapshots have counts but no dates or notes.
+        for (tag, n) in &stats.downloads {
+            rows.insert(tag.as_str(), Release { tag: tag.clone(), downloads: Some(*n), ..Release::default() });
+        }
+        for h in &stats.history {
+            let row = rows.entry(&h.tag).or_insert_with(|| Release { tag: h.tag.clone(), ..Release::default() });
+            row.at = seconds(&h.published_at);
+            row.news = news(&h.notes);
+        }
+        sample = if stats.truncated {
+            Sample::Truncated
+        } else {
+            rows.values().try_fold(0u64, |total, r| total.checked_add(r.downloads?))
+                .map_or(Sample::Unknown, Sample::Daily)
+        };
+    }
+    for (tag, date, fits) in choices {
+        let row = rows.entry(tag).or_insert_with(|| Release { tag: tag.into(), ..Release::default() });
+        row.at = seconds(date);
+        row.fits = fits;
+    }
+    let mut rows: Vec<_> = rows.into_values().filter(|r| !r.tag.contains(char::is_whitespace)).collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.at));
+    let releases = grouped(rows.into_iter());
+    // The size fallback in which() identifies only the newest version.
+    // A Reviewed offer may be older than the latest developer build.
+    let size = offer.filter(|(tag, _)| releases.first().is_some_and(|r| r.tag == *tag)).map_or(0, |(_, n)| n);
+    Figures { releases, size, at, sample, ..Figures::default() }
 }
 
 /// What a maker wrote about a release (Markdown) as plain sentences, as many of the first ones as a page has room for. Headings, pictures and
@@ -183,8 +237,12 @@ pub fn known(mine: &[Told], today: i64) -> String {
         if let Some(recent) = figures.recent(today) {
             out += &format!("late\t{today}\t{recent}\n");
         }
+        if figures.sample != Sample::Live {
+            // The wire format limits detail to 30 versions. Never sum this subset as a lifetime count.
+            out += &format!("sample\t{}\n", field(figures.total()));
+        }
         for r in figures.releases.iter().take(30) {
-            out += &format!("release\t{}\t{}\t{}\t{}\t{}\n", crate::front::version(&r.tag), r.at, r.downloads, u8::from(r.fits), r.news);
+            out += &format!("release\t{}\t{}\t{}\t{}\t{}\n", crate::front::version(&r.tag), r.at, field(r.downloads), u8::from(r.fits), r.news);
         }
     }
     out
@@ -201,9 +259,17 @@ pub fn seconds(time: &str) -> i64 {
     }
 }
 
+fn field(count: Option<u64>) -> String {
+    count.map_or_else(|| "-".into(), |n| n.to_string())
+}
+
 impl Figures {
-    pub fn total(&self) -> u64 {
-        self.releases.iter().map(|r| r.downloads).sum()
+    pub fn total(&self) -> Option<u64> {
+        match self.sample {
+            Sample::Daily(n) => Some(n),
+            Sample::Unknown | Sample::Truncated => None,
+            Sample::Live => self.releases.iter().try_fold(0u64, |total, r| total.checked_add(r.downloads?)),
+        }
     }
 
     /// What My Violet is told of it (`fp.mine.ID.out`, `.by`: apps/open/myviolet/src/facts.rs reads it): how often it was fetched, its stars
@@ -217,23 +283,28 @@ impl Figures {
         let mut by = String::new();
         for r in self.releases.iter().take(7) {
             let version = crate::front::version(&r.tag);
-            let one = format!("{version}:{}", r.downloads);
+            let Some(downloads) = r.downloads else { continue };
+            let one = format!("{version}:{downloads}");
             // (a tag that would be read as two says nothing)
             if version.contains([',', ':']) || by.len() + 1 + one.len() > ROOM {
                 break;
             }
             by = if by.is_empty() { one } else { format!("{one},{by}") };
         }
-        Some([format!("{}|{stars}|{forks}", self.total()), by])
+        Some([format!("{}|{stars}|{forks}", self.total()?), by])
     }
 
     /// What came since the day it was counted on before today, and in the last week: (how many days that is, how many came).
     /// Nothing to compare with: nothing. A week is counted from the last count that is as old; as long as there is none, from the
     /// oldest there is, under its own day.
     pub fn lately(&self, today: i64) -> Vec<(i64, u64)> {
+        if matches!(self.sample, Sample::Daily(_)) && self.days.last().map(|d| d.0) != Some(today) {
+            return Vec::new();
+        }
         let before: Vec<&(i64, u64)> = self.days.iter().filter(|d| d.0 < today).collect();
         let (Some(last), Some(first)) = (before.last(), before.first()) else { return Vec::new() };
-        let since = |d: &(i64, u64)| (today - d.0, self.total().saturating_sub(d.1));
+        let Some(total) = self.total() else { return Vec::new() };
+        let since = |d: &(i64, u64)| (today - d.0, total.saturating_sub(d.1));
         let week = before.iter().rev().find(|d| today - d.0 >= 7).unwrap_or(first);
         let mut out = vec![since(last)];
         if week.0 != last.0 {
@@ -364,7 +435,7 @@ impl Kept {
                         if more.is_empty() {
                             f.at = 0;
                         }
-                        f.releases.push(Release { tag: tag.to_string(), at: number(2), downloads: number(3).max(0) as u64, fits: more.first() == Some(&"1"), news: more.get(1).map_or(String::new(), |n| n.to_string()) });
+                        f.releases.push(Release { tag: tag.to_string(), at: number(2), downloads: p[3].parse().ok(), fits: more.first() == Some(&"1"), news: more.get(1).map_or(String::new(), |n| n.to_string()) });
                     }
                 }
                 ["day", _, _] => {
@@ -385,7 +456,7 @@ impl Kept {
         let mut out = String::new();
         for (repo, f) in &self.all {
             out.push_str(&format!("app\t{repo}\t{}\t{}\n", f.at, f.size));
-            f.releases.iter().for_each(|r| out.push_str(&format!("release\t{}\t{}\t{}\t{}\t{}\n", r.tag, r.at, r.downloads, u8::from(r.fits), r.news)));
+            f.releases.iter().for_each(|r| out.push_str(&format!("release\t{}\t{}\t{}\t{}\t{}\n", r.tag, r.at, field(r.downloads), u8::from(r.fits), r.news)));
             f.days.iter().for_each(|(day, n)| out.push_str(&format!("day\t{day}\t{n}\n")));
         }
         self.builds.iter().for_each(|(id, (bytes, at))| out.push_str(&format!("build\t{id}\t{bytes}\t{at}\n")));
@@ -402,12 +473,34 @@ impl Kept {
         self.all.get(&repo.to_lowercase())
     }
 
+    /// Persist only the daily totals for followed signed projects. Names can be
+    /// reused, so keep these separate from old path-keyed GitHub observations.
+    pub fn samples<'a>(&mut self, rows: impl Iterator<Item = (String, &'a mut Figures)>, clock: &Clock) {
+        let mut changed = false;
+        for (source, figures) in rows {
+            let Sample::Daily(total) = figures.sample else { continue };
+            let saved = self.all.entry(format!("@{source}")).or_default();
+            if figures.at > saved.at {
+                let day = clock.day(figures.at);
+                saved.days.retain(|d| d.0 < day);
+                saved.days.push((day, total));
+                saved.days.drain(..saved.days.len().saturating_sub(DAYS));
+                saved.at = figures.at;
+                changed = true;
+            }
+            if figures.at == saved.at {
+                figures.days.clone_from(&saved.days);
+            }
+        }
+        if changed { self.save(); }
+    }
+
     /// GitHub said this of `repo` now, on day `today` of the phone's own: the last count of a day is the one that stays.
     pub fn learn(&mut self, repo: &str, new: Figures, now: i64, today: i64) {
         let mut days = self.all.remove(&repo.to_lowercase()).map(|f| f.days).unwrap_or_default();
         // (a clock that was set back: what lies ahead of it is no day before today)
         days.retain(|d| d.0 < today);
-        days.push((today, new.total()));
+        if let Some(total) = new.total() { days.push((today, total)); }
         let from = days.len().saturating_sub(DAYS);
         self.all.insert(repo.to_lowercase(), Figures { at: now, days: days.split_off(from), ..new });
         self.save();

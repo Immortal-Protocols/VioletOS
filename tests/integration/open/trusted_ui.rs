@@ -255,7 +255,6 @@ pub fn unlock(entropy: &mut super::entropy::Drbg) -> Option<sysui::Info> {
             match k.seal {
                 1 => crate::log!("/data: metadata checked against the integrity record"),
                 2 => crate::log!("/data: integrity record made (none was there)"),
-                3 => crate::log!("/data: integrity record made again: a build without integrity wrote /data since"),
                 _ => {}
             }
             Some(sysui::Info { pin_set: k.pin_set, ..Default::default() })
@@ -336,7 +335,8 @@ impl Runtime {
     /// trusted_ui.rs `caller`.
     pub fn caller(&self, i: usize) -> sysui::Caller {
         let path = self.apps[i].as_ref().map_or("", |a| a.path.as_str());
-        let image = self.apps[i].as_ref().is_some_and(|a| !a.new_hash) && !self.fs.from_layer(path);
+        // (a program over the image's with `new_hash` false is one that overlay.rs or hotswap.rs vouches for: `is_authentic_layer`)
+        let image = self.apps[i].as_ref().is_some_and(|a| !a.new_hash);
         let is = |p: &str| image && path == p;
         let (home, settings, agent) = (is(super::HOME_APP), is(super::SETTINGS_APP), is(super::INSTALLER));
         let edge = is("/apps/topedge");
@@ -350,6 +350,7 @@ impl Runtime {
             store: is("/apps/store"),
             edge,
             usb: with(|s| s.usb),
+            own: if image { path.strip_prefix("/apps/").map_or(0, sysui::own) } else { 0 },
             locked: locked(),
             covered,
         }

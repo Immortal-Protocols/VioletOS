@@ -581,6 +581,41 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         )
     }
 
+    /// Captures the live device session at tool-call entry so a queued or in-flight `app_api`
+    /// call stays bound to its originally selected device session for its entire lifetime.
+    /// Must be invoked on the main thread when inspecting physical phone tenants.
+    static func captureAppAPISession(
+        isEmulatorTarget: Bool,
+        activePhoneKey: String?
+    ) -> AppAPISessionBinding {
+        if isEmulatorTarget {
+            return capturePreviewAppAPISession()
+        }
+        let host = AppDelegate.shared
+        let candidate: AgentModel?
+        if let requestedKey = activePhoneKey {
+            candidate = host.tenants[requestedKey].flatMap { $0.phone?.isEmulator == true ? nil : $0 }
+        } else {
+            candidate = host.physicalTenant
+        }
+        guard let tenant = candidate,
+              tenant.online,
+              let key = tenant.phone?.key else {
+            return .unavailable(errorCode: "offline")
+        }
+        return .physical(phoneKey: key, linkEpoch: tenant.linkSessionEpoch)
+    }
+
+    /// Thread-safe Preview session snapshot for off-MainActor HTTP control requests.
+    static func capturePreviewAppAPISession() -> AppAPISessionBinding {
+        let shm = Emulator.shared.ramInspector.shmRing
+        let session = shm.currentSessionId
+        guard shm.isGuestReady, session != 0 else {
+            return .unavailable(errorCode: "unavailable")
+        }
+        return .preview(sessionID: session)
+    }
+
     func makeExecutionContext(
         caller: CapabilityAudience,
         activeWorkspace: URL? = nil,
@@ -588,7 +623,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     ) -> CapabilityExecutionContext {
         let localRepo = resolvedOSWorkspaceURL
         let snap = snapshotHostMetadata()
-        return CapabilityExecutionContext(
+        var ctx = CapabilityExecutionContext(
             caller: caller,
             supportDirectory: supportDirectory,
             activeWorkspace: activeWorkspace ?? snap.workspace,
@@ -596,6 +631,9 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             activePhoneKey: activePhoneKey ?? snap.phoneKey,
             isEmulatorTarget: true
         )
+        ctx.appAPISession = Self.capturePreviewAppAPISession()
+        ctx.appAPIDeadlineUptimeNs = DispatchTime.now().uptimeNanoseconds &+ AppAPIWire.defaultTimeoutNs
+        return ctx
     }
 
     @MainActor
@@ -4270,6 +4308,67 @@ extension Emulator {
             }
             return .json(try Self.encodeCapabilityJSONObject(out))
 
+        case .appApi:
+            let input = try Self.decodeCapabilityInput(AppAPIInput.self, from: argumentsData)
+            let binding: AppAPISessionBinding
+            if let captured = context.appAPISession {
+                binding = captured
+            } else {
+                binding = await MainActor.run {
+                    Self.captureAppAPISession(
+                        isEmulatorTarget: context.isEmulatorTarget,
+                        activePhoneKey: context.activePhoneKey
+                    )
+                }
+            }
+            let transport: any AppAPITransport
+            switch binding {
+            case let .unavailable(errorCode):
+                return .json(try Self.encodeCapabilityJSONObject([
+                    "ok": false,
+                    "status": "failed",
+                    "errorCode": errorCode,
+                ]))
+            case let .preview(session):
+                let shm = ramInspector.shmRing
+                guard shm.isGuestReady, shm.currentSessionId == session else {
+                    return .json(try Self.encodeCapabilityJSONObject([
+                        "ok": false,
+                        "status": "failed",
+                        "errorCode": "disconnected",
+                    ]))
+                }
+                transport = PreviewAppAPITransport(shmRing: shm, ownerSession: session)
+            case let .physical(phoneKey, epoch):
+                let tenant: AgentModel? = await MainActor.run {
+                    let host = AppDelegate.shared
+                    guard let candidate = host.tenants[phoneKey],
+                          candidate.phone?.isEmulator != true,
+                          candidate.online,
+                          candidate.phone?.key == phoneKey,
+                          candidate.linkSessionEpoch == epoch else { return nil }
+                    return candidate
+                }
+                guard let tenant else {
+                    return .json(try Self.encodeCapabilityJSONObject([
+                        "ok": false,
+                        "status": "failed",
+                        "errorCode": "disconnected",
+                    ]))
+                }
+                transport = PhysicalPhoneAppAPITransport(
+                    tenant: tenant,
+                    phoneKey: phoneKey,
+                    epoch: epoch
+                )
+            }
+            let out = try await AppAPIExecutor.execute(
+                input: input,
+                transport: transport,
+                deadlineUptimeNs: context.appAPIDeadlineUptimeNs
+            )
+            return .json(try Self.encodeCapabilityJSONObject(out))
+
         case .uiMacSendChat:
             guard let obj = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
                   let text = obj["text"] as? String else {
@@ -4527,6 +4626,107 @@ extension Emulator {
 
         case .status, .osStatus, .osInitfsList, .screenshot, .logs, .appsList, .glassStatus, .shmStats, .capabilitiesList, .uiTree, .uiRegionColor, .uiMacWindowScreenshot, .twinStatus:
             throw CapabilityError.internalError("Fast-read capability '\(capability.rawValue)' routed to execute().")
+        }
+    }
+
+    private struct PreviewAppAPITransport: AppAPITransport, @unchecked Sendable {
+        let shmRing: EmulatorShmRing
+        let ownerSession: UInt32
+        var maxRequestBytes: Int { AppAPIWire.maxPreviewPayloadBytes }
+
+        func isOwnerValid() async -> Bool {
+            shmRing.isGuestReady && shmRing.currentSessionId == ownerSession
+        }
+
+        private func query(
+            _ command: String,
+            timeoutMs: Int = 2500,
+            cancelLateCallStart: Bool = false
+        ) async throws -> String {
+            guard await isOwnerValid() else { return "error disconnected\n" }
+            let ring = shmRing
+            let session = ownerSession
+            let onLate: (@Sendable (ShmCmdResult) -> Void)? = cancelLateCallStart ? { @Sendable (lateRes: ShmCmdResult) in
+                guard lateRes.ok else { return }
+                let text = String(decoding: lateRes.data, as: UTF8.self)
+                if case let .started(lateID) = AppAPIWire.parseShmCall(text) {
+                    _ = ring.shellQuery("app-api cancel \(lateID)", timeoutMs: 1000, expectedSession: session)
+                }
+            } : nil
+            let res = await Task.detached(priority: .userInitiated) {
+                ring.shellQuery(command, timeoutMs: timeoutMs, expectedSession: session, onLateResponse: onLate)
+            }.value
+            if res.status == ShmCmdResult.sessionChanged.status {
+                return "error disconnected\n"
+            }
+            if res.status == -110 {
+                return "error timeout\n"
+            }
+            guard res.ok else {
+                throw CapabilityError.unavailable(res.errorMessage ?? "App API transport query failed.")
+            }
+            return String(decoding: res.data, as: UTF8.self)
+        }
+
+        func discover() async throws -> AppAPIDiscoverReply {
+            AppAPIWire.parseShmDiscover(try await query("app-api discover"))
+        }
+
+        func startCall(pid: UInt32, method: String, payloadWire: String) async throws -> AppAPICallStartReply {
+            AppAPIWire.parseShmCall(try await query("app-api call \(pid) \(method) \(payloadWire)", cancelLateCallStart: true))
+        }
+
+        func pollResult(id: UInt64) async throws -> AppAPIResultReply {
+            AppAPIWire.parseShmResult(try await query("app-api result \(id)"))
+        }
+
+        func cancel(id: UInt64) async {
+            guard await isOwnerValid() else { return }
+            let ring = shmRing
+            let session = ownerSession
+            _ = await Task.detached(priority: .userInitiated) {
+                ring.shellQuery("app-api cancel \(id)", timeoutMs: 1000, expectedSession: session)
+            }.value
+        }
+    }
+
+    private struct PhysicalPhoneAppAPITransport: AppAPITransport, @unchecked Sendable {
+        weak var tenant: AgentModel?
+        let phoneKey: String
+        let epoch: UInt64
+        var maxRequestBytes: Int { AppAPIWire.maxPhonePayloadBytes }
+
+        func isOwnerValid() async -> Bool {
+            await MainActor.run {
+                guard let tenant else { return false }
+                return tenant.online && tenant.phone?.key == phoneKey && tenant.linkSessionEpoch == epoch
+            }
+        }
+
+        private func send(_ args: [String: Any], timeout: TimeInterval = 5) async -> [String: Any] {
+            guard let tenant else { return ["status": "offline"] }
+            return await tenant.sendAppAPIVerb(args, expectedPhoneKey: phoneKey, expectedEpoch: epoch, timeout: timeout)
+        }
+
+        func discover() async throws -> AppAPIDiscoverReply {
+            AppAPIWire.parsePhoneDiscover(await send(["verb": "discover"]))
+        }
+
+        func startCall(pid: UInt32, method: String, payloadWire: String) async throws -> AppAPICallStartReply {
+            AppAPIWire.parsePhoneCall(await send([
+                "verb": "call",
+                "pid": Int(pid),
+                "method": method,
+                "payload": payloadWire,
+            ]))
+        }
+
+        func pollResult(id: UInt64) async throws -> AppAPIResultReply {
+            AppAPIWire.parsePhoneResult(await send(["verb": "result", "id": NSNumber(value: id)]))
+        }
+
+        func cancel(id: UInt64) async {
+            _ = await send(["verb": "cancel", "id": NSNumber(value: id)], timeout: 2)
         }
     }
 

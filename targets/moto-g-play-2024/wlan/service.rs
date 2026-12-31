@@ -63,6 +63,7 @@ extern "C" {
     fn yield_cpu();
     fn station_net_uuid(out: *mut u8) -> i32;
     fn fg_cell_qmi_poll();
+    fn fg_cell_qmi_set_wifi(has_address: i32);
     fn fg_cell_bearer_generation() -> u32;
     fn fg_cell_qmi_status(out: *mut FgCellQmiStatus) -> i32;
     fn fg_cell_set_enabled(en: i32);
@@ -433,6 +434,7 @@ impl Radio {
     fn sync_cellular(&mut self) {
         unsafe {
             if let Some(mode) = meter::transition() { fg_cell_set_enabled(mode); }
+            fg_cell_qmi_set_wifi((self.connected != 0 && station_net_has_address() != 0) as i32);
             fg_cell_qmi_poll();
             let gen = fg_cell_bearer_generation();
             let mut st: FgCellQmiStatus = c_zero_init();

@@ -741,7 +741,7 @@ def root_certificates():
 MANIFEST = "manifest.txt"
 CAPS = ("net", "audio-out", "mic", "bluetooth", "camera", "hci", "wifi-admin", "system", "install-apps", "biometrics", "location", "llm", "usb-serial", "phone-data")
 SHARE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,22}")
-SERVE = ("apps", "lan")
+SERVE = ("apps", "lan", "ladybird")
 WHY = 96
 
 
