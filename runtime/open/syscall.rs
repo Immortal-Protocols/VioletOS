@@ -2997,7 +2997,12 @@ impl Runtime {
             }
             chain.push(p);
         }
-        signal::may_signal(ancestor, pid, &chain)
+        super::channels::signal(self.party_of(ancestor), self.party_of(pid), &chain).is_some()
+    }
+    /// Process `pid` as one side of a crossing between apps (channels.rs).
+    fn party_of(&self, pid: u32) -> super::channels::Party<'_> {
+        let owner = self.find_pid(pid).and_then(|(k, _)| self.apps[k].as_ref()).map_or("", |a| a.owner.as_str());
+        super::channels::Party { owner, pid }
     }
     /// The pid whose socket quota app `i` uses (slots.rs): the first
     /// ancestor still running, so a process tree shares one app's share.
