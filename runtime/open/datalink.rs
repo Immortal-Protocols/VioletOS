@@ -44,14 +44,14 @@ pub trait Link {
 
 #[cfg(target_os = "none")]
 mod wire {
+    use super::super::services::{self, Service};
     use super::proto::WINDOW;
     use crate::protocol::Message;
-    /// supervisor.c OPEN_SLOT_FILES, sys.rs FILES_WINDOW.
-    const SLOT: u32 = 27;
+    // The endpoint: services.rs. The window: sys.rs FILES_WINDOW.
     pub struct Wire;
     impl super::Link for Wire {
         fn call(&mut self, m: Message) -> Message {
-            m.call(SLOT)
+            services::call(Service::Files, m)
         }
         fn window(&mut self) -> &mut [u8] {
             unsafe { core::slice::from_raw_parts_mut(super::super::sys::FILES_WINDOW as *mut u8, WINDOW) }
