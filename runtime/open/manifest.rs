@@ -214,7 +214,8 @@ impl Runtime {
         // Only /data's shared files, /tmp's reserved names and the staging file depend on the manifest.
         let needs = path.starts_with("/data/") || path.starts_with("/tmp/.") || path == policy::STAGED;
         let profile = if needs { self.profile(i) } else { Profile::minimal(Origin::Other) };
-        policy::path_rule(&app.owner, &profile, path, write)
+        // The Sentinel's answer, by way of the list of channels (channels.rs).
+        super::channels::file(policy::path_rule(&app.owner, &profile, path, write)).map(|_| ())
     }
 
     /// open(): the path by the namespace, a device node by its capability.
