@@ -1,6 +1,7 @@
 """The stack protector of the services' C (runtime/stack_guard.h): host tests, a second or two."""
 from pathlib import Path
 import re
+import runpy
 import shutil
 import signal
 import subprocess
@@ -79,6 +80,23 @@ class StackGuard(unittest.TestCase):
         play = (REPO / "targets/moto-g-play-2024/build.py").read_text()
         for call in ("supplicant_objects(REPO, out, service)", "ip_objects(REPO, out, [*service,", "radio_tls(REPO, out, service)"):
             self.assertIn(call, play)
+
+    def test_radio_uses_the_service_guard_with_ndk_headers(self):
+        clang = tc.find_llvm_bin("clang", repo=REPO)
+        if not clang:
+            self.skipTest("no clang for AArch64")
+        source = "void use(char *); void f(void) { char buf[32]; use(buf); }"
+        service = violet_arch.service_c(["--target=aarch64-none-elf", "-Oz"])
+        for name in ("build_ip.py", "build_supplicant.py"):
+            with self.subTest(builder=name):
+                flags = runpy.run_path(str(REPO / "targets/moto-g-pure" / name))["android_flags"]
+                self.assertEqual(flags(["--target=arm-none-eabi"]), ["--target=armv7a-linux-androideabi21"])
+                asm = subprocess.check_output(
+                    [clang, *service, *flags(service), "-S", "-x", "c", "-", "-o", "-"],
+                    input=source, text=True)
+                self.assertIn("__stack_chk_guard", asm)
+                self.assertIn("__stack_chk_fail", asm)
+                self.assertNotIn("tpidr_el0", asm.lower())
 
     def test_the_package_build_sees_a_component_that_lost_it(self):
         clang, lld = tc.find_llvm_bin("clang", repo=REPO), tc.find_llvm_bin("ld.lld", repo=REPO)

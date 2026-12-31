@@ -347,6 +347,12 @@ def build_cargo(work, arch="aarch32", board=None, skip=(), *, compact=False):
         profile = [arg for name in PURE_SIZE for arg in ("--config", f'profile.release.package.{name}.opt-level="s"')]
     elif arch == "aarch64" and board != "pure":
         profile = [arg for name in QUICK for arg in ("--config", f"profile.release.package.{name}.opt-level=3")]
+    if not symbols.enabled():
+        # Cargo strips only the debug info of a package with settings of its own
+        # (rust-lang/cargo, `strip = true` in [profile.release]): each such app
+        # took its symbol table to the phone, up to a sixth of it. Say it for each.
+        profile += [arg for folder in members if folder.name not in skip and (folder / "src/main.rs").is_file()
+                    for arg in ("--config", f'profile.release.package.{cargo_package(folder)}.strip="symbols"')]
     subprocess.run([cargo, "build", *profile, "--release", "--target", TARGET, "--features", ",".join(features), *chosen], cwd=ROOT / "apps", env=env, check=True)
     return ROOT / "build/open-cargo" / TARGET / "release"
 
@@ -446,8 +452,11 @@ def build_ladybird(folder, arch="aarch32", *, compact=False):
                    CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1")
     build = ["rustc", "--release", "--locked", "--target", TARGET, "--bin", "ladybird", "--", *map(str, pie_flags(rustc, seal=seal, arch=arch))] if pie() \
         else ["build", "--release", "--locked", "--target", TARGET]
-    if compact and pie():
+    if arch == "aarch64" and pie():
         build.extend(["-C", f"link-arg=-T{ROOT / 'tools/no-unwind.ld'}"])
+        # Its pointers' relocations, a bit each. Ladybird's Rust brings musl 1.2.5,
+        # whose start code reads them; that of the other apps' Rust (1.2.3) does not.
+        build.extend(["-C", "link-arg=--pack-dyn-relocs=relr"])
     subprocess.run([cargo, *build], cwd=folder, env=env, check=True)
     return ROOT / "build/ladybird-cargo" / TARGET / "release/ladybird"
 
@@ -1118,6 +1127,10 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         # (8 Dec) the marker pictures, flattened (tools/import_faceplate.py marks): read at start, as the fonts
         for asset in sorted((ROOT / "apps/lib/violet/marks").glob("*.bin")):
             files[f"etc/marks/{asset.name}"] = (asset.read_bytes(), 0o100444)
+        # the apps' pictures, for the store and for My Violet (apps/lib/violet/src/shop/pics.rs `look`)
+        if any(a.name in ("store", "myviolet") for a in active_apps):
+            for asset in sorted((ROOT / "apps/open/store/looks").glob("*.png")):
+                files[f"etc/looks/{asset.name}"] = (asset.read_bytes(), 0o100444)
         files["etc/words/words.bin"] = ((ROOT / "apps/lib/violet/words/words.bin").read_bytes(), 0o100444)
 
         fixed_ok = set()

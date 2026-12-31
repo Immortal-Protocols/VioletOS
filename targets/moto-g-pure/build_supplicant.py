@@ -4,12 +4,14 @@ from pathlib import Path
 import subprocess
 
 
-def android_target(common):
+def android_flags(common):
     """The NDK target whose libc headers these sources compile against, for the
     architecture `common` builds (AArch32 unless it says aarch64)."""
     if "--target=aarch64-none-elf" in map(str, common):
-        return "--target=aarch64-linux-android21"
-    return "--target=armv7a-linux-androideabi21"
+        # The NDK defaults to Bionic's TLS canary. Radio has no Android TLS
+        # and initializes its own __stack_chk_guard in process_entry.
+        return ["--target=aarch64-linux-android21", "-mstack-protector-guard=global"]
+    return ["--target=armv7a-linux-androideabi21"]
 
 FILES = """
 rsn_supp/wpa rsn_supp/wpa_ie rsn_supp/pmksa_cache
@@ -25,7 +27,7 @@ def objects(repo, out, common, own_crypto=False):
     src = repo / "build/sel4/wpa_supplicant-2.11/src"
     target = out / (("wpa2-lto" if "-flto" in common else "wpa2") + ("-guard" if "-fstack-protector-strong" in common else ""))
     target.mkdir(exist_ok=True)
-    flags = [*common, android_target(common), "-I", src,
+    flags = [*common, *android_flags(common), "-I", src,
              "-I", src / "utils", "-I", repo / "build/sel4/bearssl-0.6/inc", "-Dos_snprintf=station_format_disabled", "-include", Path(__file__).with_name("supplicant_port.h"), "-DCONFIG_NO_STDOUT_DEBUG", "-DCONFIG_NO_RANDOM_POOL",
              "-DCONFIG_CRYPTO_INTERNAL", "-DCONFIG_NO_RC4", "-DCONFIG_INTERNAL_AES", "-DCONFIG_INTERNAL_SHA1", "-DCONFIG_INTERNAL_SHA256",
              "-DCONFIG_INTERNAL_MD5", "-DCONFIG_NO_WPA_MSG", "-DCONFIG_NO_WPA_TRACE",
