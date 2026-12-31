@@ -63,6 +63,10 @@ impl Fs {
     /// truncate() and ftruncate(): ENOENT if there is no such file.
     pub fn resize(&mut self, path: &str, len: u64, now: u32) -> Result<(), i32> {
         match self.writable(path, false, false, now) {
+            Some(data) if len == 0 => {
+                *data = Vec::new();
+                Ok(())
+            }
             Some(data) => super::vma::resize_file(data, len, true),
             None => Err(-2),
         }

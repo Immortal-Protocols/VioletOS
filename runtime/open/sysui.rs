@@ -389,6 +389,8 @@ pub struct Caller {
     pub edge: bool,
     /// USB Diagnostics' "@sys" (handset): the developer at the cable.
     pub usb: bool,
+    /// Which app from the boot image it is (`own`); 0 for an installed one.
+    pub own: u16,
     pub locked: bool,
     /// A prompt, the passcode pad or the lock screen is up.
     pub covered: bool,
@@ -396,43 +398,109 @@ pub struct Caller {
 
 /// Who may give a command: any of these callers (bits), and whether it is
 /// refused while the phone is locked or system UI is up.
-const FRONT: u8 = 1;
-const SYSTEM: u8 = 2;
-const OPENER: u8 = 4;
-const USB: u8 = 8;
-const HOME: u8 = 16;
-const NOT_LOCKED: u8 = 32;
-const NOT_COVERED: u8 = 64;
-const RULES: [(&str, u8); 21] = [
+const FRONT: u16 = 1;
+const SYSTEM: u16 = 2;
+const OPENER: u16 = 4;
+const USB: u16 = 8;
+const HOME: u16 = 16;
+const NOT_LOCKED: u16 = 32;
+const NOT_COVERED: u16 = 64;
+/// Any app from the boot image, in front or not.
+const IMAGE: u16 = 128;
+/// What any app may give, installed ones too, with or without words after it.
+/// abi.rs `SYS_COMMANDS` are the public ones (those with a rule of their own
+/// are below or in `may`); the rest are what the app library uses.
+const ANYONE: &str = "api consent device get get-prefix haptic log memory multitouch notify python-fault running status time wakelock app-api";
+/// Rows of (who, words), kept as the whos and one string with a line for each row: a row
+/// of its own would take 24 bytes, and the Open Runtime's package window is nearly full.
+macro_rules! rows {
+    ($(($who:expr, $words:literal),)*) => { (&[$($who),*], concat!($($words, "\n"),*)) };
+}
+/// Every other command, by what it takes. One that is in no table is refused (`may`).
+const RULES: (&[u16], &str) = rows![
+    // `power` and `installed` are read by the phone's own applications; `meter` and `loop` measure: the cable, and the image's own bench apps.
+    (IMAGE | USB, "power installed meter loop"),
+    // Read by Home, Settings, the top edge, Music, the App Store; by My Violet (`diary`, with `phone-data`) and WireGuard
+    // (`vpn`, with `system`): decide.rs `sys_cap`.
+    (IMAGE, "audio storage store-status store-target store-fit store-artifacts store-verdicts screen-access diary vpn"),
+    (USB, "frames"),
+    (SYSTEM | USB, "wakelocks voice"),
+    (SYSTEM, "bluetooth relay cellular wifi auto-internet consents consent-set shield shield-agent shield-local shield-mode shield-release \
+        update overlay install uninstall bundle-digest support-package ui-tree twin-state twin-apps twin-prefs brightness night warm"),
     // Synthetic touches: never from an app, never onto system UI.
-    ("bench", USB | NOT_COVERED),
+    (USB | NOT_COVERED, "bench"),
     // The Bluetooth host from the Mac (btlink.rs `usb`): a developer's client,
     // a system one (bonds, pairing, connections encrypted with the bonds'
     // keys), so never while the phone is locked.
-    ("bt", USB | NOT_LOCKED),
-    ("open", FRONT | OPENER | USB | NOT_LOCKED | NOT_COVERED),
-    // Out of a place on the page a person touches: from that page alone (and device.rs asks whether it may have Home open something).
-    ("open-here", FRONT | NOT_LOCKED | NOT_COVERED),
-    // What an application of one's own looks like, for the page a person looks at (device.rs `picture_of` says whose, and for whom).
-    ("picture", FRONT | NOT_LOCKED | NOT_COVERED),
-    ("launch", FRONT | OPENER | USB | NOT_LOCKED | NOT_COVERED),
-    ("install-app", FRONT | SYSTEM | NOT_LOCKED | NOT_COVERED),
-    ("home", FRONT | NOT_LOCKED | NOT_COVERED),
-    ("apps", FRONT | NOT_LOCKED | NOT_COVERED),
-    ("volume", FRONT | SYSTEM),
-    ("sound", FRONT | SYSTEM),
-    ("mic", FRONT | NOT_LOCKED),
-    ("lock", FRONT | SYSTEM),
-    ("brightness", SYSTEM),
-    ("night", SYSTEM),
-    ("warm", SYSTEM),
-    ("notifications", HOME | NOT_LOCKED),
-    ("voice", SYSTEM | USB),
+    (USB | NOT_LOCKED, "bt"),
+    (FRONT | OPENER | USB | NOT_LOCKED | NOT_COVERED, "open launch"),
+    // `open-here`: out of a place on the page a person touches, from that page alone (and device.rs asks whether it may have Home open something).
+    // `picture`: what an application of one's own looks like, for the page a person looks at (device.rs `picture_of` says whose, and for whom).
+    (FRONT | NOT_LOCKED | NOT_COVERED, "open-here picture home apps"),
+    (FRONT | SYSTEM | NOT_LOCKED | NOT_COVERED, "install-app"),
+    (FRONT | SYSTEM, "volume sound lock"),
+    (FRONT | NOT_LOCKED, "mic"),
+    (HOME | NOT_LOCKED, "notifications"),
     // Agent screen-share / vision commands: never while locked or covered.
-    ("screenshot", SYSTEM | NOT_LOCKED | NOT_COVERED),
-    ("front", SYSTEM | NOT_LOCKED | NOT_COVERED),
-    ("gesture", SYSTEM | NOT_LOCKED | NOT_COVERED),
+    (SYSTEM | NOT_LOCKED | NOT_COVERED, "screenshot front gesture"),
 ];
+/// The first row with a word that fits.
+#[inline(never)]
+fn row((who, words): (&[u16], &str), fits: &dyn Fn(&str) -> bool) -> Option<u16> {
+    words.lines().zip(who).find(|(l, _)| l.split(' ').any(fits)).map(|(_, w)| *w)
+}
+/// Is `word` one of `words`?
+fn among(words: &str, word: &str) -> bool {
+    words.split(' ').any(|w| w == word)
+}
+
+/// The image's apps that may change a setting the phone's own apps go by.
+const OWN: &str = "home settings agent topedge store myviolet missions pixels maps";
+/// `Caller::own` of the image's app at /apps/NAME.
+pub fn own(name: &str) -> u16 {
+    1 | OWN.split(' ').position(|n| n == name).map_or(0, |k| 2 << k)
+}
+const ANY: u16 = 1;
+pub const HOME_: u16 = 2;
+pub const SETTINGS: u16 = 4;
+pub const AGENT: u16 = 8;
+pub const EDGE: u16 = 16;
+pub const STORE: u16 = 32;
+const MYVIOLET: u16 = 64;
+const MISSIONS: u16 = 128;
+const PIXELS: u16 = 256;
+const MAPS: u16 = 512;
+/// `agent.*`, `fp.*` and `ui.*` steer the phone's own applications: what the
+/// agent does, how the phone looks, which page opens. Only the apps named
+/// here set them, each what it has a control for; the first line that fits
+/// counts ('*' ends a prefix). Any app reads them.
+const KEYS: (&[u16], &str) = rows![
+    (HOME_ | SETTINGS | AGENT | EDGE | STORE, "agent.cmd"),
+    (HOME_ | AGENT | EDGE, "agent.hold"),
+    (SETTINGS | AGENT, "agent.custom_os"),
+    (AGENT, "agent.*"),
+    // The keyboard stands in every app: its language, and its way into Settings.
+    (ANY, "fp.lang fp.rev ui.settings"),
+    (HOME_ | SETTINGS | AGENT | EDGE | MYVIOLET, "ui.agent"),
+    (HOME_ | STORE | MYVIOLET, "ui.store"),
+    (HOME_ | SETTINGS | AGENT, "ui.update"),
+    (HOME_ | AGENT, "ui.whatsnew"),
+    (0, "ui.*"),
+    // Whether an app may ask the agent without a question is the person's to say, in Settings.
+    (SETTINGS, "fp.agentAutoApps"),
+    (HOME_ | SETTINGS | MYVIOLET, "fp.names.* fp.phoneName"),
+    (MYVIOLET, "fp.openSource fp.closedSource fp.mineHome"),
+    (STORE, "fp.mine*"),
+    (MISSIONS, "fp.missionsGithub*"),
+    (HOME_ | SETTINGS | EDGE | STORE | PIXELS, "fp.icon*"),
+    (SETTINGS | MAPS, "fp.mapStyle"),
+    (HOME_ | SETTINGS | EDGE | STORE, "fp.*"),
+];
+/// Whether `key` is one of those, and `c` none of its apps.
+fn not_its_key(key: &str, c: &Caller) -> bool {
+    let fits = |k: &str| k.strip_suffix('*').map_or(k == key, |p| key.starts_with(p));
+    row(KEYS, &fits).is_some_and(|who| who & c.own == 0)
+}
 
 #[path = "incident.rs"]
 pub mod incident;
@@ -516,6 +584,7 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         // Which apps somebody made themselves (`fp.mine.ID`, for My Violet): the App Store finds it out behind Home too, and
         // says nothing else from there.
         ("set", Some(key)) if c.store && key.starts_with("fp.mine.") => return Ok(()),
+        ("set", Some(key)) if !c.usb && not_its_key(key, c) => return Err("error not allowed\n"),
         ("set", _) => FRONT | SYSTEM | USB,
         // Power off (power.rs): from the app on screen, never past the lock screen.
         // (the control center's power sign, held, and its slider pulled to the end: the edge is never in front. Not on a locked phone, nor under a question of the system's)
@@ -559,9 +628,15 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         // The Shield's link to the Mac (shield.rs `link_sys`): the same.
         ("shield-link", None) => return Ok(()),
         ("shield-link", _) => return if c.settings && c.front { Ok(()) } else { Err("error not allowed\n") },
-        _ => match RULES.iter().find(|r| r.0 == verb) {
-            Some(r) => r.1,
-            None => return Ok(()),
+        // An app says what it can do (any may); only the agent and system apps look and call.
+        ("app-api", Some(what)) if among("discover call result cancel disconnect", what) => SYSTEM,
+        ("wifi", None) => return Ok(()),
+        // Which networks are in reach is where the phone is: as `location`, for the app a person looks at. Settings, to join one.
+        ("wifi", Some(what)) if !c.settings && among("scan list", what) => FRONT | NOT_LOCKED | NOT_COVERED,
+        _ if among(ANYONE, verb) => return Ok(()),
+        _ => match row(RULES, &|w| w == verb) {
+            Some(who) => who,
+            None => return Err("error not allowed\n"),
         },
     };
     if rule & NOT_LOCKED != 0 && c.locked {
@@ -570,7 +645,8 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
     if rule & NOT_COVERED != 0 && c.covered {
         return Err("error busy\n");
     }
-    let who = (c.front as u8) * FRONT | (c.system as u8) * SYSTEM | (c.opener as u8) * OPENER | (c.usb as u8) * USB | (c.home as u8) * HOME;
+    let who = (c.front as u16) * FRONT | (c.system as u16) * SYSTEM | (c.opener as u16) * OPENER | (c.usb as u16) * USB | (c.home as u16) * HOME
+        | (c.own != 0) as u16 * IMAGE;
     if rule & who != 0 { Ok(()) } else { Err("error not allowed\n") }
 }
 

@@ -67,7 +67,7 @@ KNOWN_CAPS = (
     "llm",
 )
 IMAGE_ONLY_CAPS = frozenset({"hci", "wifi-admin", "system", "install-apps"})
-KNOWN_SERVE = ("apps", "lan")
+KNOWN_SERVE = ("apps", "lan", "ladybird")
 SHARE_NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,22}")
 WHY_MAX = 96
 
