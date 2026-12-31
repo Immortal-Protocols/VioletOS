@@ -210,7 +210,8 @@ def pool_free_pages():
 # ---- one runtime ----
 def runtime(k):
     c = cfg(k)
-    return {"state": r32(c, W_STATE), "enter_ns": r64(c, W_ENTER_NS), "ready_ns": r64(c, W_READY_NS), "now_ns": r64(c, W_NOW_NS),
+    return {"state": r32(c, W_STATE), "enter_ns": r64(c, W_ENTER_NS), "heap_ns": r64(c, 36), "seeded_ns": r64(c, 38),
+            "ready_ns": r64(c, W_READY_NS), "now_ns": r64(c, W_NOW_NS),
             "passes": r64(c, W_PASSES), "calls": r64(c, W_CALLS), "wakes": r64(c, W_WAKES), "apps": r32(c, W_APPS)}
 
 
@@ -291,6 +292,9 @@ def parse_rtbench(text):
     out = {}
     for m in re.finditer(r"rtbench: (\w+) median=([\d.]+) min=([\d.]+) max=([\d.]+) n=(\d+)", text):
         out[m.group(1)] = {"median": float(m.group(2)), "min": float(m.group(3)), "max": float(m.group(4)), "n": int(m.group(5))}
+    m = re.search(r"rtbench: fork failed errno=(\d+)", text)
+    if m:
+        out["fork_failed_errno"] = int(m.group(1))
     m = re.search(r"rtbench: main mono_ns=(\d+)", text)
     if m:
         out["main_ns"] = int(m.group(1))
@@ -331,7 +335,7 @@ def main():
     for k, paths in launches.items():
         if k < count and r32(cfg(k), W_STATE) >= 3:
             seqs[k] = launch(k, paths)
-    until("launches answered", lambda: all(launched(k, s) for k, s in seqs.items()), 120)
+    until("launches answered", lambda: all(launched(k, s) for k, s in seqs.items()), 60)
     result["launch_results"] = {k: r32(cfg(k), W_LAUNCH_RESULT) for k in seqs}
     event("launched")
     time.sleep(plan.get("settle_s", 15))
@@ -355,7 +359,12 @@ def main():
             s = launch(k, ["/apps/rtbench"])
             until(f"rtbench launched in {k}", lambda: launched(k, s), 60)
             launch_ns = r64(cfg(k), W_LAUNCH_NS)
-            until(f"rtbench done in {k}", lambda: log(k).count("rtbench: done") > mark, 300)
+            if r32(cfg(k), W_LAUNCH_RESULT) & 0x80000000:
+                # Refused (no free app slot, or no memory): what the log says, not a time.
+                why = re.findall(r"meas: launch /apps/rtbench failed: (.*)", log(k))
+                result.setdefault("bench", {})[k] = {"refused": why[-1] if why else "?"}
+                continue
+            until(f"rtbench done in {k}", lambda: log(k).count("rtbench: done") > mark, 180)
             text = log(k)
             text = text[text.rfind("rtbench: main"):]
             r = parse_rtbench(text)
@@ -371,13 +380,16 @@ def main():
         if plan.get("frames", True):
             s = launch(0, ["/apps/settings"])
             until("Settings launched", lambda: launched(0, s), 60)
-            time.sleep(4)
-            c = cfg(0)
-            seq = r32(c, W_BENCH_SEQ) + 1
-            mark = log(0).count("meas: frames")
-            w32(c, W_BENCH_SEQ, seq)
-            until("frame benchmark", lambda: log(0).count("meas: frames") > mark, 90)
-            result["frames"] = parse_frames(log(0))
+            if r32(cfg(0), W_LAUNCH_RESULT) & 0x80000000:
+                result["frames"] = {"refused": "Settings could not start"}
+            else:
+                time.sleep(4)
+                c = cfg(0)
+                seq = r32(c, W_BENCH_SEQ) + 1
+                mark = log(0).count("meas: frames")
+                w32(c, W_BENCH_SEQ, seq)
+                until("frame benchmark", lambda: log(0).count("meas: frames") > mark, 90)
+                result["frames"] = parse_frames(log(0))
         event("bench_done")
     # 6. One more runtime on demand, then stopped: how long, and is the memory back.
     if plan.get("ondemand") and count < 16:

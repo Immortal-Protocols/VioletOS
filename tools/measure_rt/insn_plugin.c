@@ -65,13 +65,16 @@ static int space_of(uint64_t base) {
 static void name_space(unsigned vcpu, struct space *s, uint64_t pc) {
   s->named = 1;
   GByteArray *b = g_byte_array_new();
-  if (qemu_plugin_read_memory_vaddr(0x091f0000, b, 8) && b->len == 8 && memcmp(b->data, "MRT1", 4) == 0) {
+  /* An app's code is above 4 GiB (vma::Layout64): decided by the pc first. */
+  if (pc >= 0x10000000) {
+    snprintf(s->tag, sizeof s->tag, "app-pc:%" PRIx64, pc);
+  } else if (qemu_plugin_read_memory_vaddr(0x091f0000, b, 8) && b->len == 8 && memcmp(b->data, "MRT1", 4) == 0) {
     uint32_t k;
     memcpy(&k, b->data + 4, 4);
     snprintf(s->tag, sizeof s->tag, "open-runtime-%u", k);
   } else {
     g_byte_array_set_size(b, 0);
-    if (pc < 0x10000000 && qemu_plugin_read_memory_vaddr(0x100000, b, 16) && b->len == 16) {
+    if (qemu_plugin_read_memory_vaddr(0x100000, b, 16) && b->len == 16) {
       char *t = s->tag + snprintf(s->tag, sizeof s->tag, "code:");
       for (int i = 0; i < 16; i++) t += sprintf(t, "%02x", b->data[i]);
     } else {

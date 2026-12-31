@@ -45,6 +45,8 @@ pub const W_HEAP_USED_KIB: usize = 31;
 pub const W_HEAP_TOTAL_KIB: usize = 32;
 pub const W_POOL_FREE: usize = 33;
 pub const W_FIRST_APP_NS: usize = 34; // u64: the launched app's first call
+pub const W_HEAP_NS: usize = 36; // u64: when the process manager had mapped the heap
+pub const W_SEEDED_NS: usize = 38; // u64: when the random generator was seeded
 // 48-63: requests from the harness and their answers.
 pub const W_SCAN_SEQ: usize = 48;
 pub const W_SCAN_ACK: usize = 49;
@@ -102,9 +104,16 @@ pub fn entered(now: u64) {
 pub fn state(s: u32, now: u64) {
     if present() {
         set(W_STATE, s);
-        if s == 3 {
-            set64(W_READY_NS, now);
+        match s {
+            2 => set64(W_HEAP_NS, now),
+            3 => set64(W_READY_NS, now),
+            _ => {}
         }
+    }
+}
+pub fn seeded(now: u64) {
+    if present() {
+        set64(W_SEEDED_NS, now);
     }
 }
 pub fn served() {

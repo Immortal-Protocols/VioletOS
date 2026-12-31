@@ -101,9 +101,17 @@ def readings(r):
             out["icount_exceptions"] = sum(c["exc"] for c in v)
             out["icount_switches"] = sum(c["switches"] for c in v)
             out["icount_wfi"] = sum(c["wfi"] for c in v)
-            rt = [s for s in p["spaces"] if s["tag"].startswith("open-runtime-")]
-            out["icount_runtimes_insns"] = sum(s["user"] + s["kernel"] for s in rt)
-            out["icount_extra_runtimes_insns"] = sum(s["user"] + s["kernel"] for s in rt if s["tag"] != "open-runtime-0")
+            tags = r.get("code_tags", {})
+            by = defaultdict(int)
+            for s in p["spaces"]:
+                t = s["tag"]
+                name = tags.get(t[5:], "service?") if t.startswith("code:") else "apps" if t.startswith("app-pc") else t or "boot"
+                by[name] += s["user"] + s["kernel"]
+            for name, n in by.items():
+                out[f"icount_per_s_{name}"] = n / g if g else None
+            out["icount_per_s_runtimes_all"] = sum(n for name, n in by.items() if name.startswith("open-runtime-")) / g if g else None
+            out["icount_per_s_runtimes_extra"] = sum(n for name, n in by.items() if name.startswith("open-runtime-") and name != "open-runtime-0") / g if g else None
+            out["icount_per_s_total"] = out["icount_insns"] / g if g else None
             out["icount_window_s"] = g
     bench = r.get("bench", {})
     for k, v in bench.items():

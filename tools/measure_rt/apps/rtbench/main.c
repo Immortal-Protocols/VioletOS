@@ -84,16 +84,23 @@ int main(void) {
     munmap(p, n);
   }
   report("page_fault_us", s, RUNS, 1e-3, "us");
-  /* fork, the child exits at once, wait. */
+  /* fork, the child exits at once, wait. A refused fork (no free app slot,
+   * EAGAIN) is reported, not timed. */
+  int forked = 0;
   for (int r = 0; r < RUNS; r++) {
     int64_t t = now();
     pid_t pid = fork();
     if (pid == 0) _exit(0);
+    if (pid < 0) {
+      printf("rtbench: fork failed errno=%d\n", errno);
+      fflush(stdout);
+      break;
+    }
     int status;
     waitpid(pid, &status, 0);
-    s[r] = now() - t;
+    s[forked++] = now() - t;
   }
-  report("fork_exit_wait_ms", s, RUNS, 1e-6, "ms");
+  if (forked) report("fork_exit_wait_ms", s, forked, 1e-6, "ms");
   memset(buf, 0x5a, sizeof buf);
   /* /tmp (the runtime's own memory) and /data (the file bridge and Storage). */
   const char *where[] = {"/tmp/rtbench.bin", "/data/rtbench.bin"};

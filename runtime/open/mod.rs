@@ -198,8 +198,9 @@ impl Log {
             Self::page().write_volatile(0x474f4c4f); // "OLOG"
         }
         // (Measurement images: the emulator's shared ring is runtime 0's alone.)
-        #[cfg(measure_rt)]
+        #[cfg(all(measure_rt, qemu_board, target_arch = "aarch64"))]
         if !measure::primary() {
+            shm::disable();
             return;
         }
         shm::early_init();
@@ -648,6 +649,8 @@ impl Runtime {
         // report to is the supervisor's, in SLOT_FAULT_EP.
         let boot = memory::boot().map_err(|e| { log!("no process manager (error {})", e); e })?;
         unsafe { heap::HEAP.add(sys::POOL_VA, boot.heap_pages * sys::PAGE) };
+        #[cfg(measure_rt)]
+        measure::state(2, sys::now_ns());
         let mut pool = Pool { total: boot.total, app_pages: boot.app_pages };
         log!("memory: the process manager holds the pool ({} MiB for apps, {} app slots); this process sees its heap and the screen surfaces only", boot.app_pages / sys::MIB_PAGES, boot.slots);
         #[cfg(target_arch = "aarch64")]
@@ -762,6 +765,8 @@ impl Runtime {
         // A passcode locks the phone before anything is shown, and /data and
         // the installed apps stay closed until it is typed (`open_data`).
         let mut entropy = sys::entropy_boot();
+        #[cfg(measure_rt)]
+        measure::seeded(sys::now_ns());
         // This boot's open of the volume (with its random bytes: a first boot
         // makes it here), then Display, which owns the passcode, reads the
         // key block too and locks if one is set (trusted_ui.rs).
@@ -2813,6 +2818,10 @@ impl Runtime {
     /// is a single volatile `u32` load.
     #[cfg(all(qemu_board, target_arch = "aarch64"))]
     pub fn poll_resume_info(&mut self) {
+        // (Measurement images: the emulator's USB window is runtime 0's alone.)
+        if !measure_primary() {
+            return;
+        }
         let base = resume::RSM1_VA as *const u32;
         let magic = unsafe { base.read_volatile() };
         if magic != resume::RSM1_MAGIC {

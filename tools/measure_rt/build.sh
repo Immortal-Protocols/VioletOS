@@ -9,11 +9,11 @@ cd "$(dirname "$0")/../.."
 profile=${1:-pure}
 slots=""
 case "$profile" in
-  pure32) base=pure; slots=32 ;;
-  pure|play) base=$profile ;;
+  pure32) base=pure; slots=32; dts=pure32 ;;
+  pure|play) base=$profile; dts=$profile ;;
   *) echo "usage: $0 pure|play|pure32" >&2; exit 2 ;;
 esac
 exec lockf -k -t 2700 /tmp/violet-heavy.lock env VIOLET_ARCH=aarch64 VIOLET_MEASURE_RT=1 VIOLET_MEASURE_PROFILE=$base \
-  VIOLET_MEASURE_SLOTS=$slots VIOLET_MEASURE_MEMORY_DTS="$PWD/tools/measure_rt/$base-memory.dts" \
+  VIOLET_MEASURE_SLOTS=$slots VIOLET_MEASURE_MEMORY_DTS="$PWD/tools/measure_rt/$dts-memory.dts" \
   VIOLET_OPEN_EXTRA_APPS="$PWD/tools/measure_rt/apps" \
   python3 targets/qemu64/stack.py --out "build/sel4/measure-$profile"

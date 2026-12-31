@@ -140,6 +140,16 @@ def peeks(image):
     return found
 
 
+def code_tags(image):
+    """The first 16 bytes of each package's code (at 0x100000 in its process),
+    which the plugin reports for an address space it cannot name otherwise."""
+    tags = {}
+    for f in sorted((image / "packages").glob("*.vpk")):
+        tags[f.read_bytes()[24:40].hex()] = f.stem
+    tags[(image / "root.bin").read_bytes()[:16].hex()] = "supervisor"
+    return tags
+
+
 def boot(image, plan, out, disk, mode, work, plugin=None):
     plan = dict(plan, peek=peeks(image))
     tmp = Path(tempfile.mkdtemp(prefix="mrt-", dir=work))
@@ -180,7 +190,7 @@ def boot(image, plan, out, disk, mode, work, plugin=None):
         result = json.loads(out.read_text())
     except (OSError, ValueError):
         result = {"plan": plan, "errors": ["no result"]}
-    result.update(mode=mode, wall_s=wall, run_status=p.returncode, run_stderr=p.stderr[-4000:])
+    result.update(mode=mode, wall_s=wall, run_status=p.returncode, run_stderr=p.stderr[-4000:], code_tags=code_tags(image))
     if plugin and mode == "icount" and (tmp / "plugin.jsonl").exists():
         result["plugin_lines"] = (tmp / "plugin.jsonl").read_text().splitlines()[-3:]
     out.write_text(json.dumps(result, indent=1))

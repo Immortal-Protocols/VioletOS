@@ -158,8 +158,9 @@ static bool mrt_tk_attach(struct mrt *m, seL4_CPtr wake) {
   struct task *t = &m->t;
   if (!tk_ready) return false;
   unsigned client = 0;
-  for (unsigned c = TK_CLIENTS - 1; c >= 9 && !client; c--)
-    if (!tk.c[c].page && !(c < TOTAL && procs[c].package)) client = c;
+  // Above every process's identity (TK_CLIENTS is 59 in measurement images).
+  for (unsigned c = TOTAL; c < TK_CLIENTS && !client; c++)
+    if (!tk.c[c].page) client = c;
   if (!client) return false;
   seL4_CPtr frame = create(ram, seL4_ARM_SmallPageObject);
   seL4_CPtr copy = next_slot++;
@@ -171,9 +172,9 @@ static bool mrt_tk_attach(struct mrt *m, seL4_CPtr wake) {
   check(seL4_CNode_Mint(seL4_CapInitThreadCNode, badged, SEL4_DEPTH, seL4_CapInitThreadCNode, wake, SEL4_DEPTH,
                         seL4_AllRights, OPEN_TIMER_BADGE));
   check(seL4_CNode_Mint(t->caps, OPEN_SLOT_TIMER, OPEN_BITS, seL4_CapInitThreadCNode, tk_ntfn, SEL4_DEPTH,
-                        seL4_CapRights_new(0, 0, 0, 1), 1u << client));
+                        seL4_CapRights_new(0, 0, 0, 1), (tk_mask)1 << client));
   check(seL4_CNode_Mint(t->caps, TK_KICK_SLOT, OPEN_BITS, seL4_CapInitThreadCNode, tk_ntfn, SEL4_DEPTH,
-                        seL4_CapRights_new(0, 0, 0, 1), 1u << client));
+                        seL4_CapRights_new(0, 0, 0, 1), (tk_mask)1 << client));
   mrt_give(t, OPEN_SLOT_WAKE, wake, seL4_AllRights);
   mrt_give(t, TK_WAIT_SLOT, wake, seL4_AllRights);
   check(seL4_TCB_BindNotification(t->thread, wake));
