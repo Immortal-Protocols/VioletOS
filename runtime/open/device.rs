@@ -2607,7 +2607,7 @@ impl Runtime {
             return refused;
         }
         // Who may give it, in front or not, locked or not (trusted_ui.rs, sysui.rs `may`).
-        let _permit = match self.ui_may(i, &cmd) {
+        let permit = match self.ui_may(i, &cmd) {
             Ok(permit) => permit,
             Err(refused) => return String::from(refused),
         };
@@ -2659,7 +2659,7 @@ impl Runtime {
             // The list of every program in /apps.
             // "power off" and "power reboot" (power.rs); plain "power" is Power's state
             // (powerctl.rs, below).
-            Some("power") if matches!(cmd.arg, Some("off" | "reboot")) => self.power_command(i, &mut words),
+            Some("power") if matches!(cmd.arg, Some("off" | "reboot")) => self.power_command(i, &mut words, &permit),
             Some("location") if words.next().is_none() && self.foreground == Some(i) && self.focused && !super::trusted_ui::covers() => self.location.read(i, sys::now_ns()),
             Some("location") => String::from("unavailable\n"),
             // What the phone is (Settings › About › Device).
@@ -2793,7 +2793,7 @@ impl Runtime {
                 out.push('\n');
                 return out;
             }
-            Some("app-api") => return self.app_api_command(i, words),
+            Some("app-api") => return self.app_api_command(i, words, &permit),
             // Semantic UI Tree (`violet.ui_tree.v1`): aggregates live foreground/lock/compositor
             // state with `/tmp/.ui-tree-<app>.json` (or `/tmp/.home-tiles` fallback for Home).
             Some("ui-tree") => {
@@ -3216,10 +3216,10 @@ impl Runtime {
             // The API level (abi.rs `API_LEVEL`), any app's to ask: what it may count on from this system.
             Some("api") => alloc::format!("level={}\n", super::abi::API_LEVEL),
             Some("status") => self.sys_status(i),
-            Some("volume") => self.sys_volume(line, words),
+            Some("volume") => self.sys_volume(&cmd, words, &permit),
             Some("audio-route") => self.sys_audio_route(words),
             // Audio state in one line, sound playback, and microphone control.
-            Some(verb @ ("audio" | "sound" | "mic")) => self.sys_audio(verb, words),
+            Some(verb @ ("audio" | "sound" | "mic")) => self.sys_audio(verb, words, &permit),
             Some("launch") => match words.next() {
                 Some(path) => match self.launch(path, &[], Some(i)) {
                     Ok(n) => {
@@ -3298,8 +3298,8 @@ impl Runtime {
                 String::from("ok\n")
             }
             // The passcode, locking, secure prompts and notifications (trusted_ui.rs).
-            Some("top") => self.top_command(i, line),
-            Some(verb @ ("passcode" | "usb" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
+            Some("top") => self.top_command(i, &cmd, &permit),
+            Some(verb @ ("passcode" | "usb" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, &cmd, &permit),
             // the motor, for the app in front (apps/lib/violet/src/haptic.rs)
             Some("haptic") => match words.next() {
                 Some(kind) if self.foreground == Some(i) || self.home == Some(i) || self.is_top(i) => {
@@ -3338,7 +3338,7 @@ impl Runtime {
         if !self.agent_paired() { self.app_api.revoke_agent(); }
     }
 
-    fn app_api_command(&mut self, i: usize, mut words: core::str::SplitWhitespace<'_>) -> String {
+    fn app_api_command(&mut self, i: usize, mut words: core::str::SplitWhitespace<'_>, _: &super::sysui::Permit) -> String {
         let Some(pid) = self.apps[i].as_ref().map(|a| a.pid) else { return "error unavailable\n".into() };
         let verb = words.next().unwrap_or("");
         self.app_api_refresh();
@@ -4111,8 +4111,8 @@ impl Runtime {
     }
 
     #[inline(never)]
-    fn sys_volume(&self, line: &str, mut words: core::str::SplitWhitespace<'_>) -> String {
-        let r = if line.split_whitespace().nth(1).is_some_and(|w| w == "up" || w == "down") {
+    fn sys_volume(&self, cmd: &super::sysui::Command, mut words: core::str::SplitWhitespace<'_>, _: &super::sysui::Permit) -> String {
+        let r = if cmd.arg.is_some_and(|w| w == "up" || w == "down") {
             let step = if words.next() == Some("up") { VOLUME_UP } else { VOLUME_DOWN };
             request(EXECUTE, VOLUME, step)
         } else {
@@ -4157,7 +4157,7 @@ impl Runtime {
     }
 
     #[inline(never)]
-    fn sys_audio(&self, verb: &str, mut words: core::str::SplitWhitespace<'_>) -> String {
+    fn sys_audio(&self, verb: &str, mut words: core::str::SplitWhitespace<'_>, _: &super::sysui::Permit) -> String {
         match verb {
             "audio" => {
                 let volume = request(GET, VOLUME, 0);

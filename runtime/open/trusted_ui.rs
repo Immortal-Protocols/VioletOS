@@ -1617,8 +1617,8 @@ impl Runtime {
     /// in front; Display's keypad asks for the digits), "lock", "consent
     /// CAP" (allow, deny or pending), "notify TEXT", "notifications" (Home),
     /// "usb" (on=0|1 busy=0|1 here=0|1 wait=0 for older clients), "usb on" (Settings: Display asks), "usb off".
-    pub fn ui_sys(&mut self, i: usize, verb: &str, line: &str) -> String {
-        let mut words = line.split_whitespace().skip(1);
+    pub fn ui_sys(&mut self, i: usize, cmd: &sysui::Command, _: &sysui::Permit) -> String {
+        let (verb, line, mut words) = (cmd.verb, cmd.line, cmd.words());
         let ok = |b: bool| String::from(if b { "ok\n" } else { "error\n" });
         match (verb, words.next()) {
             ("passcode", None) => {
