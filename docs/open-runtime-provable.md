@@ -49,7 +49,7 @@ Left out on purpose: timing and other side channels, what the services and the k
 | --- | --- | --- | --- |
 | P1 | Bytes from an app never make the runtime panic, overflow or read out of bounds | `elf.rs`, `bundle.rs`, `inflate.rs`, `shm_ring.rs`, `cmsg.rs`, `sockaddr.rs`, and decoding written inline in `syscall.rs` and `sockets.rs` | `bundle.rs` mixes its parser with 9 global tables and SHA-256 assembly. The inline decoders are not functions |
 | P2 | Every path an app names is normalised and checked before a file is touched | `fs::normalize`, `manifest.rs` `path_allowed`, Sentinel's `decide.rs` | `syscall.rs` calls the check by hand in 13 places. Nothing forces a 14th |
-| P3 | A `/dev/violet/sys` command runs only for a caller the table allows, and an unknown command is refused | `sysui.rs` `may`, `policy.rs` `sys_cap`, then a 700-line `match` in `device.rs` | The line is split into words three times: by each check and again by the `match`, which adds its own conditions per arm. `may` allows any verb it does not list |
+| P3 | A `/dev/violet/sys` command runs only for a caller the table allows, and an unknown command is refused | `sysui.rs` `may`, `policy.rs` `sys_cap`, then a 700-line `match` in `device.rs` | The line is split into words three times: by each check and again by the `match`, which adds its own conditions per arm. (`may` already refuses a verb it does not list, since #579) |
 | P4 | No microphone, camera or biometric use without the consent the state machine records; the lock cannot be skipped | `mic_policy.rs`, `sysui.rs` `Consent`, `lock.rs`, `snapshot.rs`, `lifecycle.rs` | They key state on owner strings, and read the clock and Display's page through globals (61 calls to `trusted_ui::covers()`) |
 | P5 | A runtime of one tier sends a service only what the split's badge contract allows that tier | Nowhere. 160 calls to other services across 12 files | No single place the calls pass through |
 | P6 | No page is writable and executable | `vma.rs` | Nothing. Already proved by walking every state ([rust-formal-proofs.md](rust-formal-proofs.md)) |
@@ -100,9 +100,9 @@ Six phases, in the order the guarantees need them. Each step is one pull request
 
 It lands as three stacked pull requests:
 
-1. **Refactors.** Every step's change of shape, with no change in behaviour. Checked by the host tests, the emulator test, and the runtime's size and speed. The typed command table keeps today's "an unlisted verb is allowed" as a named rule.
+1. **Refactors.** Every step's change of shape, with no change in behaviour. Checked by the host tests, the emulator test, and the runtime's size and speed. The typed command table keeps today's rule for a verb it does not list, which is refusal, and gives it a name (`UNLISTED` in `sysui.rs`).
 2. **Proofs, with what they find.** A proof that fails is kept, marked as a known failure with its counterexample.
-3. **Fixes.** Each turns a known failure into a pass. Refusing unlisted commands lands here.
+3. **Fixes.** Each turns a known failure into a pass. (Refusing unlisted commands is not among them: #579 did it already.)
 
 ### Phase 1: ground
 
@@ -134,11 +134,11 @@ Runs beside phase 1. It touches nothing the security work is changing.
 
 ### Phase 3: authority (G2)
 
-First of the guarantees about what an app may do, because it closes a hole that is open today (an unlisted command is allowed) and the runtime split needs its table.
+First of the guarantees about what an app may do, because the checks on a command are spread over three places today (an unlisted command is already refused, since #579) and the runtime split needs its table.
 
 | | Step | Done when | Files | Others in it |
 | --- | --- | --- | --- | --- |
-| 5 | **Commands.** `sysui.rs` parses a `/dev/violet/sys` line into a `Command` once. `may` takes the `Command` and returns a permit. The `match` in `device.rs` takes both, and its per-arm conditions move into `may`. A line that does not parse is refused (RFC V2, and the default-deny of Workstream 1) | Proved: a public app gets a permit for no privileged command, whatever it writes, and exec and fork never widen what a process holds | `sysui.rs`, `device.rs`, `trusted_ui.rs`, `manifest.rs` | Most. Do it with whoever owns the default-deny change |
+| 5 | **Commands.** `sysui.rs` parses a `/dev/violet/sys` line into a `Command` once. `may` takes the `Command` and returns a permit. The `match` in `device.rs` takes both, and its per-arm conditions move into `may`. A line that does not parse is refused (RFC V2, and the default-deny of Workstream 1) | Proved: a public app gets a permit for no privileged command, whatever it writes, and exec and fork never widen what a process holds | `sysui.rs`, `device.rs`, `trusted_ui.rs`, `manifest.rs` | Most. The default-deny change is in already (#579) |
 | 6 | **Service calls.** One module for calls to other services, with the operation as a type and a table of which tier may send it | Proved: a runtime sends only what the split's badge contract allows its tier. No call to a service is made outside the module | 12 files, mostly `memory.rs`, `datalink.rs`, `netlink.rs`, `btremote.rs` | Few |
 
 ### Phase 4: separation (G1, and the rest of G8)
@@ -199,10 +199,10 @@ Steps 1, 4 and the first half of 2 can start now. Step 3 is a move of code with 
 - **Image size.** The G Play's 8 KiB is the limit. Compare the runtime package before and after every step.
 - **CI time.** Proofs stay in `runtime-proofs.yml`, on pushes to main, not in `ci.yml`. Each new group gets its own shard with the existing 10 minute limit.
 - **Merge conflicts.** Steps 3 and 5 are the two that can cost other sessions work. Both are named above.
-- **Behaviour.** Step 5 changes what an unlisted command does, from allowed to refused. Every command Home, Settings, the Agent and Topedge send must be in the table first.
+- **Behaviour.** Step 5 changes no answer. An unlisted command is refused before it and after it (#579), so every command Home, Settings, the Agent and Topedge send is in the table already, and `sysui_host.rs` checks that each command `device.rs` answers has a rule.
 
 ## Questions
 
 1. Should the runtime check its own tier before calling a service (step 6), given the services will check the badge anyway?
 2. Is Kani with exhaustive state walks enough, or do we want a tool that proves without bounds for P2 and P3?
-3. Who owns the default-deny change to `sysui.rs`, so step 5 can be done with them and not after them?
+3. (Answered: the default-deny change to `sysui.rs` landed as #579, before step 5.)
