@@ -209,6 +209,10 @@ impl Runtime {
         if signal::fault_reset(n) {
             self.apps[i].as_mut().unwrap().thread.faults = 0;
         }
+        // confine.rs, before anything else is asked (syscall.rs `syscall`)
+        if self.apps[i].as_ref().is_some_and(|x| x.confined && !super::confine::permits(n, &a, x.pid)) {
+            return EPERM;
+        }
         match n {
             // open, openat (syscall.rs `open`)
             5 => self.open(i, AT_FDCWD, a[0], a[1]),
@@ -836,6 +840,23 @@ impl Runtime {
     /// Mirror of `device.rs::system_bytes`: serves binary `twin-apps read` frames
     /// for built-in `/apps/agent` and delegates all text commands to `system`.
     pub fn system_bytes(&mut self, i: usize, line: &str) -> Vec<u8> {
+        if self.apps[i].as_ref().is_some_and(|a| a.confined) {
+            return b"error confined\n".to_vec();
+        }
+        // confine.rs `confine`
+        if line.trim() == "confine" {
+            use super::confine::{keeps, Held};
+            let app = self.apps[i].as_mut().unwrap();
+            let what = |f: &File| if matches!(f, File::Device { node, .. } if node == "sys") { Held::Sys } else { Held::Other };
+            let Some(kept) = keeps(app.fds.iter().enumerate().filter_map(|(n, f)| f.as_ref().map(|f| (n, what(f))))) else {
+                return b"error holds more than pipes\n".to_vec();
+            };
+            for (_, f) in app.fds.iter_mut().enumerate().filter(|(n, _)| !kept.contains(n)) {
+                *f = None;
+            }
+            app.confined = true;
+            return b"ok\n".to_vec();
+        }
         let mut words = line.split_whitespace();
         if words.next() == Some("twin-apps") && words.next() == Some("read") {
             let image_agent = self.apps[i].as_ref().is_some_and(|a| {

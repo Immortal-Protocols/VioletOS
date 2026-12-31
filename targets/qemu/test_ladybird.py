@@ -9,6 +9,10 @@ its output from the guest's screen and the Open Runtime's log:
   2. Tapping the start page's first link loads the "CERN" page over HTTP;
      its <style> sheet and table are applied (checked in the pixels).
   3. Tapping a relative link loads the second page from the right path.
+  3b. In an image with the video decoder, a tapped link to an MP4 plays to
+     its end: its decoder is a process of its own that gave up its powers
+     (runtime/open/confine.rs), and its pictures are on the screen.
+     VIOLET_TEST_CLIP names another file to play, for measuring.
   4. Back returns to the first page; dragging scrolls it.
   5. The address bar and on-screen keyboard load a typed URL.
   6. A site without HTTPS, typed without http://, gets an error page and no
@@ -16,9 +20,8 @@ its output from the guest's screen and the Open Runtime's log:
   7. With the Mac online, example.com loads over HTTPS with a verified certificate.
   8. Home returns to the Home app, and Violet Shield refused the browser nothing.
 
-Ladybird has no tile on Home (apps/open/home/src/edit.rs `on_home`), so the
-test's own copy of the image turns the Violet 3D tile into a starter: a
-program with the `system` capability that asks the runtime to open Ladybird.
+The test uses Home's layout to put Ladybird on the first tile.
+The app archive is used unchanged.
 
 `--arch aarch64` runs it on the AArch64 build of the system
 (targets/qemu64/stack.py, `make qemu-image`).
@@ -61,7 +64,8 @@ FIRST = """<!doctype html>
 """
 
 SECOND = """<!doctype html><title>Second page</title>
-<h1 style="background:#ee8800">Second page</h1><p>Reached by a relative link.</p>"""
+<h1 style="background:#ee8800">Second page</h1><p>Reached by a relative link.</p>
+<p><a style="display:block;background:#1188dd;color:white;padding:30px" href="clip.mp4">Play the clip</a></p>"""
 
 LINKED_CSS = ".linked { background: #7744aa; color: white; }"
 
@@ -203,7 +207,21 @@ def type_address(text):
 until("Open Runtime ready", lambda: "[open] ready" in everything(), 180)
 time.sleep(3)
 until("Home", lambda: "home: ready" in everything(), 180)
-open_icon("violet3d")  # the starter (`with_starter`)
+# Home shows Ladybird only to who asked for it: its layout, as a paired Mac sends it.
+sys.path.insert(0, os.environ["VIOLET_TOOLS"])
+import emulator_push
+if not emulator_push.push(sys.argv[1], "data/home.layout", json.dumps({"order": ["ladybird"], "asked": ["ladybird"]}).encode()):
+    fail("Home's layout was not taken")
+# (A tap while Home takes the layout, or starts its other apps, opens nothing.)
+for _ in range(12):
+    time.sleep(2)
+    open_icon("ladybird")
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline and "started /apps/ladybird" not in everything():
+        time.sleep(.1)
+    if "started /apps/ladybird" in everything():
+        break
+    cancel_home_open()
 
 # 1. The start page (Faceplate native about:home).
 until("start page parsed", lambda: re.search(r"ladybird: loaded about:home status=200 elements=\d+ rules=\d+ links=\d+", everything()), 60)
@@ -226,6 +244,27 @@ green = rows_with(0x00aa55)
 tap(360, green[len(green) // 2])
 until("second page", lambda: loaded("http://info.cern.ch/hypertext/WWW/second.html?from=first", "Second page"), 60)
 until("second page drawn", lambda: len(rows_with(0xee8800)) > 20, 20)
+
+# 3b. A video.
+until("the clip's link", lambda: len(rows_with(0x1188dd)) > 20, 20)
+blue = rows_with(0x1188dd)
+tap(110, blue[len(blue) // 2])  # on its words
+until("the player", lambda: re.search(r"ladybird: video (start|requested)", everything()), 30)
+if "ladybird: video requested" in everything():
+    print("video: skipped (this image has no video decoder)", file=sys.stderr)
+else:
+    until("the video opens", lambda: re.search(r"ladybird: video opened \d+x\d+", everything()), 60)
+    if not re.search(r"ladybird \(pid \d+\) is confined", everything()):
+        fail("the video decoder did not give up its powers")
+    if os.environ["OPEN_CLIP"] == "own":
+        green = lambda p: (p >> 8 & 255) > 130 and (p >> 16) < 70 and (p & 255) < 100
+        until("its pictures on the screen", lambda: any(green(pixel(x, y)) for y in range(200, 1400, 40) for x in (120, 600)), 60)
+    until("the video played to its end", lambda: re.search(r"ladybird: video played (\d+) pictures", everything()), 240)
+    print("video:", re.findall(r"ladybird: video (?:opened|played).*", everything()), file=sys.stderr)
+# The player closes and the page is where it was.
+tap(56, 124)
+until("the player closes", lambda: "ladybird: video closed" in everything(), 20)
+until("the page behind it", lambda: len(rows_with(0xee8800)) > 20, 20)
 
 # 4. Back (bottom dock Back key at 88, 1516), then scroll by dragging.
 before = count(r"ladybird: loaded http://info.cern.ch/hypertext/WWW/TheProject.html ")
@@ -293,36 +332,7 @@ if refused:
 '''
 
 
-STARTER = b"""#!/bin/python3
-with open("/dev/violet/sys", "r+b", buffering=0) as sys:
-    sys.write(b"open /apps/ladybird")
-    print("starter:", sys.read(200).decode().strip(), flush=True)
-"""
-
-
-def with_starter(cpio):
-    """The app archive (cpio "newc") with STARTER in place of /apps/violet3d."""
-    out, at = [], 0
-    while True:
-        size, namesize = int(cpio[at + 54:at + 62], 16), int(cpio[at + 94:at + 102], 16)
-        name = cpio[at + 110:at + 110 + namesize - 1].decode()
-        start = (at + 110 + namesize + 3) & ~3
-        end = (start + size + 3) & ~3
-        if name == "TRAILER!!!":
-            return b"".join(out) + cpio[at:]
-        data = None
-        if name == "apps/violet3d":
-            data = STARTER
-        elif name == "apps/.manifests":
-            sections = cpio[start:start + size].decode().split("@")
-            sections = [s for s in sections if s.split("\n", 1)[0].strip() != "violet3d"]
-            data = ("@".join(sections).rstrip("\n") + "\n@violet3d\ncaps: system\n").encode()
-        if data is None:
-            out.append(cpio[at:end])
-        else:
-            head = cpio[at:at + 54] + b"%08x" % len(data) + cpio[at + 62:start]
-            out.append(head + data + bytes(-len(data) % 4))
-        at = end
+CLIP = Path(os.environ.get("VIOLET_TEST_CLIP") or ROOT / "targets/qemu/fixtures/clip.mp4")
 
 
 class Site(BaseHTTPRequestHandler):
@@ -337,6 +347,8 @@ class Site(BaseHTTPRequestHandler):
 
     def do_GET(self):
         Site.requests.append((self.headers.get("Host"), self.path))
+        if self.path.endswith("/clip.mp4"):
+            return self.clip()
         body = self.pages.get(self.path)
         if body is None:
             self.send_response(404)
@@ -349,6 +361,18 @@ class Site(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def clip(self):
+        data = CLIP.read_bytes()
+        first, _, last = self.headers.get("Range", "bytes=0-").removeprefix("bytes=").partition("-")
+        first, last = int(first), min(int(last or len(data)), len(data) - 1)
+        part = data[first:last + 1]
+        self.send_response(206)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Content-Range", f"bytes {first}-{last}/{len(data)}")
+        self.send_header("Content-Length", str(len(part)))
+        self.end_headers()
+        self.wfile.write(part)
 
     def log_message(self, *args):
         pass
@@ -381,18 +405,18 @@ with TemporaryDirectory() as tmp:
     image = Path(tmp) / "image"
     image.mkdir()
     for name in FILES[ARCH]:
-        if name != "initfs.cpio":
-            (image / name).symlink_to(original / name)
-    cpio = with_starter((original / "initfs.cpio").read_bytes())
-    (image / "initfs.cpio").write_bytes(cpio)
+        (image / name).symlink_to(original / name)
     os.environ["VIOLET_ARCH"] = ARCH
     if ARCH == "aarch32":
         run.IMAGE = image
     else:
         run.IMAGES[ARCH] = image
-    viewer.write_text(home_grid.viewer(SCRIPT, cpio))
+    cpio = (original / "initfs.cpio").read_bytes()
+    viewer.write_text(home_grid.viewer(SCRIPT, cpio, ["ladybird"] + [n for n in home_grid.apps(cpio) if n != "ladybird"]))
     os.environ.update(
+        VIOLET_TOOLS=str(ROOT / "tools"),
         OPEN_ONLINE="1" if online() else "0",
+        OPEN_CLIP="other" if os.environ.get("VIOLET_TEST_CLIP") else "own",
         VIOLET_NET_HOSTS=json.dumps({"info.cern.ch": f"127.0.0.1:{port}", "typed.test": f"127.0.0.1:{port}"}),
     )
     status = run.main(str(viewer))
