@@ -54,6 +54,7 @@ pub enum Action {
     VpnStop,
     UnpairAgent,
     Sound,
+    Audio(usize, usize),
     Brightness(u8),
     NightSetting(&'static str, String),
     PreviewWarmth(u8),
@@ -126,6 +127,7 @@ pub enum Page {
     Agent,
     Display,
     Sound,
+    Audio,
     Battery,
     Memory,
     Link,
@@ -174,7 +176,7 @@ pub enum Page {
 
 /// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
 /// pages handset.js adds: its own pages keep the place of the ones they replace).
-const PAGES: [Page; 21] = [
+const PAGES: [Page; 22] = [
     Page::Cellular,
     Page::Apn,
     Page::NetTest,
@@ -186,6 +188,7 @@ const PAGES: [Page; 21] = [
     Page::Colours,
     Page::Home,
     Page::Sound,
+    Page::Audio,
     Page::Battery,
     Page::Memory,
     Page::Privacy,
@@ -423,6 +426,7 @@ fn title(page: Page) -> &'static str {
         Page::Agent => "Agent",
         Page::Display => "Display",
         Page::Sound => "Sound and touch",
+        Page::Audio => "Audio",
         Page::Battery => "Battery",
         Page::Memory => "Memory",
         Page::Link => "Phone Link",
@@ -688,7 +692,15 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                     switch("Reduce motion", Some("Parts change place without moving"), "reduce", "on", "off"),
                 ],
             ),
+            rows(None, vec![nav("Audio", "headphones", "Mic and output".into(), Act::Open(Page::Audio))]),
         ],
+        Page::Audio => {
+            let Some(a) = st.audio else { return vec![Part::Note("Audio is unavailable.")] };
+            vec![
+                Part::Choice { id: "audioInput", label: "Microphone", options: pages::INPUTS.to_vec(), chosen: a.input, caption: a.input_note },
+                Part::Choice { id: "audioOutput", label: "Output", options: pages::OUTPUTS.to_vec(), chosen: a.output, caption: a.output_note },
+            ]
+        }
         Page::Night => {
             let n = &st.night;
             let toggle = |name, on: bool, act| (Row::new(name).trail(Trail::Switch(if on { 1.0 } else { 0.0 })), act);
@@ -3157,6 +3169,8 @@ impl Menu {
             Act::Choose("nightWhen", i) => night_action(Act::NightWhen(*[pages::When::Never, pages::When::Sun, pages::When::Hours].get(i)?), st),
             Act::Night(_) | Act::NightPause(_) | Act::NightAdaptive(_) | Act::NightStep(_) | Act::NightWhen(_) => night_action(act, st),
             Act::Choose("shieldMode", i) => Some(Action::ShieldMode(i)),
+            Act::Choose("audioInput", i) => Some(Action::Audio(i, st.audio?.output)),
+            Act::Choose("audioOutput", i) => Some(Action::Audio(st.audio?.input, i)),
             Act::Choose("apnPreset", i) => Some(Action::CellularApnPreset(i)),
             Act::Choose("ipFamily", i) => Some(Action::CellularIpFamily(i)),
             Act::Choose(..) => None,
@@ -3642,6 +3656,37 @@ mod tests {
         assert!(menu.flashed(&st));
         assert!(fp::look().is("haptics", "on"), "thrown after the flash");
         assert_eq!(menu.knob, None);
+        look::wear(Settings::default());
+    }
+
+    #[test]
+    fn audio_pickers_change_one_route_at_a_time_even_while_unplugged() {
+        let _held = look::hold_worn();
+        let mut st = Status::default();
+        st.audio = pages::Audio::parse("input=2 output=1 mic=1 speaker=1");
+        let audio = st.audio.unwrap();
+        assert!(audio.input_note.contains("phone mic"));
+        assert!(pages::Audio::parse("input=3 output=1").is_none());
+        for input in [0, 1] {
+            let line = format!("input={input} output=0 mic=1");
+            assert!(pages::Audio::parse(&line).unwrap().input_note.contains("No headset mic"));
+            assert!(pages::Audio::parse(&format!("{line} headset_mic=1")).unwrap().input_note.contains("Headset mic available"));
+        }
+        for theme in ["light", "dark"] {
+            look::wear(look::settings_from(&[("appearance", theme)]));
+            let mut menu = Menu::new();
+            menu.open("audio");
+            let (top, bottom) = menu.window(&st);
+            for (id, x, i, expected) in [
+                ("audioInput", 60.0, 0, Action::Audio(0, 1)),
+                ("audioOutput", 300.0, 2, Action::Audio(2, 2)),
+            ] {
+                let y = (top as u32..bottom as u32)
+                    .find(|&y| menu.hit(&st, x, y as f32).is_some_and(|(_, _, a)| a == Act::Choose(id, i)))
+                    .unwrap();
+                assert_eq!(menu.activate(&st, x, y as f32), Some(expected));
+            }
+        }
         look::wear(Settings::default());
     }
 

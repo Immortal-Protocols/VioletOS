@@ -3317,6 +3317,7 @@ impl Runtime {
             Some("api") => alloc::format!("level={}\n", super::abi::API_LEVEL),
             Some("status") => self.sys_status(i),
             Some("volume") => self.sys_volume(line, words),
+            Some("audio-route") => self.sys_audio_route(words),
             // Audio state in one line, sound playback, and microphone control.
             Some(verb @ ("audio" | "sound" | "mic")) => self.sys_audio(verb, words),
             Some("launch") => match words.next() {
@@ -4215,7 +4216,8 @@ impl Runtime {
             let step = if words.next() == Some("up") { VOLUME_UP } else { VOLUME_DOWN };
             request(EXECUTE, VOLUME, step)
         } else {
-            let level = words.next().and_then(|w| w.parse::<u32>().ok()).unwrap_or(u32::MAX);
+            // Numeric volume is a level only, never a route command.
+            let level = words.next().and_then(|w| w.parse::<u32>().ok()).filter(|&v| v <= VOLUME_MAX).unwrap_or(u32::MAX);
             request(EXECUTE, VOLUME, level)
         };
         if r.op == OK {
@@ -4226,6 +4228,32 @@ impl Runtime {
         } else {
             String::from("error\n")
         }
+    }
+
+    pub(super) fn restore_audio_route(&self) {
+        if self.audio {
+            if let Some(route) = self.fs.with(super::sysui::AUDIO_ROUTE_FILE, AudioRoute::decode).flatten() {
+                super::request_with(EXECUTE, VOLUME, VOLUME_ROUTE, route.wire());
+            }
+        }
+    }
+
+    /// Only Settings in front (sysui::may). Setting an input never opens the microphone.
+    fn sys_audio_route(&mut self, mut words: core::str::SplitWhitespace<'_>) -> String {
+        let mut id = || words.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(u8::MAX);
+        let Some(route) = AudioRoute::decode(&[id(), id()]).filter(|_| words.next().is_none()) else {
+            return String::from("error usage: audio-route INPUT OUTPUT\n");
+        };
+        let current = request(GET, VOLUME, 0);
+        if current.op != OK { return String::from("error no audio\n"); }
+        if !super::data::kept() { return String::from("error storage\n"); }
+        let apply = |r: AudioRoute| super::request_with(EXECUTE, VOLUME, VOLUME_ROUTE, r.wire());
+        if apply(route).op != OK { return String::from("error route\n"); }
+        if !self.fs.replace(super::sysui::AUDIO_ROUTE_FILE, &route.bytes(), 0) {
+            apply(AudioRoute::decode(&current.tail[3..5]).unwrap_or_default());
+            return String::from("error storage\n");
+        }
+        String::from("ok\n")
     }
 
     #[inline(never)]
@@ -4260,6 +4288,11 @@ impl Runtime {
                     (" speaker=", (f & AUDIO_SPEAKER_OUT != 0) as u64),
                     (" headphone_out=", (f & AUDIO_HEADPHONE_OUT != 0) as u64),
                     (" mic=", (f & AUDIO_MIC != 0) as u64),
+                    (" plugged=", (f & AUDIO_PLUGGED != 0) as u64),
+                    (" headset_mic=", (f & AUDIO_HEADSET_MIC != 0) as u64),
+                    (" mic_wired=", (f & AUDIO_MIC_WIRED != 0) as u64),
+                    (" input=", volume.tail[3] as u64),
+                    (" output=", volume.tail[4] as u64),
                 ]);
                 push_kv_str(&mut s, " playing=", if playback.op == OK { sound_name(playback.value) } else { "none" });
                 push_kv_str(&mut s, " outcome=", outcome);

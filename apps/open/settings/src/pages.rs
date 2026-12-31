@@ -295,6 +295,58 @@ pub fn problem_details(answer: &str) -> Vec<(&'static str, String)> {
     rows
 }
 
+pub const INPUTS: [&str; 3] = ["Auto", "Phone mic", "Headset mic"];
+pub const OUTPUTS: [&str; 3] = ["Auto", "Speaker", "Headphones"];
+
+/// The selected segment is the saved preference. Its caption explains
+/// what the phone can use with the accessories connected right now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Audio {
+    pub input: usize,
+    pub output: usize,
+    pub input_note: &'static str,
+    pub output_note: &'static str,
+}
+
+impl Audio {
+    pub fn parse(line: &str) -> Option<Self> {
+        let fields = violet::fields(line);
+        let on = |k: &str| fields.get(k).is_some_and(|v| v == "1");
+        let id = |key: &str| fields.get(key)?.parse::<usize>().ok().filter(|&i| i < 3);
+        let (input, output) = (id("input")?, id("output")?);
+        let input_note = if !on("mic") {
+            "No microphone available."
+        } else if on("mic_wired") {
+            "Using the headset mic."
+        } else if input == 2 {
+            "Using the phone mic until a headset mic is available."
+        } else {
+            match (input, on("headset_mic")) {
+                (0, true) => "Auto uses the phone mic. Headset mic available.",
+                (0, false) => "Auto uses the phone mic. No headset mic detected.",
+                (_, true) => "Using the phone mic. Headset mic available.",
+                (_, false) => "Using the phone mic. No headset mic detected.",
+            }
+        };
+        let output_note = if on("bluetooth") {
+            "Bluetooth is active. This choice applies when you switch back to the phone."
+        } else if on("headphones") {
+            "Using wired headphones."
+        } else if !on("speaker") {
+            "No speaker available."
+        } else if output == 2 {
+            "Using the speaker until you plug in headphones."
+        } else if on("plugged") {
+            "Using the speaker even with headphones plugged in."
+        } else if output == 1 {
+            "Using the speaker."
+        } else {
+            "Auto switches to headphones when you plug them in."
+        };
+        Some(Self { input, output, input_note, output_note })
+    }
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct Status {
     /// What the shield does, a place in `SHIELD_MODES`; None while the runtime has not said.
@@ -324,6 +376,7 @@ pub struct Status {
     /// Charger state from `power` ("charging", "full", "too-hot", ...; empty or "none" without one).
     pub charge: String,
     pub volume: i32,
+    pub audio: Option<Audio>,
     pub brightness: u8,
     pub city: usize,
     pub clock_set: bool,
