@@ -195,7 +195,7 @@ impl App {
     }
 
     fn today(&self, f: &Typography) -> Page {
-        let now = self.now();
+        let now = self.wall();
         let hour = words::local(now, self.city).map_or(9, |l| l.hour);
         let mut lay = Lay::footed(st::BELOW, FOOT);
         name_line(&mut lay, "Trainer", words::greeting(hour));

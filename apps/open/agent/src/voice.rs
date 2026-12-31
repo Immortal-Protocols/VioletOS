@@ -580,6 +580,15 @@ fn played_of(chunks: &std::collections::VecDeque<Chunk>, piece: u64, now: Instan
 /// reply keeps the music down.
 const DUCK_GAIN: f32 = 0.25;
 const DUCK_TAIL: Duration = Duration::from_millis(200);
+/// Audio lets a duck lapse after 30 s unless asked again (pcmmix.rs HOLD),
+/// so a long reply asks again this often while she is still writing.
+const DUCK_RENEW: Duration = Duration::from_secs(10);
+
+/// Whether to ask for the duck now: never asked on this descriptor
+/// (`asked` is when it last was), or the last ask is `DUCK_RENEW` old.
+fn ask_duck(asked: Option<Instant>, now: Instant) -> bool {
+    asked.is_none_or(|at| now >= at + DUCK_RENEW)
+}
 
 /// Violet has drained: nothing more to write (or paused) and her last sample
 /// was heard `DUCK_TAIL` ago, so the other apps may come back up.
@@ -605,10 +614,10 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
         let mut reported = Instant::now();
         let mut audible = false;
         let mut quiet_since: Option<Instant> = None;
-        // Ducking: whether this system can, whether `out` holds a duck, and
-        // when the last sample written is heard.
+        // Ducking: whether this system can, when `out` last asked for its
+        // duck (None: it holds none), and when the last sample written is heard.
         let can_duck = violet::api_level() >= 2;
-        let mut ducking = false;
+        let mut ducked: Option<Instant> = None;
         let mut heard_until = Instant::now();
         // Chunks of finished pieces, kept for the level a little longer.
         let mut tail: VecDeque<Chunk> = VecDeque::new();
@@ -669,9 +678,10 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                         out = open_audio();
                     }
                     if let Some(f) = out.as_mut() {
-                        if can_duck && !ducking {
-                            // Asked once per descriptor: an error (another system, too many duckers) means no duck.
-                            ducking = true;
+                        if can_duck && ask_duck(ducked, now) {
+                            // Asked when the descriptor starts writing and again every DUCK_RENEW
+                            // while it writes; an error (another system, too many duckers) means no duck.
+                            ducked = Some(now);
                             let _ = violet::device::duck(f, DUCK_GAIN);
                         }
                         if let Err(err) = f.write_all(&upsample(&part, &mut last)) {
@@ -697,9 +707,9 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
             }
             // A closed descriptor took its duck with it; an open one lets go once she has drained.
             if out.is_none() {
-                ducking = false;
-            } else if ducking && lets_go(!paused && pieces.iter().any(|p| p.written < p.pcm.len()), heard_until, now) {
-                ducking = false;
+                ducked = None;
+            } else if ducked.is_some() && lets_go(!paused && pieces.iter().any(|p| p.written < p.pcm.len()), heard_until, now) {
+                ducked = None;
                 if let Some(f) = out.as_ref() {
                     let _ = violet::device::duck(f, 1.0);
                 }
@@ -785,6 +795,15 @@ mod tests {
         assert!(!super::lets_go(true, t, t + Duration::from_secs(5)), "more to say");
         assert!(!super::lets_go(false, heard, heard + Duration::from_millis(150)));
         assert!(super::lets_go(false, heard, heard + super::DUCK_TAIL));
+    }
+
+    #[test]
+    fn a_long_reply_asks_for_the_duck_again_before_it_lapses() {
+        let t = Instant::now();
+        assert!(super::ask_duck(None, t), "a new descriptor asks");
+        assert!(!super::ask_duck(Some(t), t + Duration::from_secs(9)));
+        assert!(super::ask_duck(Some(t), t + super::DUCK_RENEW));
+        assert!(super::DUCK_RENEW < Duration::from_secs(30), "renewed well inside Audio's 30 s hold");
     }
 
     #[test]

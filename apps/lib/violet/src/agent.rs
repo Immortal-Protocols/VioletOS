@@ -53,7 +53,7 @@ pub struct Answer {
 }
 
 /// Why there is no answer. `code`: unavailable, offline, busy, denied,
-/// too_large, invalid, timeout or failed.
+/// too_large, invalid, timeout or failed; `cancelled` after `Cancel::cancel`.
 #[derive(Debug, Clone)]
 pub struct Error {
     pub code: String,
@@ -69,6 +69,61 @@ impl std::error::Error for Error {}
 
 fn err(code: &str, message: &str) -> Error {
     Error { code: code.into(), message: message.into() }
+}
+
+/// Stops a request from another thread: `cancel` shuts its connection, which
+/// cancels it on the Agent and frees its place among the app's two (the
+/// waiting `send_cancellable` then returns the error `cancelled`). Cancelled
+/// before it starts, a request is never sent. Clones share one state.
+#[derive(Clone, Default)]
+pub struct Cancel(std::sync::Arc<std::sync::Mutex<CancelState>>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    /// The connection while a request is on it.
+    fd: Option<i32>,
+}
+
+impl Cancel {
+    pub fn new() -> Cancel {
+        Cancel::default()
+    }
+    pub fn cancel(&self) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.cancelled = true;
+        if let Some(fd) = s.fd {
+            // The descriptor stays open (and so cannot be reused) until `run` takes it back under this lock.
+            unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
+        }
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
+    }
+    /// Open the connection, send `request`, and `read` the answers, unless cancelled.
+    fn run<T>(&self, request: &[u8], read: impl FnOnce(&mut std::fs::File) -> Result<T, Error>) -> Result<T, Error> {
+        use std::os::fd::AsRawFd;
+        let cancelled = || err("cancelled", "The app cancelled the request.");
+        let mut f = open_agent()?;
+        {
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if s.cancelled {
+                return Err(cancelled());
+            }
+            s.fd = Some(f.as_raw_fd());
+        }
+        let result = f.write_all(request).map_err(|_| err("offline", "The Agent closed the connection.")).and_then(|_| read(&mut f));
+        let was = {
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            s.fd = None;
+            s.cancelled
+        };
+        drop(f);
+        match result {
+            Err(_) if was => Err(cancelled()),
+            r => r,
+        }
+    }
 }
 
 impl Ask {
@@ -140,11 +195,14 @@ impl Ask {
     }
 
     /// Ask; `status` hears progress ("Asking Codex…") while it waits.
-    pub fn send_with(&self, mut status: impl FnMut(&str)) -> Result<Answer, Error> {
+    pub fn send_with(&self, status: impl FnMut(&str)) -> Result<Answer, Error> {
+        self.send_cancellable(status, &Cancel::new())
+    }
+
+    /// `send_with` that `cancel` can stop from another thread.
+    pub fn send_cancellable(&self, mut status: impl FnMut(&str), cancel: &Cancel) -> Result<Answer, Error> {
         let request = self.encode()?;
-        let mut f = open_agent()?;
-        f.write_all(&request).map_err(|_| err("offline", "The Agent closed the connection."))?;
-        read_answers(&mut f, &mut status)
+        cancel.run(&request, |f| read_answers(f, &mut status))
     }
 }
 
@@ -487,11 +545,16 @@ impl Speak {
     }
 
     /// Render the lines; `clip` is called as each one arrives. Returns how many arrived.
-    pub fn send_with(self, mut clip: impl FnMut(Clip), mut status: impl FnMut(&str)) -> Result<usize, Error> {
+    pub fn send_with(self, clip: impl FnMut(Clip), status: impl FnMut(&str)) -> Result<usize, Error> {
+        self.send_cancellable(clip, status, &Cancel::new())
+    }
+
+    /// `send_with` that `cancel` can stop from another thread; clips that
+    /// arrived before it did were handed to `clip`.
+    pub fn send_cancellable(self, mut clip: impl FnMut(Clip), mut status: impl FnMut(&str), cancel: &Cancel) -> Result<usize, Error> {
         let request = self.encode()?;
-        let mut f = open_agent()?;
-        f.write_all(&request).map_err(|_| err("offline", "The Agent closed the connection."))?;
-        read_clips(&mut f, self.lines.len(), &mut clip, &mut status)
+        let lines = self.lines.len();
+        cancel.run(&request, |f| read_clips(f, lines, &mut clip, &mut status))
     }
 }
 

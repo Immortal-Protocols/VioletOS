@@ -9,6 +9,11 @@
 //! `Cache::fetch` renders the missing ones in batches on a thread and reports
 //! progress; `Cache::clip` reads one back as 48 kHz s16 ready to play.
 //!
+//! The Agent takes two requests from an app at once (agent llm.rs `PER_APP`),
+//! questions and speech together, so the voice keeps out of planning's way
+//! (`Lane`): one fetch sends at a time, a newer fetch cancels the older, and
+//! no batch starts while a question is out.
+//!
 //! A file is `VCL1`, the rate as a u32 LE, then the µ-law bytes. Its name is
 //! the 16 hex digits of the text's 64-bit FNV-1a hash.
 //! OWNER: audio agent.
@@ -17,9 +22,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+use violet::agent::Cancel;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Progress {
@@ -34,11 +41,99 @@ pub struct Cache {
     pub dir: PathBuf,
     /// Clips rendered while Trainer runs, by `key`: rate and µ-law bytes.
     held: Arc<Mutex<HashMap<String, (u32, Vec<u8>)>>>,
+    lane: Arc<Lane>,
+}
+
+/// Trainer's share of the Agent's two requests, between the voice and the
+/// questions (planning, the debrief).
+#[derive(Default)]
+pub struct Lane {
+    /// Questions out now: no voice batch starts meanwhile.
+    asks: AtomicUsize,
+    /// Voice batches on the connection now (0 or 1).
+    speaking: AtomicUsize,
+    /// The newest fetch's cancel: a newer fetch stops it.
+    current: Mutex<Option<Cancel>>,
+    /// Held by the fetch thread that sends, so one sends at a time.
+    turn: Mutex<()>,
+}
+
+/// A question out, for as long as it is held.
+pub struct Asking(Arc<Lane>);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.0.asks.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How often waits look again.
+const LOOK: Duration = Duration::from_millis(50);
+
+impl Lane {
+    /// A question is going out: no voice batch starts until the returned
+    /// guard is dropped. (A batch already out keeps going: with the question
+    /// that is two. Planning drops its fetch first, which cancels it.)
+    pub fn ask(self: &Arc<Self>) -> Asking {
+        self.asks.fetch_add(1, Ordering::SeqCst);
+        Asking(self.clone())
+    }
+    /// Wait up to `max` for the voice to leave the connection (a cancelled
+    /// batch goes once the Agent has seen it close).
+    pub fn wait_quiet(&self, max: Duration) {
+        let until = Instant::now() + max;
+        while self.speaking.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+            std::thread::sleep(LOOK);
+        }
+    }
+    /// Wait while a question is out; false once `cancel` says stop.
+    fn wait_for_asks(&self, cancel: &Cancel) -> bool {
+        while self.asks.load(Ordering::SeqCst) > 0 {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            std::thread::sleep(LOOK);
+        }
+        !cancel.is_cancelled()
+    }
+    /// A new fetch: the one before it stops.
+    fn supersede(&self, cancel: &Cancel) {
+        if let Some(old) = self.current.lock().unwrap_or_else(|e| e.into_inner()).replace(cancel.clone()) {
+            old.cancel();
+        }
+    }
+}
+
+/// A fetch in progress; dropping it cancels the fetch.
+pub struct Fetch {
+    pub rx: Receiver<Progress>,
+    cancel: Cancel,
+}
+
+impl Drop for Fetch {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// A question that answered `busy` (Trainer's own requests leaving, say) is
+/// asked once more after `wait`; a cancelled one is not.
+pub fn ask_retrying<T>(mut send: impl FnMut() -> Result<T, violet::agent::Error>, wait: Duration, cancel: &Cancel) -> Result<T, violet::agent::Error> {
+    match send() {
+        Err(e) if e.code == "busy" && !cancel.is_cancelled() => {
+            std::thread::sleep(wait);
+            if cancel.is_cancelled() {
+                return Err(e);
+            }
+            send()
+        }
+        r => r,
+    }
 }
 
 const MAGIC: &[u8; 4] = b"VCL1";
-/// Lines per `Speak` request.
-const BATCH: usize = 24;
+/// Lines per `Speak` request: small, so a cancelled fetch has little in flight.
+const BATCH: usize = 12;
 /// The longest line `Speak` takes.
 const MAX_CHARS: usize = 240;
 /// A clip not used for this long goes in `tidy`.
@@ -126,14 +221,14 @@ fn touch(path: &Path) {
 
 impl Cache {
     /// /data/trainer/voice (VIOLET_HOST_DATA on the Mac host).
-    pub fn open() -> Cache {
+    pub fn open(lane: Arc<Lane>) -> Cache {
         // On the Mac host the shim maps /data into $VIOLET_HOST_DATA.
         let dir = PathBuf::from("/data/trainer/voice");
         let _ = fs::create_dir_all(&dir);
-        Cache::at(dir)
+        Cache::at(dir, lane)
     }
-    fn at(dir: PathBuf) -> Cache {
-        Cache { dir, held: Arc::default() }
+    fn at(dir: PathBuf, lane: Arc<Lane>) -> Cache {
+        Cache { dir, held: Arc::default(), lane }
     }
     #[cfg(test)]
     pub fn has(&self, text: &str) -> bool {
@@ -142,10 +237,14 @@ impl Cache {
     fn held(&self, text: &str) -> Option<(u32, Vec<u8>)> {
         self.held.lock().ok()?.get(&key(text)).cloned()
     }
-    /// Render every line not yet cached (in batches of at most 24), on a
-    /// thread; progress comes on the receiver. Lines already cached cost nothing.
-    pub fn fetch(&self, lines: Vec<String>) -> Receiver<Progress> {
+    /// Render every line not yet cached (in batches of at most 12), on a
+    /// thread; progress comes on the receiver. Lines already cached cost
+    /// nothing. It stops (with no more progress) when the `Fetch` is dropped
+    /// or a newer fetch starts, and waits while a question is out (`Lane::ask`).
+    pub fn fetch(&self, lines: Vec<String>) -> Fetch {
         let (tx, rx) = mpsc::channel();
+        let cancel = Cancel::new();
+        self.lane.supersede(&cancel);
         let mut seen = HashSet::new();
         let lines: Vec<String> = lines.into_iter().filter(|l| speakable(l) && seen.insert(l.clone())).collect();
         let want = lines.len();
@@ -160,16 +259,29 @@ impl Cache {
         }
         let dir = self.dir.clone();
         let held = self.held.clone();
+        let lane = self.lane.clone();
+        let stop = cancel.clone();
         let progress = tx.clone();
         let spawned = std::thread::Builder::new().name("trainer-voice".into()).spawn(move || {
             let mut have = want - missing.len();
             let _ = tx.send(Progress::Ready { have, want });
-            if !missing.is_empty() {
-                let _ = fs::create_dir_all(&dir);
+            if missing.is_empty() {
+                let _ = tx.send(Progress::Done);
+                return;
             }
+            let _ = fs::create_dir_all(&dir);
+            // One fetch sends at a time: the one before goes once its batch is cancelled.
+            let _turn = lane.turn.lock().unwrap_or_else(|e| e.into_inner());
             for batch in missing.chunks(BATCH) {
-                let sent = violet::agent::Speak::new(batch.to_vec()).send_with(
+                if !lane.wait_for_asks(&stop) {
+                    return;
+                }
+                lane.speaking.fetch_add(1, Ordering::SeqCst);
+                let sent = violet::agent::Speak::new(batch.to_vec()).send_cancellable(
                     |clip| {
+                        if stop.is_cancelled() {
+                            return;
+                        }
                         let Some(text) = batch.get(clip.index) else { return };
                         if clip.mulaw.is_empty() || !(8_000..=48_000).contains(&clip.rate) {
                             return;
@@ -182,7 +294,12 @@ impl Cache {
                         let _ = tx.send(Progress::Ready { have, want });
                     },
                     |_status| {},
+                    &stop,
                 );
+                lane.speaking.fetch_sub(1, Ordering::SeqCst);
+                if stop.is_cancelled() {
+                    return;
+                }
                 if let Err(e) = sent {
                     let words = if e.message.is_empty() { e.code } else { e.message };
                     let _ = tx.send(Progress::Unavailable(words));
@@ -194,7 +311,7 @@ impl Cache {
         if let Err(e) = spawned {
             let _ = progress.send(Progress::Unavailable(format!("Cannot render the coach's voice: {e}")));
         }
-        rx
+        Fetch { rx, cancel }
     }
     /// The clip for a line, 48 kHz mono s16, peak-normalised; None if not cached.
     pub fn clip(&self, text: &str) -> Option<Vec<i16>> {
@@ -323,7 +440,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("trainer-voice-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        Cache::at(dir)
+        Cache::at(dir, Arc::default())
     }
 
     /// The µ-law byte nearest to `v`.
@@ -412,15 +529,54 @@ mod tests {
     fn fetch_reports_unavailable_when_violet_cannot_speak() {
         let cache = temp("fetch");
         let lines = vec!["Go.".to_string(), "Go.".to_string(), " ".to_string(), "x".repeat(241), "Rest.".to_string()];
-        let rx = cache.fetch(lines);
-        assert_eq!(rx.recv().unwrap(), Progress::Ready { have: 0, want: 2 });
-        assert!(matches!(rx.recv().unwrap(), Progress::Unavailable(words) if !words.is_empty()));
-        assert!(rx.recv().is_err(), "it stops there");
+        let f = cache.fetch(lines);
+        assert_eq!(f.rx.recv().unwrap(), Progress::Ready { have: 0, want: 2 });
+        assert!(matches!(f.rx.recv().unwrap(), Progress::Unavailable(words) if !words.is_empty()));
+        assert!(f.rx.recv().is_err(), "it stops there");
         // Lines already cached need no Violet at all.
         store(&cache.dir, "Go.", 24_000, &[0x80; 10]).unwrap();
-        let rx = cache.fetch(vec!["Go.".to_string()]);
-        assert_eq!(rx.iter().collect::<Vec<_>>(), [Progress::Ready { have: 1, want: 1 }, Progress::Done]);
+        let f = cache.fetch(vec!["Go.".to_string()]);
+        assert_eq!(f.rx.iter().collect::<Vec<_>>(), [Progress::Ready { have: 1, want: 1 }, Progress::Done]);
         let _ = fs::remove_dir_all(&cache.dir);
+    }
+
+    #[test]
+    fn the_voice_waits_while_a_question_is_out_and_a_newer_fetch_stops_the_older() {
+        let cache = temp("lane");
+        let asking = cache.lane.ask();
+        let old = cache.fetch(vec!["Go.".to_string()]);
+        assert_eq!(old.rx.recv().unwrap(), Progress::Ready { have: 0, want: 1 });
+        assert!(old.rx.recv_timeout(Duration::from_millis(150)).is_err(), "no batch while planning");
+        let new = cache.fetch(vec!["Rest.".to_string()]);
+        assert!(old.rx.recv_timeout(Duration::from_secs(2)) == Err(mpsc::RecvTimeoutError::Disconnected), "the older one stops, saying nothing");
+        assert_eq!(new.rx.recv().unwrap(), Progress::Ready { have: 0, want: 1 });
+        assert!(new.rx.recv_timeout(Duration::from_millis(150)).is_err(), "still waiting for the question");
+        drop(asking);
+        assert!(matches!(new.rx.recv_timeout(Duration::from_secs(2)).unwrap(), Progress::Unavailable(_)), "then it tries");
+        cache.lane.wait_quiet(Duration::from_secs(1));
+        assert_eq!(cache.lane.speaking.load(Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&cache.dir);
+    }
+
+    #[test]
+    fn busy_is_asked_once_more_and_only_once() {
+        let busy = || violet::agent::Error { code: "busy".into(), message: String::new() };
+        let other = || violet::agent::Error { code: "offline".into(), message: String::new() };
+        let wait = Duration::from_millis(1);
+        let mut n = 0;
+        let r = ask_retrying(|| { n += 1; if n == 1 { Err(busy()) } else { Ok(7) } }, wait, &Cancel::new());
+        assert_eq!((r.unwrap(), n), (7, 2));
+        let mut n = 0;
+        let r: Result<(), _> = ask_retrying(|| { n += 1; Err(busy()) }, wait, &Cancel::new());
+        assert_eq!((r.unwrap_err().code.as_str(), n), ("busy", 2));
+        let mut n = 0;
+        let r: Result<(), _> = ask_retrying(|| { n += 1; Err(other()) }, wait, &Cancel::new());
+        assert_eq!((r.unwrap_err().code.as_str(), n), ("offline", 1));
+        let cancelled = Cancel::new();
+        cancelled.cancel();
+        let mut n = 0;
+        let r: Result<(), _> = ask_retrying(|| { n += 1; Err(busy()) }, wait, &cancelled);
+        assert_eq!((r.unwrap_err().code.as_str(), n), ("busy", 1));
     }
 
     #[test]
@@ -431,7 +587,7 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         let dir = base.join("voice");
         fs::write(&dir, b"not a folder").unwrap();
-        let cache = Cache::at(dir.clone());
+        let cache = Cache::at(dir.clone(), Arc::default());
         let tone: Vec<u8> = (0..2400).map(|i| enc(((i as f32 * 0.2).sin() * 12_000.0) as i16)).collect();
         keep_on_disk(&dir, "Go.", 24_000, &tone);
         assert!(!cache.has("Go."));

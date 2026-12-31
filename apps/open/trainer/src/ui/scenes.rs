@@ -145,7 +145,7 @@ pub fn app(name: &str, now: u64) -> App {
         "planning" => {
             let rx = waiting();
             a.ask = Ask { focus: Focus::Lower, minutes: 30, energy: Energy::Normal, ..Ask::default() };
-            a.planning = Some(Planning { rx, status: "Looking at your last three workouts".into() });
+            a.planning = Some(Planning { rx, status: "Looking at your last three workouts".into(), cancel: violet::agent::Cancel::new() });
             a.screen = Screen::Planning;
         }
         "plan" | "swap" => {

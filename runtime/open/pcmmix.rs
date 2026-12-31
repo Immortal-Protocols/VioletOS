@@ -192,6 +192,11 @@ impl Ducks {
         let before_change = *self;
         self.held[index] = Some(Duck { stream, from, start: start_at(from), gain, until: written.wrapping_add(HOLD) });
         // Frames already queued past `from` belong to the other streams: bring them down too.
+        // The ring holds their sum, so the whole sum is scaled by the change in the combined
+        // level (`all`). That is exact for streams no duck exempts; with a second ducker, its
+        // own queued voice (which its duck leaves at full) gets the music's factor, `all` after
+        // over `all` before, rather than this duck's level: for at most the queue's length that
+        // voice stays louder (less ducked) than it would be if written after this call.
         let frames = ring.len() as u32;
         let mut k = from;
         while before(k, written) {

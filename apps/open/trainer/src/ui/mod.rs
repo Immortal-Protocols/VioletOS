@@ -32,6 +32,7 @@ use crate::{coach, library, planner, store};
 use layout::{Group, Hit, Scroll, Toggle};
 use std::fs::File;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use violet::faceplate::{self as fp, look, touch::Touch, Typography};
 use violet::{device, top, Canvas, Rect, Screen as Glass};
@@ -89,7 +90,21 @@ enum PlanMsg {
 pub(crate) struct Planning {
     rx: Receiver<PlanMsg>,
     status: String,
+    /// Closes the question's connection, which cancels it on the Agent.
+    cancel: violet::agent::Cancel,
 }
+
+impl Drop for Planning {
+    /// Planning dropped (Cancel, or answered) lets go of the question.
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// How long planning waits for a cancelled voice batch to leave the
+/// connection, and before asking again after `busy`.
+const QUIET_WAIT: Duration = Duration::from_secs(2);
+const BUSY_WAIT: Duration = Duration::from_millis(1500);
 
 /// How far the coach's voice is.
 #[derive(Clone, PartialEq, Debug)]
@@ -195,15 +210,20 @@ pub(crate) struct App {
     /// Where the plan came from, in a sentence.
     note: String,
     voice: Voice,
-    voice_rx: Option<Receiver<Progress>>,
+    voice_rx: Option<voice::Fetch>,
+    /// Trainer's share of the Agent, between the voice and the questions.
+    lane: Arc<voice::Lane>,
     planning: Option<Planning>,
     live: Option<Live>,
     summary: Option<Summary>,
     swap: Option<Swap>,
     /// The phone's city, for local dates.
     city: usize,
-    /// A still clock (previews, tests); None: the real one.
+    /// A still clock (previews, tests); None: the real ones.
     still: Option<u64>,
+    /// The steady clock's start: what drives the workout (`now`), so a step
+    /// of the wall clock (SNTP) never moves a countdown.
+    began: Instant,
     /// A preview: what is shown is made up and nothing is kept.
     preview: bool,
     engine: Option<Engine>,
@@ -225,6 +245,10 @@ pub(crate) struct App {
 fn wall_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
+
+/// Where the steady clock starts: far enough from 0 that a restored
+/// workout's stamps from before this start (Session::restore_at) stay positive.
+const STEADY_BASE: u64 = 1 << 42;
 
 fn nothing() -> Rect {
     Rect::new(0, 0, 0, 0)
@@ -257,12 +281,14 @@ impl App {
             note: String::new(),
             voice: Voice::Off,
             voice_rx: None,
+            lane: Arc::default(),
             planning: None,
             live: None,
             summary: None,
             swap: None,
             city,
             still: None,
+            began: Instant::now(),
             preview: false,
             engine: None,
             cache: None,
@@ -281,20 +307,22 @@ impl App {
 
     /// The app as it was left: the profile, history, today's plan, and a workout in progress.
     fn load() -> App {
-        let now = wall_ms();
+        let wall = wall_ms();
         let history = store::load_history();
-        let week = history::this_week(&history, now);
-        let mut app = App::new(store::load_profile(), history, week, now);
-        if let Some(plan) = store::load_plan().filter(|p| now.saturating_sub(p.created_ms) < TODAY_MS) {
+        let week = history::this_week(&history, wall);
+        let mut app = App::new(store::load_profile(), history, week, wall);
+        let now = app.now();
+        if let Some(plan) = store::load_plan().filter(|p| wall.saturating_sub(p.created_ms) < TODAY_MS) {
             app.ask = plan.ask.clone();
-            app.prepare_voice(&plan);
             app.plan = Some(plan);
         }
-        if let Some((plan, snapshot)) = store::load_live() {
-            if app.plan.as_ref().map(|p| &p.id) != Some(&plan.id) {
-                app.prepare_voice(&plan);
-            }
-            match Session::restore(plan, &snapshot, now) {
+        // One fetch: the workout's lines when one is resumed, else today's plan's.
+        let live = store::load_live();
+        if let Some(plan) = live.as_ref().map(|(p, _)| p).or(app.plan.as_ref()).cloned() {
+            app.prepare_voice(&plan);
+        }
+        if let Some((plan, snapshot)) = live {
+            match Session::restore_at(plan, &snapshot, now, wall) {
                 Some(s) if s.finished() => app.finish(s, now),
                 Some(s) => app.begin(s, Vec::new(), now),
                 None => store::save_live(None),
@@ -303,7 +331,13 @@ impl App {
         app
     }
 
+    /// The workout's clock: steady, ms since the app started (plus `STEADY_BASE`).
     fn now(&self) -> u64 {
+        self.still.unwrap_or_else(|| STEADY_BASE + self.began.elapsed().as_millis() as u64)
+    }
+
+    /// The wall clock, for stamps, dates and plans' ages.
+    fn wall(&self) -> u64 {
         self.still.unwrap_or_else(wall_ms)
     }
 
@@ -333,26 +367,43 @@ impl App {
 
     /// Ask Violet for today's plan; `change` says what to change about `previous`.
     fn plan_now(&mut self, change: &str, previous: Option<&Plan>) {
-        let now = self.now();
+        let now = self.wall();
         self.ask.change = change.into();
         let req = match previous {
             Some(p) => planner::revise(&self.profile, &self.ask, &self.history, p, now),
             None => planner::request(&self.profile, &self.ask, &self.history, now),
         };
+        // The voice for the plan being replaced stops, and none starts while Violet plans.
+        self.voice_rx = None;
+        let asking = self.lane.ask();
+        let lane = self.lane.clone();
+        let cancel = violet::agent::Cancel::new();
+        let stop = cancel.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
+            let _asking = asking;
+            lane.wait_quiet(QUIET_WAIT);
             let ask = violet::agent::Ask::new(&req.prompt).system(&req.system).schema(&req.schema).max_tokens(req.max_tokens);
             let status = tx.clone();
-            let answer = ask.send_with(|words| {
-                let _ = status.send(PlanMsg::Status(words.to_string()));
-            });
+            let answer = voice::ask_retrying(
+                || {
+                    ask.send_cancellable(
+                        |words| {
+                            let _ = status.send(PlanMsg::Status(words.to_string()));
+                        },
+                        &stop,
+                    )
+                },
+                BUSY_WAIT,
+                &stop,
+            );
             let answer = answer.map_err(|e| e.code).and_then(|a| {
                 let json = a.json.as_ref().map(words::to_serde).or_else(|| serde_json::from_str(&a.text).ok());
                 json.map(|j| (j, a.model)).ok_or_else(|| "invalid".to_string())
             });
             let _ = tx.send(PlanMsg::Answer(answer));
         });
-        self.planning = Some(Planning { rx, status: "Asking Violet".into() });
+        self.planning = Some(Planning { rx, status: "Asking Violet".into(), cancel });
         self.go(Screen::Planning);
     }
 
@@ -380,7 +431,7 @@ impl App {
         }
         let Some(answer) = answer else { return };
         self.planning = None;
-        let now = self.now();
+        let now = self.wall();
         let planned = match answer {
             Ok((json, model)) => match planner::parse(&json, &self.profile, &self.ask, &model, now) {
                 Ok(plan) => Ok((plan, if model.is_empty() { "Planned by Violet.".to_string() } else { format!("Planned by Violet with {model}.") })),
@@ -415,7 +466,8 @@ impl App {
         self.voice_rx = None;
         self.voice = Voice::Off;
         if self.profile.voice {
-            let cache = self.cache.get_or_insert_with(voice::Cache::open);
+            let lane = self.lane.clone();
+            let cache = self.cache.get_or_insert_with(|| voice::Cache::open(lane));
             let lines = coach::lines(plan, &self.profile);
             cache.tidy(&lines, VOICE_BYTES);
             self.voice = Voice::Preparing { have: 0, want: lines.len() };
@@ -424,7 +476,7 @@ impl App {
     }
 
     fn voice_news(&mut self) {
-        let Some(rx) = self.voice_rx.as_ref() else { return };
+        let Some(rx) = self.voice_rx.as_ref().map(|f| &f.rx) else { return };
         let mut seen = None;
         loop {
             match rx.try_recv() {
@@ -467,7 +519,7 @@ impl App {
     /// A workout runs: the audio stays open, the CPU awake, the headphone buttons heard.
     fn begin(&mut self, s: Session, events: Vec<Event>, now: u64) {
         if self.cache.is_none() && self.profile.voice {
-            self.cache = Some(voice::Cache::open());
+            self.cache = Some(voice::Cache::open(self.lane.clone()));
         }
         let engine = self.engine.get_or_insert_with(Engine::start);
         engine.send(Cmd::Hold(true));
@@ -506,8 +558,10 @@ impl App {
         }
     }
 
-    fn save_live(&self) {
-        if let Some(Live { feed: Feed::Session(s), .. }) = &self.live {
+    fn save_live(&mut self) {
+        let (now, wall) = (self.now(), self.wall());
+        if let Some(Live { feed: Feed::Session(s), .. }) = &mut self.live {
+            s.set_wall(now, wall);
             store::save_live(Some((&s.plan, &s.snapshot())));
         }
     }
@@ -556,7 +610,8 @@ impl App {
     }
 
     /// The workout is over (done, or ended early): the summary, and Violet's few words.
-    fn finish(&mut self, s: Session, now: u64) {
+    fn finish(&mut self, mut s: Session, now: u64) {
+        s.set_wall(now, self.wall());
         let log = s.log(now);
         self.live = None;
         self.wind_down();
@@ -570,9 +625,12 @@ impl App {
         let totals = history::totals(&log);
         let bests = history::bests(&self.history, &log);
         let prompt = words::debrief_prompt(&log, &totals, &bests);
+        let asking = self.lane.ask();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let answer = violet::agent::Ask::new(&prompt).system(words::DEBRIEF_SYSTEM).max_tokens(160).send();
+            let _asking = asking;
+            let ask = violet::agent::Ask::new(&prompt).system(words::DEBRIEF_SYSTEM).max_tokens(160);
+            let answer = voice::ask_retrying(|| ask.send(), BUSY_WAIT, &violet::agent::Cancel::new());
             let _ = tx.send(answer.ok().map(|a| a.text.trim().to_string()).filter(|t| !t.is_empty()));
         });
         fp::feel::haptic("success");
@@ -620,7 +678,7 @@ impl App {
         store::save_live(None);
         store::save_plan(None);
         self.history.push(log);
-        self.week = history::this_week(&self.history, self.now());
+        self.week = history::this_week(&self.history, self.wall());
         self.plan = None;
     }
 
@@ -720,7 +778,14 @@ impl App {
             Hit::PlanIt => self.plan_now("", None),
             Hit::OpenPlan => self.go(Screen::Plan),
             Hit::Cancel => {
+                // Dropping it closes the question's connection.
                 self.planning = None;
+                // Planning stopped the voice: the kept plan's comes back (kept lines cost nothing).
+                if let Some(plan) = self.plan.clone() {
+                    if self.voice != Voice::Ready {
+                        self.prepare_voice(&plan);
+                    }
+                }
                 self.go(if self.plan.is_some() { Screen::Plan } else { Screen::Today });
             }
             Hit::Start => {

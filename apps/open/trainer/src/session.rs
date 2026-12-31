@@ -24,6 +24,13 @@
 //! collapses missed counts to the latest. Pausing shifts every deadline by
 //! the time paused. Snapshots store countdowns as remaining durations, so a
 //! restore after a restart continues where the workout stood.
+//!
+//! Clocks: `now_ms` is a steady clock (the app's, from `Instant`), so a step
+//! of the wall clock (SNTP) moves no countdown. The stamps a log and a
+//! snapshot carry (`started_ms`, `ended_ms`, each set's `at_ms`) are wall
+//! time: `set_wall` says how far the wall is from the steady clock, and
+//! `restore_at` turns a snapshot's stamps back. With neither, both clocks
+//! are one (the tests).
 //! OWNER: session agent.
 use crate::model::{BlockKind, Effort, Exercise, Plan, SessionLog, SetLog, Units, Work};
 use serde::{Deserialize, Serialize};
@@ -171,6 +178,8 @@ pub struct Session {
     paused_ms: u64,
     /// The latest time any call has seen (a snapshot's reference point).
     last_ms: u64,
+    /// Wall time minus `now_ms`, for the stamps logs and snapshots carry.
+    wall_shift: i64,
 }
 
 /// A session as saved: countdowns as durations, so it restores at any time.
@@ -221,6 +230,7 @@ impl Session {
             paused_at: None,
             paused_ms: 0,
             last_ms: now_ms,
+            wall_shift: 0,
         }
     }
 
@@ -519,15 +529,32 @@ impl Session {
         self.stage == Stage::Done
     }
 
+    /// The wall clock reads `wall_ms` at `now_ms`: stamps from here on are
+    /// told in it (call before `log` and `snapshot`).
+    pub fn set_wall(&mut self, now_ms: u64, wall_ms: u64) {
+        self.seen(now_ms);
+        self.wall_shift = wall_ms as i64 - now_ms as i64;
+    }
+
+    fn to_wall(&self, t: u64) -> u64 {
+        (t as i64).saturating_add(self.wall_shift).max(0) as u64
+    }
+
+    /// The sets with their stamps in wall time.
+    fn wall_sets(&self) -> Vec<SetLog> {
+        self.sets.iter().map(|x| SetLog { at_ms: self.to_wall(x.at_ms), ..x.clone() }).collect()
+    }
+
     /// The log so far; `completed` when every step was done or skipped.
+    /// Its stamps are wall time (`set_wall`).
     pub fn log(&self, now_ms: u64) -> SessionLog {
         SessionLog {
             plan_id: self.plan.id.clone(),
             title: self.plan.title.clone(),
             focus: self.plan.ask.focus,
-            started_ms: self.started_ms.unwrap_or(now_ms),
-            ended_ms: self.ended_ms.unwrap_or(now_ms),
-            sets: self.sets.clone(),
+            started_ms: self.to_wall(self.started_ms.unwrap_or(now_ms)),
+            ended_ms: self.to_wall(self.ended_ms.unwrap_or(now_ms)),
+            sets: self.wall_sets(),
             efforts: self.efforts.clone(),
             completed: self.stage == Stage::Done,
             units: self.units,
@@ -552,10 +579,10 @@ impl Session {
             begun: self.begun.clone(),
             last_block: self.last_block,
             targets: self.steps.iter().map(|s| (s.work, s.load)).collect(),
-            sets: self.sets.clone(),
+            sets: self.wall_sets(),
             efforts: self.efforts.clone(),
-            started_ms: self.started_ms,
-            ended_ms: self.ended_ms,
+            started_ms: self.started_ms.map(|t| self.to_wall(t)),
+            ended_ms: self.ended_ms.map(|t| self.to_wall(t)),
             elapsed_ms: self.elapsed_ms(reference),
         };
         serde_json::to_value(snap).unwrap_or_default()
@@ -565,8 +592,19 @@ impl Session {
     /// (the time the app was down does not count). None when the snapshot
     /// does not belong to this plan or is damaged.
     pub fn restore(plan: Plan, snapshot: &serde_json::Value, now_ms: u64) -> Option<Session> {
+        Session::restore_at(plan, snapshot, now_ms, now_ms)
+    }
+
+    /// `restore` when the wall clock reads `wall_ms` at `now_ms`: the
+    /// snapshot's wall stamps come back on the steady clock. Countdowns do not
+    /// depend on it (they are durations), and the time since the stamps, the
+    /// app's downtime included, is told by the wall.
+    pub fn restore_at(plan: Plan, snapshot: &serde_json::Value, now_ms: u64, wall_ms: u64) -> Option<Session> {
         let snap: Snapshot = Snapshot::deserialize(snapshot).ok()?;
         let mut s = Session::new(plan, now_ms);
+        let shift = wall_ms as i64 - now_ms as i64;
+        s.wall_shift = shift;
+        let steady = |t: u64| (t as i64).saturating_sub(shift).max(0) as u64;
         let n = s.steps.len();
         let fits = snap.v == SNAPSHOT_VERSION
             && snap.plan_id == s.plan.id
@@ -591,10 +629,10 @@ impl Session {
         s.marks = snap.marks;
         s.begun = snap.begun;
         s.last_block = snap.last_block;
-        s.sets = snap.sets;
+        s.sets = snap.sets.into_iter().map(|x| SetLog { at_ms: steady(x.at_ms), ..x }).collect();
         s.efforts = snap.efforts;
-        s.started_ms = snap.started_ms;
-        s.ended_ms = snap.ended_ms;
+        s.started_ms = snap.started_ms.map(steady);
+        s.ended_ms = snap.ended_ms.map(steady);
         s.paused_at = snap.paused.then_some(now_ms);
         // Count the time the app was down as paused, so elapsed time carries on.
         let end = s.ended_ms.unwrap_or(now_ms);
@@ -1527,6 +1565,39 @@ pub(crate) mod tests {
         assert_eq!(r.steps[2].load, Some(50.0));
         assert_eq!(r.steps[2].work, reps(6));
         assert_eq!(r.view(5).phase, Phase::Work { until_ms: None });
+    }
+
+    #[test]
+    fn the_wall_clock_moves_no_countdown_and_only_stamps_the_log() {
+        const W: u64 = 1_700_000_000_000;
+        const HOUR: u64 = 3_600_000;
+        let p = full_plan();
+        let mut s = Session::new(p.clone(), 0);
+        s.set_wall(0, W);
+        s.start(0);
+        s.skip(0); // warm-up
+        s.done(30_000, Some(9), Some(40.0));
+        s.tick(45_000); // 75 s of the squat rest left
+        // SNTP steps the wall an hour ahead mid-rest: nothing on the steady clock moves.
+        s.set_wall(45_000, W + 45_000 + HOUR);
+        assert_eq!(s.tick(45_000), vec![]);
+        assert_eq!(s.view(45_000).secs_left, Some(75));
+        assert_eq!(s.view(45_000).elapsed_secs, 45);
+        // The log is told in the corrected wall.
+        let log = s.log(45_000);
+        assert_eq!(log.started_ms, W + HOUR);
+        assert_eq!(log.sets.last().unwrap().at_ms, W + HOUR + 30_000);
+        // A restart ten minutes later, on a new steady base.
+        let base = 1u64 << 42;
+        let wall = W + HOUR + 45_000 + 600_000;
+        let mut r = Session::restore_at(p, &s.snapshot(), base, wall).expect("restores");
+        assert_eq!(r.view(base).secs_left, Some(75));
+        assert_eq!(r.view(base).elapsed_secs, 45);
+        let log = r.log(base);
+        assert_eq!((log.started_ms, log.sets.last().unwrap().at_ms), (W + HOUR, W + HOUR + 30_000));
+        assert_eq!(r.tick(base + 65_000), vec![Event::RestTen]);
+        r.set_wall(base + 65_000, wall - 2 * HOUR); // and back again
+        assert_eq!(r.tick(base + 75_000), vec![Event::Begin { step: 2, first: false }]);
     }
 
     #[test]
