@@ -1191,6 +1191,8 @@ impl Runtime {
             };
             let r = self.send_call(i, fd, base, len, flags, to);
             if !rights.is_empty() {
+                // Sent to whoever holds the other end, of any app (channels.rs).
+                let _ = channels::passed_descriptor_unchecked(self.party(i));
                 if let Some(sock) = carrier {
                     match r {
                         Block(Wait::Send { fd, buf, len }, deadline) => {
@@ -1255,6 +1257,8 @@ impl Runtime {
                         (!files.is_empty()).then_some(files)
                     });
                     if let Some(files) = queued {
+                        // Taken from whoever sent them, of any app (channels.rs).
+                        let _ = channels::passed_descriptor_unchecked(self.party(i));
                         let cloexec = flags & 0x4000_0000 != 0; // MSG_CMSG_CLOEXEC
                         let mut installed = Vec::new();
                         for f in files.iter().take(room) {
