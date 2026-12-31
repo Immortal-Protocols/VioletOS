@@ -2476,6 +2476,7 @@ mod tests {
         let scratch = root.join("store.q-example");
 
         for (reply, confirms, installed_version, restores_receipt) in [
+            ("error install approval expired", false, "1.0.0", true),
             ("error credential migration denied", true, "1.0.0", true),
             ("error credential migration canceled", true, "1.0.0", true),
             ("error protected release did not advance", false, "1.0.0", true),
@@ -2511,7 +2512,7 @@ mod tests {
                 },
                 &mut |stage| match stage {
                     ReceiptStage::BeforeCommit => versions::stage_receipt(&path, &scratch),
-                    ReceiptStage::RestorePrevious => versions::restore_receipt(&path, &scratch),
+                    ReceiptStage::RestorePrevious => versions::restore_receipt(&path, &scratch, false),
                 }.map_err(|e| e.to_string()),
                 &|_| {},
             ).unwrap_err();
@@ -2528,10 +2529,47 @@ mod tests {
                 // Declining a retry cannot resurrect provenance from before
                 // an earlier outcome that could not be determined.
                 versions::stage_receipt(&path, &scratch).unwrap();
-                versions::restore_receipt(&path, &scratch).unwrap();
+                versions::restore_receipt(&path, &scratch, false).unwrap();
                 assert!(versions::read_receipt(&path).is_none());
             }
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn expired_first_install_leaves_no_pending_receipt() {
+        let bundle = make_vbdl_header_blob(BUNDLE_CHUNK_BYTES + 123);
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("store-expired-first-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("store.p-example");
+        let scratch = root.join("store.q-example");
+
+        let mut commands = Vec::new();
+        let mut reader = std::io::Cursor::new(&bundle);
+        let error = stream_vbdl_with_ops(
+            &mut reader, Some(bundle.len() as u64), None, TEST_PUBLISHER, None, None, "example", "Example", false,
+            &mut |_| Ok(()),
+            &mut |command| {
+                commands.push(command.to_string());
+                if command.starts_with("install-app .github-end") {
+                    assert!(path.exists());
+                    "error install approval expired".into()
+                } else {
+                    "ok".into()
+                }
+            },
+            &mut |stage| match stage {
+                ReceiptStage::BeforeCommit => versions::stage_receipt(&path, &scratch),
+                ReceiptStage::RestorePrevious => versions::restore_receipt(&path, &scratch, true),
+            }.map_err(|e| e.to_string()),
+            &|_| {},
+        ).unwrap_err();
+
+        assert_eq!(error, "install approval expired");
+        assert_eq!(commands.last().unwrap(), "install-app .bundle-abort example");
+        assert!(!path.exists());
+        assert!(!scratch.exists());
         fs::remove_dir_all(root).unwrap();
     }
 
