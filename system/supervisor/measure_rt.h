@@ -84,6 +84,8 @@ static seL4_CPtr mrt_pm_ep;       // the process manager's endpoint, badged MRT_
 static volatile unsigned *mrt_ctl;
 static bool mrt_on, mrt_mapped, mrt_rt0_started;
 static unsigned mrt_want;         // runtimes to start once runtime 0 is ready
+static unsigned mrt_next;         // the next of them, started once the one before is ready
+static unsigned long long mrt_next_at;
 
 static volatile unsigned *mrt_cfg(unsigned k) { return (volatile unsigned *)(uintptr_t)(MRT_ROOT_VA + 0x0000 + k * PAGE); }
 static volatile unsigned *mrt_rec(unsigned k) { return mrt_ctl + C_PER + k * MRT_REC; }
@@ -393,6 +395,7 @@ static void mrt_setup(void) {
   if (mrt_want < 1) mrt_want = 1;
   if (mrt_want > MRT_MAX) mrt_want = MRT_MAX;
   mrt_rt0_started = false;
+  mrt_next = 0;
   for (unsigned k = 0; k < MRT_MAX; k++) mrts[k].built = mrts[k].running = false;
   // The services' page tables for every extra runtime's windows
   // (0x0c000000-0x0c1fffff): made now from the shared untyped, so that one
@@ -435,10 +438,23 @@ static void mrt_poll(void) {
   if (!mrt_mapped) return;
   unsigned long long now = mrt_ticks();
   mrt_put64(mrt_ctl + C_TICKS, now);
+  // One at a time, each once the one before it is ready (or 60 s on), as the
+  // split would start them: started together on runtime 0's core, their
+  // start-up (above all the random generator's jitter loop) can hold runtime
+  // 0 off it long enough for the stall check to stop it.
   if (!mrt_rt0_started && mrt_cfg(0)[16] >= 3) {
     mrt_rt0_started = true;
-    for (unsigned k = 1; k < mrt_want; k++)
-      if (!mrt_build(k)) break;
+    mrt_next = 1;
+    mrt_next_at = now;
+  }
+  if (mrt_rt0_started && mrt_next < mrt_want) {
+    unsigned prev = mrt_next - 1;
+    bool ready = prev == 0 || mrt_cfg(prev)[16] >= 3 || !mrts[prev].running ||
+                 now - mrt_next_at > 60ull * vm_counter_frequency();
+    if (ready) {
+      mrt_next_at = now;
+      mrt_next = mrt_build(mrt_next) ? mrt_next + 1 : mrt_want;
+    }
   }
   unsigned seq = mrt_ctl[C_SEQ];
   if (seq != mrt_ctl[C_ACK]) {

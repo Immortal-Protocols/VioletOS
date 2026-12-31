@@ -209,8 +209,10 @@ def main():
     ap.add_argument("--mode", default="hvf", choices=["hvf", "tcg", "icount"])
     ap.add_argument("--bench", action="store_true", help="speed tests (rtbench, frames) in each boot")
     ap.add_argument("--ondemand", action="store_true", help="start and stop one more runtime in each boot")
+    ap.add_argument("--contend", action="store_true", help="rtbench in every runtime at once")
     ap.add_argument("--idle-s", type=float, default=20)
     ap.add_argument("--settle-s", type=float, default=15)
+    ap.add_argument("--quiet", type=float, default=6.0, help="boot when the 1-minute load is below this")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
     image = args.image or ROOT / f"build/sel4/measure-{args.profile}"
@@ -234,19 +236,27 @@ def main():
         for rep in range(args.repeats):
             for state in args.states.split(","):
                 for count in [int(c) for c in args.counts.split(",")]:
-                    name = f"{args.mode}-{state}-n{count:02d}-r{rep}.json"
+                    name = f"{args.mode}-{state}{'-contend' if args.contend else ''}-n{count:02d}-r{rep}.json"
                     if (args.out / name).exists():
                         continue
                     plan = {"count": count, "state": state, "profile": args.profile, "repeat": rep,
-                            "launches": launches(state, count), "bench": args.bench, "ondemand": args.ondemand,
+                            "launches": launches(state, count), "bench": args.bench, "ondemand": args.ondemand, "contend": args.contend,
                             "idle_s": args.idle_s if args.mode != "icount" else min(args.idle_s, 10),
                             "settle_s": args.settle_s}
                     # One boot is one heavy job: the lock is held for it alone.
+                    # Other sessions' work that does not take the lock: wait for a quiet Mac
+                    # first (HVF timings follow the host's load), at most 5 minutes, then
+                    # the lock, so no locked job waits on this one meanwhile.
+                    waited = time.monotonic()
+                    while args.mode != "icount" and load()[0] > args.quiet and time.monotonic() - waited < 300:
+                        time.sleep(10)
+                    quiet = time.monotonic() - waited
                     lock, locked = take_lock()
                     try:
                         before = load()
                         r = boot(image, plan, args.out / name, disk, args.mode, work, plugin)
                         r["load_before"], r["load_after"], r["lock_held"] = before, load(), locked
+                        r["quiet_wait_s"] = quiet
                     finally:
                         lock.close()
                     # The whole result under build/; the committed copy with each log's last 2000 characters.

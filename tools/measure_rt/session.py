@@ -341,6 +341,18 @@ def main():
     result["launch_results"] = {k: r32(cfg(k), W_LAUNCH_RESULT) for k in seqs}
     event("launched")
     time.sleep(plan.get("settle_s", 15))
+    # Home warms apps behind it for a while after it shows: wait until every
+    # runtime serves fewer than 50 calls a guest second, three samples running.
+    t_settle, quiet, prev = now(), 0, {k: runtime(k) for k in range(count)}
+    while quiet < 3 and now() - t_settle < plan.get("settle_max_s", 180):
+        time.sleep(2)
+        cur = {k: runtime(k) for k in range(count)}
+        calls = sum(cur[k]["calls"] - prev[k]["calls"] for k in range(count))
+        gs = max((cur[k]["now_ns"] - prev[k]["now_ns"]) / 1e9 for k in range(count)) or 1e-9
+        quiet = quiet + 1 if calls / gs < 50 else 0
+        prev = cur
+    result["settle"] = {"host_s": now() - t_settle, "quiet": quiet >= 3}
+    event("settled")
     # 3. Idle cost.
     result["idle"] = [window(plan.get("idle_s", 20), count) for _ in range(plan.get("idle_windows", 1))]
     event("idle_done")
@@ -393,6 +405,17 @@ def main():
                 until("frame benchmark", lambda: log(0).count("meas: frames") > mark, 90)
                 result["frames"] = parse_frames(log(0))
         event("bench_done")
+    # 5b. Contention (plan "contend"): rtbench in every runtime at once.
+    if plan.get("contend"):
+        ks = [k for k in range(count) if r32(cfg(k), W_STATE) >= 3]
+        marks = {k: len(log(k)) for k in ks}
+        seqs = {k: launch(k, ["/apps/rtbench"]) for k in ks}
+        until("contended rtbench launched", lambda: all(launched(k, s) for k, s in seqs.items()), 60)
+        started = [k for k in ks if not r32(cfg(k), W_LAUNCH_RESULT) & 0x80000000]
+        until("contended rtbench done", lambda: all("rtbench: done" in log(k)[marks[k]:] for k in started), 600)
+        result["contend"] = {k: parse_rtbench(log(k)[marks[k]:]) for k in started}
+        result["contend_refused"] = [k for k in ks if k not in started]
+        event("contend_done")
     # 6. One more runtime on demand, then stopped: how long, and is the memory back.
     if plan.get("ondemand") and count < 16:
         k = count

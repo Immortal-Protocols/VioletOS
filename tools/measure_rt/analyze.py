@@ -100,11 +100,12 @@ def readings(r):
         if p:
             v = p["vcpus"]
             out["icount_insns"] = sum(c["user"] + c["kernel"] for c in v)
-            out["icount_kernel_insns"] = sum(c["kernel"] for c in v)
-            out["icount_irqs"] = sum(c["irq"] for c in v)
-            out["icount_exceptions"] = sum(c["exc"] for c in v)
-            out["icount_switches"] = sum(c["switches"] for c in v)
-            out["icount_wfi"] = sum(c["wfi"] for c in v)
+            per = (lambda n: n / g) if g else (lambda n: None)
+            out["icount_kernel_insns_per_s"] = per(sum(c["kernel"] for c in v))
+            out["icount_irqs_per_s"] = per(sum(c["irq"] for c in v))
+            out["icount_exceptions_per_s"] = per(sum(c["exc"] for c in v))
+            out["icount_switches_per_s"] = per(sum(c["switches"] for c in v))
+            out["icount_wfi_per_s"] = per(sum(c["wfi"] for c in v))
             tags = r.get("code_tags", {})
             by = defaultdict(int)
             for s in p["spaces"]:
@@ -139,6 +140,11 @@ def readings(r):
             out["ondemand_start_ms"] = (rt["ready_ns"] - sup["build_t0_ns"]) / 1e6
             out["ondemand_build_ms"] = (sup["build_t1_ns"] - sup["build_t0_ns"]) / 1e6
         out["ondemand_host_ready_s"] = od.get("host_ready_s")
+        if rt.get("heap_ns") and rt.get("seeded_ns") and rt.get("enter_ns"):
+            out["ondemand_phase_heap_ms"] = (rt["heap_ns"] - rt["enter_ns"]) / 1e6
+            out["ondemand_phase_entropy_ms"] = (rt["seeded_ns"] - rt["heap_ns"]) / 1e6
+            out["ondemand_phase_rest_ms"] = (rt["ready_ns"] - rt["seeded_ns"]) / 1e6
+            out["ondemand_phase_supervisor_ms"] = (rt["enter_ns"] - sup["build_t0_ns"]) / 1e6 if sup.get("build_t0_ns") else None
         after = od.get("supervisor_after_stop", {})
         if after.get("stop_t1_ns"):
             out["ondemand_stop_ms"] = (after["stop_t1_ns"] - after["stop_t0_ns"]) / 1e6
@@ -152,16 +158,76 @@ def readings(r):
         sup2 = od.get("supervisor_again", {})
         if again.get("ready_ns") and sup2.get("build_t0_ns"):
             out["ondemand_restart_ms"] = (again["ready_ns"] - sup2["build_t0_ns"]) / 1e6
+    co = r.get("contend") or {}
+    if co:
+        for key in ("syscall_ns", "pipe_roundtrip_us", "page_fault_us", "fork_exit_wait_ms", "data_write_mib_s", "data_read_mib_s",
+                    "net_down_mib_s", "net_up_mib_s", "tmp_write_mib_s"):
+            vals = [v[key]["median"] for v in co.values() if isinstance(v.get(key), dict)]
+            if vals:
+                out[f"contend_{key}_median_of_runtimes"] = statistics.median(vals)
+                out[f"contend_{key}_worst"] = max(vals) if key.endswith(("_ns", "_us", "_ms")) else min(vals)
+                if key.endswith("_mib_s"):
+                    out[f"contend_{key}_sum"] = sum(vals)
+        out["contend_runtimes"] = len(co)
+        out["contend_refused"] = len(r.get("contend_refused", []))
     out["errors"] = len(r.get("errors", []))
     out["limit"] = (r.get("limit") or {}).get("code")
     out["started"] = len((r.get("limit") or {}).get("started", [])) or count
     return out
 
 
+# The report's table: one row per N (docs/open-runtime-instances.md).
+COLUMNS = [
+    ("pm_held_mib", "pool held by extra runtimes, MiB", "{:.1f}"),
+    ("pool_free_mib", "pool free for apps, MiB", "{:.0f}"),
+    ("touched_extra_mib", "of it touched, MiB", "{:.2f}"),
+    ("kernel_extra_mib", "kernel memory for extra runtimes, MiB", "{:.2f}"),
+    ("boot_all_ready_guest_ms", "boot to all runtimes ready, s", "{:.2f}", 1e-3),
+    ("idle_qemu_cpu_pct", "idle: QEMU CPU, % of a core", "{:.1f}"),
+    ("idle_passes_per_s_all", "idle: runtime loop passes/s, all", "{:.0f}"),
+    ("bench_rt0_syscall_ns", "runtime 0: syscall, us", "{:.2f}", 1e-3),
+    ("bench_rt0_pipe_roundtrip_us", "pipe round trip, us", "{:.1f}"),
+    ("bench_rt0_page_fault_us", "page fault, us", "{:.2f}"),
+    ("bench_rt0_data_write_mib_s", "/data write, MiB/s", "{:.2f}"),
+    ("bench_rt0_net_down_mib_s", "TCP down, MiB/s", "{:.2f}"),
+    ("bench_rt0_launch_to_main_ms", "launch to main(), ms", "{:.2f}"),
+    ("frames_input_avg_us", "input to frame, ms", "{:.1f}", 1e-3),
+]
+
+
+def derived(o):
+    o["touched_extra_mib"] = sum(o.get(f"touched_{k}_kib_extra", 0) or 0 for k in ("heap_touched", "surface_touched", "stack_touched", "data_touched", "bss_touched")) / 1024
+    o["kernel_extra_mib"] = ((o.get("kobj_total_kib") or 0) + (o.get("pm_view_tables_kib") or 0)) / 1024
+    return o
+
+
+def report_table(rows):
+    """rows: {N: {reading: {median, spread}}} for one profile, mode and state."""
+    head = "| N | " + " | ".join(c[1] for c in COLUMNS) + " |"
+    lines = [head, "| ---: | " + " | ".join("---:" for _ in COLUMNS) + " |"]
+    for n in sorted(rows):
+        cells = []
+        for col in COLUMNS:
+            key, fmt = col[0], col[2]
+            scale = col[3] if len(col) > 3 else 1
+            v = rows[n].get(key)
+            if not v or v["median"] is None:
+                cells.append("")
+                continue
+            lo, hi = v["spread"]
+            cell = fmt.format(v["median"] * scale)
+            if v["n"] > 1 and lo is not None and hi != lo:
+                cell += " (" + fmt.format(lo * scale) + "-" + fmt.format(hi * scale) + ")"
+            cells.append(cell)
+        lines.append(f"| {n} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dirs", nargs="+", type=Path)
     ap.add_argument("--json", type=Path)
+    ap.add_argument("--report", action="store_true", help="only the report's one-row-per-N tables")
     args = ap.parse_args()
     groups = defaultdict(list)
     for d in args.dirs:
@@ -173,7 +239,7 @@ def main():
             if "plan" not in r or "count" not in r["plan"]:
                 continue
             key = (r["plan"].get("profile", "?"), r.get("mode", "?"), r["plan"]["state"], r["plan"]["count"])
-            groups[key].append(readings(r))
+            groups[key].append(derived(readings(r)))
     table = {}
     for key, runs in sorted(groups.items()):
         names = sorted({n for r in runs for n in r})
@@ -182,6 +248,11 @@ def main():
     by = defaultdict(dict)
     for (profile, mode, state, count), row in table.items():
         by[(profile, mode, state)][count] = row
+    if args.report:
+        for (profile, mode, state), rows in sorted(by.items()):
+            print(f"\n### {profile}, {mode}, {state}\n")
+            print(report_table(rows))
+        return
     summary = {}
     for (profile, mode, state), rows in sorted(by.items()):
         lines.append(f"\n## {profile}, {mode}, {state}\n")
