@@ -874,3 +874,37 @@ fn comes_home(seed: u64, rounds: usize) -> Vec<String> {
     }
     wrong
 }
+
+#[test]
+fn an_app_from_the_mac_waits_for_an_answer_at_the_top_edge() {
+    if crate::alone::ran() {
+        return;
+    }
+    let mut p = Phone::on(true, &[]);
+    p.sets("agent.offer", "app|ready|0|Blindfold~Chess");
+    p.event(LIFECYCLE, 0, 0, CONFIG_CHANGED);
+    p.until("install question", |p| !p.asked("top say app-offer").is_empty());
+    assert!(p.asked("set agent.cmd").is_empty());
+    p.answered("app-offer-old no\napp-offer yes");
+    p.until("install accepted", |p| !p.asked("set agent.cmd").is_empty());
+    let commands = p.asked("set agent.cmd");
+    assert_eq!(commands.len(), 1);
+    assert!(commands[0].ends_with(":offer_accept"));
+    p.until("question withdrawn", |p| p.asked("top say app-offer").iter().any(|s| s == "top say app-offer"));
+}
+
+#[test]
+fn declining_an_app_from_the_mac_only_dismisses_it() {
+    if crate::alone::ran() {
+        return;
+    }
+    let mut p = Phone::on(true, &[]);
+    p.sets("agent.offer", "app|ready|0|Blindfold~Chess");
+    p.event(LIFECYCLE, 0, 0, CONFIG_CHANGED);
+    p.until("install question", |p| !p.asked("top say app-offer").is_empty());
+    p.answered("app-offer no");
+    p.until("question withdrawn", |p| p.asked("top say app-offer").iter().any(|s| s == "top say app-offer"));
+    let commands = p.asked("set agent.cmd");
+    assert_eq!(commands.len(), 1);
+    assert!(commands[0].ends_with(":offer_dismiss"));
+}

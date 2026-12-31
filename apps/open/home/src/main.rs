@@ -2055,41 +2055,44 @@ fn lives(mut screen: Screen, events: violet::Events) {
                         }
                         continue;
                     }
-                    // a system from the Mac: what its card's keys did
-                    if key == "offer" {
-                        match (s.mac_offer.as_ref().map(|o| o.state), what.as_str()) {
-                            (Some(mac_offer::OfferState::Restart), "yes") => restart(),
-                            (Some(mac_offer::OfferState::Ready), "yes") => {
-                                s.offer_sheet = s.mac_offer.clone().map(|o| mac_offer::ConfirmSheet::new(o, false));
+                    // Only the current offer can answer. A system still needs its confirmation sheet.
+                    if let Some(offer) = s.mac_offer.as_ref().filter(|o| key == mac_offer::edge_key(o)) {
+                        use mac_offer::{OfferKind, OfferState};
+                        match (offer.state, offer.kind, what.as_str()) {
+                            (OfferState::Restart, _, "yes") => restart(),
+                            (OfferState::Failed, _, "key")
+                            | (OfferState::Ready, OfferKind::App, "yes") => {
+                                if hand::wanted(hand::Card::Mac, &send_agent_cmd(&mut cmd_seq, "offer_accept")) {
+                                    // The edge closes a question as soon as it sends the answer.
+                                    // Leave it available for a physical tap if Runtime refused.
+                                    mac_offer::tell_the_edge(None, Some(offer));
+                                } else {
+                                    let installing = offer.clone().accept(false);
+                                    take_mac_offer(&mut home, &mut s, Some(installing));
+                                }
+                            }
+                            (OfferState::Ready, OfferKind::Os, "yes") => {
+                                s.offer_sheet = Some(mac_offer::ConfirmSheet::new(offer.clone(), false));
                                 if focused {
                                     draw(&mut c, &mut s, &home, &glance, &mut screen);
                                 } else {
                                     violet::home();
                                 }
                             }
-                            (Some(mac_offer::OfferState::Ready), "no") => {
-                                if let Some(o) = &s.mac_offer {
-                                    dismissed_offer = Some((o.offer_id.clone(), o.title.clone(), Instant::now()));
-                                }
+                            (OfferState::Ready, _, "no") => {
+                                dismissed_offer = Some((offer.offer_id.clone(), offer.title.clone(), Instant::now()));
                                 send_agent_cmd(&mut cmd_seq, "offer_dismiss");
                                 take_mac_offer(&mut home, &mut s, None);
                             }
-                            (Some(mac_offer::OfferState::Trying(true)), "key") if hand::here(hand::Card::Mac) => ask_display(mac_offer::Act::Keep, s.mac_offer.as_ref()),
-                            (Some(mac_offer::OfferState::Unreachable), "key") if violet::previous::can_back() => {
+                            (OfferState::Trying(true), _, "key") if hand::here(hand::Card::Mac) => ask_display(mac_offer::Act::Keep, s.mac_offer.as_ref()),
+                            (OfferState::Unreachable, _, "key") if violet::previous::can_back() => {
                                 if hand::here(hand::Card::Mac) {
                                     ask_display(mac_offer::Act::GoBack, None);
                                 }
                             }
-                            (Some(mac_offer::OfferState::Unreachable), "key") => {
+                            (OfferState::Unreachable, _, "key") => {
                                 let _ = violet::sys("set ui.settings updates");
                                 let _ = violet::sys("open /apps/settings");
-                            }
-                            (Some(mac_offer::OfferState::Failed), "key") => {
-                                if !hand::wanted(hand::Card::Mac, &send_agent_cmd(&mut cmd_seq, "offer_accept")) {
-                                    if let Some(o) = s.mac_offer.clone() {
-                                        take_mac_offer(&mut home, &mut s, Some(o.accept(false)));
-                                    }
-                                }
                             }
                             _ => {}
                         }
