@@ -327,7 +327,7 @@ def system_image(out, target, arch, kernel, distribution, *, loader="loader", op
     # The component builder knows which files belong to this build, even when
     # the package directory still contains binaries from a different board.
     package_index = out / "catalog.symbols.json"
-    if package_index.is_file():
+    if package_index.is_file() and (out / "catalog.bin").is_file():
         catalog = json.loads(package_index.read_text())
         if catalog["sha256"] == digest(out / "catalog.bin"):
             receipt["services"] = catalog["services"]
