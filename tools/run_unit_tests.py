@@ -1971,6 +1971,8 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
     link_lib = REPO / "build/tests/companion-shield/librelaylink.a"
     ip = REPO / "targets/moto-g-pure/ip"
     bear = REPO / "build/sel4/bearssl-0.6"
+    if "prep:bearssl" not in dag.nodes:  # --swift-only
+        dag.add("prep:bearssl", lambda: (bool(ensure_bearssl()), ""), priority=0)
     dag.add(
         "prep:librelaylink",
         lambda: cas.archive_c(shutil.which("cc") or "cc", [(src, ["-O2", "-I", str(bear / "inc"), "-I", str(bear / "src")]) for src in (
@@ -2034,8 +2036,8 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
 
 # Routine pushes exercise both sides of the paired path. The unfiltered runner
 # remains the local and release gate (including both memory configurations).
-MAC_CORE = "UnifiedChat ChatSendRouter MacVoiceRoute PairingRecovery PhoneAppsRequests ExplicitBuildEdit AppBundleDelivery PhoneTwinSync PreviewAppLaunch".split()
-HOST_CORE = "audio_host bt_fogona mic wifi_pmf pairing_test twin_host verify_test boot_verified_test policy_host appstore_reconcile paging4 paging64 sysui_host hci_host storage_host".split()
+MAC_CORE = "UnifiedChat ChatSendRouter MacVoiceRoute PairingRecovery PhoneAppsRequests ExplicitBuildEdit AppBundleDelivery PhoneTwinSync PreviewAppLaunch PhoneInternetLink".split()
+HOST_CORE = "audio_host bt_fogona mic wifi_pmf pairing_test twin_host verify_test boot_verified_test policy_host appstore_reconcile paging4 paging64 sysui_host hci_host storage_host relay_link sockets_c".split()
 PACKAGE_CORE = "boot_manifest ota_bundle package_format release_invariants daily_release".split()
 
 
