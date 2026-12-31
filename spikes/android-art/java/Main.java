@@ -35,7 +35,7 @@ public class Main {
                 System.out.println("dex: checks failed: " + e);
             }
         }).start();
-        violet.Host.run(SketchActivity.class);
+        violet.Host.run(SketchActivity.class, null);
     }
 
     static void checks(String[] args) throws Exception {
@@ -77,7 +77,7 @@ public class Main {
         // What a bundle without capabilities may not do, whichever language asks.
         refused("microphone", () -> new FileInputStream("/dev/violet/mic").close());
         refused("network", () -> new Socket().connect(new InetSocketAddress("192.0.2.1", 80), 3000));
-        refused("its own code", () -> new FileOutputStream("/apps/dexhello/classes.dex", true).close());
+        refused("its own code", () -> new FileOutputStream(System.getenv("DEX_HOME") + "/classes.dex", true).close());
 
         long t = System.nanoTime();
         int r = fib(27);

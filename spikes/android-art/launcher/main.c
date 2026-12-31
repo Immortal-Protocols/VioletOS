@@ -24,7 +24,7 @@
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
-#define HOME "/apps/dexhello"
+/* HOME: where the bundle is installed, from build.py. */
 #define JARS HOME "/art/"
 
 /* ART keeps object references in 32 bits, so its heap must lie below 4 GiB. It
@@ -88,6 +88,7 @@ static int fail(const char *what, const char *why) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    setenv("DEX_HOME", HOME, 1);
     setenv("ANDROID_ROOT", HOME "/art", 1);
     setenv("ANDROID_DATA", "/tmp", 1);
     /* This ART dereferences a null name unless its cache directory exists. */
@@ -110,9 +111,10 @@ int main(int argc, char **argv) {
     jint (*create)(JavaVM **, JNIEnv **, void *) = (jint (*)(JavaVM **, JNIEnv **, void *))dlsym(art, "JNI_CreateJavaVM");
     if (!create) return fail("dlsym JNI_CreateJavaVM", dlerror());
 
+    int apk = !access(HOME "/app.apk", F_OK); /* else the demo */
     JavaVMOption options[] = {
         {"-Xbootclasspath:" JARS "core-oj-hostdex.jar:" JARS "core-libart-hostdex.jar", 0},
-        {"-cp", 0}, {HOME "/classes.dex", 0},
+        {"-cp", 0}, {apk ? HOME "/classes.dex:" HOME "/app.apk" : HOME "/classes.dex", 0},
         {"-Xusejit:false", 0},          /* no executable memory at run time */
         {"-Xnoimage-dex2oat", 0},       /* no compiler process: interpret */
         {"-Xms4m", 0},
@@ -128,7 +130,7 @@ int main(int argc, char **argv) {
     printf("dex: ART started in %ld ms\n", ms() - start);
 
     /* FindClass from a thread with no Java frame uses the system class loader. */
-    jclass main_class = (*env)->FindClass(env, "Main");
+    jclass main_class = (*env)->FindClass(env, apk ? "violet/Launch" : "Main");
     jmethodID run = main_class ? (*env)->GetStaticMethodID(env, main_class, "main", "([Ljava/lang/String;)V") : NULL;
     if (run) {
         jobjectArray none = (*env)->NewObjectArray(env, 0, (*env)->FindClass(env, "java/lang/String"), NULL);

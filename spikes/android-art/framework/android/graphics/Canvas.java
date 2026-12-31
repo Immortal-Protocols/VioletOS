@@ -3,13 +3,24 @@ package android.graphics;
 import java.util.ArrayDeque;
 import violet.Glass;
 
-/** Draws straight on the window; filled shapes, lines and text, moved by translate. */
+/** Draws straight on the window; filled shapes, lines and text, moved by translate and cut by clipRect. */
 public class Canvas {
-    private float dx, dy;
+    private float dx, dy, left, top, right, bottom;
     private final ArrayDeque<float[]> saved = new ArrayDeque<>();
 
-    public int save() { saved.push(new float[] {dx, dy}); return saved.size(); }
-    public void restore() { float[] s = saved.pop(); dx = s[0]; dy = s[1]; }
+    public int save() { saved.push(new float[] {dx, dy, left, top, right, bottom}); return saved.size(); }
+    public void restore() { float[] s = saved.pop(); dx = s[0]; dy = s[1]; cut(s[2], s[3], s[4], s[5]); }
+    private boolean cut(float l, float t, float r, float b) {
+        if (l != left || t != top || r != right || b != bottom)
+            Glass.clip(Math.round(left = l), Math.round(top = t), Math.round(Math.max(l, right = r)), Math.round(Math.max(t, bottom = b)));
+        return r > l && b > t;
+    }
+    /** Not Android's: the part of the window that is drawn now. */
+    public void begin(int l, int t, int r, int b) { dx = dy = 0; saved.clear(); left = Float.NaN; cut(l, t, r, b); }
+    /** False when nothing is left to draw on. */
+    public boolean clipRect(float l, float t, float r, float b) {
+        return cut(Math.max(left, l + dx), Math.max(top, t + dy), Math.min(right, r + dx), Math.min(bottom, b + dy));
+    }
     public void translate(float x, float y) { dx += x; dy += y; }
 
     public void drawColor(int c) { Glass.roundRect(0, 0, 32767, 32767, 0, c); }
@@ -23,6 +34,6 @@ public class Canvas {
     }
     public void drawText(String s, float x, float y, Paint p) {
         if (p.getTextAlign() != Paint.Align.LEFT) x -= p.measureText(s) / (p.getTextAlign() == Paint.Align.CENTER ? 2 : 1);
-        Glass.text(s, x + dx, y + dy, p.getTextSize(), p.bold(), p.getColor());
+        Glass.text(s, x + dx, y + dy, p.getTextSize(), p.face(), p.getColor());
     }
 }

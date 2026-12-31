@@ -2,6 +2,8 @@ package android.view;
 
 import android.content.Context;
 import android.graphics.Canvas;
+import android.util.AttributeSet;
+import violet.Axml;
 import java.util.ArrayList;
 
 public abstract class ViewGroup extends View {
@@ -10,11 +12,33 @@ public abstract class ViewGroup extends View {
         public int width, height;
         public LayoutParams(int w, int h) { width = w; height = h; }
     }
+    public static class MarginLayoutParams extends LayoutParams {
+        public int leftMargin, topMargin, rightMargin, bottomMargin;
+        public MarginLayoutParams(int w, int h) { super(w, h); }
+        public MarginLayoutParams(Axml x) {
+            super((int) x.length(0x010100f4, WRAP_CONTENT), (int) x.length(0x010100f5, WRAP_CONTENT));
+            int all = (int) x.length(0x010100f6, 0);
+            setMargins((int) x.length(0x010100f7, all), (int) x.length(0x010100f8, all), (int) x.length(0x010100f9, all), (int) x.length(0x010100fa, all));
+        }
+        public void setMargins(int l, int t, int r, int b) { leftMargin = l; topMargin = t; rightMargin = r; bottomMargin = b; }
+    }
 
     private final ArrayList<View> children = new ArrayList<>();
     private View touched; // has the finger since it came down
 
     public ViewGroup(Context c) { super(c); }
+    public ViewGroup(Context c, AttributeSet given) { super(c, given); }
+    /** Android reads an AttributeSet here; this is what the inflater calls. */
+    public LayoutParams generateLayoutParams(Axml x) { return new MarginLayoutParams(x); }
+    @Override View find(int id) {
+        View found = super.find(id);
+        for (int i = 0; found == null && i < children.size(); i++) found = children.get(i).find(id);
+        return found;
+    }
+    /** From the first one on. */
+    protected final void removeViews(int first) {
+        while (children.size() > first) children.remove(children.size() - 1).parent = null;
+    }
 
     public void addView(View v) { addView(v, v.getLayoutParams() != null ? v.getLayoutParams() : generateDefaultLayoutParams()); }
     public void addView(View v, LayoutParams p) {
@@ -41,7 +65,7 @@ public abstract class ViewGroup extends View {
         for (View v : children) {
             c.save();
             c.translate(v.getLeft(), v.getTop());
-            v.draw(c);
+            if (c.clipRect(0, 0, v.getWidth(), v.getHeight())) v.draw(c);
             c.restore();
         }
     }

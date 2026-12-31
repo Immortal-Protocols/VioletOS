@@ -3,8 +3,10 @@
 //! and draw on is the Open Runtime's decision, not this library's.
 //! Everything here is called from the one thread that runs the activity.
 use jni_sys::{jclass, jfloat, jint, jintArray, jlong, jstring, JNIEnv};
-use std::time::Duration;
-use violet::{device, Canvas, Events, Face, Fonts, Rect, Screen};
+use std::time::{Duration, Instant};
+use violet::faceplate::{Style, Typography, SCALE};
+use violet::keyboard::{self, Key, Keyboard};
+use violet::{device, Canvas, Event, Events, Face, Fonts, Rect, Screen};
 
 // It keeps what is freed. musl's gives it back at once: parsing one font is
 // then 600 mmap and munmap calls, which take the phone's runtime a second.
@@ -18,6 +20,9 @@ struct Glass {
     fonts: Fonts,
     /// Faces by size and weight, the latest last.
     faces: Vec<(u32, bool, Face)>,
+    /// The monospaced face, and the keyboard, once they are asked for.
+    mono: Option<Typography>,
+    keys: Option<Keyboard>,
 }
 struct Cell(std::cell::UnsafeCell<Option<Glass>>);
 // One thread draws (above).
@@ -46,6 +51,16 @@ fn face(size: f32, bold: bool) -> &'static Face {
     &g.faces.last().unwrap().2
 }
 
+/// Geist Mono, whose line is 1.005 above the baseline and 0.295 below: a style whose
+/// line box is just that, so that its top is the ascent above the baseline.
+fn mono(size: f32) -> (&'static Typography, Style, f32) {
+    let size = size / SCALE;
+    let (up, down) = ((1.005 * size).round(), (0.295 * size).round());
+    let style = Style { mono: true, size, line: up + down, weight: 400, tracking_em: 0.0, uppercase: false };
+    (glass().mono.get_or_insert_with(Typography::load), style, up)
+}
+const MONO: jint = 2;
+
 fn string(env: *mut JNIEnv, s: jstring) -> String {
     if s.is_null() {
         return String::new();
@@ -66,7 +81,7 @@ fn rect(l: jfloat, t: jfloat, r: jfloat, b: jfloat) -> Rect {
 pub extern "system" fn Java_violet_Glass_open(_: *mut JNIEnv, _: jclass) -> jint {
     let (Ok(mut screen), Ok(events)) = (Screen::open(), device::events()) else { return 0 };
     let canvas = screen.canvas();
-    unsafe { *GLASS.0.get() = Some(Glass { screen, canvas, events, fonts: Fonts::faceplate(), faces: Vec::new() }) };
+    unsafe { *GLASS.0.get() = Some(Glass { screen, canvas, events, fonts: Fonts::faceplate(), faces: Vec::new(), mono: None, keys: None }) };
     ((device::W << 16) | device::H) as jint
 }
 
@@ -98,18 +113,30 @@ pub extern "system" fn Java_violet_Glass_line(_: *mut JNIEnv, _: jclass, x0: jfl
 /// `y` is the baseline, as in Android's Canvas.drawText.
 #[no_mangle]
 pub extern "system" fn Java_violet_Glass_text(env: *mut JNIEnv, _: jclass, s: jstring, x: jfloat, y: jfloat, size: jfloat, bold: jint, color: jint) {
+    if bold == MONO {
+        let (t, style, up) = mono(size);
+        return t.label(&mut glass().canvas, style, &string(env, s), x / SCALE, y / SCALE - up, color as u32 | 0xff00_0000);
+    }
     let f = face(size, bold != 0);
     f.draw(&mut glass().canvas, &string(env, s), x.round() as i32, y.round() as i32, color as u32 | 0xff00_0000);
 }
 
 #[no_mangle]
 pub extern "system" fn Java_violet_Glass_textWidth(env: *mut JNIEnv, _: jclass, s: jstring, size: jfloat, bold: jint) -> jint {
+    if bold == MONO {
+        let (t, style, _) = mono(size);
+        return (t.width(style, &string(env, s)) * SCALE).ceil() as jint;
+    }
     face(size, bold != 0).width(&string(env, s))
 }
 
 /// The face's ascent in the high half, its descent in the low one, in pixels.
 #[no_mangle]
 pub extern "system" fn Java_violet_Glass_textHeight(_: *mut JNIEnv, _: jclass, size: jfloat, bold: jint) -> jint {
+    if bold == MONO {
+        let (_, style, up) = mono(size);
+        return ((up * SCALE) as jint) << 16 | ((style.line - up) * SCALE) as jint;
+    }
     let f = face(size, bold != 0);
     (f.ascent() << 16) | (-f.descent() & 0xffff)
 }
@@ -142,4 +169,95 @@ pub extern "system" fn Java_violet_Glass_event(env: *mut JNIEnv, _: jclass, out:
     let words = [e.kind as jint, e.code as jint, e.x, e.y, e.value];
     unsafe { (**env).SetIntArrayRegion.unwrap()(env, out, 0, words.len() as jint, words.as_ptr()) };
     e.t_us.max(1) as jlong
+}
+
+// ---- the phone's keyboard, for a text field of the app's
+
+fn keys() -> &'static mut Keyboard {
+    glass().keys.as_mut().expect("Glass.keys first")
+}
+
+#[no_mangle]
+pub extern "system" fn Java_violet_Glass_keys(env: *mut JNIEnv, _: jclass, action: jstring) {
+    let known = ["done", "return", "go", "search", "send", "next", "back"];
+    let action = known.into_iter().find(|k| *k == string(env, action));
+    let k = glass().keys.get_or_insert_with(|| Keyboard::with_action("done").without_words());
+    match action {
+        Some(action) => {
+            k.acts(action);
+            k.show();
+        }
+        None => k.hide(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_violet_Glass_keysTop(_: *mut JNIEnv, _: jclass) -> jint {
+    keyboard::TOP
+}
+
+#[no_mangle]
+pub extern "system" fn Java_violet_Glass_keysStep(_: *mut JNIEnv, _: jclass) -> jint {
+    let k = keys();
+    k.advance(Instant::now());
+    k.in_view() as jint | (k.moving() as jint) << 1
+}
+
+#[no_mangle]
+pub extern "system" fn Java_violet_Glass_keysDraw(_: *mut JNIEnv, _: jclass) {
+    let g = glass();
+    if let Some(k) = &g.keys {
+        k.draw(&mut g.canvas, &g.fonts);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_violet_Glass_keysWait(_: *mut JNIEnv, _: jclass) -> jint {
+    keys().next_tick().map_or(-1, |at| at.saturating_duration_since(Instant::now()).as_millis() as jint + 1)
+}
+
+/// Java counts UTF-16 units, Rust bytes.
+fn bytes(s: &str, units: usize) -> usize {
+    let mut left = units;
+    for (i, c) in s.char_indices() {
+        if left < c.len_utf16() {
+            return i;
+        }
+        left -= c.len_utf16();
+    }
+    s.len()
+}
+
+const LONGEST: usize = 4096;
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_violet_Glass_keysTyped(
+    env: *mut JNIEnv, _: jclass, kind: jint, code: jint, x: jint, y: jint, value: jint, text: jstring, io: jintArray,
+) -> jstring {
+    // A Bluetooth keyboard writes in a field without this one being up.
+    let k = glass().keys.get_or_insert_with(|| Keyboard::with_action("done").without_words());
+    let was = string(env, text);
+    let (mut now, mut words) = (was.clone(), [0; 2]);
+    unsafe { (**env).GetIntArrayRegion.unwrap()(env, io, 0, 2, words.as_mut_ptr()) };
+    let mut caret = bytes(&was, words[0].max(0) as usize);
+    let (typed, redraw) = match kind as u16 {
+        0 => k.tick(),
+        device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP => (k.touch_with_caret(kind as u16, x, y, &was, &mut caret), true),
+        kind => (keyboard::from_event(&Event { t_us: 0, kind, code: code as u16, x, y, value }).into_iter().collect(), true),
+    };
+    let mut done = false;
+    for key in typed {
+        done |= key == Key::Go;
+        k.press_with_caret(key, &mut now, &mut caret, LONGEST);
+    }
+    words = [now[..caret].encode_utf16().count() as jint, done as jint | (redraw as jint) << 1];
+    unsafe {
+        (**env).SetIntArrayRegion.unwrap()(env, io, 0, 2, words.as_ptr());
+        if now == was {
+            return std::ptr::null_mut();
+        }
+        let units: Vec<u16> = now.encode_utf16().collect();
+        (**env).NewString.unwrap()(env, units.as_ptr(), units.len() as jint)
+    }
 }

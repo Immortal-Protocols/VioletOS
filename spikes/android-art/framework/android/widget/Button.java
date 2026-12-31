@@ -4,13 +4,15 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.util.AttributeSet;
 import android.view.Gravity;
 
 public class Button extends TextView {
     private final Paint plate = new Paint(Paint.ANTI_ALIAS_FLAG);
 
-    public Button(Context c) {
-        super(c);
+    public Button(Context c) { this(c, null); }
+    public Button(Context c, AttributeSet given) {
+        super(c, given);
         setGravity(Gravity.CENTER);
         setTypeface(Typeface.DEFAULT_BOLD);
         setTextSize(0, 36);

@@ -13,3 +13,5 @@ be412dce7c108cefbd66b7d7af6092bcd2a6e394b988437b2cf3d19202fc07c9 main/aarch64/li
 adbd186f20db6eccd78151115fcdec2876fbea82af33adb1be99949b4117e2c5 main/aarch64/lz4-libs-1.10.0-r1.apk
 64c790260fc28ba0296d78550908f19cf11eabbd3e2f6ec9c7109a166912d216 main/aarch64/zlib-1.4-r0.apk
 7712edbae6a71f35937ffc1bd5f4c202919ef2a5e58d3c3544015a868a3cf457 https://dl.google.com/android/maven2/com/android/tools/r8/8.13.19/r8-8.13.19.jar
+# Expression Evaluator 1.2, public domain (sourceforge.net/projects/mathexpressionevaluator).
+f6bb213002a5fa0d917fa4058f7ea9086399ac0ac2f5d91b2488294e7fbc8d73 https://f-droid.org/repo/dudeofx.eval_102.apk

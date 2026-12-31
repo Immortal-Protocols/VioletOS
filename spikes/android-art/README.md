@@ -1,6 +1,6 @@
 # Android apps on VioletOS: a feasibility spike
 
-December 30, 2026. Measured in the AArch64 QEMU image, not on a handset.
+December 31, 2026. Measured in the AArch64 QEMU image, not on a handset.
 
 ## Recommendation
 
@@ -11,9 +11,13 @@ phones we support.
 ART already runs. An unmodified Android 10-era ART executes a `.dex` file inside
 a sealed VioletOS bundle, with no permissions and Violet Shield on. Java written
 against Android's API (`Activity`, `Button`, `Canvas`, `MotionEvent`) draws on
-the screen and takes touch. That API is a small part of the Android *framework*,
-written here for one demo. The rest of the framework is most of the work.
-**No APK has run yet.**
+the screen and takes touch.
+
+**One real APK runs, unmodified:** Expression Evaluator, a small calculator from
+F-Droid. That is not "Android apps run". Its 13 calls into Android are all in the
+small framework written here; of 16 other small F-Droid apps, none has more than
+56 % of the calls it makes ([below](#a-real-apk)). The framework is most of the
+work.
 
 The realistic goal is selected apps that don't need Google services. It is not
 "Android on VioletOS". Stop after milestone 2 if its limits are not met.
@@ -21,7 +25,7 @@ The realistic goal is selected apps that don't need Google services. It is not
 | Milestone | Done when |
 | --- | --- |
 | 1. Fast start, on a handset | On a Moto G Play, the bundle here passes its checks and shows its first frame in under 2 s. In QEMU it takes 8–10 s, and 3–4 s when opened again. The JIT stays off. |
-| 2. One real APK with a screen | A simple open-source APK, unmodified, opens an Activity, draws text and a button, takes a tap, and pauses and resumes. It uses under 200 MB. Packing turns the APK into a sealed bundle and maps its Android permissions to VioletOS capabilities. |
+| 2. One real APK with a screen. **Partly done, in QEMU** | Done: the app opens, draws, takes typing and scrolling, and comes back from Home as it was. Open: memory, the packing of permissions, `membarrier`, a handset. The aim: a simple open-source APK, unmodified, opens an Activity, draws text and a button, takes a tap, and pauses and resumes. It uses under 200 MB. Packing turns the APK into a sealed bundle and maps its Android permissions to VioletOS capabilities. |
 | 3. A measured set of apps | 20 APKs from F-Droid, chosen beforehand, each recorded as works, partly works or fails, with the missing API. The result decides whether to offer this to users. |
 
 ## What the experiment showed
@@ -39,6 +43,40 @@ lock, garbage collection, ICU formatting, and a file written and read back. The
 phone's rules also held: Java code was refused the microphone, the network, and
 writing to its own code.
 
+### A real APK
+
+<img src="apk.png" width="240" alt="Expression Evaluator with four sums and their answers, above the VioletOS keyboard">
+
+Expression Evaluator 1.2 (public domain, for Android 8.1 to 16) is the file F-Droid
+publishes, checked by SHA-256 and packed as it is. `violet.Launch` opens it as
+Home would on Android: it reads the compiled manifest, finds the launcher
+activity, and makes its views from the compiled layouts. `run.py --apk` types on
+VioletOS's own keyboard, finds the app's answers in the phone's memory, drags
+the list, goes Home and comes back:
+
+    (7+5)/8 = 1.5            sqrt(2) = 1.4142135623730951
+    cos(0)+1/3 = 1.3333333333333333    0.1+0.2 = 0.30000000000000004
+
+The first frame came after 7.5–9.8 s in six runs. The APK has no permissions and
+the bundle no capabilities.
+
+**How far that is from other apps.** I took 17 F-Droid apps under 300 KB with no
+permissions and no native code, so among the easiest there are, and compared the
+Android methods each calls with the ones here. This counts methods; it does not
+run the apps, and a method that is here may still do less than Android's.
+
+| Covered | Apps |
+| --- | --- |
+| 100 % | Expression Evaluator, for which it was written |
+| 41–56 % | 5 |
+| 11–36 % | 11 |
+
+Most often missing: `Intent`, `SharedPreferences`, `AlertDialog`, `Window`,
+`Toast`, `Handler`, and more of `Activity`, `View` and `Resources`. Adding those by
+hand would reach some of the 17. It will not keep up with ordinary apps, so
+**milestone 3 should start from an existing framework** (see
+[the open choice](#the-three-routes)), not from more of this one.
+
 ### Speed
 
 All in QEMU, which emulates the processor. None of these are handset figures.
@@ -46,8 +84,8 @@ All in QEMU, which emulates the processor. None of these are handset figures.
 | | First version | Now | Opened again |
 | --- | --- | --- | --- |
 | Load `libart.so` | 8–11 s | 1.9–2.7 s | 0.7–0.8 s |
-| Start ART | 18–22 s | 4.9–6.2 s | 1.8–2.7 s |
-| First frame, from the start | no screen yet | 7.6–10.1 s | 3.3–4.3 s |
+| Start ART | 18–22 s | 4.7–6.2 s | 1.8–2.7 s |
+| First frame, from the start | no screen yet | 7.5–10.1 s | 3.3–4.3 s |
 | `fib(27)` | 0.23–0.36 s | 0.005–0.007 s | |
 
 An earlier version of this page blamed the cost of each system call and page. A
@@ -149,14 +187,20 @@ for missing pieces, so expect gaps.
   for newer versions may need newer core libraries.
 - The packages are pinned by SHA-256, but Alpine edge deletes old versions. A real
   effort must build ART from source.
-- The framework here covers what the demo uses: one activity, one line per text
-  view, one finger, pixel sizes, no resources, no scrolling, no animation.
+- The framework here covers the demo and this one APK: one activity, one finger,
+  no themes, styles, pictures, menus, dialogs or animation. A list stops with the
+  finger and its rows take no taps. What an app's layout asks for and it lacks is
+  said in the log (`apk: not supported`); a missing method is an error when called.
 - Memory was measured only before the compiled code and the screen (20 MB).
-- `dex2oat` failed once more after the crash fix, with no log
-  kept. It did not recur in 137 repeats.
+- An earlier version of this page said `dex2oat` had failed once more, unexplained,
+  and not in 137 repeats. Those repeats mostly tested another step. It failed about
+  one time in three, and the fault was in `dex2oat.patch`: it enlarged the heap
+  image to 64 KiB steps but not the buffer behind it. Fixed; 30 of 30 runs now give
+  the same bytes.
 - Most stock apps were left out of the test image.
 - `make test-unit`, `test-system` and `test-ci` pass, except three unit tests
-  that need Swift. `make test-system32` did not: its image is 880 KB too big
+  that need Swift. (The last two ran before the APK work, which is all in this
+  folder.) `make test-system32` did not: its image is 880 KB too big
   for the test slot, and with three games left out it never reports ready. It
   fails the same way with `main`'s storage and runtime, so the changes to those
   are untested on the 32-bit system.
@@ -169,12 +213,13 @@ Needs the AArch64 build tools ([README](../../README.md)), a JDK and the NDK.
     python3 spikes/android-art/build.py --dex2oat build/android-art/dex2oat/art_standalone/out/host/linux-x86/bin/dex2oat
     python3 spikes/android-art/run.py     # about 90 s; the log and screenshots go to build/android-art
 
-Without `--dex2oat` the bundle is interpreted.
+With `--apk` for both `build.py` and `run.py` it is Expression Evaluator instead of the
+demo. `build.py --apk=FILE` packs another APK. Without `--dex2oat` the bundle is interpreted.
 
 | | |
 | --- | --- |
 | `launcher/` | Starts ART. C, because ART's entry point is a C interface and the program must itself supply calls ART's libraries link to |
 | `screen/` | The native half of the screen: a thin Rust layer over `apps/lib/violet` |
-| `framework/` | The part of Android's API the demo uses, and `violet.Host`, which runs an activity |
+| `framework/` | The part of Android's API the demo and the APK use; `violet.Host`, which runs an activity; `violet.Apk` and `violet.Axml`, which read an APK's manifest, resources and layouts |
 | `demo/` | The demo activity. It uses only Android's API |
 | `java/` | The checks |

@@ -2,9 +2,13 @@ package android.view;
 
 import android.content.Context;
 import android.graphics.Canvas;
+import android.util.AttributeSet;
+import violet.Axml;
 import violet.Host;
 
 public class View {
+    public static final int NO_ID = -1;
+
     public interface OnClickListener { void onClick(View v); }
 
     public static class MeasureSpec {
@@ -18,12 +22,33 @@ public class View {
     private final Context context;
     private ViewGroup.LayoutParams params;
     private int left, top, right, bottom, measuredWidth, measuredHeight;
+    private int id = NO_ID;
     private int background;
     private OnClickListener click;
     private boolean pressed;
     View parent;
 
-    public View(Context c) { context = c; }
+    public View(Context c) { this(c, null); }
+    /** From a layout. A view reads there what it knows; the inflater reports the rest. */
+    public View(Context c, AttributeSet given) {
+        context = c;
+        if (given == null) return;
+        Axml x = (Axml) given;
+        id = x.resource(0x010100d0) != 0 ? x.resource(0x010100d0) : NO_ID;
+        background = x.integer(0x010100d4, 0);
+        int all = (int) x.length(0x010100d5, 0);
+        mPaddingLeft = (int) x.length(0x010100d6, all);
+        mPaddingTop = (int) x.length(0x010100d7, all);
+        mPaddingRight = (int) x.length(0x010100d8, all);
+        mPaddingBottom = (int) x.length(0x010100d9, all);
+    }
+
+    public int getId() { return id; }
+    public void setId(int i) { id = i; }
+    @SuppressWarnings("unchecked")
+    public final <T extends View> T findViewById(int id) { return id == NO_ID ? null : (T) find(id); }
+    View find(int id) { return this.id == id ? this : null; }
+    public boolean requestFocus() { return false; }
 
     public final Context getContext() { return context; }
     public final int getLeft() { return left; }

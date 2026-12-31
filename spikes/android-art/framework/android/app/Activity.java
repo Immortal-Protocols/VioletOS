@@ -2,6 +2,7 @@ package android.app;
 
 import android.content.Context;
 import android.os.Bundle;
+import android.view.LayoutInflater;
 import android.view.View;
 
 public class Activity extends Context {
@@ -16,6 +17,9 @@ public class Activity extends Context {
     protected void onDestroy() {}
 
     public void setContentView(View v) { content = v; }
+    public void setContentView(int layout) { setContentView(getLayoutInflater().inflate(layout, null)); }
+    public LayoutInflater getLayoutInflater() { return LayoutInflater.from(this); }
+    public <T extends View> T findViewById(int id) { return content == null ? null : content.findViewById(id); }
     public void finish() { finishing = true; }
     public boolean isFinishing() { return finishing; }
 

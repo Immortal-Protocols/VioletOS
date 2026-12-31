@@ -1,23 +1,29 @@
 package android.widget;
 
 import android.content.Context;
+import android.util.AttributeSet;
 import android.view.View;
 import android.view.ViewGroup;
+import violet.Axml;
 
 public class LinearLayout extends ViewGroup {
     public static final int HORIZONTAL = 0, VERTICAL = 1;
 
-    public static class LayoutParams extends ViewGroup.LayoutParams {
+    public static class LayoutParams extends ViewGroup.MarginLayoutParams {
         public float weight;
-        public int leftMargin, topMargin, rightMargin, bottomMargin;
         public LayoutParams(int w, int h) { super(w, h); }
         public LayoutParams(int w, int h, float weight) { super(w, h); this.weight = weight; }
-        public void setMargins(int l, int t, int r, int b) { leftMargin = l; topMargin = t; rightMargin = r; bottomMargin = b; }
+        LayoutParams(Axml x) { super(x); weight = x.number(0x01010181, 0); }
     }
 
     private int orientation = HORIZONTAL;
 
     public LinearLayout(Context c) { super(c); }
+    public LinearLayout(Context c, AttributeSet given) {
+        super(c, given);
+        if (given != null) orientation = ((Axml) given).integer(0x010100c4, HORIZONTAL);
+    }
+    @Override public LayoutParams generateLayoutParams(Axml x) { return new LayoutParams(x); }
     public void setOrientation(int o) { orientation = o; requestLayout(); }
     @Override protected LayoutParams generateDefaultLayoutParams() {
         return new LayoutParams(orientation == VERTICAL ? LayoutParams.MATCH_PARENT : LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
@@ -38,17 +44,19 @@ public class LinearLayout extends ViewGroup {
             weights += p.weight;
             used += down ? mh : mw;
             if (p.weight > 0 && (down ? p.height : p.width) == 0) continue; // only what is left over
-            measure(getChildAt(i), p, w, h, down ? padW + mw : used, down ? used : padH + mh);
+            // Beside one with a weight there is no saying yet what is left: it is asked for all it wants.
+            int before = weights > 0 ? 0 : used;
+            measure(getChildAt(i), p, w, h, down ? padW + mw : before, down ? before : padH + mh);
             used += down ? getChildAt(i).getMeasuredHeight() : getChildAt(i).getMeasuredWidth();
         }
-        int left = Math.max(0, MeasureSpec.getSize(down ? h : w) - used);
+        int left = MeasureSpec.getMode(down ? h : w) == MeasureSpec.UNSPECIFIED ? 0 : MeasureSpec.getSize(down ? h : w) - used; // may be too little
         for (int i = 0; i < getChildCount(); i++) {
             View v = getChildAt(i);
             LayoutParams p = of(v);
             int mw = p.leftMargin + p.rightMargin, mh = p.topMargin + p.bottomMargin;
             if (p.weight > 0) {
                 int was = (down ? p.height : p.width) == 0 ? 0 : down ? v.getMeasuredHeight() : v.getMeasuredWidth();
-                int along = MeasureSpec.makeMeasureSpec(was + (int) (left * p.weight / weights), MeasureSpec.EXACTLY);
+                int along = MeasureSpec.makeMeasureSpec(Math.max(0, was + (int) (left * p.weight / weights)), MeasureSpec.EXACTLY);
                 if (down) v.measure(getChildMeasureSpec(w, padW + mw, p.width), along);
                 else v.measure(along, getChildMeasureSpec(h, padH + mh, p.height));
             }

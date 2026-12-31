@@ -57,9 +57,18 @@ index 89139dd0..6d57afc3 100644
  include art/build/Android.common_build.mk
  GENERATED_SRC_DIR = $(call local-generated-sources-dir)
 diff --git a/art/dex2oat/linker/image_writer.cc b/art/dex2oat/linker/image_writer.cc
-index 9626e212..16c11cb2 100644
+index 9626e212..fa98d9a9 100644
 --- a/art/dex2oat/linker/image_writer.cc
 +++ b/art/dex2oat/linker/image_writer.cc
+@@ -1265,7 +1265,7 @@ ImageWriter::BinSlot ImageWriter::GetImageBinSlot(mirror::Object* object) const
+ 
+ bool ImageWriter::AllocMemory() {
+   for (ImageInfo& image_info : image_infos_) {
+-    const size_t length = RoundUp(image_info.CreateImageSections().first, kPageSize);
++    const size_t length = RoundUp(image_info.CreateImageSections().first, kOatSegmentAlign);
+ 
+     std::string error_msg;
+     image_info.image_ = MemMap::MapAnonymous("image writer image",
 @@ -2519,7 +2519,7 @@ void ImageWriter::CalculateNewObjectOffsets() {
    for (ImageInfo& image_info : image_infos_) {
      image_info.image_begin_ = global_image_begin_ + image_offset;

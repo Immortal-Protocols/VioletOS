@@ -25,10 +25,10 @@ public class Paint {
     public float getStrokeWidth() { return strokeWidth; }
     public Typeface setTypeface(Typeface f) { return face = f == null ? Typeface.DEFAULT : f; }
     public Typeface getTypeface() { return face; }
-    public float measureText(String s) { return Glass.textWidth(s, textSize, bold()); }
+    public float measureText(String s) { return Glass.textWidth(s, textSize, face()); }
     /** Above the baseline, so negative. */
-    public float ascent() { return -(Glass.textHeight(textSize, bold()) >> 16); }
-    public float descent() { return (short) Glass.textHeight(textSize, bold()); }
+    public float ascent() { return -(Glass.textHeight(textSize, face()) >> 16); }
+    public float descent() { return (short) Glass.textHeight(textSize, face()); }
 
-    int bold() { return face == Typeface.DEFAULT_BOLD ? 1 : 0; }
+    int face() { return face == Typeface.DEFAULT_BOLD ? 1 : face == Typeface.MONOSPACE ? 2 : 0; }
 }
