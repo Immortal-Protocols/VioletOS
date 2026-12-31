@@ -19,11 +19,11 @@ use std::{
 use violet::shop::{page::ONE, pics::{self, Picture}};
 
 macro_rules! looks {
-    ($($id:literal $file:literal)*) => { &[$(($id, include_bytes!(concat!("../../store/looks/", $file, ".png")) as &[u8])),*] };
+    ($($id:literal $file:literal)*) => { &[$(($id, $file)),*] };
 }
 /// By an app's name on the phone, as in store/src/looks.rs (`OWN`), without those that are part of the phone: nobody can have made one of
 /// these.
-const LOOKS: &[(&str, &[u8])] = looks![
+const LOOKS: &[(&str, &str)] = looks![
     "arrakis" "arrakis"
     "bastion" "bastion"
     "dead-air" "dead-air"
@@ -119,7 +119,7 @@ impl Look {
             let now = if new.contains(&here) { live(&id) } else { None };
             let of = |v: &String| {
                 let last = kept(&folder, &id, v);
-                if *v == here { now.clone().or(last).or_else(|| LOOKS.iter().find(|l| l.0 == id).and_then(|l| pics::png(l.1))) } else { last }
+                if *v == here { now.clone().or(last).or_else(|| LOOKS.iter().find(|l| l.0 == id).and_then(|l| pics::png(&pics::look(l.1)?))) } else { last }
             };
             let all = new.iter().map(|v| (v.clone(), of(v).map(ready))).collect();
             // (whoever waits for it has it before it is kept)
@@ -321,8 +321,8 @@ pub mod tests {
 
     #[test]
     fn apps_look_as_in_the_store() {
-        for (id, png) in LOOKS {
-            assert_eq!(pics::png(png).map(|px| px.len()), Some(pics::W * pics::H), "{id}");
+        for (id, file) in LOOKS {
+            assert_eq!(pics::look(file).and_then(|png| pics::png(&png)).map(|px| px.len()), Some(pics::W * pics::H), "{id}");
         }
         let mut look = Look { live: |_| None, folder: folder("store"), ..Look::default() };
         look.want("sunslip", &words(&[ONE]));
