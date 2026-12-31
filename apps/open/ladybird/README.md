@@ -17,11 +17,23 @@ A web browser for VioletOS, pre-installed as an open app (`/apps/ladybird`, list
 ## What it does
 
 - Loads `http://` and `https://` pages (certificates verified against the Mozilla roots), follows redirects and fetches up to six linked style sheets.
+- An address typed without a scheme opens over HTTPS. If that fails, an error page says so, and only its **Open Without Encryption** key loads the page over HTTP. A redirect from HTTPS to HTTP is refused, and so is a redirect from a public page to a private or local address, on HTTP and HTTPS alike. A development server opens over HTTP when its address is typed: `localhost:3000`, `192.168.1.20:8000`, `mymac.local:3000`, or any `http://` address.
 - Applies CSS with type, class, id and attribute selectors, descendant and child combinators, `@media` width queries for its 360 CSS px viewport, and the common text, color, spacing and `display` properties.
 - Lays out headings, paragraphs, lists, block quotes, preformatted text and tables, and draws images as placeholder boxes of their declared size.
 - Taps follow links (relative links resolve against the page), dragging scrolls, **‹** goes back, and the address bar opens an on-screen keyboard. Text without a dot or scheme is searched on DuckDuckGo Lite.
 
 Scripts are not run: the tree builder pauses at each `<script>` and the browser resumes it, as a browser with scripting turned off would. Images are not decoded, and forms are not submitted.
+
+## Video
+
+A 64-bit image built with `build/ffmpeg-aarch64` plays MP4 (H.264 and AAC) and decodes the H.264 frames of VioletGlass pages. FFmpeg does not run in the browser: [`decoder.rs`](src/decoder.rs) starts a second copy of the program (`ladybird --video-decoder`) for each video, which gives up everything but its memory before it reads the first byte (`confine`, [confine.rs](../../../runtime/open/confine.rs)): no network, files, devices or other processes, whatever Ladybird's manifest allows.
+
+- The browser fetches the stream and hands it over 64 KiB at a time in memory the two share; the decoder writes each finished picture, and each piece of sound, into the same memory. Requests and answers are 32-byte messages over a socket pair.
+- The browser believes none of it: a size is checked against the memory there is, and a picture is copied out before it is used.
+- A decoder that crashes, sends nonsense or gives no answer for 15 seconds is ended. The page stays as it was, the player shows the error and pauses, and play or a seek starts a new decoder at the same place.
+- The decoder ends with the player. For VioletGlass pages it starts with the first H.264 frame and ends after ten seconds without one; after three crashes in a row those pages use JPEG.
+
+The log says what a playback cost: `ladybird: video played 144 pictures in 6010 ms, decoding 900 ms, longest 40 ms` (without the time spent waiting for the network).
 
 ## How the Ladybird parser is hosted
 

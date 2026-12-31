@@ -13,6 +13,7 @@ pub mod abi64;
 /// What differs between AArch32 and AArch64 (runtime/arch), pure code.
 #[path = "../arch/mod.rs"]
 pub mod arch;
+pub mod confine;
 pub mod contain;
 pub mod appstore;
 pub mod bundle;
@@ -46,6 +47,7 @@ mod location;
 pub mod frames;
 pub mod fs;
 pub mod fileops;
+pub mod tmpquota;
 /// The files apps see by path (fs.rs here, /data in the file bridge on AArch64).
 pub mod vfs;
 pub use vfs::{Files, Who};
@@ -405,6 +407,8 @@ pub struct App {
     pub sig: signal::Proc<syscall::CloseOnExec>,
     /// Opted into multi-touch slot events (`MT_DOWN`/`MOVE`/`UP`) via /dev/violet/sys.
     pub multitouch: bool,
+    /// It gave up everything but its memory and its first three descriptors (confine.rs).
+    pub confined: bool,
 }
 
 impl App {
@@ -432,6 +436,8 @@ pub struct Runtime {
     untypeds: Vec<u32>,
     /// The capability policy: the image's manifests and the user's answers (manifest.rs).
     pub book: manifest::Book,
+    /// What each app keeps in /tmp.
+    pub tmp: tmpquota::Quota,
     /// Runtime has put this process in front.
     pub focused: bool,
     /// The app on screen while focused; None shows the app list.
@@ -802,6 +808,7 @@ impl Runtime {
             home_tried: false,
             untypeds,
             book,
+            tmp: tmpquota::Quota::new(),
             focused: false,
             foreground: None,
             shell: device::Shell::default(),
@@ -1370,6 +1377,7 @@ impl Runtime {
             sig: signal::Proc::new(0),
             warm: false,
             multitouch: false,
+            confined: false,
         };
         for _ in 0..3 {
             app.fds.push(Some(Rc::new(RefCell::new(device::OpenFile::new(device::Kind::Log, 2)))));

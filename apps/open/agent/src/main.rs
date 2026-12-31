@@ -275,7 +275,7 @@ struct Agent {
     shield_checked: Option<Instant>,
     /// Settings › Agent › Speak replies to Mac messages (fp.agentSpeakMac): off by default.
     speak_mac_replies: bool,
-    /// Settings › Agent › Installing › Install apps when ready (`fp.agentAutoApps`, on unless turned off).
+    /// Settings › Agent › Installing › Install apps when ready (`fp.agentAutoApps`, off until turned on).
     auto_apps: bool,
     /// True while the Mac's current speaking turn originated as a typed Mac message.
     speech_origin_mac: bool,
@@ -430,7 +430,7 @@ pub(crate) fn test_agent() -> Agent {
         shield_on: false,
         shield_checked: None,
         speak_mac_replies: false,
-        auto_apps: true,
+        auto_apps: false,
         speech_origin_mac: false,
         me: Identity::from_seed(seed),
         saved: Saved { seed, peer: None, pairing: None, peer_name: String::new(), name: "Violet".into(), relay: None },
@@ -2819,13 +2819,14 @@ fn speak_mac_replies_on() -> bool {
     violet::sys("get fp.agentSpeakMac").trim() == "on"
 }
 
-/// Settings › Agent › Installing › Install apps when ready (runtime "fp.agentAutoApps"): on unless turned off.
+/// Settings › Agent › Installing › Install apps when ready (runtime "fp.agentAutoApps"): off until somebody
+/// turns it on; until then each app waits for a yes on the phone. A choice made before is kept: it is written there.
 fn auto_apps_on() -> bool {
     app_install_preference(violet::sys)
 }
 
 fn app_install_preference(mut sys: impl FnMut(&str) -> String) -> bool {
-    sys("get fp.agentAutoApps").trim() != "off"
+    sys("get fp.agentAutoApps").trim() == "on"
 }
 
 /// The catalog survives reboot and includes packages and a final free-space row.
@@ -4993,13 +4994,24 @@ pub(crate) mod tests {
             });
         }
 
-        // Unset fp.agentAutoApps -> hello advertises auto_apps=true and never auto_system=true.
+        // Unset fp.agentAutoApps -> hello advertises auto_apps=false and never auto_system=true.
         a.auto_apps = a.read_auto_apps();
         a.say_hello();
         let msgs = drain_json(&rx, &mut mac_s);
         let hello = msgs.iter().find(|m| m["t"] == "hello").expect("hello packet");
-        assert_eq!(hello["auto_apps"], json!(true));
+        assert_eq!(hello["auto_apps"], json!(false));
         assert!(hello.get("auto_system").is_none(), "automatic OS installation must not be advertised");
+        // What cannot be read is no yes either.
+        for (said, on) in [("error\n", false), ("\n", false), ("ON\n", false), ("off\n", false), ("on\n", true)] {
+            assert_eq!(crate::app_install_preference(|_| said.into()), on, "{said:?}");
+        }
+
+        // Turned on before: kept.
+        *pref.lock().unwrap() = String::from("on\n");
+        a.shield_checked = None;
+        a.poll_shield();
+        assert!(a.auto_apps);
+        assert_eq!(drain_json(&rx, &mut mac_s), vec![json!({"t": "install_prefs", "apps": true})]);
 
         // Flip fp.agentAutoApps -> "off" and run real poll_shield(): emits live install_prefs(apps=false).
         *pref.lock().unwrap() = String::from("off\n");

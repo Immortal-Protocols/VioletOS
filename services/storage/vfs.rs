@@ -96,7 +96,7 @@ impl Text {
 
 fn errno(e: Error) -> i32 {
     match e {
-        Error::Io | Error::Corrupt | Error::Full | Error::Failed | Error::Integrity => EIO,
+        Error::Io | Error::Corrupt | Error::Full | Error::Failed | Error::Integrity | Error::Newer => EIO,
         Error::NotFormatted => ENODEV,
         Error::NoSpace | Error::NoInodes => ENOSPC,
         Error::Quota => EDQUOT,

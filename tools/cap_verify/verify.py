@@ -668,6 +668,8 @@ def _check_theorem_c_confidentiality(graph: CapGraph, closure: AuthorityClosure)
         ("UFS DMA buffers", graph.objects_by_tag("ufs_dma"), {"STORAGE"}),
         ("Sentinel private heap/image", graph.objects_by_tag("sentinel_private"), {"SENTINEL"}),
         ("Bluetooth sealing key (STORAGE_BT_KEY)", graph.objects_by_tag("storage_bt_key"), {"STORAGE", "BT"}),
+        ("Storage hardware seed (STORAGE_SEED)", graph.objects_by_tag("storage_seed"), {"STORAGE"}),
+        ("Bluetooth hardware seed (BT_SEED)", graph.objects_by_tag("bt_seed"), {"BT"}),
     ]
 
     if graph.features.get("FOGONA_FP_SERVICE"):

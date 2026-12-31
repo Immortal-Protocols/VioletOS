@@ -2,22 +2,10 @@
 //! and the wipes. Unlike ../sha256.rs, which hashes public boot images, the
 //! state here holds key material, so it is zeroed when dropped. The round
 //! constants are indexed by the round number only.
-use core::ptr::write_volatile;
-use core::sync::atomic::{compiler_fence, Ordering};
-
-/// Zero memory in a way the compiler may not drop as a dead store.
-pub fn wipe(b: &mut [u8]) {
-    for x in b.iter_mut() {
-        unsafe { write_volatile(x, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-pub fn wipe_words(b: &mut [u32]) {
-    for x in b.iter_mut() {
-        unsafe { write_volatile(x, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
-}
+#[path = "wipe.rs"]
+mod wiping;
+#[allow(unused_imports)]
+pub use wiping::{wipe, wipe_words};
 
 /// Equality without an early exit: the time does not say where they differ.
 pub fn same(a: &[u8], b: &[u8]) -> bool {

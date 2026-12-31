@@ -107,9 +107,9 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("textmenu", &["black", "smoke"]),
     // (28 Dec) the volume as its keys are pressed: beside them at the right side, or in a card at the camera (apps/open/topedge/src/beside.rs, card.rs)
     ("volume", &["side", "card"]),
-    // Settings › Agent › Installing › Install apps when ready: on unless turned off (an app or
-    // a change to one installs once built and checked). System changes still require approval.
-    ("agentAutoApps", &["on", "off"]),
+    // Settings › Agent › Installing › Install apps when ready: off until turned on (then an app or
+    // a change to one installs once built and checked). System changes require approval either way.
+    ("agentAutoApps", &["off", "on"]),
     ("agentSpeakMac", &["off", "on"]),
     // (28 Dec, later) the keyboard: the phone's own, or rounder with its keys closer to each other (keyboard.rs `OWN`, `ROUND`)
     // (28 Dec, version 27) close to each other as one slab, letters without a box, or black (`CLOSE`, `OPEN`, `BLACK`)

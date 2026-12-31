@@ -1,7 +1,10 @@
 //! Local loopback HTTP/1.1 proxy for Ladybird's VioletGlass (`• Live`) mode.
 //!
-//! Listens on `127.0.0.1:7842` (accessible to other apps because `agent`'s
-//! manifest declares `serve: apps`), forwards HTTP/1.1 requests from Ladybird
+//! Listens on `127.0.0.1:7842`. Only Ladybird can connect: `agent`'s manifest
+//! declares `serve: ladybird`, and the Open Runtime, which makes every loopback
+//! connection, checks that the caller is the image's Ladybird or the App Store's
+//! (runtime/open/loopback.rs `ladybird`). To any other app the port looks closed.
+//! Forwards HTTP/1.1 requests from Ladybird
 //! over the paired Mac's E2E-encrypted `PhoneLink` session (`glass_req`), and
 //! streams the Mac's `glass_resp` / `glass_chunk` + `glass_end` responses back
 //! to Ladybird as standard HTTP/1.1 responses.

@@ -2709,6 +2709,15 @@ static void fogona_fp_attach(seL4_CPtr state_frame, seL4_CPtr cmd_frame) {
   fg_fp_usb_seq = 0;
 }
 
+#ifdef FOGONA_WLAN_LOADER
+_Static_assert(sizeof(((struct FgWlanHandoff *)0)->seed) == HWSEED_RAW, "rng-seed handoff size");
+// The bootloader's /chosen/rng-seed, which the loader left for Radio in its
+// handoff page (wlan/bootstrap.c boot_seed; zero without one).
+static void fg_seed_gather(void) {
+  hwseed_handoff(&hwseed, RADIO, fg_wlan_status->seed);
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+#endif
 static void fogona_wire_devices(void) {
   fg_healthy = 0;
   fg_usb_ready = 0;
@@ -2958,6 +2967,7 @@ static void fogona_wire_devices(void) {
   __asm__ volatile("dsb sy" ::: "memory");
 #endif
   fg_wlan_status = (void *)0x0e050000u;
+  fg_seed_gather();
   /* Before any component runs: a Storage that cannot read the disk does not
    * say that this is a trial. */
   if (((volatile struct FgFwInfoHandoff *)((uintptr_t)fg_wlan_status + FG_FW_INFO_HANDOFF_OFFSET))->slot_trial)

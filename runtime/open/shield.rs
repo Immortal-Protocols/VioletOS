@@ -119,7 +119,7 @@ pub enum Mode {
     /// Report what would have been done; block nothing.
     Monitor,
     /// Baseline rules apply to every app. Rate limits and the scorer contain
-    /// programs that are not part of the verified boot image.
+    /// programs that are not part of the verified boot image, and the browser.
     Enforce,
     /// As `Enforce`, and image apps other than Home, Settings and the Agent
     /// can be contained too.
@@ -383,7 +383,7 @@ impl TelemetryRing {
 /// May the phone contain `who` on its own in `mode`? (`ShieldPolicy::eligible`,
 /// and the Sentinel's scorer, system/sentinel/scoring.rs.)
 pub fn eligible_in(mode: Mode, who: &Subject) -> bool {
-    who.role & ROLE_CORE == 0 && (who.flags & FLAG_NEW_HASH != 0 || mode == Mode::Strict)
+    who.role & ROLE_CORE == 0 && (who.flags & FLAG_NEW_HASH != 0 || who.role & ROLE_WEB != 0 || mode == Mode::Strict)
 }
 
 /// Who is acting, with what we know about the program.
@@ -408,11 +408,16 @@ pub const ROLE_INSTALLER: u8 = 1 << 0;
 pub const ROLE_OWNS_APP: u8 = 1 << 1;
 /// Home, Settings or the Agent, from the boot image: never contained locally.
 pub const ROLE_CORE: u8 = 1 << 2;
+/// The browser from the boot image. Its file is the image's, but what it works
+/// on comes from any server, so it is contained like an app the user added.
+pub const ROLE_WEB: u8 = 1 << 3;
 
 /// The three programs with a role (guard.rs checks these against the runtime's).
 pub const CORE_HOME: &str = "/apps/home";
 pub const CORE_SETTINGS: &str = "/apps/settings";
 pub const CORE_INSTALLER: &str = "/apps/agent";
+/// The browser's name in /apps (`ROLE_WEB`).
+pub const WEB_APP: &str = "ladybird";
 /// Where the installer stages a program before the runtime installs it
 /// (`policy::STAGED`, which appstore.rs writes): its own working file, which
 /// its role writes.
@@ -486,6 +491,8 @@ impl Subject {
                 role |= ROLE_INSTALLER | ROLE_CORE;
             } else if path == CORE_HOME || path == CORE_SETTINGS {
                 role |= ROLE_CORE;
+            } else if app_folder(path) == Some(WEB_APP) {
+                role |= ROLE_WEB;
             }
         }
         Subject { app: AppId(pid), sha256_prefix, flags, name, name_len: n as u8, role }
@@ -758,9 +765,18 @@ impl ShieldPolicy {
     }
 
     /// May the phone contain this program on its own? Never Home, Settings or
-    /// the Agent; other image apps only in `Strict`.
+    /// the Agent; image apps other than the browser only in `Strict`.
     pub fn eligible(&self, who: &Subject) -> bool {
         eligible_in(self.mode, who)
+    }
+
+    /// Does what the scorer said about `who` count as a warning on Home?
+    /// `contain`: it called for more than a warning. Only for programs the
+    /// phone may contain; and the browser's ordinary traffic (many hosts, a
+    /// few hundred bytes to each) often draws a plain warning,
+    /// so for it those stay in the log and the records.
+    pub fn warns_home(&self, who: &Subject, contain: bool) -> bool {
+        self.eligible(who) && (contain || who.role & ROLE_WEB == 0)
     }
 
     /// Check one action and record it. Expired rules are dropped first.
@@ -869,7 +885,7 @@ impl ShieldPolicy {
             return true;
         }
         // In Monitor, "would" is what Enforce would have done.
-        let would = who.role & ROLE_CORE == 0 && who.flags & FLAG_NEW_HASH != 0;
+        let would = eligible_in(Mode::Enforce, who);
         let g = self.guard(now_ns, who);
         if g.shadow_ns != 0 && now_ns.saturating_sub(g.shadow_ns) < 10_000_000_000 {
             return false;
@@ -1451,6 +1467,43 @@ pub mod tests {
         assert_eq!((helper.name(), helper.flags & FLAG_NEW_HASH, helper.role), ("evil", FLAG_NEW_HASH, 0));
         assert!(p.eligible(&helper));
         assert!(!p.eligible(&notes) && !p.eligible(&agent));
+    }
+
+    #[test]
+    fn the_browser_from_the_image_is_contained_like_an_added_app() {
+        let sha = [9, 9, 9, 9];
+        let web = Subject::derive(120, "/apps/ladybird", "ladybird", sha, true, false);
+        assert_eq!((web.role, web.flags), (ROLE_WEB | ROLE_OWNS_APP, FLAG_BACKGROUND), "still known as the image's");
+        assert_eq!(Subject::from_wire(&web.to_wire()).unwrap().role, web.role, "the Sentinel's scorer is told");
+        assert!(eligible_in(Mode::Enforce, &web) && eligible_in(Mode::Strict, &web));
+        let p = ShieldPolicy::with_mode(Mode::Enforce);
+        assert!(p.warns_home(&web, true) && !p.warns_home(&web, false), "page loads raise no alarm on Home");
+        assert!(p.warns_home(&added(124, "chat"), false) && !p.warns_home(&who(125, "notes"), true));
+        // A program elsewhere does not become the browser by its name, nor
+        // does the browser's own program stop being containable when changed.
+        assert_eq!(Subject::derive(121, "/data/notes/ladybird", "notes", sha, true, false).role, 0);
+        assert!(eligible_in(Mode::Enforce, &Subject::derive(122, "/apps/ladybird", "ladybird", sha, false, false)));
+
+        let connect = Action::Connect { host: "example.com", port: 443 };
+        let mut p = ShieldPolicy::with_mode(Mode::Enforce);
+        for _ in 0..CONNECT_BURST {
+            assert_eq!(p.evaluate(0, &web, &connect), ShieldVerdict::Allow);
+        }
+        assert_eq!(p.evaluate(0, &web, &connect), ShieldVerdict::Deny { shield_id: ID_RATE_CONNECT });
+        assert!(p.is_quarantined(0, web.key()));
+        // Monitoring says that enforcing would have done so.
+        let mut p = ShieldPolicy::with_mode(Mode::Monitor);
+        for _ in 0..=CONNECT_BURST {
+            assert_eq!(p.evaluate(0, &web, &connect), ShieldVerdict::Allow);
+        }
+        assert_eq!(hits(&mut p), ["would-quarantine 5"]);
+        // Another image app is only reported.
+        let notes = Subject::derive(123, "/apps/notes", "notes", sha, true, false);
+        let mut p = ShieldPolicy::with_mode(Mode::Enforce);
+        for _ in 0..=CONNECT_BURST {
+            assert_eq!(p.evaluate(0, &notes, &connect), ShieldVerdict::Allow);
+        }
+        assert_eq!(hits(&mut p), ["over-limit 5"]);
     }
 
     #[test]

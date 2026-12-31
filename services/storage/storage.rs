@@ -433,6 +433,9 @@ fn publish_sentinel_key() {
 /// disk is lent to it for the length of one call.
 #[path = "mount.rs"]
 mod mount;
+/// Storage's seed from the phone's hardware random source (crypt/stir.rs).
+#[path = "../hwseed.rs"]
+mod hwseed;
 static mut MOUNT: mount::Mount = mount::Mount::new();
 fn data() -> &'static mut mount::Mount {
     unsafe { &mut *core::ptr::addr_of_mut!(MOUNT) }
@@ -491,6 +494,10 @@ fn root() -> mount::Root {
 #[no_mangle]
 pub extern "C" fn storage_task() {
     unsafe { clock_init() };
+    if let Some(mut seed) = unsafe { hwseed::take(hwseed::STORAGE) } {
+        data().stir = crypt::Stir::new(seed);
+        crypt::wipe(&mut seed);
+    }
     let opened = Disk::open_checked();
     let mut diagnostic = opened.as_ref().err().copied().unwrap_or(b"");
     let mut disk = opened.ok();

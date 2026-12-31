@@ -209,8 +209,11 @@ pub fn device_cap(path: &str) -> Result<Option<Cap>, ()> {
     }
 }
 
-/// The capability a /dev/violet/sys command needs; None for the commands
-/// every app may use (home, status, get, set, log, time, wakelock, ...).
+/// The capability a /dev/violet/sys command needs. None is only for the
+/// commands named here: the public ones (abi.rs `SYS_COMMANDS`), what the
+/// app library uses, and those whose callers hold no capability for them
+/// (sysui.rs `may` then says which app may give them, or that only the cable
+/// may). Any other command, a new one or a typo, needs `system`.
 pub fn sys_cap(line: &str) -> Option<Cap> {
     let mut w = line.split_whitespace();
     match (w.next()?, w.next()) {
@@ -223,7 +226,16 @@ pub fn sys_cap(line: &str) -> Option<Cap> {
         ("mic", _) => Some(Cap::Mic),
         ("location", _) => Some(Cap::Location),
         ("sound" | "volume", _) => Some(Cap::AudioOut),
-        _ => None,
+        ("api" | "consent" | "device" | "get" | "haptic" | "home" | "log" | "multitouch" | "python-fault" | "running" | "set" | "time" | "top", _) => None,
+        ("app-api" | "get-prefix" | "status" | "memory" | "wakelock" | "notify" | "usb" | "passcode", _) => None,
+        ("wifi", None) => None,
+        // The networks in reach say where the phone is. (Settings lists them to join one: manifest.rs `sys_refused`.)
+        ("wifi", Some("scan" | "list")) => Some(Cap::Location),
+        ("installed" | "power" | "audio" | "storage" | "store-status" | "store-target" | "store-fit" | "store-artifacts" | "store-verdicts" | "screen-access" | "screen-share", _) => None,
+        ("open-here" | "picture" | "apps" | "lock", _) => None,
+        // The cable's: checked against the app in front, which is not who asks.
+        ("bench" | "bt" | "frames" | "wakelocks" | "meter" | "loop", _) => None,
+        _ => Some(Cap::System),
     }
 }
 

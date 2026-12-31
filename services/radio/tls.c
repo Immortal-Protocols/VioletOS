@@ -1,4 +1,5 @@
 // TLS, certificate validation and UUID parsing run in Radio on the guest.
+#include "../wipe.h"
 #include "isrg_x1.h"
 #include <bearssl.h>
 #include <string.h>
@@ -182,7 +183,7 @@ static int https_get(const char *host, const char *path, unsigned char *body,
   if (!now) return 0;
   br_x509_minimal_set_time(&verifier, 719528 + now / 86400, now % 86400);
   br_ssl_engine_inject_entropy(&client.eng, seed, sizeof(seed));
-  memset(seed, 0, sizeof(seed));
+  violet_wipe(seed, sizeof(seed));
   br_ssl_engine_set_buffer(&client.eng, buffer, sizeof(buffer), 0);
   if (!br_ssl_client_reset(&client, host, 0))
     return 0;

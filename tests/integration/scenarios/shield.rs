@@ -11,6 +11,10 @@ use crate::open::policy::Action;
 use crate::open::shield::{self, Mode, ShieldPolicy};
 use crate::world::*;
 
+/// How Ladybird paces itself behind another app.
+#[path = "../../../apps/open/ladybird/src/pace.rs"]
+mod pace;
+
 fn phone(mode: Mode) -> World {
     let mut w = World::boot(Image::new().app("notes", "").app("photosync", "caps: net\n").app("themes", ""));
     w.rt.shield = ShieldPolicy::with_mode(mode);
@@ -153,6 +157,69 @@ fn image_apps_are_contained_only_in_strict_mode_and_nothing_in_monitor() {
         w.rt.shield.note_sent(clock::now_ns(), &who, 64 * 1024);
     }
     let who = w.rt.subject(up);
+    assert!(w.rt.shield.is_quarantined(clock::now_ns(), who.key()));
+}
+
+/// A phone that enforces, with its browser in front.
+fn browser() -> (World, usize) {
+    let mut w = World::boot(Image::new().app("notes", "").app("ladybird", include_str!("../../../apps/open/ladybird/manifest.txt")));
+    w.rt.shield = ShieldPolicy::with_mode(Mode::Enforce);
+    let web = w.open_app("ladybird");
+    (w, web)
+}
+
+#[test]
+fn the_browser_is_held_to_the_limits_and_browsing_stays_within_them() {
+    const PAGE: usize = 23; // a page, six style sheets, sixteen images
+    let connect = Action::Connect { host: "news.example.test", port: 443 };
+    // In front, any number of pages: nothing is counted, slowed or refused.
+    let (mut w, web) = browser();
+    for _ in 0..40 * PAGE {
+        assert_eq!(w.rt.gate(web, &connect), Gate::Allow);
+    }
+    let who = w.rt.subject(web);
+    w.rt.shield.note_sent(clock::now_ns(), &who, 8 << 20);
+    // Then the user leaves while four tabs load, comes back and leaves again,
+    // for ten minutes: Ladybird's own pace stays under the limit.
+    let mut pace = pace::Pace::new();
+    let mut opened = 0;
+    for _ in 0..10 {
+        w.front(None);
+        w.advance_secs(1);
+        pace.set_behind(true);
+        let mut wanted = 4 * PAGE;
+        for _ in 0..40 {
+            while wanted > 0 && pace.take(clock::now_ns() / 1_000_000).is_none() {
+                assert_eq!(w.rt.gate(web, &connect), Gate::Allow, "after {opened} in the background");
+                wanted -= 1;
+                opened += 1;
+            }
+            w.advance_secs(1);
+        }
+        w.front(Some(web));
+        pace.set_behind(false);
+        for _ in 0..wanted {
+            assert_eq!(w.rt.gate(web, &connect), Gate::Allow);
+        }
+        w.advance_secs(20);
+    }
+    assert!(opened > 100, "{opened}");
+    assert_eq!((w.rt.shield.denied, w.rt.shield.quarantines, w.rt.shield.shadow_hits), (0, 0, 0), "{}", w.log());
+
+    // Without a pace, as a page's script or a taken-over browser would do it: cut off.
+    let (mut w, web) = browser();
+    w.front(None);
+    w.advance_secs(30);
+    let allowed = (0..200).take_while(|_| w.rt.gate(web, &connect) == Gate::Allow).count();
+    assert_eq!(allowed, shield::CONNECT_BURST as usize);
+    assert!(w.rt.shield.quarantined_names(clock::now_ns()).contains("ladybird"));
+    // And so is sending much after another app's data was read.
+    let (mut w, web) = browser();
+    let _ = w.app(web).read_file("/data/notes");
+    w.front(None);
+    w.advance_secs(30);
+    let who = w.rt.subject(web);
+    w.rt.shield.note_sent(clock::now_ns(), &who, shield::EXFIL_BURST + 1);
     assert!(w.rt.shield.is_quarantined(clock::now_ns(), who.key()));
 }
 

@@ -85,7 +85,7 @@ static int send_3(void) {
 }
 
 int ap_wpa_start(void *radio, const u8 *aa, const u8 *spa, const u8 *pmk) {
-  memset(&ap, 0, sizeof(ap));
+  forced_memzero(&ap, sizeof(ap)); // The last phone's keys.
   ap.radio = radio;
   memcpy(ap.aa, aa, 6);
   memcpy(ap.spa, spa, 6);

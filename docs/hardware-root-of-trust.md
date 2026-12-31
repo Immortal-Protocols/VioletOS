@@ -55,7 +55,8 @@ What it says (JEDEC JESD84-B51 field meanings):
 | erase the record | Yes, once the volume has had one: its state block's mark says so |
 | put back a block of a file in `/data` | No: file data is not covered |
 | put back the whole disk (or `/data`, the app store and the record together) | No: needs RPMB |
-| put back an older record from a saved image of the disk, with the newest journal record over metadata or an app store of their choosing; or erase the record and put back a state block from before this build first ran | No: needs RPMB |
+| put back an older record from a saved image of the disk, with the newest journal record over metadata of their choosing | Yes: refused (`DATA NEWER THAN RECORD`) |
+| erase the record and put back a state block from before this build first ran | No: needs RPMB |
 | put back the key block (an older passcode, the attempt count at zero) | No: needs RPMB |
 | read `/data` with no passcode set | No: needs a hardware-bound key |
 
