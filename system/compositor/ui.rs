@@ -16,6 +16,8 @@ pub const ACCENT: u32 = 0xffd1b0fe;
 pub const ALERT: u32 = 0xffff5a5f;
 pub const OK_GREEN: u32 = 0xff6ee7a8;
 pub const AMBER: u32 = 0xffeeb264;
+#[path = "packed.rs"]
+mod packed;
 #[path="status_band.rs"]
 mod status_band;
 pub use status_band::{lock_tip, tip_frame, tip_moving};

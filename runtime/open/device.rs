@@ -533,8 +533,9 @@ pub mod fp {
         unsafe { STATE_PAGE.add(i).read_volatile() }
     }
 
+    /// The Moto G Pure has no sensor: a constant there, so none of this is in its image.
     pub fn present(mapped: bool) -> bool {
-        mapped && get(0) == MAGIC
+        !cfg!(moto_board) && mapped && get(0) == MAGIC
     }
 
     pub fn touch_seq() -> u32 {
@@ -645,6 +646,9 @@ pub mod fp {
     /// A line of /dev/violet/bio. Which fingers there are changes only by Display, after the
     /// passcode, and only for the app in front (`front`): its pad comes up over that one.
     pub fn command(line: &str, front: bool) -> String {
+        if cfg!(moto_board) {
+            return String::new(); // (nobody can have it open: `present`)
+        }
         let change = |op, id| String::from(if front { trusted_ui::finger(op, id) } else { "error not in front\n" });
         let mut w = line.split_whitespace();
         match (w.next(), w.next()) {
