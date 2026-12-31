@@ -94,7 +94,7 @@ fn models() -> Result<&'static tinyasr::Models> {
     let _guard = LOAD.lock().map_err(|_| MODEL)?;
     if MODELS.get().is_none() {
         let t = Instant::now();
-        super::support::ensure("agent-zoey").map_err(|_| "Couldn’t prepare voice. Check Wi-Fi and retry.")?;
+        super::support::ensure("agent-zoey")?;
         let root = if Path::new("/apps/agent-zoey/agent.ptt-c2e03f26-vad").exists() { "/apps/agent-zoey" } else { "/data" };
         let models = load(Path::new(root))?;
         let _ = MODELS.set(models);
