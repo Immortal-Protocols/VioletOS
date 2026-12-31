@@ -296,6 +296,10 @@ fn volume_says(st: &Status) -> String {
     }
 }
 fn violet_says(st: &Status) -> String {
+    if st.phone_signed_in {
+        return if st.agent_paired { "ChatGPT and Mac" } else { "ChatGPT" }.into();
+    }
+    if st.phone_available && !st.agent_paired { return "Sign in or pair a Mac".into(); }
     match (st.agent_paired, st.model.as_str()) {
         (false, _) => "No Mac".into(),
         (_, "") => "Paired".into(),
@@ -369,7 +373,8 @@ pub fn page(page: Page, st: &Status, seen: &Seen) -> Vec<P> {
         Page::Sound => vec![Piece::Slider(slide("volume", st)), wears("Vibration", "haptics", "on", "off")],
         Page::Home => home(st),
         Page::Agent => agent(st),
-        Page::Mac => vec![does("Pair another Mac", Act::AgentAt("pair")), Piece::Gap, does("Unpair this Mac", Act::AskUnpairAgent)],
+        Page::Mac if st.agent_paired => vec![does("Unpair this Mac", Act::AskUnpairAgent)],
+        Page::Mac => vec![does("Pair a Mac", Act::AgentAt("pair"))],
         Page::Model => models(st),
         Page::Cellular => cellular(st, seen),
         Page::Apps => apps(st),
@@ -481,28 +486,57 @@ fn home(st: &Status) -> Vec<P> {
 /// Her Mac; what she may do; how one calls her; who answers.
 fn agent(st: &Status) -> Vec<P> {
     let calls = |name: &str, key: &'static str| switch(name, !fp::look().is(key, "off"), Act::Switch { key, on: "on", off: "off" });
-    let calls = || [label("Call her"), calls("Use the side key", "agentHold"), calls("Swipe in from the right edge", "agentEdge")];
-    if !st.agent_paired {
-        // (the one thing to do here)
-        return [key("Pair a Mac", Front::None, Fill::Full, Act::AgentAt("pair")), label("She may"), Piece::Row(Row::new("See the screen").end(End::Switch(st.screen_access)).act(Act::ScreenAccess(!st.screen_access)))].into_iter().chain(calls()).collect();
+    let mut out = Vec::new();
+    if st.phone_signed_in && st.agent_paired {
+        out.push(Piece::Choice {
+            key: "violetRoute",
+            words: vec!["Violet".into(), "Violet + Mac".into()],
+            chosen: usize::from(!st.phone_selected),
+            acts: vec![Act::AgentAt("phone"), Act::AgentAt("mac")],
+        });
     }
-    let mut out = vec![
-        Piece::Row(Row::new("Your Mac").key("mac").value("Paired").leads(Act::Open(Page::Mac))),
-        label("She may"),
-        Piece::Row(Row::new("See the screen").end(End::Switch(st.screen_access)).act(Act::ScreenAccess(!st.screen_access))),
-    ];
-    for (cap, words) in [("mic", "Listen through the microphone"), ("camera", "Look through the camera"), ("location", "Know where you are")] {
+    if st.phone_signed_in {
+        out.push(leads("ChatGPT", "Signed in", Act::AgentAt("account")));
+    } else if st.phone_available {
+        out.extend([label("On this phone"), note("Talk to Violet and build apps with ChatGPT. No Mac needed."),
+                    key("Sign in with ChatGPT", Front::None, Fill::Full, Act::AgentAt("signin"))]);
+    }
+    if st.agent_paired {
+        out.push(Piece::Row(Row::new(if st.mac_name.is_empty() { "Your Mac" } else { &st.mac_name }).key("mac").value("Paired").leads(Act::Open(Page::Mac))));
+    } else {
+        out.extend([label("Violet for Mac"), note("Use Inkling on your Mac or ChatGPT, and get Violet Shield."),
+                    key("Pair a Mac", Front::None, if st.phone_available { Fill::Grey } else { Fill::Full }, Act::AgentAt("pair"))]);
+    }
+    if st.phone_signed_in || st.agent_paired {
+        let now = if !st.model.is_empty() { &st.model } else if st.phone_selected { "ChatGPT" } else { "On your Mac" };
+        out.extend([label("Brain"), leads(title(Page::Model), now, if st.models.is_empty() || st.phone_selected { Act::AgentAt("model") } else { Act::Open(Page::Model) })]);
+    }
+    if st.phone_available {
+        let voices = fp::look::PHONE_VOICES;
+        let saved = fp::look().settings.get("agentVoice");
+        out.push(label("Voice"));
+        out.push(Piece::Choice {
+            key: "agentVoice",
+            words: voices.iter().map(|v| {
+                let mut name = v.to_string();
+                name[..1].make_ascii_uppercase();
+                name
+            }).collect(),
+            chosen: voices.iter().position(|&name| name == saved).unwrap_or(0),
+            acts: voices.iter().map(|&name| Act::Set("agentVoice", name.into())).collect(),
+        });
+    }
+    out.extend([label("Talk to Violet"), calls("Use the side button", "agentHold"), calls("Swipe in from the right edge", "agentEdge"),
+                label("Permissions"), switch("See the screen", st.screen_access, Act::ScreenAccess(!st.screen_access))]);
+    for (cap, words) in [("mic", "Use the microphone"), ("camera", "Use the camera"), ("location", "Use your location")] {
         if let Some(p) = st.powers.iter().flatten().find(|p| p.app == "agent" && p.cap == cap) {
             let on = p.answer != Answer::Deny;
             out.push(switch(words, on, Act::Grant(p.app.clone(), cap, !on)));
         }
     }
-    out.push(wears("Install apps when they are ready", "agentAutoApps", "on", "off"));
-    out.push(wears("Speak replies to Mac messages", "agentSpeakMac", "on", "off"));
-    out.extend(calls());
-    // (without a list it is chosen where she is)
-    let now = if st.model.is_empty() { "On your Mac" } else { &st.model };
-    out.extend([Piece::Gap, leads(title(Page::Model), now, if st.models.is_empty() { Act::AgentAt("model") } else { Act::Open(Page::Model) })]);
+    out.push(label("Apps and replies"));
+    out.push(wears("Install apps when ready", "agentAutoApps", "on", "off"));
+    if st.agent_paired { out.push(wears("Speak replies to Mac messages", "agentSpeakMac", "on", "off")); }
     out
 }
 /// Who answers, of those one can have, and how long it thinks.
@@ -918,14 +952,14 @@ const WORDS: &[(&str, &str)] = &[
     ("Your Mac", "agent violet computer pair unpair"),
     ("Model", "chatgpt gpt ai bro violet who answers"),
     (THINKING, "how long hard she thinks effort model violet"),
-    ("Pair another Mac", "computer code qr"),
+    ("Sign in with ChatGPT", "account phone login"),
     ("Pair a Mac", "computer code qr with your"),
     ("Unpair this Mac", "computer remove forget"),
     ("See the screen", "access allow sharing screenshot mac"),
-    ("Listen through the microphone", "violet hear voice talk"),
-    ("Look through the camera", "violet see"),
-    ("Install apps when they are ready", "agent build automatic by itself new app"),
-    ("Use the side key", "power agent summon talk"),
+    ("Use the microphone", "violet hear voice talk listen through the microphone"),
+    ("Use the camera", "violet see look through the camera"),
+    ("Install apps when ready", "agent build automatic by itself new app install apps when they are ready"),
+    ("Use the side button", "power key agent summon talk use the side key"),
     ("Swipe in from the right edge", "agent summon open"),
     ("Lock", "passcode finger security privacy screen"),
     ("Passcode", "code pin password lock screen turn off set"),
