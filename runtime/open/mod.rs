@@ -145,6 +145,9 @@ pub mod turn;
 pub mod twin;
 pub mod lock;
 pub mod power;
+/// The runtime's types, with no hardware in them (state.rs).
+pub mod state;
+pub use state::*;
 
 use crate::protocol::*;
 use alloc::rc::Rc;
@@ -172,16 +175,9 @@ pub const QUOTA_APPS: usize = 12;
 pub const MAX_APPS: usize = memory::proto::SLOTS;
 // `frozen_seen` packs one bit per app slot into a u32.
 const _: () = assert!(MAX_APPS <= 32);
-/// `wake`'s result for a thread in Wait::Page: an empty answer to its
-/// fault (no system call result is this).
-pub const PAGE_RESUME: i32 = i32::MIN;
 /// Pages one more app behind the front is budgeted in the pool: its two
 /// screen buffers and 2 MiB, for `app_limit`.
 const PER_APP_PAGES: usize = 2 * device::BUFFER_BYTES / sys::PAGE + 2 * sys::MIB_PAGES;
-/// The Home app: started at boot and shown whenever no other app is in front.
-pub const HOME_APP: &str = "/apps/home";
-/// The built-in Store app, allowed to update/uninstall Store-installed apps.
-pub const STORE_APP: &str = "/apps/store";
 
 const APP_CNODE_BITS: u32 = 8;
 /// Pages of the pool kept for the runtime's own heap.
@@ -316,35 +312,6 @@ impl Wait {
         #[cfg(not(fogona_vulkan))]
         false
     }
-}
-
-/// The outcome of the Shield check at the choke point.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Gate {
-    Allow,
-    Deny,
-    /// The app was frozen; the calling thread waits until it thaws.
-    Frozen,
-    /// The app was ended.
-    Killed,
-}
-
-pub struct Frozen {
-    pub until_ns: u64,
-    pub shield_id: u32,
-    /// Threads this freeze suspended (the rest were already blocked in a call).
-    pub suspended: Vec<usize>,
-}
-
-/// Bytes an app has sent on a connection, reported as SOCK_TX.
-pub struct TxStat {
-    pub pid: u32,
-    pub index: usize,
-    pub host: String,
-    pub port: u16,
-    pub pending: u32,
-    pub reported: u64,
-    pub last_ns: u64,
 }
 
 pub struct Thread {
@@ -3951,25 +3918,6 @@ impl Runtime {
             Some(_) => out += [" pressure=normal", " pressure=low", " pressure=critical"][self.life.pressure as usize],
         }
         out
-    }
-}
-
-#[derive(Default)]
-pub struct Stats {
-    since: u64,
-    /// When the `loop` command last read the meter (device.rs).
-    meter_asked: u64,
-    /// The slowest step of a Runtime poll: its ticks (Wi-Fi, Bluetooth,
-    /// network time, USB requests: a program USB starts is loaded here),
-    /// focus, touch; and the slowest write-back pass (data.rs `flush`).
-    slowest_step: [u64; 4],
-    slowest_poll: u64,
-    pass_start: u64,
-}
-
-impl Stats {
-    fn step(&mut self, i: usize, ns: u64) {
-        self.slowest_step[i] = self.slowest_step[i].max(ns);
     }
 }
 
