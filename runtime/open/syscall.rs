@@ -2502,7 +2502,11 @@ impl Runtime {
     /// Every process's shared mappings of /data files, by app slot.
     #[cfg(target_arch = "aarch64")]
     fn shared_maps(&self) -> Vec<(usize, super::mapsync::Map)> {
-        self.apps.iter().enumerate().filter_map(|(i, a)| a.as_ref().map(|a| (i, a))).flat_map(|(i, a)| a.shared_files.iter().map(move |m| (i, m.map))).collect()
+        self.apps.iter().enumerate().filter_map(|(i, a)| a.as_ref().map(|a| (i, a))).flat_map(|(i, a)| a.shared_files.iter().map(move |m| {
+            // What any app writes to the file goes into this mapping (channels.rs).
+            let _ = super::channels::shared_mapping_unchecked(super::channels::Party { owner: &a.owner, pid: a.pid });
+            (i, m.map)
+        })).collect()
     }
     /// `data` was written at `at` of the file open as `h`: its shared
     /// mappings have it too (mapsync.rs rule 1).
