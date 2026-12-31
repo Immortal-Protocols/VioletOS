@@ -18,7 +18,7 @@ pub const WINDOW: usize = 0x1_0000;
 /// MAX_APPS). Up to 32 on the Moto G Play: 32 x 4 MiB slices carved from
 /// PM_SLOT_KERNEL (64 MiB) + PM_SLOT_KERNEL2..4 (32 + 16 + 16 MiB), with pool
 /// and view page tables isolated in PM_SLOT_TABLES (8 MiB).
-pub const SLOTS: usize = if cfg!(fogona_board) { 32 } else { 12 };
+pub const SLOTS: usize = if cfg!(any(fogona_board, measure_play, measure_slots32)) { 32 } else { 12 };
 
 // ---- boot ----
 /// The runtime's heap: answered with `value` = app slots made (kernel
@@ -183,6 +183,22 @@ pub const DISCARD: u32 = 39;
 /// FAULT's `value` | this: bring in only the page asked for (file-backed
 /// pages may follow, which only FILE_MAP fills).
 pub const FAULT_ALONE: u32 = 4;
+/// Measurement images only (cfg measure_rt, docs/open-runtime-instances.md):
+/// several Open Runtimes share this process, each its own client (badge).
+/// CLAIM: a free app slot for the asking runtime, answered in `value`
+/// (ENOMEM when every slot is some runtime's). CLIENT_END: from the
+/// supervisor, runtime `key` has stopped: its slots, heap and surfaces go
+/// back to the pool; answered `value` pages returned, `arg` page tables
+/// kept (a table is never given back). CLIENT_INFO: `value` the pool pages
+/// runtime `key` holds outside app slots (heap and surfaces), words
+/// [its heap pages, its surface pages, tables made for its view, pool free].
+pub const CLAIM: u32 = 45;
+pub const CLIENT_END: u32 = 46;
+pub const CLIENT_INFO: u32 = 47;
+/// The badges: runtime 0 is OPEN_RUNTIME (9); runtime c > 0 is CLIENT_BADGE + c;
+/// the supervisor's own requests CLIENT_BADGE + 0xff.
+pub const CLIENT_BADGE: u32 = 0x100;
+pub const CLIENTS: usize = 16;
 /// Shared memory objects at once, and errors only they answer.
 pub const SHM_OBJECTS: usize = 4096;
 pub const EFBIG: i32 = -27;

@@ -48,6 +48,30 @@ pub const SLOT_KERNEL4: u32 = 24;
 /// whose 21 pieces would reach SLOT_REPLY, from 32 (supervisor.c PM_SLOT_POOL).
 pub const SLOT_POOL: u32 = if cfg!(all(moto_board, target_arch = "aarch64")) { 32 } else { 16 };
 pub const SLOT_REPLY: u32 = 31;
+
+/// Measurement images (cfg measure_rt): the runtime whose request is being
+/// answered. Runtime 0's CSpace, VSpace and fault endpoint are in
+/// SLOT_RT_CNODE, SLOT_RT_PD and SLOT_FAULT_EP; runtime c > 0's in slots
+/// 64 + 3 (c - 1) onwards (supervisor.c measure_rt.h `mrt_pm_slot`).
+static mut CLIENT: [u32; 3] = [SLOT_RT_CNODE, SLOT_RT_PD, SLOT_FAULT_EP];
+pub fn client_slots(c: usize) -> [u32; 3] {
+    if c == 0 { [SLOT_RT_CNODE, SLOT_RT_PD, SLOT_FAULT_EP] } else { let b = 64 + 3 * (c as u32 - 1); [b, b + 1, b + 2] }
+}
+pub fn set_client(c: usize) {
+    unsafe { CLIENT = client_slots(c) };
+}
+fn rt_cnode() -> u32 {
+    unsafe { CLIENT[0] }
+}
+pub fn rt_pd() -> u32 {
+    unsafe { CLIENT[1] }
+}
+fn fault_ep() -> u32 {
+    unsafe { CLIENT[2] }
+}
+pub fn view_tables() -> u32 {
+    unsafe { VIEW_TABLES }
+}
 #[path = "../../runtime/open/pages.rs"]
 mod pages;
 pub use pages::*;
@@ -144,7 +168,7 @@ pub fn yield_now() {
 /// The app thread's fault endpoint: the Open Runtime's, badged, at `slot`
 /// of the app's CNode, with `rights` (proto.rs FAULT_EP_RIGHTS).
 pub fn mint_fault_ep(cnode: u32, slot: u32, bits: u32, badge: u32, rights: u32) -> Result<(), i32> {
-    check(unsafe { pm_cnode_mint(cnode, slot, bits, SLOT_CNODE, SLOT_FAULT_EP, CNODE_BITS, rights, badge) })
+    check(unsafe { pm_cnode_mint(cnode, slot, bits, SLOT_CNODE, fault_ep(), CNODE_BITS, rights, badge) })
 }
 pub fn tcb_configure(tcb: u32, fault_ep: u32, cspace: u32, cspace_bits: u32, vspace: u32) -> Result<(), i32> {
     check(unsafe { pm_tcb_configure(tcb, fault_ep, cspace, cspace_bits, vspace, SLOT_AUTHORITY, PRIORITY) })
@@ -154,7 +178,7 @@ pub fn give_runtime(dest: u32, src: u32) -> Result<(), i32> {
     if dest < SLOT_DYNAMIC || dest >= 1 << RUNTIME_CNODE_BITS {
         return Err(RANGE_ERROR);
     }
-    check(unsafe { pm_cnode_copy(SLOT_RT_CNODE, dest, RUNTIME_CNODE_BITS, SLOT_CNODE, src, CNODE_BITS) })
+    check(unsafe { pm_cnode_copy(rt_cnode(), dest, RUNTIME_CNODE_BITS, SLOT_CNODE, src, CNODE_BITS) })
 }
 
 /// Map page `cap` at `va` in address space `pd`, making the page tables
@@ -186,7 +210,7 @@ pub fn runtime_show(k: &mut super::pool::Kernel, pool: &super::pool::Pool, index
     let cap = pool.cap(index);
     let va = (POOL_VA + index as usize * PAGE) as u64;
     page_unmap(cap);
-    if map_making_tables(k, unsafe { VIEW_TABLES }, cap, SLOT_RT_PD, va).is_ok() {
+    if map_making_tables(k, unsafe { VIEW_TABLES }, cap, rt_pd(), va).is_ok() {
         return true;
     }
     let _ = page_map(cap, SLOT_PD, va, true, false);

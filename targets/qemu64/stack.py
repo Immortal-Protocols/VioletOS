@@ -118,6 +118,11 @@ def build(out):
         # Match kernel/sel4/aarch64/build.py `cores("qemu")` = board["cores"] (4) unless VIOLET_CORES overrides.
         defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", "-DVIOLET_CORES=" + str(image.cores(board)),
                    "-DVIOLET_QEMU"]
+        # Runtime-overhead measurement images (docs/open-runtime-instances.md).
+        if os.environ.get("VIOLET_MEASURE_RT") == "1":
+            profile = {"": 0, "pure": 1, "play": 2}[os.environ.get("VIOLET_MEASURE_PROFILE", "")]
+            defines += ["-DVIOLET_MEASURE_RT=1", f"-DVIOLET_MEASURE_PROFILE={profile}",
+                        f"-DVIOLET_MEASURE_SLOTS={32 if os.environ.get('VIOLET_MEASURE_SLOTS') == '32' else 0}"]
 
         def run(command, **kwargs):
             subprocess.run([str(c) for c in command], cwd=out, check=True, **kwargs)

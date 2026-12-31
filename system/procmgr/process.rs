@@ -63,7 +63,7 @@ const OPEN_RUNTIME: u32 = 9;
 /// mapped, for twelve apps from the 32 MiB its kernel memory gives).
 /// (Not 2 MiB there for more processes: with it a browser's render process
 /// ran out of page tables at 250 MiB resident, its layout being sparse.)
-const APP_KERNEL_BITS: u32 = if cfg!(all(any(moto_board, fogona_board), target_arch = "aarch64")) {
+const APP_KERNEL_BITS: u32 = if cfg!(all(any(moto_board, fogona_board, measure_pure, measure_play), target_arch = "aarch64")) {
     22
 } else if cfg!(all(large_slices, target_arch = "aarch64")) {
     21
@@ -76,7 +76,9 @@ const APP_KERNEL_BITS: u32 = if cfg!(all(any(moto_board, fogona_board), target_a
 /// enough for QEMU and on 32 bits; the 64-bit Moto G Pure's 2 GiB pool can
 /// still use it up after many starts of large apps.
 const VULKAN: bool = cfg!(all(fogona_board, fogona_vulkan));
-const VIEW_TABLE_BITS: u32 = if VULKAN { 22 } else { 20 };
+/// (4 MiB in measurement images: every extra runtime's heap and surfaces
+/// take about 170 KiB of tables here.)
+const VIEW_TABLE_BITS: u32 = if VULKAN || cfg!(measure_rt) { 22 } else { 20 };
 /// One for every 2 MiB, one more where the pool begins inside one, and eight
 /// for the two levels above.
 const _: () = assert!(!VULKAN || (1usize << VIEW_TABLE_BITS) / 4096 >= (POOL_PAGES * PAGE).div_ceil(2 << 20) + 9);
@@ -206,6 +208,8 @@ fn cut(k: &mut Kernel) -> Result<Pool, i32> {
 }
 
 pub fn run() -> ! {
+    #[cfg(measure_rt)]
+    clients::run();
     unsafe { heap::HEAP.add(core::ptr::addr_of_mut!(BOOT_HEAP) as usize, 128 * 8) };
     let mut k = Kernel::new();
     let mut server: Option<server::Server> = None;
@@ -276,5 +280,261 @@ pub fn run() -> ! {
             st[ST_HEAP_FREE] = (heap::HEAP.free() >> 10) as u32;
         }
         reply.reply();
+    }
+}
+
+/// Measurement images only (cfg measure_rt; docs/open-runtime-instances.md):
+/// one process manager for several Open Runtimes, each a client with its own
+/// badge, window, status page, CSpace, VSpace and fault endpoint. App slots
+/// stay one set: a runtime CLAIMs a free one and uses the slot's number as
+/// its app index, so no request is translated. Runtime 0 boots as before;
+/// another runtime's BOOT takes its heap and two screen surfaces from the
+/// pool (mapped at the addresses runtime 0 has them) and its SEAL changes
+/// nothing. Not enforced, as the split would: which runtime may use which
+/// slot beyond NEW's owner check, rights, the empty owner.
+#[cfg(measure_rt)]
+mod clients {
+    use super::*;
+    use alloc::vec::Vec;
+
+    const NONE: u8 = 0xff;
+    /// supervisor.c OPEN_SURFACE_VA and SURFACE_STEP; its surfaces' bytes
+    /// (720 x 1600 x 4 and a page), whole pages.
+    const SURFACE_VA: u64 = 0x0800_0000;
+    const SURFACE_STEP: u64 = 0x0080_0000;
+    const SURFACE_PAGES: usize = (720 * 1600 * 4 + 4096 + PAGE - 1) / PAGE;
+
+    #[derive(Default)]
+    struct Client {
+        booted: bool,
+        sealed: bool,
+        heap: Vec<u32>,
+        surfaces: Vec<u32>,
+        tables: u32,
+    }
+
+    fn window_va(c: usize) -> usize {
+        if c == 0 { sys::WINDOW_VA } else { 0x0c00_0000 + c * 0x2_0000 }
+    }
+    fn status_va(c: usize) -> usize {
+        if c == 0 { sys::STATUS_VA } else { window_va(c) + 0x1_0000 }
+    }
+    fn client(badge: u32) -> Option<usize> {
+        if badge == OPEN_RUNTIME {
+            Some(0)
+        } else if badge > CLIENT_BADGE && badge < CLIENT_BADGE + CLIENTS as u32 {
+            Some((badge - CLIENT_BADGE) as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Count the tables a mapping makes (map_making_tables makes up to three).
+    fn map_counting(k: &mut Kernel, tables: u32, cap: u32, pd: u32, va: u64, made: &mut u32) -> Result<(), i32> {
+        let mut levels = 0;
+        loop {
+            match sys::page_map(cap, pd, va, true, false) {
+                Err(e) if e == sys::FAILED_LOOKUP && levels < 3 => {
+                    let pt = k.object(tables, Object::PageTable, 0)?;
+                    sys::pt_map(pt, pd, va)?;
+                    levels += 1;
+                    *made += 1;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// A page of the pool, out of this process's view, into the client's at `va`.
+    fn give(s: &mut server::Server, cl: &mut Client, va: u64) -> Result<u32, i32> {
+        let index = s.pool.take().ok_or(ENOMEM)?;
+        let cap = s.pool.cap(index);
+        sys::page_unmap(cap);
+        let mut made = 0;
+        let r = map_counting(&mut s.k, sys::view_tables(), cap, sys::rt_pd(), va, &mut made);
+        cl.tables += made;
+        if r.is_err() {
+            let _ = sys::page_map(cap, sys::SLOT_PD, page_va(index) as u64, true, false);
+            s.pool.give_back(index);
+            return Err(ENOMEM);
+        }
+        Ok(index)
+    }
+
+    fn take_back(s: &mut server::Server, pages: &mut Vec<u32>) -> u32 {
+        let n = pages.len() as u32;
+        for index in pages.drain(..) {
+            let cap = s.pool.cap(index);
+            sys::page_unmap(cap);
+            let _ = sys::page_map(cap, sys::SLOT_PD, page_va(index) as u64, true, false);
+            s.pool.give_back(index);
+        }
+        n
+    }
+
+    fn boot_client(s: &mut server::Server, cl: &mut Client) -> Message {
+        for i in 0..HEAP_PAGES {
+            match give(s, cl, (sys::POOL_VA + i * PAGE) as u64) {
+                Ok(index) => cl.heap.push(index),
+                Err(e) => {
+                    take_back(s, &mut cl.heap);
+                    return answer(Err(e));
+                }
+            }
+        }
+        for n in 0..2u64 {
+            for p in 0..SURFACE_PAGES {
+                match give(s, cl, SURFACE_VA + n * SURFACE_STEP + (p * PAGE) as u64) {
+                    Ok(index) => cl.surfaces.push(index),
+                    Err(e) => {
+                        take_back(s, &mut cl.heap);
+                        take_back(s, &mut cl.surfaces);
+                        return answer(Err(e));
+                    }
+                }
+            }
+        }
+        cl.booted = true;
+        with_words(Message::new(0, 0, s.slices.len() as u32), &[HEAP_PAGES as u64, s.pool.app_pages as u64, POOL_PAGES as u64])
+    }
+
+    pub fn run() -> ! {
+        unsafe { heap::HEAP.add(core::ptr::addr_of_mut!(BOOT_HEAP) as usize, 128 * 8) };
+        let mut k = Kernel::new();
+        let mut server: Option<server::Server> = None;
+        let mut image_va = 0usize;
+        let mut cls: Vec<Client> = Vec::new();
+        let mut owner = [NONE; SLOTS];
+        loop {
+            let (badge, m) = Message::receive(sys::SLOT_SERVER);
+            // The supervisor: a runtime has stopped (or asks what one holds).
+            if badge == CLIENT_BADGE + 0xff {
+                let c = m.key as usize;
+                let reply = match (m.op, server.as_mut()) {
+                    (CLIENT_END, Some(s)) if c > 0 && c < cls.len() => {
+                        sys::set_client(c);
+                        let mut back = 0u32;
+                        for j in 0..SLOTS {
+                            if owner[j] as usize == c {
+                                let before = s.pool.available();
+                                let _ = s.handle(&Message::new(DROP, j as u32, 0), window(0));
+                                back += (s.pool.available() - before) as u32;
+                                owner[j] = NONE;
+                            }
+                        }
+                        let cl = &mut cls[c];
+                        back += take_back(s, &mut cl.heap) + take_back(s, &mut cl.surfaces);
+                        let tables = cl.tables;
+                        *cl = Client { tables, ..Client::default() };
+                        sys::set_client(0);
+                        Message::new(0, 0, back).with_arg(tables)
+                    }
+                    (CLIENT_INFO, Some(s)) if c < cls.len() => {
+                        let cl = &cls[c];
+                        let held = (cl.heap.len() + cl.surfaces.len()) as u32;
+                        with_words(Message::new(0, 0, held), &[cl.heap.len() as u64, cl.surfaces.len() as u64, cl.tables as u64, s.pool.available() as u64])
+                    }
+                    _ => answer(Err(EINVAL)),
+                };
+                reply.reply();
+                continue;
+            }
+            let Some(c) = client(badge) else { continue };
+            while cls.len() <= c {
+                cls.push(Client::default());
+            }
+            sys::set_client(c);
+            let sealed = cls[c].sealed;
+            let reply = match (m.op, server.as_mut()) {
+                (BOOT, None) if c == 0 => match cut(&mut k) {
+                    Ok(pool) => {
+                        let mut slices = alloc::vec::Vec::new();
+                        for from in [sys::SLOT_KERNEL, sys::SLOT_KERNEL2, sys::SLOT_KERNEL3, sys::SLOT_KERNEL4] {
+                            while slices.len() < SLOTS {
+                                match k.object(from, Object::Untyped, APP_KERNEL_BITS) {
+                                    Ok(u) => slices.push(u),
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        let n = slices.len() as u32;
+                        let app_pages = pool.app_pages;
+                        k.reserve_slots();
+                        let s = server::Server::new(core::mem::replace(&mut k, Kernel::new()), pool, slices, app_pages);
+                        let r = with_words(Message::new(0, 0, n), &[HEAP_PAGES as u64, app_pages as u64, POOL_PAGES as u64]);
+                        server = Some(s);
+                        cls[0].booted = true;
+                        r
+                    }
+                    Err(e) => answer(Err(-(e.abs()))),
+                },
+                // Another runtime before runtime 0 has cut the pool: it asks again.
+                (BOOT, None) => answer(Err(EBUSY)),
+                (BOOT, Some(s)) if c > 0 && !cls[c].booted => boot_client(s, &mut cls[c]),
+                (IMAGE, Some(s)) if c == 0 && !sealed && image_va == 0 => match s.pool.take_top_index(m.value as usize) {
+                    Some(first) => {
+                        let mut ok = true;
+                        for i in first..first + m.value {
+                            ok &= sys::runtime_show(&mut s.k, &s.pool, i);
+                        }
+                        image_va = page_va(first);
+                        if ok { with_words(Message::new(0, 0, 0), &[image_va as u64]) } else { answer(Err(ENOMEM)) }
+                    }
+                    None => answer(Err(ENOMEM)),
+                },
+                (SEAL, Some(s)) if !sealed => {
+                    if c == 0 {
+                        let lo = sys::KEPT_PAGES as u32;
+                        procmgr::ledger().limit(lo, lo + s.pool.app_pages as u32);
+                    }
+                    cls[c].sealed = true;
+                    answer(Ok(()))
+                }
+                // A free slot, or one this runtime claimed and never used
+                // (a launch that failed before NEW).
+                (CLAIM, Some(s)) if sealed => match (0..s.spaces.len())
+                    .find(|&j| owner[j] == NONE && s.spaces[j].is_none())
+                    .or_else(|| (0..s.spaces.len()).find(|&j| owner[j] as usize == c && s.spaces[j].is_none()))
+                {
+                    Some(j) => {
+                        owner[j] = c as u8;
+                        Message::new(0, 0, j as u32)
+                    }
+                    None => answer(Err(ENOMEM)),
+                },
+                (NEW, Some(s)) if sealed && (m.key as usize) < SLOTS && owner[m.key as usize] != NONE && owner[m.key as usize] as usize != c => {
+                    let _ = s;
+                    answer(Err(EBUSY))
+                }
+                (_, Some(s)) if sealed && m.op > SEAL => {
+                    let j = m.key as usize;
+                    if m.op == NEW && j < SLOTS {
+                        owner[j] = c as u8;
+                    }
+                    let r = s.handle(&m, window(c));
+                    if m.op == DROP && j < SLOTS && owner[j] as usize == c {
+                        owner[j] = NONE;
+                    }
+                    r
+                }
+                _ => answer(Err(EINVAL)),
+            };
+            if let Some(s) = server.as_ref() {
+                let st = status(c);
+                s.status(st);
+                st[ST_TOTAL] = POOL_PAGES as u32;
+                st[ST_APP_PAGES] = s.pool.app_pages as u32;
+                st[ST_REFUSED] = s.pool.refused;
+                st[ST_HEAP_FREE] = (heap::HEAP.free() >> 10) as u32;
+            }
+            reply.reply();
+        }
+    }
+
+    fn window(c: usize) -> &'static mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(window_va(c) as *mut u8, WINDOW) }
+    }
+    fn status(c: usize) -> &'static mut [u32] {
+        unsafe { core::slice::from_raw_parts_mut(status_va(c) as *mut u32, ST_WORDS) }
     }
 }

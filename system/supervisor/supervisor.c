@@ -62,6 +62,12 @@ struct process {
   seL4_CPtr ep, frames[64];
   bool running;
 };
+#if VIOLET_MEASURE_RT
+// Runtime 0's code frames and its /apps image frames, which the extra
+// runtimes of a measurement image map read-only too (measure_rt.h).
+static seL4_CPtr mrt_code[512], mrt_image[64];
+static unsigned mrt_code_n, mrt_image_n;
+#endif
 // Audio follows USB Diagnostics so app and service identities keep their values.
 // QEMU has no USB Diagnostics process; its slot stays empty there.
 // The Open Runtime (24) hosts Linux-ABI apps from /apps. 23 is the Bluetooth service (BT).
@@ -234,7 +240,10 @@ static seL4_CPtr display_note;
 // platform/sel4/board/moto_pool.h), and 2^20 for Fogona's 2 GiB (32 MiB, from
 // 0xc2000000, targets/moto-g-play-2024/board.dts). OPEN_BITS, the Open
 // Runtime's own: 2^14 (pages.rs RUNTIME_CNODE_BITS), no pool page in it.
-#if defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA)
+#if defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA) && VIOLET_MEASURE_PROFILE
+// A measurement image with a phone's 2 GiB pool (tools/measure_rt): the phones' 2^20.
+enum { PROCMGR_BITS = 20 };
+#elif defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA)
 enum { PROCMGR_BITS = 18 };
 #elif !VM_AARCH64
 enum { PROCMGR_BITS = 17 };
@@ -630,7 +639,7 @@ static void seed_page(seL4_CPtr frame, unsigned id) {
   fill_frame(frame, page, hwseed_page(&hwseed, id, page));
   violet_wipe(page, sizeof page);
 }
-static void private_page(struct process *p, unsigned va,
+static seL4_CPtr private_page(struct process *p, unsigned va,
                          const unsigned char *data, unsigned n, bool exec) {
   struct task *t = &p->task;
   seL4_CPtr frame = create(ram, seL4_ARM_SmallPageObject);
@@ -644,6 +653,7 @@ static void private_page(struct process *p, unsigned va,
     t->ipc = frame;
   else if (va >= BASE && va < STACK_TOP && (va - BASE) / PAGE < 64)
     p->frames[(va - BASE) / PAGE] = frame;
+  return frame;
 }
 // Storage uses nested 512-byte sector buffers. Keep its stack separate from
 // the package image, with an unmapped guard page below it. 48 KiB: the
@@ -698,7 +708,15 @@ static void prepare_process(unsigned id) {
     bool code = off < code_bytes(pkg);
     unsigned from = code ? off : off - code_padding(pkg);
     unsigned n = (code ? code_bytes(pkg) - code_padding(pkg) : pkg->size) - from;
-    private_page(p, BASE + off, pkg->bytes + from, n > PAGE ? PAGE : n, code);
+    seL4_CPtr frame = private_page(p, BASE + off, pkg->bytes + from, n > PAGE ? PAGE : n, code);
+#if VIOLET_MEASURE_RT
+    if (id == OPEN_RT && code && off / PAGE < sizeof mrt_code / sizeof *mrt_code) {
+      mrt_code[off / PAGE] = frame;
+      mrt_code_n = off / PAGE + 1;
+    }
+#else
+    (void)frame;
+#endif
   }
   for (unsigned i = 0, at = (image_bytes(pkg) + PAGE - 1) & ~(PAGE - 1u); i < blank_pages(pkg); i++)
     private_page(p, BASE + at + i * PAGE, 0, 0, false);
@@ -1982,6 +2000,20 @@ static void open_runtime(void) {
   seL4_CPtr kernel_memory4 = spare_ram_in(seL4_UntypedObject, 24, false);
   if (kernel_memory4) give_pm(PM_SLOT_KERNEL4, kernel_memory4);
 #endif
+#if VIOLET_MEASURE_PROFILE == 2 || VIOLET_MEASURE_SLOTS == 32
+  // A measurement image with the Moto G Play's 32 app slots: its view
+  // tables and 32 + 16 + 16 MiB of extra slices, as Fogona's above.
+  {
+    seL4_CPtr tables = spare_ram_in(seL4_UntypedObject, 23, false);
+    if (tables) give_pm(PM_SLOT_TABLES, tables);
+    seL4_CPtr k2 = spare_ram_in(seL4_UntypedObject, 25, false);
+    if (k2) give_pm(PM_SLOT_KERNEL2, k2);
+    seL4_CPtr k3 = spare_ram_in(seL4_UntypedObject, 24, false);
+    if (k3) give_pm(PM_SLOT_KERNEL3, k3);
+    seL4_CPtr k4 = spare_ram_in(seL4_UntypedObject, 24, false);
+    if (k4) give_pm(PM_SLOT_KERNEL4, k4);
+  }
+#endif
   seL4_CPtr own_kernel = spare_ram(seL4_UntypedObject, OPEN_OWN_KERNEL_BITS);
   if (own_kernel) give_open(OPEN_SLOT_KERNEL, own_kernel);
 #ifdef VIOLET_QEMU
@@ -1993,14 +2025,26 @@ static void open_runtime(void) {
 #if VM_AARCH64
   device_attrs = seL4_ARM_PageCacheable;
 #endif
-  for (unsigned off = 0; off < 0x06000000; off += 0x01000000)
+#if VIOLET_MEASURE_RT
+  mrt_image_n = 0;
+#endif
+  for (unsigned off = 0; off < 0x06000000; off += 0x01000000) {
     map_device_rights(0x4a000000 + off, 0x10000000 + off, 24, seL4_CanRead);
+#if VIOLET_MEASURE_RT
+    for (unsigned j = 0; j < WINDOW_COUNT && mrt_image_n < 64; j++) mrt_image[mrt_image_n++] = WINDOW_FIRST + j;
+#endif
+  }
 #if VM_AARCH64
   device_attrs = 0;
 #endif
   // 128 MiB at 0x50000000 (the block ends at a hole at 0x5f000000) and 256 MiB
   // at 0x60000000, below the framebuffer. The Open Runtime cuts them into pages.
+#if VIOLET_MEASURE_PROFILE
+  // A phone's 2 GiB pool, one piece, in QEMU RAM at 0x80000000 (tools/run.py -m 4G).
+  give_pm(PM_SLOT_POOL, device_untyped(0x80000000, 31));
+#else
   give_pm(PM_SLOT_POOL, device_untyped(0x50000000, 27));
+#endif
   open_surface(0x58000000, 0);
   open_surface(0x58800000, 1);
 #if VM_AARCH64
@@ -2020,7 +2064,9 @@ static void open_runtime(void) {
   check(seL4_CNode_Copy(t->caps, OPEN_SLOT_HOTSWAP, OPEN_BITS, seL4_CapInitThreadCNode, WINDOW_FIRST, SEL4_DEPTH,
                         seL4_CanRead));
 #endif
+#if !VIOLET_MEASURE_PROFILE
   give_pm(PM_SLOT_POOL + 1, device_untyped(0x60000000, 28));
+#endif
 #endif
 #else
   // The loader leaves "OPEN" at 0x43ffffec after staging the image at
@@ -2313,7 +2359,13 @@ static void seed_gather(void) {
   violet_wipe(raw, sizeof raw);
 }
 #endif
+#if VIOLET_MEASURE_RT
+#include "measure_rt.h"
+#endif
 static void wire(void) {
+#if VIOLET_MEASURE_RT
+  mrt_code_n = 0;
+#endif
   build_group();
 #ifdef CONFIG_KERNEL_MCS
   root_reply = create(ram, seL4_ReplyObject);
@@ -2347,6 +2399,9 @@ static void wire(void) {
   device_attrs = seL4_ARM_PageCacheable;
 #endif
   report = device(0, 0x49300000, 0x09100000, 12);
+#if VIOLET_MEASURE_RT
+  mrt_map_pages();
+#endif
 #if VM_AARCH64
   // 2 MiB windows, for a catalog up to CATALOG_LIMIT; tools/run.py loads the staged and previous catalogs
   // and the inbox at these addresses. The inbox holds one package.
@@ -3141,6 +3196,9 @@ static void wire(void) {
   timekeeper_attach_all();
 #ifdef VIOLET_MOTO
   loadmeter_start();
+#endif
+#if VIOLET_MEASURE_RT
+  mrt_setup();
 #endif
 }
 static void dismantle(void) {
@@ -3940,6 +3998,9 @@ void root_main(seL4_BootInfo *bi) {
       }
 #endif
       if (!badge) {
+#if VIOLET_MEASURE_RT
+        mrt_poll();
+#endif
 #ifdef VIOLET_FOGONA
         fogona_watchdog_tick();
 #if FG_USB_TEST_IMAGE
@@ -4015,6 +4076,9 @@ void root_main(seL4_BootInfo *bi) {
 #endif
       if (badge >= 16 && badge < 16 + TOTAL)
         vr_fault((unsigned)badge - 16, timed_out, msg);
+#if VIOLET_MEASURE_RT
+      if (!timed_out && mrt_fault(badge, msg)) continue;
+#endif
       // An Open Runtime fault stops open apps only: record it and suspend. A
       // just-installed catalog still rolls back, as for any other component.
       if (badge == 16 + OPEN_RT && source != 1) {

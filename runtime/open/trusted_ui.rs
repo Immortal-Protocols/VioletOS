@@ -261,6 +261,12 @@ pub fn boot() {
         crate::log!("trusted ui: Display did not answer ({})", r.op);
     }
 }
+/// Measurement images: a runtime beside runtime 0 is never told by Display
+/// (which answers runtime 0 alone) and shares the /data runtime 0 opened.
+#[cfg(measure_rt)]
+pub fn measure_open() {
+    st().word |= ST_OPENED;
+}
 /// /data is open: load it now (false while the passcode is awaited).
 pub fn opened() -> bool {
     st().word & ST_OPENED != 0

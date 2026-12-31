@@ -24,13 +24,17 @@ pub const MIB_PAGES: usize = (1 << 20) / PAGE;
 /// found reserved on a unit arrives as an empty slot, and its pages are left
 /// out. Fogona's are the 6 pieces of targets/moto-g-play-2024/fogona_supervisor.h
 /// (`fg_pool`).
-pub const BOARD_CNODE_BITS: [u32; 4] = [18, 17, 20, 20];
+/// Runtime-overhead measurement images (docs/open-runtime-instances.md,
+/// `VIOLET_MEASURE_PROFILE`): the emulator with a phone's 2 GiB pool, its
+/// CSpace and file-bridge heap. 1 the Moto G Pure, 2 the Moto G Play.
+pub const MEASURE_PROFILE: usize = if cfg!(measure_play) { 2 } else if cfg!(measure_pure) { 1 } else { 0 };
+pub const BOARD_CNODE_BITS: [u32; 4] = [if MEASURE_PROFILE != 0 { 20 } else { 18 }, 17, 20, 20];
 pub const BOARD_POOL_BITS_MOTO64: &[u32] =
     &[27, 27, 28, 28, 25, 28, 27, 26, 25, 24, 23, 24, 25, 26, 27, 27, 26, 25, 24, 23, 28];
 pub const BOARD_POOL_BITS_FOGONA: &[u32] = &[28, 29, 27, 27, 29, 29];
 /// A Vulkan image lends 160 MiB of them to the GPU service: 1888 MiB stay.
 pub const BOARD_POOL_BITS_FOGONA_VULKAN: &[u32] = &[28, 29, 26, 25, 29, 29];
-pub const BOARD_POOL_BITS: [&[u32]; 4] = [&[27, 28], &[28], BOARD_POOL_BITS_MOTO64, BOARD_POOL_BITS_FOGONA];
+pub const BOARD_POOL_BITS: [&[u32]; 4] = [if MEASURE_PROFILE != 0 { &[31] } else { &[27, 28] }, &[28], BOARD_POOL_BITS_MOTO64, BOARD_POOL_BITS_FOGONA];
 const BOARD: usize = if cfg!(fogona_board) {
     3
 } else if !cfg!(moto_board) {
@@ -50,7 +54,9 @@ pub const CNODE_BITS: u32 = if cfg!(open_runtime) { RUNTIME_CNODE_BITS } else { 
 pub const SLOTS: u32 = 1 << CNODE_BITS;
 pub const POOL_BITS: &[u32] = if cfg!(all(fogona_board, fogona_vulkan)) { BOARD_POOL_BITS_FOGONA_VULKAN } else { BOARD_POOL_BITS[BOARD] };
 /// First slot handed out dynamically.
-pub const SLOT_DYNAMIC: u32 = 64;
+/// (128 in measurement images: the process manager keeps each extra
+/// runtime's CSpace, VSpace and fault endpoint in slots 64-127.)
+pub const SLOT_DYNAMIC: u32 = if cfg!(measure_rt) { 128 } else { 64 };
 /// The runtime's heap: the first pool pages (the runtime, pushed apps and
 /// installed programs, and on AArch32 /data's files: 48 MiB there; 64 MiB
 /// on AArch64 so QEMU Preview matches Fogona's installed-app capacity when
@@ -98,7 +104,7 @@ pub const fn manager_heap_bytes(cnode_bits: u32, pool_pages: usize) -> usize {
 /// holds all metadata, small files, and active write buffers while giving
 /// apps ~192 MiB of RAM.
 pub const FILES_HEAP_PAGES: usize = if cfg!(target_arch = "aarch64") {
-    (if cfg!(fogona_board) { 64 } else if cfg!(moto_board) { 32 } else { 12 }) * MIB_PAGES
+    (if cfg!(fogona_board) || MEASURE_PROFILE == 2 { 64 } else if cfg!(moto_board) || MEASURE_PROFILE == 1 { 32 } else { 12 }) * MIB_PAGES
 } else {
     0
 };

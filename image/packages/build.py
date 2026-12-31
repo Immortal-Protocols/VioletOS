@@ -474,6 +474,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     manifest.append({"id": 9, "name": "package_manager"})
     scripts["package_manager"] = repo / "system/package-manager/process.rs"
     env_snapshot = os.environ.copy()
+    measure_rt = (env_snapshot.get("VIOLET_MEASURE_RT") == "1" and target == "qemu"
+                  and os.environ.get("VIOLET_ARCH", "aarch32") == "aarch64" and env_snapshot.get("VIOLET_RELEASE") != "1")
+    measure_profile = env_snapshot.get("VIOLET_MEASURE_PROFILE", "") if measure_rt else ""
+    if measure_profile not in ("", "pure", "play"):
+        raise SystemExit("VIOLET_MEASURE_PROFILE is pure or play")
     play = (target == "fogona" and env_snapshot.get("VIOLET_TURNIP_PLAY") == "1"
             and env_snapshot.get("VIOLET_RELEASE") in ("0", "1"))
     refuse_diagnostics(env_snapshot)
@@ -498,6 +503,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "VIOLET_PHONE_BAND", "VIOLET_DISPLAY_OVERLAY", "VIOLET_SENTINEL_FAULT",
             "VIOLET_TEST_FAULT", "VIOLET_RELEASE", "VIOLET_CORES", "VIOLET_RELEASE_PARITY",
             "VIOLET_NO_BLUETOOTH", "VIOLET_OPEN_OPT",
+            "VIOLET_MEASURE_RT", "VIOLET_MEASURE_PROFILE", "VIOLET_MEASURE_SLOTS",
         )
     }
     # VIOLET_BUILD_EPOCH is not here: it changes with every commit. Only the Open Runtime has it, from
@@ -684,6 +690,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "boot_trace", "--cfg", "package_catalog"] if target == "moto" and name == "storage" else []),
             *(["--cfg", "large_catalog"] if target == "qemu" and name == "storage" else []),
             *(["--cfg", "large_slices"] if target == "qemu" and arch == "aarch64" and name == "procmgr" else []),
+            # Runtime-overhead measurement images (docs/open-runtime-instances.md):
+            # several Open Runtimes at once, with a phone's pool.
+            *(["--cfg", "measure_rt"] if measure_rt and name in ("open", "procmgr", "files", "net", "sentinel") else []),
+            *(["--cfg", "measure_" + measure_profile] if measure_rt and measure_profile and name in ("open", "procmgr", "files") else []),
+            *(["--cfg", "measure_slots32"] if measure_rt and env_snapshot.get("VIOLET_MEASURE_SLOTS") == "32" and name in ("open", "procmgr") else []),
             *(["--cfg", "disk_root_key"] if target == "moto" and name == "storage" else []),
             *(["--cfg", "slot_mark"] if target == "moto" and name == "storage" and arch == "aarch64" else []),
             *(["--cfg", "emmc_dma"] if target == "moto" and name == "storage" and arch == "aarch64" else []),

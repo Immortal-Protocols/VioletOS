@@ -133,6 +133,25 @@ pub fn run() -> ! {
     }
     loop {
         let (badge, m) = Message::receive(SLOT_SERVER);
+        // Measurement images (docs/open-runtime-instances.md): runtime c > 0
+        // calls with badge 0x100 + c and has a window of its own. It shares
+        // runtime 0's /data: its LOAD reads nothing again and closes nothing.
+        #[cfg(measure_rt)]
+        if badge > 0x100 && badge < 0x110 {
+            let c = (badge - 0x100) as usize;
+            let w = unsafe { core::slice::from_raw_parts_mut((0x0c00_0000 + c * 0x2_0000) as *mut u8, proto::WINDOW) };
+            let r = match server.as_mut() {
+                Some(_) if m.op == proto::LOAD => {
+                    let mut r = Message::default();
+                    r.op = 0;
+                    r
+                }
+                Some(s) => s.handle(&m, w),
+                None => Message::error(5),
+            };
+            r.reply();
+            continue;
+        }
         if badge != OPEN_RUNTIME {
             continue;
         }
