@@ -1288,7 +1288,7 @@ fn only_a_right_passcode_at_the_lock_screen_is_moved() {
     enter(&mut p, "2468", 0);
     assert!(drive(&mut p, 0, &mut v) & UNLOCKED != 0);
     lent(&mut p, 1);
-    assert!(p.approve());
+    assert!(p.approve(trusted::What::Allowed));
     enter(&mut p, "2468", 0);
     assert!(drive(&mut p, 0, &mut v) & APPROVED != 0);
     assert!(v.upgrades == 0 && v.pin.unwrap().2 == N);
