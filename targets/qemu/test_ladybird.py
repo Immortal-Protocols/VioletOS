@@ -11,7 +11,7 @@ its output from the guest's screen and the Open Runtime's log:
   3. Tapping a relative link loads the second page from the right path.
   4. Back returns to the first page; dragging scrolls it.
   5. The address bar and on-screen keyboard load a typed URL.
-  5b. In an image with the video decoder, a typed address of an MP4 plays to
+  5b. In an image with the video decoder, a tapped link to an MP4 plays to
      its end: its decoder is a process of its own that gave up its powers
      (runtime/open/confine.rs), and its pictures are on the screen.
      VIOLET_TEST_CLIP names another file to play, for measuring.
@@ -63,7 +63,8 @@ SECOND = """<!doctype html><title>Second page</title>
 
 LINKED_CSS = ".linked { background: #7744aa; color: white; }"
 
-TYPED = """<!doctype html><title>Typed</title><h1>Typed address</h1>"""
+TYPED = """<!doctype html><title>Typed</title><h1>Typed address</h1>
+<p><a style="display:block;background:#1188dd;color:white;padding:30px" href="clip.mp4">Play the clip</a></p>"""
 
 SCRIPT = r'''#!/usr/bin/env python3
 import json, mmap, os, re, struct, sys, time
@@ -260,7 +261,9 @@ type_address("http://typed.test/form")
 until("typed address", lambda: loaded("http://typed.test/form", "Typed"), 60)
 
 # 5b. A video.
-type_address("http://typed.test/clip.mp4")
+until("the clip's link", lambda: len(rows_with(0x1188dd)) > 20, 20)
+blue = rows_with(0x1188dd)
+tap(360, blue[len(blue) // 2])
 until("the player", lambda: re.search(r"ladybird: video (start|requested)", everything()), 30)
 if "ladybird: video requested" in everything():
     print("video: skipped (this image has no video decoder)", file=sys.stderr)
