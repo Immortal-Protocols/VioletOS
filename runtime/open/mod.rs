@@ -187,6 +187,8 @@ const _: () = assert!(MAX_APPS <= 32);
 const PER_APP_PAGES: usize = 2 * device::BUFFER_BYTES / sys::PAGE + 2 * sys::MIB_PAGES;
 
 const APP_CNODE_BITS: u32 = 8;
+// The most threads of a process (limits.rs) is what that CNode has room for.
+const _: () = assert!(limits::THREADS == (1 << APP_CNODE_BITS) - 2);
 /// Pages of the pool kept for the runtime's own heap.
 const HEAP_PAGES: usize = sys::HEAP_PAGES; // 48 MiB: the runtime, pushed apps and file data (pages.rs)
 
@@ -1161,7 +1163,7 @@ impl Runtime {
         let slot = reuse.unwrap_or(app.threads.len());
         let tier = sys::tier_thread(tier, slot);
         // The app's CNode holds one badged fault endpoint per thread.
-        if slot >= (1 << APP_CNODE_BITS) - 2 {
+        if slot >= limits::THREADS {
             return Err(-11);
         }
         let k = &mut self.k;
@@ -1230,7 +1232,7 @@ impl Runtime {
         let reuse = app.threads.iter().position(|t| !t.alive && t.reply.is_none());
         let slot = reuse.unwrap_or(app.threads.len());
         let tier = sys::tier_thread(tier, slot);
-        if slot >= (1 << APP_CNODE_BITS) - 2 {
+        if slot >= limits::THREADS {
             return Err(-11);
         }
         let k = &mut self.k;
