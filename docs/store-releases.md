@@ -3,11 +3,11 @@
 ## Store verification
 
 **To earn the Store’s Reviewed badge, build the release with the Violet Docker
-builder.** A maintainer must independently reproduce the exact download and
-complete a documented review of source, permissions and behavior. Each new
-digest needs its own review. You can still develop, use Preview, share source
-and publish an unreviewed release without Docker. Violet Agent’s **Build and
-publish** makes a standard release.
+builder from an allowlisted VioletOS revision.** A maintainer must independently
+reproduce the exact download and complete a documented review of source,
+permissions and behavior. Each new digest needs its own review. You can still
+develop, use Preview, share source and publish an unreviewed release without
+Docker. Violet Agent’s **Build and publish** makes a standard release.
 
 ### Publish a review candidate
 
@@ -31,10 +31,11 @@ The builder rejects app build scripts, custom Cargo configuration, Git and
 path dependencies, private registries, patches and injected backend URLs.
 Python, VBDL and other project layouts remain eligible for ordinary publication.
 
-Use a trusted, clean VioletOS checkout, Git, Python 3.11+ and Docker with
-Linux ARM64 support (native or emulated). Allow at least three CPUs and 3 GiB
-for the build. Run these commands from VioletOS with the app in its own Git
-repository, here `../demo`.
+Use a clean VioletOS checkout whose builder fingerprint is listed in
+[`store/builders.json`](../store/builders.json), Git, Python 3.11+ and Docker
+with Linux ARM64 support (native or emulated). Allow at least three CPUs and
+3 GiB for the build. Run these commands from that VioletOS checkout with the
+app in its own Git repository, here `../demo`.
 
 **Commit the app’s root Cargo.lock whenever you add crates or enable SDK
 features.** Apps depending only on `violet.workspace = true` may still use
@@ -58,6 +59,7 @@ Commit all app changes, then build into an empty directory outside the app
 
 ```sh
 git rev-parse HEAD  # record this VioletOS revision for reviewers
+python3 tools/store_build.py fingerprint
 python3 tools/store_build.py build ../demo --out ../demo-release
 ```
 
@@ -76,10 +78,12 @@ gh release create v1.0.0 --verify-tag --repo OWNER/REPO \
 
 ### Independently reproduce a release
 
-From a trusted VioletOS revision matching the builder used by the publisher,
-run
+Read the release `violet-build.json` fingerprint, then check out the matching
+allowlisted VioletOS revision and run
 
 ```sh
+python3 tools/store_build.py resolve BUILDER_SHA256
+git checkout COMMIT_FROM_RESOLVE
 python3 tools/store_build.py verify OWNER/REPO v1.0.0
 ```
 
@@ -87,22 +91,54 @@ The verifier resolves the Git tag, checks GitHub’s asset hashes, fetches the
 source by commit, rebuilds and compares every byte including the capability
 trailer. It checks the tag, release and numeric identities again before
 printing evidence for the [maintainer review](../store/README.md). A missing
-asset, different recipe, moved tag or byte mismatch stops verification. For
-an old standard release, publish a new Docker-built version under a new tag.
+asset, different recipe, unknown builder fingerprint, moved tag or byte
+mismatch stops verification. For an old standard release, publish a new
+Docker-built version under a new tag.
 
 The builder fingerprint covers the Dockerfile, pinned Rust base, SDK sources,
 SDK lockfile and build helpers. The app commit pins its own lockfile.
-For a locked app, a networked container receives only Cargo.toml and
-Cargo.lock and runs `cargo fetch --locked` against crates.io. It downloads
+`violet-build.json` keeps schema 1 and names that fingerprint. The Store maps
+the fingerprint through `store/builders.json` to one reviewed `main` commit
+and rebuilds with that revision’s tooling. For a locked app, a networked
+container receives only Cargo.toml and Cargo.lock and runs
+`cargo fetch --locked` against crates.io. It downloads
 checksummed packages into a fresh Docker volume. The unprivileged build
 container mounts that volume read-only and runs `cargo build --frozen` with
 no network or host mounts. The builder removes the volume after the build.
 Registry crates can run build scripts and procedural macros during offline
 compilation. Review those dependencies as part of the source review.
 Never run a publisher-supplied builder or give the build signing keys.
-A match demonstrates that the trusted Docker environment reproduces the
-release. A manifest alone cannot prove which machine the author used or
-whether the program is safe.
+Unknown fingerprints stay rejected. Only commits that are ancestors of
+reviewed `main` may appear on the allowlist. A match demonstrates that the
+trusted Docker environment reproduces the release. A manifest alone cannot
+prove which machine the author used or whether the program is safe.
+
+### Allowlisted builder revisions
+
+Maintainers keep the accepted builder revisions in `store/builders.json` on
+`main`. Each row is one full commit and the SHA-256 printed by that
+revision’s own `python3 tools/store_build.py fingerprint`. The review
+workflow reads the allowlist from `main`, never from the pull request or the
+app repository, resolves the release fingerprint to that commit, checks that
+the commit is an ancestor of `main`, recomputes the fingerprint with that
+revision’s code, and rebuilds with that revision’s `tools/store_build.py`.
+The rebuild must still match the published ELF byte for byte.
+
+To add a revision after it is on `main`:
+
+1. Check out the candidate commit.
+2. Run `python3 tools/store_build.py fingerprint` and confirm
+   `builder_sha256`.
+3. Add `{"commit": "<40 hex>", "builder_sha256": "<64 hex>"}` to
+   `store/builders.json`.
+4. Open a reviewed pull request to `main`. After it lands, later reviews of
+   releases built with that fingerprint rebuild with that commit’s tooling.
+
+Do not add a commit that is not already an ancestor of `main`. Do not treat a
+publisher-declared VioletOS commit as trusted unless its fingerprint is on
+this list. Existing `violet-build.json` files stay schema 1; they already
+carry `builder_sha256`. Adding a required `sdk_commit` field would reject
+published candidates and would still need the same allowlist check.
 
 ## Getting an app into the Store
 

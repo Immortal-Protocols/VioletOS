@@ -51,17 +51,23 @@ jobs:
     permissions:
       contents: read
     steps:
-      # Only the default branch and a fixed builder revision. Never check out the PR.
+      # Only the default branch and an allowlisted builder revision. Never check out the PR.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 0
+      - run: python3 tools/test_store_review.py
+      - run: python3 tools/test_store_build.py
+      - id: builder
+        run: python3 tools/store_review.py resolve
+      - name: Check allowlisted builder commit
+        run: '[[ "${{ steps.builder.outputs.commit }}" =~ ^[0-9a-f]{40}$ ]]'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 0cd699c44a58c5103eedddcee420a3dea326e9f5
+          ref: ${{ steps.builder.outputs.commit }}
           path: trusted-builder
           persist-credentials: false
-      - run: python3 tools/test_store_review.py
       - run: python3 tools/store_review.py rebuild
 
   approve:

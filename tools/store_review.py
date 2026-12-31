@@ -66,6 +66,17 @@ def compare(data, evidence):
             "Independent verifier disagrees with proposal")
 
 
+def confirm_builder(data, directory="trusted-builder"):
+    """Rebuild only with an allowlisted main revision, never a publisher builder."""
+    commit = builder.resolve_builder(data["builder_sha256"])
+    checked = builder.git(directory, "rev-parse", "HEAD").decode().strip()
+    require(checked == commit, "Trusted builder checkout is not the allowlisted revision")
+    actual = builder.fingerprint_checkout(directory)
+    require(actual == data["builder_sha256"],
+            f"Trusted builder fingerprint {actual} does not match {data['builder_sha256']}")
+    return commit
+
+
 def issue(data, old, authority, secret, directory=idx.STORE):
     # No arbitrary signing input. Reconstruct from the last verified snapshot.
     verdicts = old["verdicts"]
@@ -91,7 +102,7 @@ def issue(data, old, authority, secret, directory=idx.STORE):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["rebuild", "issue", "authority-payload"])
+    parser.add_argument("action", choices=["resolve", "rebuild", "issue", "authority-payload"])
     parser.add_argument("--public-key")
     args = parser.parse_args()
     if args.action == "authority-payload":
@@ -104,7 +115,16 @@ def main():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     data = request(event, 375799698, time.time())
     snapshot(data)
+    if args.action == "resolve":
+        commit = builder.resolve_builder(data["builder_sha256"])
+        print(json.dumps(dict(commit=commit, builder_sha256=data["builder_sha256"]),
+                         indent=2, sort_keys=True))
+        if os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                print("commit=" + commit, file=out)
+        return
     if args.action == "rebuild":
+        confirm_builder(data)
         output = subprocess.check_output([sys.executable, "tools/store_build.py", "verify",
                                           data["repo"], data["tag"]], cwd="trusted-builder")
         compare(data, json.loads(output))
