@@ -21,6 +21,7 @@ mod power;
 mod suspend;
 mod restart;
 mod secrets;
+mod services;
 mod screen_share;
 mod shield;
 mod swap;
