@@ -313,7 +313,9 @@ class Manifests(unittest.TestCase):
         # why: is kept as written, its commas too (Studio's prompt prints it: sysui.rs manifest_why)
         self.assertEqual(build_initfs.read_manifest("why: Type these figures on it,  then press Enter. # a note", "x"),
                          ["why: Type these figures on it, then press Enter."])
-        for text in ["why:", "why: Café au lait", "why: " + "a" * 97]:
+        longest = "why: " + "a" * 160
+        self.assertEqual(build_initfs.read_manifest(longest, "x"), [longest])
+        for text in ["why:", "why: Café au lait", longest + "a"]:
             with self.assertRaises(SystemExit, msg=text):
                 build_initfs.read_manifest(text, "x")
         text = build_initfs.pack_manifests([a for a in (ROOT / "apps/open").iterdir() if a.is_dir()])

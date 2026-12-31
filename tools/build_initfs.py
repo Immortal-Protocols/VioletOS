@@ -742,7 +742,7 @@ MANIFEST = "manifest.txt"
 CAPS = ("net", "audio-out", "mic", "bluetooth", "camera", "hci", "wifi-admin", "system", "install-apps", "biometrics", "location", "llm", "usb-serial", "phone-data")
 SHARE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,22}")
 SERVE = ("apps", "lan", "ladybird")
-WHY = 96
+WHY = 160  # system/compositor/trusted.rs, five 32-byte SCREEN_PROMPT_WHY chunks
 
 
 def read_manifest(text, where, others=()):
@@ -770,7 +770,7 @@ def read_manifest(text, where, others=()):
             why = " ".join(rest.split())
             bad = sorted({c for c in why if not (" " <= c <= "~" or c in "\u2019\u00b7")})
             if not why or bad or len(why) > WHY:
-                raise SystemExit(f"{where}:{n}: why: is one sentence of at most {WHY} characters in ASCII, ’ and · (got {bad or len(why)})")
+                raise SystemExit(f"{where}:{n}: why: must contain 1 to {WHY} characters in ASCII, ’ and · (got {bad or len(why)})")
             out.append(f"why: {why}")
             continue
         if key.strip() == "serve":
