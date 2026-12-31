@@ -234,6 +234,7 @@ impl Runtime {
             entry: loaded.entry as u32,
             sp: loaded.sp as u32,
             frame_color: None,
+            confined: false,
             gpu_has_frame: false,
         });
         self.gpu_started(slot, caller);

@@ -13,6 +13,7 @@ pub mod abi64;
 /// What differs between AArch32 and AArch64 (runtime/arch), pure code.
 #[path = "../arch/mod.rs"]
 pub mod arch;
+pub mod confine;
 pub mod contain;
 pub mod appstore;
 pub mod bundle;
@@ -405,6 +406,8 @@ pub struct App {
     pub sig: signal::Proc<syscall::CloseOnExec>,
     /// Opted into multi-touch slot events (`MT_DOWN`/`MOVE`/`UP`) via /dev/violet/sys.
     pub multitouch: bool,
+    /// It gave up everything but its memory and its first three descriptors (confine.rs).
+    pub confined: bool,
 }
 
 impl App {
@@ -1370,6 +1373,7 @@ impl Runtime {
             sig: signal::Proc::new(0),
             warm: false,
             multitouch: false,
+            confined: false,
         };
         for _ in 0..3 {
             app.fds.push(Some(Rc::new(RefCell::new(device::OpenFile::new(device::Kind::Log, 2)))));

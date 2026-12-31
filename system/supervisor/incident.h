@@ -7,7 +7,7 @@
 enum {
   VR_SERVICE = 1, VR_STALL, VR_PANIC, VR_TRIAL,
   VR_MAGIC = 0x31524956, VR_WORDS = 13, VR_PM_WORD = 960, VR_USB_WORD = 128,
-  VR_LINK = 0x100000, VR_MAX_CODE = 0xc0000
+  VR_LINK = 0x100000, VR_MAX_CODE = 0xd0000
 };
 struct vr_note {
   uint32_t serial, kind, id, pc;
