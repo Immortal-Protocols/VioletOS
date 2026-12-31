@@ -21,7 +21,7 @@ final class PhoneLink {
     enum Event {
         case relay(Bool)
         case paired(PairedPhone)
-        case online(Bool)
+        case online(Bool, replacing: Bool = false)
         case json([String: Any])
         case mic(Data)
         case dictationAudio(UInt32, Data)
@@ -293,7 +293,7 @@ final class PhoneLink {
             session = nil
             bulkQueue = []
             stopDirect()
-            onEvent(.online(false))
+            onEvent(.online(false, replacing: true))
         }
         session = s
         resumes = false // until its hello says so

@@ -498,6 +498,7 @@ final class AgentModel: ObservableObject {
     @Published var relayUp = false
     @Published var online = false
     private let voiceSession = VoiceSession()
+    private var phoneSupportsVoiceHandoff = false
     @Published var phone: PairedPhone?
     @Published private(set) var hasMadeFirstApp = false
 
@@ -747,6 +748,7 @@ final class AgentModel: ObservableObject {
     private var missionSync = MissionSync()
     /// The phone takes the whole list of builds and answers for it (`builds`); an older one takes one at a time.
     private var phoneTakesBuilds = false
+    private var mobileVoiceLink = false
     private var phoneHello = false
     private var helloWatch = HelloWatch()
     @Published private(set) var phoneHelloDone = false
@@ -3490,7 +3492,7 @@ final class AgentModel: ObservableObject {
     }
 
     private func deliverReadyMission() {
-        guard online, phoneHello, let peer = phone?.key, missionDelivery == nil, installs.isEmpty,
+        guard online, phoneHello, !mobileVoiceLink, let peer = phone?.key, missionDelivery == nil, installs.isEmpty,
               let job = missionBook.nextReady else { return }
         guard let artifact = job.artifact,
               let data = try? Data(contentsOf: missionStore.artifact(for: job.id)),
@@ -4151,6 +4153,7 @@ final class AgentModel: ObservableObject {
         linkSessionEpoch &+= 1
         cancelVoiceAppAPITasks()
         cancelBuilderAppAPITasks()
+        phoneSupportsVoiceHandoff = false
         on(.online(false))
         LocomoServer.shared.revoke(key)
         phone = nil
@@ -4167,7 +4170,7 @@ final class AgentModel: ObservableObject {
             relayUp = up
         case .paired:
             break // Only the host's invitation link enters a pairing room.
-        case .online(let up):
+        case .online(let up, let replacing):
             if up != online {
                 log(up ? "phone online" : "phone offline")
                 lastPhoneVoiceNotice = nil
@@ -4178,6 +4181,7 @@ final class AgentModel: ObservableObject {
             if online != up {
                 phoneHello = false
                 phoneVoiceRequest = nil
+                mobileVoiceLink = false
                 phoneSupportsAppBundleStream = false
                 phoneTakesBuilds = false
                 phoneHelloDone = false
@@ -4211,7 +4215,16 @@ final class AgentModel: ObservableObject {
             if let session = shieldSession { shield.disconnectAgent(session) }
             shieldSession = up ? UUID() : nil
             if !up {
-                voiceSession.end()
+                // A fresh offer can be a handoff. Never add a second grace
+                // period after PhoneLink has given up waiting for a resume.
+                if replacing, phoneSupportsVoiceHandoff, let token = voiceSession.interruptLink(on: agent) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+                        guard let self, self.voiceSession.interruption == token else { return }
+                        self.voiceSession.hangUp(on: self.agent)
+                    }
+                } else {
+                    voiceSession.end(on: agent)
+                }
                 handsetDictation.cancel()
                 shield.setEnabled(false)
                 disconnectPublisher()
@@ -4237,7 +4250,7 @@ final class AgentModel: ObservableObject {
                     }
                 }
             }
-            agent.phone(online: up)
+            voiceSession.phone(online: up, on: agent)
             if up {
                 chatModelRevision = UUID().uuidString
                 let locomoActive = Self.locomoFeatureEnabled && self.phone?.relay != PhoneLink.emulatorRelay && locomoApp != nil
@@ -4765,7 +4778,7 @@ final class AgentModel: ObservableObject {
     private func rejectPhoneVoice(_ reason: String) {
         guard let request = phoneVoiceRequest else { return }
         phoneVoiceRequest = nil
-        voiceSession.end()
+        voiceSession.end(on: agent)
         log("Voice unavailable: " + reason)
         link.send(["t": "voice_status", "request": request, "ready": false, "reason": reason])
     }
@@ -4902,7 +4915,7 @@ final class AgentModel: ObservableObject {
     /// What OwnerOSInstaller needs of this phone's link.
     var ownerOSLink: OwnerOSInstaller.Link {
         OwnerOSInstaller.Link(
-            ready: online && phoneHelloDone, phone: ownerOSPhone, piece: Self.bulkPiece,
+            ready: online && phoneHelloDone && !mobileVoiceLink, phone: ownerOSPhone, piece: Self.bulkPiece,
             sendPiece: { [link = link!] offset, bytes in
                 var body = Data()
                 withUnsafeBytes(of: UInt32(offset).littleEndian) { body.append(contentsOf: $0) }
@@ -4975,6 +4988,10 @@ final class AgentModel: ObservableObject {
             sendChatModels(force: true)
             if o["version"] != nil {
                 peer = PhoneChats.Peer(hello: o)
+                let active = o["voice_handoff"] as? Bool
+                phoneSupportsVoiceHandoff = active != nil
+                mobileVoiceLink = o["voice_mobile"] as? Bool == true
+                voiceSession.confirmLink(active: active == true, listening: o["listening"] as? Bool == true, on: agent)
             } else {
                 peer.takePartialHello(o)
             }
@@ -5051,6 +5068,12 @@ final class AgentModel: ObservableObject {
                 let firstHello = helloWatch.heard()
                 storeTarget = (o["store_target"] as? String).flatMap(StoreTarget.init)
                 phoneHelloDone = true
+                // This temporary relay is for the call. The next normal
+                // hello restarts automatic installs, sync and promotions.
+                if mobileVoiceLink {
+                    phoneTakesBuilds = false
+                    break
+                }
                 phoneTakesBuilds = o["build_snapshot"] != nil
                 tellPhoneBuilds()
                 runQueuedMission()
@@ -5226,6 +5249,10 @@ final class AgentModel: ObservableObject {
                 let endSession = o["end"] as? Bool ?? !listening
                 log("home mic listening=\(listening) end=\(endSession)")
                 phoneVoiceRequest = listening ? o["request"] as? Int : nil
+                if !listening, endSession, o["interrupt"] as? Bool == true {
+                    voiceSession.hangUp(on: agent)
+                    break
+                }
                 if listening, let request = phoneVoiceRequest {
                     if !voiceReady && !voiceStarting { retryPhoneVoice() }
                     if let reason = phoneVoiceUnavailable ?? speechRefusal {

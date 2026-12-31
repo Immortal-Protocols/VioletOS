@@ -18,7 +18,7 @@ private func check(_ value: @autoclosure () -> Bool, _ message: String) throws {
 @main enum PairingRecoveryHost {
     /// A session outlives the relay when the phone can resume, and only then.
     private static func resume(_ link: PhoneLink, _ relay: RecoveryRelay, phone: Curve25519.Signing.PrivateKey, mac: Curve25519.Signing.PrivateKey,
-                               room: Data, online: () -> [Bool], records: () -> [String]) throws {
+                               room: Data, online: () -> [Bool], replacing: () -> Bool, records: () -> [String]) throws {
         func json(_ o: [String: Any]) -> Data { Data([0x10]) + (try! JSONSerialization.data(withJSONObject: o)) }
         func meet() -> Session {
             let o = Offer(identity: phone, role: Wire.phone, mode: Wire.session, room: room, answering: Data(count: 32))
@@ -72,6 +72,7 @@ private func check(_ value: @autoclosure () -> Bool, _ message: String) throws {
         try check(link.online, "The session did not wait")
         RunLoop.main.run(until: Date() + 0.3)
         try check(!link.online && online().last == false, "A phone that left stayed online")
+        try check(!replacing(), "A resume timeout started another handoff")
         // One from before resuming.
         let old = meet()
         relay.receive(.message(old.seal(json(["t": "hello"]))))
@@ -87,6 +88,7 @@ private func check(_ value: @autoclosure () -> Bool, _ message: String) throws {
         var relays: [RecoveryRelay] = []
         var paired: [PairedPhone] = []
         var online: [Bool] = []
+        var replacingSession = false
         var records: [String] = []
         let open: PhoneLink.OpenRelay = { _, _, receive in
             let relay = RecoveryRelay(receive)
@@ -96,7 +98,9 @@ private func check(_ value: @autoclosure () -> Bool, _ message: String) throws {
         let events: (PhoneLink.Event) -> Void = {
             switch $0 {
             case .paired(let p): paired.append(p)
-            case .online(let up): online.append(up)
+            case .online(let up, let replacing):
+                online.append(up)
+                if !up { replacingSession = replacing }
             case .json(let o): records.append(o["t"] as? String ?? "")
             default: break
             }
@@ -207,12 +211,15 @@ private func check(_ value: @autoclosure () -> Bool, _ message: String) throws {
         let restarted = Offer(identity: phone, role: Wire.phone, mode: Wire.session,
                               room: sessionRoom, answering: Data(count: 32))
         relay.receive(.message(restarted.message))
+        try check(replacingSession, "A fresh offer did not signal a replacement")
         try check(online == [false, true] && resumed.online, "What belonged to the replaced connection was kept for the new one")
         // The relay delivers the same offer again: the session that came of it stays.
         let sent = relay.outgoing.count
         relay.receive(.message(restarted.message))
         try check(online == [false, true] && resumed.online && relay.outgoing.count == sent, "A repeated offer replaced a working session")
-        try resume(resumed, relay, phone: phone, mac: mac, room: sessionRoom, online: { online }, records: { records })
+        try resume(resumed, relay, phone: phone, mac: mac, room: sessionRoom,
+                   online: { online }, replacing: { replacingSession }, records: { records })
+        try check(!replacingSession, "Ending the session signalled another handoff")
         resumed.stop()
         var invalidRelayStates: [Bool] = []
         let invalid = PhoneLink(identity: mac, openRelay: { _, _, _ in nil }) {
