@@ -167,8 +167,6 @@ pub const TABLE: &[Row] = &[
     runtime(GET, PROFILE),
     runtime(EXECUTE, PROFILE),
     runtime(EXECUTE, WIFI_SECRET),
-    runtime(GET, RELAY),
-    runtime(EXECUTE, RELAY),
     runtime(GET, CELLULAR),
     runtime(EXECUTE, CELLULAR),
     // ---- Display (trusted_ui.rs `call`, scanout.rs, touch.rs, device.rs, snapshot.rs) ----
