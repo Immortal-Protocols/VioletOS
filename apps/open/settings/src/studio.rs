@@ -218,16 +218,6 @@ pub fn used(cv: &mut Canvas, f: &Typography, used: &str, of: &str, free: &str, y
     p::mid(cv, f, body(), free, 180.0, y + 94.0, ink);
 }
 
-/// Something to type in elsewhere, as large as twelve signs may be.
-pub const CODE_H: f32 = 40.0;
-pub fn code_style() -> fp::Style {
-    p::thin(34.0, CODE_H)
-}
-/// Words in the middle of the page, set evenly.
-pub fn mid_lines(f: &Typography, text: &str) -> Vec<String> {
-    p::balanced(f, text, 240.0)
-}
-
 /// What stands before the word of a key: nothing, or Violet's ring.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Front {
@@ -277,12 +267,6 @@ pub fn key(cv: &mut Canvas, f: &Typography, [x, y, w]: [f32; 3], word: &str, fro
     let ((x, y, w, h), over) = (pressed.rect(x, y, w, KEY_H), pressed.over(w, KEY_H).max(0.0));
     st::soft_key(cv, x, y, w, h, st::FOOT_CORNER + over, paint);
     key_words(cv, f, x, y, w, h, (key_style(), word), front, at, ink);
-}
-
-pub fn note_mid(cv: &mut Canvas, f: &Typography, lines: &[String], y: f32, ink: Color) {
-    for (n, line) in lines.iter().enumerate() {
-        p::mid(cv, f, body(), line, 180.0, y + 20.0 * n as f32, ink);
-    }
 }
 
 // ---------------------------------------------------------------- small signs in the ink of words

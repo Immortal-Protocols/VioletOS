@@ -318,11 +318,6 @@ pub struct Status {
     pub shield_linked: bool,
     pub shield_rules: u32,
     pub frozen: Vec<String>,
-    pub relay: String,
-    pub relay_failure: u32,
-    /// Phone internet is chosen on (kept in /data/relay), and the code Violet Relay is given.
-    pub relay_on: bool,
-    pub code: String,
     pub battery: i32,
     pub readings: super::battery::Readings,
     pub history: super::battery::History,
@@ -659,28 +654,16 @@ pub fn battery_line(s: &Status) -> String {
     }
 }
 
-/// Phone internet can be used on this phone at all.
-pub fn relay_usable(s: &Status) -> bool {
-    s.relay != "unavailable"
-}
-
 /// The value of the row Phone Link on the first page (handset.js `linkValue`).
 pub fn link_value(s: &Status) -> String {
     // (handset.js: "froze" says "Shield waiting", as waiting does)
-    let shield = if !s.shield_known || !s.shield_on {
-        ""
+    if !s.shield_known || !s.shield_on {
+        "Not linked".into()
     } else if s.shield_linked && s.frozen.is_empty() {
-        "Shield linked"
+        "Shield linked".into()
     } else {
-        "Shield waiting"
-    };
-    let net = match s.relay.as_str() {
-        "online" | "joined" | "waiting" => "Internet on",
-        "starting" => "Starting",
-        _ => "",
-    };
-    let parts: Vec<&str> = [shield, net].into_iter().filter(|p| !p.is_empty()).collect();
-    if parts.is_empty() { "Not linked".into() } else { parts.join(" · ") }
+        "Shield waiting".into()
+    }
 }
 
 fn decode_hex_utf8(hex: &str) -> String {

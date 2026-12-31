@@ -614,8 +614,6 @@ impl Rooms {
             Act::Release(name) => Some(Action::Release(name)),
             Act::ScreenAccess(on) => Some(Action::ScreenAccess(on)),
             Act::Usb(on) => Some(Action::Usb(on)),
-            Act::Relay(on) => Some(Action::Relay(on)),
-            Act::NewCode => Some(Action::NewCode),
             Act::Cellular(on) => Some(Action::Cellular(on)),
             Act::AutoInternet(on) => Some(Action::AutoInternet(on)),
             Act::Meter(on) => Some(Action::Meter(on)),
