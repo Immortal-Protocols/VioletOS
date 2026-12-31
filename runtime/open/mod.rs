@@ -125,6 +125,7 @@ pub mod resume;
 pub mod memory;
 pub mod elf;
 pub use memory as procmgr;
+pub mod errno;
 pub mod syscall;
 pub mod sys;
 pub mod wifi;

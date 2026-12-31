@@ -35,6 +35,8 @@ macro_rules! shipped {
 }
 shipped! {
     abi = "../../../runtime/open/abi.rs";
+    // The error numbers the system calls answer with.
+    errno = "../../../runtime/open/errno.rs";
     shm_ring = "../../../runtime/open/shm_ring.rs";
     replacement = "../../../runtime/open/replacement.rs";
     app_motion = "../../../runtime/open/app_motion.rs";
