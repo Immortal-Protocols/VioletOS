@@ -15,7 +15,33 @@ The refactor has one aim: **make the part that must be proved small, and make th
 2. **One parse.** Bytes and text from an app become a typed value once. The check and the action both take that value.
 3. **Permission is a value.** Only the check can make it, and the function that acts cannot be called without it. A forgotten check is then a compile error, so proving the check covers every caller.
 
-Eight steps follow, ordered so the first three collide with nobody and each one lands something provable. The mechanical split of `mod.rs` (step 3) should land before the runtime split's step 2.
+Nine guarantees say what the proofs are for. Nine steps follow, ordered so the first three collide with nobody and each one lands something provable. The mechanical split of `mod.rs` (step 3) should land before the runtime split's step 2.
+
+## Guarantees
+
+Decided on December 31, 2026. These are what the Open Runtime promises about apps, and every proof below serves one of them.
+
+| | Guarantee | Proved through | Steps |
+| --- | --- | --- | --- |
+| G1 | **Data stays with its app.** One app gets another's data only through a listed channel, and each channel is either consented by a system prompt or declared in the manifest. No app changes another's data, memory or execution | P2, P5, and a new list of channels | 4, 6, 9 |
+| G2 | **Authority is fixed.** What an app may do is set by its sealed manifest and the user's answers. Nothing the app says raises it: not a command, a path, a name, exec or fork. A public app reaches no privileged call | P3, P5 | 5, 6 |
+| G3 | **Limits hold.** An app gets no more memory, app slots, descriptors or storage than it was given, and cannot use up the runtime's own heap | P7 | 8 |
+| G4 | **No input from an app crashes or stalls the runtime.** Every call gets one answer or one block, in bounded time | P1 | 1 |
+| G5 | **The prompt cannot be faked.** No app draws over a prompt or the top band or answers one, and a grant is recorded only from Display's answer | P4, with Display's own proofs (RFC V3) | 7 |
+| G6 | **Sensors follow consent and focus.** Microphone, camera, location and biometrics only after consent and under the foreground rule, and cut off at lock, loss of focus or revocation, open descriptors included | P4 | 7 |
+| G7 | **Locked means locked.** While locked, no app gets touches, the screen or unlocked storage, and nothing an app does unlocks | P4 | 7 |
+| G8 | **An app runs only the code that was sealed.** No page is writable and executable, JIT only where assigned, bundle chunks are checked before they run, and an app cannot write its own program files | P6, P1, P2 | 1, 4 |
+| G9 | **Nothing survives an app.** When it ends or is removed, its grants, sensor sessions, sockets and shared memory end, and memory is cleared before reuse | P8 | 8 |
+
+Three terms, as decided:
+
+- **A public app** is any app without system privileges. Apps the Agent builds are public.
+- **The Agent is trusted like Home.** It reads other apps' screens and UI trees by design, so it is outside G1 and inside what must be right for G1 to hold. It therefore needs verification of its own, which this document does not plan.
+- **Limits are hard limits, and only where one makes sense.** Memory, app slots, descriptors and storage have them. Processor time and fairness under load do not, and are not claimed.
+
+The listed channels of G1 today are the reserved `/tmp` names, the shared `/data` files, the clipboard, shared memory and passed descriptors within one app, and loopback to the Agent. The list must be written down and closed before G1 can be stated as a theorem.
+
+Left out on purpose: timing and other side channels, what the services and the kernel must uphold (assumed here, proved elsewhere), and two apps the user gave the same permission.
 
 ## What we want to prove
 
@@ -27,6 +53,8 @@ Eight steps follow, ordered so the first three collide with nobody and each one 
 | P4 | No microphone, camera or biometric use without the consent the state machine records; the lock cannot be skipped | `mic_policy.rs`, `sysui.rs` `Consent`, `lock.rs`, `snapshot.rs`, `lifecycle.rs` | They key state on owner strings, and read the clock and Display's page through globals (61 calls to `trusted_ui::covers()`) |
 | P5 | A runtime of one tier sends a service only what the split's badge contract allows that tier | Nowhere. 160 calls to other services across 12 files | No single place the calls pass through |
 | P6 | No page is writable and executable | `vma.rs` | Nothing. Already proved by walking every state ([rust-formal-proofs.md](rust-formal-proofs.md)) |
+| P7 | Each count an app can raise has a limit, checked before the runtime allocates | The frame ledger in `procmgr`, `QUOTA_APPS`, the 1,024-descriptor cap in `syscall.rs`, the `/data` quota, `loopback.rs` `MAX_PIPES` | The limits are constants spread over the files that use them. `/tmp` has none (RFC, Workstream 1), and nothing bounds what one app takes of the runtime's heap |
+| P8 | Ending an app releases everything keyed to it | `mod.rs` `reap` and `release_objects`, `contain.rs`, `manifest.rs` `forget_app`, `device.rs` `revoke_mic` | Cleanup is a sequence of calls in `mod.rs`, not a list a proof can walk |
 
 P5 is a second line. The services enforce the contract (M3) and `cap_verify` proves the kernel side (V5). The runtime's own table catches a mistake before it becomes a `DENIED` on a phone.
 
@@ -78,7 +106,8 @@ Each is one pull request or a short series. "Others in it" counts open pull requ
 | 5 | Commands. `sysui.rs` parses a line into a `Command` once. `may` takes the `Command` and returns a permit. The `match` in `device.rs` takes both, and its per-arm conditions move into `may`. A verb that does not parse is refused, which is the default-deny the RFC's first workstream asks for (RFC V2) | P3 | `sysui.rs`, `device.rs`, `trusted_ui.rs` | Most. Do it with whoever owns the default-deny change |
 | 6 | One module for calls to other services, with the operation as a type and a table of which tier may send it | P5 | 12 files, mostly `memory.rs`, `datalink.rs`, `netlink.rs`, `btremote.rs` | Few |
 | 7 | State machines. Owners become small numbers, and the lock and cover state become arguments. Then walk every state, as `scene_proofs.rs` does (RFC V3) | P4 | `mic_policy.rs`, `sysui.rs`, `lock.rs`, `snapshot.rs` | Some |
-| 8 | Break `Runtime` into parts (processes, files, screen, policy) so a handler's signature says what it can change | That one app's call leaves another app's state alone | The four large files | All. Last, and only if 1 to 7 leave a need |
+| 8 | Limits and cleanup. One table of what an app can hold, with its limit and the call that releases it. Taking goes through a function that checks the limit, and ending an app walks the table | P7, P8 | `mod.rs`, `syscall.rs`, `loopback.rs`, `sockets.rs` | Many. After step 3 |
+| 9 | Break `Runtime` into parts (processes, files, screen, policy) so a handler's signature says what it can change | That one app's call leaves another app's state alone | The four large files | All. Last, and only if 1 to 8 leave G1 unproved |
 
 Steps 0, 1 and the first half of 2 can start now. They touch nothing the security work is changing.
 
