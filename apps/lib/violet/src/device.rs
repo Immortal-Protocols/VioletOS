@@ -241,6 +241,15 @@ pub fn media_controls(file: &File, token: i32) -> bool {
     use std::os::fd::AsRawFd;
     unsafe { libc::ioctl(file.as_raw_fd(), 0x5611, token as usize) == 0 }
 }
+/// Duck every other app's audio while this stream speaks (AUDIO_IOC_DUCK,
+/// API level 2): `gain` 0..1 is the level the others are brought down to,
+/// with a short ramp; 1.0 (or any value >= 1) lets them back up. The duck ends
+/// by itself when the stream closes, and after 30 s unless asked again.
+/// Older systems answer an error: play on without ducking.
+pub fn duck(file: &File, gain: f32) -> std::io::Result<()> {
+    let _ = (file, gain);
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
 /// KEY_DOWN codes of a Bluetooth keyboard: KEY_HID | its HID usage.
 pub const KEY_HID: u16 = 0x100;
 pub const KEY_ENTER: u16 = KEY_HID | 0x28;

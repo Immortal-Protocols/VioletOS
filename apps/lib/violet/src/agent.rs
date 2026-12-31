@@ -405,3 +405,35 @@ mod tests {
         assert_eq!(quote("a\"b\\\u{1}"), "\"a\\\"b\\\\\\u0001\"");
     }
 }
+
+/// Speech in Violet's voice for an app's own lines (docs/agent-protocol.md,
+/// "Apps and the model": `speak`). The Mac renders each line with the voice
+/// the user chose for Violet, without the model; the app gets 24 kHz µ-law
+/// clips, one per line, in order, and keeps or plays them as it likes.
+/// Needs `caps: llm`, like `Ask`.
+pub struct Speak {
+    pub lines: Vec<String>,
+}
+
+/// One rendered line.
+#[derive(Debug, Clone)]
+pub struct Clip {
+    /// Its place in `Speak::lines`.
+    pub index: usize,
+    /// Samples per second (24000).
+    pub rate: u32,
+    /// G.711 µ-law bytes.
+    pub mulaw: Vec<u8>,
+}
+
+impl Speak {
+    /// At most 48 lines of at most 240 characters each.
+    pub fn new(lines: Vec<String>) -> Speak {
+        Speak { lines }
+    }
+    /// Render the lines; `clip` is called as each one arrives. Returns how many arrived.
+    pub fn send_with(self, clip: impl FnMut(Clip), status: impl FnMut(&str)) -> Result<usize, Error> {
+        let _ = (clip, status, self.lines);
+        Err(err("unavailable", "Speech for apps is not built yet."))
+    }
+}

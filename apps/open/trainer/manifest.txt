@@ -1,0 +1,5 @@
+# What Trainer may use (runtime/open/policy.rs; packed into /apps/.manifests by tools/build_initfs.py).
+# audio-out: the coach's voice and cue tones, mixed over whatever music plays.
+# llm: companion Violet plans the workout and voices the coach (/dev/violet/agent).
+caps: audio-out llm
+why: Violet plans your workout and coaches you through it out loud.
