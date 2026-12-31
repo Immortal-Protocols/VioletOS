@@ -105,7 +105,6 @@ pub struct Host {
     pub ready: bool,
     pub advertising: bool,
     pub failure: Option<String>,
-    name: Vec<u8>,
     /// Advertising reports heard while scanning.
     pub reports: u32,
 }
@@ -132,7 +131,7 @@ fn command(op: u16, params: &[u8]) -> Vec<u8> {
 }
 
 impl Host {
-    pub fn new(name: &str) -> Host {
+    pub fn new() -> Host {
         Host {
             out: VecDeque::new(),
             events: VecDeque::new(),
@@ -148,7 +147,6 @@ impl Host {
             advertising: false,
             failure: None,
             reports: 0,
-            name: name.as_bytes()[..name.len().min(20)].to_vec(),
         }
     }
 
@@ -191,13 +189,9 @@ impl Host {
         data[0] = adv.len() as u8;
         data[1..1 + adv.len()].copy_from_slice(&adv);
         self.queue(LE_SET_ADV_DATA, &data);
-        let mut scan = [0u8; 32];
-        let n = self.name.len();
-        scan[0] = n as u8 + 2;
-        scan[1] = n as u8 + 1;
-        scan[2] = 0x09;
-        scan[3..3 + n].copy_from_slice(&self.name);
-        self.queue(LE_SET_SCAN_RESPONSE, &scan);
+        // Peers find each other by the service alone, and the bitchat apps send no
+        // name: neither do we, so nobody in range learns what kind of phone this is.
+        self.queue(LE_SET_SCAN_RESPONSE, &[0u8; 32]);
         self.set_advertising(true);
         // Listen too: passive, 60 ms window every 100 ms, each device reported once.
         self.queue(LE_SET_SCAN_PARAMS, &[0, 0xa0, 0, 0x60, 0, 1, 0]);
@@ -407,7 +401,8 @@ impl Host {
         Some(match h {
             H_GAP => (Uuid::Short(0x2800), 0x1800u16.to_le_bytes().to_vec()),
             H_NAME_DECL => (Uuid::Short(0x2803), decl(0x02, H_NAME, Uuid::Short(0x2a00))),
-            H_NAME => (Uuid::Short(0x2a00), self.name.clone()),
+            // GAP requires the Device Name; it may be empty.
+            H_NAME => (Uuid::Short(0x2a00), Vec::new()),
             H_APPEARANCE_DECL => (Uuid::Short(0x2803), decl(0x02, H_APPEARANCE, Uuid::Short(0x2a01))),
             H_APPEARANCE => (Uuid::Short(0x2a01), vec![0, 0]),
             H_GATT => (Uuid::Short(0x2800), 0x1801u16.to_le_bytes().to_vec()),
@@ -613,8 +608,21 @@ impl Host {
 mod tests {
     use super::*;
 
+    /// Starts advertising and returns the commands that did it.
+    fn advertise(h: &mut Host) -> Vec<Vec<u8>> {
+        h.pending = None; // `connected` drops the last command unanswered
+        h.out.clear();
+        h.advertise([1, 2, 3, 4, 5, 6]);
+        let mut sent = Vec::new();
+        while let Some(p) = h.out.pop_front() {
+            h.receive(&[4, 0x0e, 4, 1, p[1], p[2], 0]);
+            sent.push(p);
+        }
+        sent
+    }
+
     fn connected() -> Host {
-        let mut h = Host::new("violet");
+        let mut h = Host::new();
         h.start();
         let mut guard = 0;
         while let Some(p) = h.out.pop_front() {
@@ -632,10 +640,7 @@ mod tests {
             e[2] = (e.len() - 3) as u8;
             h.receive(&e);
         }
-        h.advertise([1, 2, 3, 4, 5, 6]);
-        while let Some(p) = h.out.pop_front() {
-            h.receive(&[4, 0x0e, 4, 1, p[1], p[2], 0]);
-        }
+        advertise(&mut h);
         assert!(h.ready && h.address[5] == 0xc6);
         // Connection Complete for handle 0x40, peripheral role.
         h.receive(&[4, 0x3e, 19, 0x01, 0, 0x40, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x18, 0, 0, 0, 0x48, 0, 0]);
@@ -693,6 +698,42 @@ mod tests {
         assert_eq!(h.subscribed(), vec![(0x40, 514)]);
         // Unknown requests get an error, not silence.
         assert_eq!(att(&mut h, &[0x20, 1]), vec![0x01, 0x20, 0, 0, 0x06]);
+    }
+
+    #[test]
+    fn the_broadcast_has_the_service_and_no_name() {
+        let mut h = connected();
+        let sent = advertise(&mut h);
+        let params = |op: u16| {
+            let p = sent.iter().find(|p| p[1..3] == op.to_le_bytes()).expect("the command");
+            assert_eq!(p[3] as usize, p.len() - 4);
+            p[4..].to_vec()
+        };
+        let adv = params(LE_SET_ADV_DATA);
+        let data = &adv[1..1 + adv[0] as usize];
+        assert!(advertises(data, SERVICE), "how bitchat finds this phone");
+        assert_eq!(data.len(), 3 + 18, "flags and the service, nothing else");
+        assert_eq!(params(LE_SET_SCAN_RESPONSE), [0; 32]);
+
+        // Nor does a connected peer read one, by handle or by type.
+        assert_eq!(att(&mut h, &[0x0a, 3, 0]), [0x0b]);
+        assert_eq!(att(&mut h, &[0x08, 1, 0, 5, 0, 0x00, 0x2a]), [0x09, 2, 3, 0]);
+    }
+
+    #[test]
+    fn a_nameless_bitchat_phone_is_seen() {
+        let mut h = connected();
+        h.events.clear();
+        let adv = advertise(&mut h).into_iter().find(|p| p[1..3] == LE_SET_ADV_DATA.to_le_bytes()).unwrap();
+        let data = &adv[5..5 + adv[4] as usize];
+        // LE Advertising Report: one connectable device at a random address.
+        let mut report = vec![0x02, 1, 0, 1, 9, 8, 7, 6, 5, 0xc4, data.len() as u8];
+        report.extend_from_slice(data);
+        report.push(-60i8 as u8);
+        let mut p = vec![4, 0x3e, report.len() as u8];
+        p.extend_from_slice(&report);
+        h.receive(&p);
+        assert!(matches!(h.events.pop_front(), Some(Event::Seen([9, 8, 7, 6, 5, 0xc4], 1, -60))));
     }
 
     #[test]

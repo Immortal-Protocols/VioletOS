@@ -38,6 +38,8 @@
 //!     (`ROOT_SECTOR`), made from the runtime's random bytes the first time
 //!     (`disk_root`). Not hardware-bound: whoever has the disk has that key,
 //!     and only the passcode protects the volume from them.
+//!     The Moto G Play had one root key for every phone before: `settle`
+//!     moves a phone that still has something under it to its own.
 //!   - the key block (crypt::params): with no passcode the root key alone
 //!     unwraps the volume key; with one, LOCKED until the lock screen sends
 //!     it, each attempt counted on the disk before it is checked.
@@ -71,7 +73,9 @@ mod credential_store;
 #[path = "records.rs"]
 mod records;
 pub use records::{record, parse, RECORD, ROOT_SECTOR};
-use records::{root_sector, parse_root};
+use records::{parse_root, root_settled, settled_root_sector};
+#[cfg(test)]
+pub use records::parse_root as parse_root_for_tests;
 /// The record (the first copy that is one: it is written first). `Err`: a
 /// copy could not be read.
 fn read_record(d: &mut Disk) -> Result<Option<(Place, bool)>, ()> {
@@ -148,6 +152,29 @@ impl BlockDev for Apps {
     }
 }
 
+/// What the root key's two sectors hold.
+enum Kept {
+    /// The key, and whether everything else is under it (`root_settled`).
+    Key(RootKey, bool),
+    /// One byte value throughout: never made.
+    Blank,
+    Damaged,
+}
+fn read_copies(d: &mut Disk) -> Result<[[u8; 512]; 2], &'static [u8]> {
+    let mut copies = [[0u8; 512]; 2];
+    for (k, c) in copies.iter_mut().enumerate() {
+        *c = d.read(ROOT_SECTOR + k).map_err(|_| b"DATA ROOT READ" as &[u8])?;
+    }
+    Ok(copies)
+}
+fn kept(copies: &[[u8; 512]; 2]) -> Kept {
+    match copies.iter().find_map(|c| parse_root(c).map(|k| (k, root_settled(c)))) {
+        Some((k, settled)) => Kept::Key(k, settled),
+        None if copies.iter().all(|c| c.iter().all(|b| *b == c[0])) => Kept::Blank,
+        None => Kept::Damaged,
+    }
+}
+
 /// The handset's root key, made from `random` the first time: (key, made
 /// now). Two sectors that hold one byte value throughout are "never made";
 /// any other content that is not a copy is damage, and nothing is made over
@@ -155,22 +182,18 @@ impl BlockDev for Apps {
 /// not written here: `commit_root` writes it once the old volume (if any)
 /// is erased, so a cut before that makes a new one again.
 pub fn disk_root(d: &mut Disk, random: &[u8; 32]) -> Result<(RootKey, bool), &'static [u8]> {
-    let mut copies = [[0u8; 512]; 2];
-    for (k, c) in copies.iter_mut().enumerate() {
-        *c = d.read(ROOT_SECTOR + k).map_err(|_| b"DATA ROOT READ" as &[u8])?;
-    }
-    let found = [parse_root(&copies[0]), parse_root(&copies[1])];
-    let key = match found {
-        [Some(k), _] | [None, Some(k)] => k,
-        [None, None] if copies.iter().all(|c| c.iter().all(|b| *b == c[0])) => {
+    let copies = read_copies(d)?;
+    let (key, settled) = match kept(&copies) {
+        Kept::Key(k, settled) => (k, settled),
+        Kept::Blank => {
             if random.iter().all(|b| *b == random[0]) {
                 return Err(b"DATA NO ENTROPY");
             }
             return Ok((RootKey::new(random), true));
         }
-        _ => return Err(b"DATA ROOT DAMAGED"),
+        Kept::Damaged => return Err(b"DATA ROOT DAMAGED"),
     };
-    let mut want = root_sector(key.expose());
+    let mut want = settled_root_sector(key.expose(), settled);
     for k in 0..2 {
         if copies[k] != want {
             d.commit(ROOT_SECTOR + k, &mut want).map_err(|_| b"DATA ROOT WRITE" as &[u8])?;
@@ -180,8 +203,8 @@ pub fn disk_root(d: &mut Disk, random: &[u8; 32]) -> Result<(RootKey, bool), &'s
     Ok((key, false))
 }
 /// Write a root key `disk_root` made: both copies, each flushed.
-pub fn commit_root(d: &mut Disk, key: &RootKey) -> Result<(), &'static [u8]> {
-    let mut want = root_sector(key.expose());
+pub fn commit_root(d: &mut Disk, key: &RootKey, settled: bool) -> Result<(), &'static [u8]> {
+    let mut want = settled_root_sector(key.expose(), settled);
     let r = (0..2).try_for_each(|k| d.commit(ROOT_SECTOR + k, &mut want.clone()));
     crypt::wipe(&mut want);
     r.map_err(|_| b"DATA ROOT WRITE" as &[u8])
@@ -190,6 +213,12 @@ pub fn commit_root(d: &mut Disk, key: &RootKey) -> Result<(), &'static [u8]> {
 /// The label of the Bluetooth service's sealing key (services/bluetooth/
 /// server.rs: its bond store, which travels through the Open Runtime).
 pub const BLUETOOTH_SEAL: &[u8] = b"violet bluetooth seal v1";
+/// The label of the root key Storage hands the Sentinel on the Moto G Play
+/// (storage.rs), which seals the apps' permission answers and the Shield's
+/// mode with it (system/sentinel/seal.rs `master`).
+pub const SENTINEL_ROOT: &[u8] = b"violet sentinel root v1";
+/// The Sentinel's own label over the key it is given (seal.rs `master`).
+const SENTINEL_SEAL: &[u8] = b"violet sentinel seal v1";
 
 /// Where the device root key comes from.
 pub enum Root {
@@ -199,7 +228,10 @@ pub enum Root {
     Given(RootKey),
     /// Kept on this disk (the handset, `disk_root`).
     OnDisk,
-    /// Fogona: old encrypted developer images used the loader blob.
+    /// The Moto G Play: kept on this disk too. The key here is the one every
+    /// G Play shared before (it is in the image, so it protects nothing): it
+    /// only opens what an earlier image made under it, and `settle` moves
+    /// that to this phone's own key.
     OnDiskOrLegacy(RootKey),
 }
 
@@ -212,6 +244,17 @@ pub struct Mount {
     /// (`place`); empty once refused.
     place: volume::Later<(Place, bool)>,
     root: Root,
+    /// The shared key, until everything is known to be under this phone's.
+    shared: volume::Later<RootKey>,
+    /// `root` is the shared key: the volume was made under it.
+    moving: bool,
+    /// The Bluetooth service's, the Sentinel's file could not be moved this
+    /// boot: that service goes on with the key that opens it.
+    old_bonds: bool,
+    old_grants: bool,
+    /// Random bytes for this phone's key: the runtime sends them at boot,
+    /// Display's UNLOCK with the passcode has none.
+    candidate: volume::Later<RootKey>,
     /// Whether an earlier plaintext volume is kept: empty is the build's own
     /// setting (cfg preserve_plain_volume), so that this starts as zeros.
     preserve_plain_volume: volume::Later<bool>,
@@ -219,6 +262,8 @@ pub struct Mount {
     key: Option<VolumeKey>,
     credential: credential_store::StorageVault,
     throttle: Throttle,
+    /// Storage's seed from the hardware random source, for the bytes keys are made from.
+    pub stir: crypt::Stir,
 }
 
 /// What a key request answers: the state, the lock screen's info, and for
@@ -294,7 +339,7 @@ fn apps_mac(fs: &super::violetfs::Fs<volume::Stack<Extent>>, generation: u32, di
 
 impl Mount {
     pub const fn new() -> Self {
-        Mount { vfs: vfs::Vfs::new(), lent: core::ptr::null_mut(), place: volume::Later::Empty, root: Root::Missing, preserve_plain_volume: volume::Later::Empty, key: None, credential: credential_store::StorageVault::new(), throttle: Throttle::new() }
+        Mount { vfs: vfs::Vfs::new(), lent: core::ptr::null_mut(), place: volume::Later::Empty, root: Root::Missing, shared: volume::Later::Empty, moving: false, old_bonds: false, old_grants: false, candidate: volume::Later::Empty, preserve_plain_volume: volume::Later::Empty, key: None, credential: credential_store::StorageVault::new(), throttle: Throttle::new(), stir: crypt::Stir::none() }
     }
     #[cfg(test)]
     pub const fn with_plain_volume_policy(preserve: bool) -> Self {
@@ -326,9 +371,30 @@ impl Mount {
     /// the handset too); None before. storage.rs hands BLUETOOTH_SEAL's to
     /// the Bluetooth service.
     pub fn derived(&self, label: &[u8]) -> Option<[u8; 32]> {
+        let old = self.shared.as_ref().filter(|_| self.old_bonds && label == BLUETOOTH_SEAL);
         match &self.root {
-            Root::Given(k) if self.is_open() => Some(crypt::hmac(k.expose(), &[label])),
+            Root::Given(k) if self.is_open() => Some(crypt::hmac(old.unwrap_or(k).expose(), &[label])),
             _ => None,
+        }
+    }
+    /// The root key the Sentinel seals under, once the volume is open: this
+    /// phone's (SENTINEL_ROOT), or the shared one while its files are still
+    /// sealed with that and could not be moved.
+    pub fn sentinel_root(&self) -> Option<[u8; 32]> {
+        match self.shared.as_ref() {
+            Some(k) if self.is_open() && (self.moving || self.old_grants) => Some(*k.expose()),
+            _ => self.derived(SENTINEL_ROOT),
+        }
+    }
+    /// For the USB status: 0 the volume is not open, 1 it is under the
+    /// shared root key, 2 it is under this phone's and something sealed is
+    /// not known to be, 3 everything is.
+    pub fn root_state(&self) -> u32 {
+        match (self.is_open(), self.moving, self.shared.as_ref()) {
+            (false, ..) => 0,
+            (_, true, _) => 1,
+            (_, _, Some(_)) => 2,
+            _ => 3,
         }
     }
     fn lend<T>(&mut self, d: &mut Disk, work: impl FnOnce(&mut Self, *mut *mut Disk) -> T) -> T {
@@ -432,6 +498,7 @@ impl Mount {
             let mut data = [0u8; proto::SETPIN_LEN];
             let n = (b - a).min(data.len());
             data[..n].copy_from_slice(&win[a..a + n]);
+            self.stir.mix(&mut data[..proto::ENTROPY]);
             let a = if r.op == proto::UNLOCK { self.unlock(d, &data[..n], now) } else { self.set_pin(d, &data[..n], now) };
             crypt::wipe(&mut data);
             a
@@ -449,7 +516,7 @@ impl Mount {
             }
         }
         // The request's secrets are gone from the window too.
-        win[..len].fill(0);
+        crypt::wipe(&mut win[..len]);
         a.info.encode(&mut win[proto::REPLY..proto::REPLY + proto::KEYINFO]);
         let why = a.why();
         win[proto::REPLY + proto::KEYINFO..][..why.len()].copy_from_slice(why);
@@ -463,22 +530,38 @@ impl Mount {
         match &self.root {
             Root::Missing => Err(b"DATA NO ROOT KEY"),
             Root::Given(k) => Ok((RootKey::new(k.expose()), false)),
-            Root::OnDisk | Root::OnDiskOrLegacy(_) => {
+            Root::OnDisk => {
                 // A key made now is kept once it is on the disk (unlock_lent).
                 let (k, made) = disk_root(d, random)?;
-                if made {
-                    if let Root::OnDiskOrLegacy(legacy) = &self.root {
-                        let legacy = RootKey::new(legacy.expose());
-                        let encrypted = self.lend(d, |_, at| volume::head(&mut Extent(at)))?;
-                        if matches!(encrypted, Head::Ours(_)) {
-                            // A missing on-disk key must never trigger a reformat.
-                            let authenticated = self.lend(d, |_, at| crypt::params(&mut volume::keyed(Extent(at)), &legacy).is_ok());
-                            if !authenticated { return Err(b"DATA ROOT LOST"); }
-                            self.root = Root::Given(RootKey::new(legacy.expose()));
-                            return Ok((legacy, false));
-                        }
-                    }
-                } else {
+                if !made {
+                    self.root = Root::Given(RootKey::new(k.expose()));
+                }
+                Ok((k, made))
+            }
+            Root::OnDiskOrLegacy(shared) => {
+                let shared = RootKey::new(shared.expose());
+                let found = kept(&read_copies(d)?);
+                let ours = matches!(self.lend(d, |_, at| volume::head(&mut Extent(at)))?, Head::Ours(_));
+                let mut opens = |k: &RootKey| self.lend(d, |_, at| crypt::params(&mut volume::keyed(Extent(at)), k).is_ok());
+                // This phone's key if it opens the key block. The shared one
+                // only for a key block it does open: made by an earlier
+                // image, and not moved yet or not all the way.
+                let own = matches!(&found, Kept::Key(k, _) if opens(k));
+                if !own && opens(&shared) {
+                    self.moving = true;
+                    self.root = Root::Given(RootKey::new(shared.expose()));
+                    self.shared = volume::Later::Held(RootKey::new(shared.expose()));
+                    return Ok((shared, false));
+                }
+                // A missing on-disk key must never trigger a reformat.
+                if ours && matches!(found, Kept::Blank) {
+                    return Err(b"DATA ROOT LOST");
+                }
+                let (k, made) = disk_root(d, random)?;
+                if !matches!(found, Kept::Key(_, true)) {
+                    self.shared = volume::Later::Held(shared);
+                }
+                if !made {
                     self.root = Root::Given(RootKey::new(k.expose()));
                 }
                 Ok((k, made))
@@ -490,7 +573,11 @@ impl Mount {
     fn unlock(&mut self, d: &mut Disk, data: &[u8], now: u64) -> Answer {
         let random: &[u8; proto::ENTROPY] = data[..proto::ENTROPY].try_into().unwrap();
         let secret = data.get(proto::ENTROPY..proto::ENTROPY + 32).map(|s| PinSecret::new(s.try_into().unwrap()));
-        let a = match self.root_key(d, random[48..80].try_into().unwrap()) {
+        let own: &[u8; 32] = random[48..80].try_into().unwrap();
+        if self.key.is_none() && own.iter().any(|b| *b != own[0]) {
+            self.candidate = volume::Later::Held(RootKey::new(own));
+        }
+        let a = match self.root_key(d, own) {
             Ok((root, new_root)) => self.lend(d, |m, at| m.unlock_lent(at, &root, new_root, random, secret.as_ref(), now)),
             Err(why) => closed(why),
         };
@@ -592,14 +679,18 @@ impl Mount {
             }
             self.place = volume::Later::Held((p, false));
         }
+        self.settle(at, &key, secret);
         self.key = Some(key);
-        let mut a = answer(proto::OPEN, crypt::params(&mut keyed, root).ok(), b"");
+        let p = match &self.root {
+            Root::Given(k) => crypt::params(&mut keyed, k).ok(),
+            _ => None,
+        };
+        let mut a = answer(proto::OPEN, p, b"");
         a.info.formatted = made;
         a.info.seal = match self.vfs.fs().seal.event {
             SealEvent::Off => 0,
             SealEvent::Checked => 1,
             SealEvent::First => 2,
-            SealEvent::Reanchored => 3,
         };
         a
     }
@@ -607,9 +698,66 @@ impl Mount {
     /// under it; from then on it is the one in use.
     fn keep_root(&mut self, raw: &mut Extent, root: &RootKey, new_root: bool) -> Result<(), &'static [u8]> {
         if new_root {
-            commit_root(raw.disk().map_err(|_| b"DATA ROOT WRITE" as &[u8])?, root)?;
+            commit_root(raw.disk().map_err(|_| b"DATA ROOT WRITE" as &[u8])?, root, false)?;
             self.root = Root::Given(RootKey::new(root.expose()));
         }
+        Ok(())
+    }
+    /// The Moto G Play, as /data opens and before anyone is told so: move
+    /// what is under the root key every phone shared to this phone's own.
+    /// Any step that fails leaves what is there readable, /data open, and
+    /// the rest for the next boot.
+    ///
+    /// The volume (`own_root`), in this order, each step flushed:
+    ///   1. the older copy of the key block, under this phone's key, read back
+    ///   2. this phone's key, both sectors
+    ///   3. the other copy of the key block
+    /// Cut before 2 the shared key opens the newest copy and this starts
+    /// again with a new key; from 2 on this phone's key opens the first. So
+    /// an image from before this change opens /data after any cut too.
+    ///
+    /// Then the files the Sentinel and the Bluetooth service sealed
+    /// (reseal.rs), each in one commit, and last the mark beside the key
+    /// that nothing sealed with the shared key is taken any more: without it
+    /// the Open Runtime could have its own text, sealed with a key anyone
+    /// can read in the image, sealed again as this phone's.
+    fn settle(&mut self, at: *mut *mut Disk, key: &VolumeKey, secret: Option<&PinSecret>) {
+        let Some(shared) = self.shared.as_ref().map(|k| RootKey::new(k.expose())) else { return };
+        if self.moving && self.own_root(at, &shared, key, secret).is_err() {
+            return;
+        }
+        let Root::Given(root) = &self.root else { return };
+        let (root, sentinel) = (RootKey::new(root.expose()), |k: &[u8; 32]| crypt::hmac(k, &[SENTINEL_SEAL]));
+        let mut own = crypt::hmac(root.expose(), &[SENTINEL_ROOT]);
+        // The mode first: if the answers cannot follow, the shared key still
+        // opens those, and a mode that does not open is this build's.
+        self.old_grants = [(b".shield-mode" as &[u8], b"shield-mode" as &[u8]), (b".grants", b"grants")]
+            .iter()
+            .any(|(name, label)| self.vfs.reseal(name, label, &sentinel(shared.expose()), &sentinel(&own)).is_err());
+        crypt::wipe(&mut own);
+        let bonds = |k: &RootKey| crypt::hmac(k.expose(), &[BLUETOOTH_SEAL]);
+        self.old_bonds = self.vfs.reseal(b".bluetooth-sealed", b"bluetooth bonds", &bonds(&shared), &bonds(&root)).is_err();
+        if self.old_grants || self.old_bonds {
+            return;
+        }
+        if Extent(at).disk().is_ok_and(|d| commit_root(d, &root, true).is_ok()) {
+            self.shared = volume::Later::Empty;
+        }
+    }
+    fn own_root(&mut self, at: *mut *mut Disk, shared: &RootKey, key: &VolumeKey, secret: Option<&PinSecret>) -> Result<(), ()> {
+        let raw = Extent(at);
+        let own = match kept(&read_copies(raw.disk()?).map_err(|_| ())?) {
+            Kept::Key(k, _) => k,
+            _ => RootKey::new(self.candidate.as_ref().ok_or(())?.expose()),
+        };
+        let mut keyed = volume::keyed(Extent(at));
+        crypt::move_root(&mut keyed, shared, &own, secret, key).map_err(|_| ())?;
+        commit_root(raw.disk()?, &own, false).map_err(|_| ())?;
+        // In effect from here on: a second copy that fails is replaced at
+        // the next unlock.
+        let _ = crypt::move_root_last(&mut keyed, &own);
+        self.root = Root::Given(own);
+        self.moving = false;
         Ok(())
     }
     /// The answer to a passcode that was not taken.

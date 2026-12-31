@@ -107,6 +107,7 @@ pub enum ChromeKey {
     FormSubmit,
     ErrorRetry,
     ErrorHome,
+    ErrorHttp,
 }
 
 impl ChromeKey {
@@ -127,6 +128,7 @@ impl ChromeKey {
             ChromeKey::ErrorRetry => 113,
             ChromeKey::ErrorHome => 114,
             ChromeKey::GlassToggle => 115,
+            ChromeKey::ErrorHttp => 116,
         }
     }
 }
@@ -344,7 +346,7 @@ pub fn draw_top_bar(
         let (icon_name, icon_color) = match tab.security {
             SecurityKind::SecureHttps => ("lock", b.active),
             SecurityKind::InsecureHttp => ("unlock", b.caution),
-            SecurityKind::Downgraded | SecurityKind::Error => ("warning", b.fault),
+            SecurityKind::Error => ("warning", b.fault),
             SecurityKind::Internal => ("search", b.ink_3),
         };
         fp::icon(cv, icon_name, left_x, icon_y, size::ICON_XS, icon_color);
@@ -721,6 +723,29 @@ fn wrap_card_lines(
     lines
 }
 
+/// Where the error page's keys are.
+#[derive(Clone, Copy, Debug)]
+pub struct ErrorKeys {
+    pub retry: Rect,
+    pub home: Rect,
+    /// "Open Without Encryption", when the page offers it.
+    pub http: Option<Rect>,
+}
+
+impl ErrorKeys {
+    pub fn at(&self, x: i32, y: i32) -> Option<ChromeKey> {
+        if self.retry.contains(x, y) {
+            Some(ChromeKey::ErrorRetry)
+        } else if self.home.contains(x, y) {
+            Some(ChromeKey::ErrorHome)
+        } else if self.http.is_some_and(|r| r.contains(x, y)) {
+            Some(ChromeKey::ErrorHttp)
+        } else {
+            None
+        }
+    }
+}
+
 pub fn draw_error_page(
     cv: &mut Canvas,
     fonts: &Typography,
@@ -729,7 +754,7 @@ pub fn draw_error_page(
     view_bottom: f32,
     pressed: Option<u64>,
     presses: &parts::Presses,
-) -> (Rect, Rect) {
+) -> ErrorKeys {
     let g = fp::g();
     let b = fp::b();
     let t = fp::t();
@@ -824,11 +849,32 @@ pub fn draw_error_page(
         presses.travel(home_pid, pressed == Some(home_pid)),
     );
 
+    let http = err.over_http.then(|| {
+        let pid = ChromeKey::ErrorHttp.press_id();
+        let hy = y + btn_h + layout::SEAM;
+        let down = pressed == Some(pid);
+        parts::key_moving(
+            cv,
+            fonts,
+            card_x,
+            hy,
+            FULL,
+            btn_h,
+            "Open Without Encryption",
+            Some("unlock"),
+            Tone::Key,
+            down,
+            presses.travel(pid, down),
+        );
+        fp::bounds(card_x, hy, FULL, btn_h)
+    });
+
     cv.set_clip(clip);
-    (
-        fp::bounds(card_x, y, btn_w, btn_h),
-        fp::bounds(card_x + btn_w + layout::SEAM, y, btn_w, btn_h),
-    )
+    ErrorKeys {
+        retry: fp::bounds(card_x, y, btn_w, btn_h),
+        home: fp::bounds(card_x + btn_w + layout::SEAM, y, btn_w, btn_h),
+        http,
+    }
 }
 
 // ---------------------------------------------------------------- Faceplate Overlay Sheets
@@ -1260,11 +1306,6 @@ pub fn draw_sheet(
                     "This connection is unencrypted. Avoid entering sensitive data.",
                     b.caution,
                 ),
-                SecurityKind::Downgraded => (
-                    "Downgraded to HTTP",
-                    "This site redirected from HTTPS to unencrypted HTTP.",
-                    b.fault,
-                ),
                 SecurityKind::Error => (
                     "Connection Failed",
                     "The page could not be verified or loaded safely.",
@@ -1320,6 +1361,7 @@ mod tests {
 
     #[test]
     fn error_card_wraps_and_clips_long_unspaced_url_inside_card() {
+        let _look = crate::tests::LOOK.lock().unwrap_or_else(|e| e.into_inner());
         fp::refresh();
         let fonts = Typography::load();
         let t = fp::t();
@@ -1342,6 +1384,7 @@ mod tests {
             url: long_url.into(),
             reason: "VioletGlass returned HTTP 502: http://blog.rongarret.info/2026/12/worst-car-rental-ever-unspaced-detail".into(),
             is_tls: false,
+            over_http: true,
         };
         let presses = parts::Presses::default();
         draw_error_page(&mut cv, &fonts, &err, VIEW_TOP, VIEW_BOTTOM_IDLE, None, &presses);

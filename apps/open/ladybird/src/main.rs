@@ -2,11 +2,14 @@
 //! Rust HTML tokenizer and tree builder.
 mod ak_runtime;
 mod chrome;
+#[cfg(any(ladybird_video, test))]
+mod decoder;
 mod dom;
 mod hydrate;
 mod image;
 mod layout;
 mod net;
+mod pace;
 mod player_ui;
 mod reader;
 mod reader_view;
@@ -205,7 +208,17 @@ impl GlassScrollWorker {
                 let job = {
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while guard.pending.is_none() && !guard.shutdown {
-                        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        // The decoder's process ends when nothing has scrolled for a while.
+                        if h264.as_ref().is_some_and(|d| d.running()) {
+                            let (g, late) = cvar.wait_timeout(guard, Duration::from_secs(10)).unwrap_or_else(|e| e.into_inner());
+                            guard = g;
+                            if late.timed_out() && guard.pending.is_none() && let Some(d) = h264.as_mut() {
+                                d.rest();
+                                needs_keyframe = true;
+                            }
+                        } else {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
                     }
                     if guard.shutdown {
                         return;
@@ -234,6 +247,10 @@ impl GlassScrollWorker {
                                     d.reset();
                                 }
                                 needs_keyframe = true;
+                                // Its process keeps ending: JPEG from here on.
+                                if h264.as_ref().is_some_and(|d| d.given_up()) {
+                                    h264 = None;
+                                }
                             }
                             res
                         } else {
@@ -522,10 +539,41 @@ fn map_security(sec: net::SecurityState) -> SecurityKind {
     match sec {
         net::SecurityState::SecureHttps => SecurityKind::SecureHttps,
         net::SecurityState::InsecureHttp => SecurityKind::InsecureHttp,
-        net::SecurityState::DowngradedToHttp => SecurityKind::Downgraded,
         net::SecurityState::Internal => SecurityKind::Internal,
         net::SecurityState::Error => SecurityKind::Error,
     }
+}
+
+/// What the error page says about a load of `url` that failed with `err`.
+/// `https_first`: the user typed the address without a scheme, so they may still
+/// choose HTTP. After any other failure on HTTPS, HTTP is not suggested.
+fn explain_failure(url: &Location, err: String, https_first: bool) -> ErrorInfo {
+    let host = match url {
+        Location::Web(u) => u.host(),
+        Location::Start => "",
+    };
+    let lower = err.to_ascii_lowercase();
+    let mut over_http = https_first && matches!(url, Location::Web(u) if u.https);
+    let mut is_tls = lower.contains("tls") || lower.contains("cert") || lower.contains("handshake");
+    let (title, reason) = if let Some(to) = err.strip_prefix(net::UNSAFE_REDIRECT) {
+        is_tls = true;
+        ("Unsafe Redirect Blocked", format!("{host} is encrypted but sent you to a page that is not:{to}. Ladybird did not open it."))
+    } else if let Some(to) = err.strip_prefix(net::PRIVATE_ADDRESS) {
+        over_http = false;
+        ("Private Address Blocked", format!("{host} sent you to{to}, an address on this phone or your own network. Ladybird did not open it."))
+    } else if lower.contains("dns") || lower.contains("resolve") || lower.contains("lookup") {
+        over_http = false;
+        ("Address Not Found", err)
+    } else if over_http {
+        ("No Secure Connection", format!("Ladybird could not open {host} over HTTPS. Without encryption, others on the network can read and change the page. ({err})"))
+    } else if is_tls {
+        ("Security Warning", err)
+    } else if lower.contains("timeout") || lower.contains("timed out") {
+        ("Connection Timed Out", err)
+    } else {
+        ("Could Not Load Page", err)
+    };
+    ErrorInfo { title: title.into(), url: url.text(), reason, is_tls, over_http }
 }
 
 fn fetch_glass_frames(
@@ -874,7 +922,7 @@ struct Browser {
     start_height: f32,
     reader_height: f32,
     reader_links: Vec<(Rect, String)>,
-    error_btns: Option<(Rect, Rect)>,
+    error_btns: Option<chrome::ErrorKeys>,
     flow: Scroller,
     pressed: Option<u64>,
     presses: parts::Presses,
@@ -1330,6 +1378,7 @@ impl Browser {
                     format!("Loading {}…", url.host())
                 };
                 tab.error = None;
+                tab.https_first = upgraded_from_bare;
                 let msg_tx = self.msg_tx.clone();
                 let url_clone = url.clone();
                 let loc_clone = to.clone();
@@ -1388,7 +1437,7 @@ impl Browser {
                     let fetched = if bypass_cache {
                         net::load_uncached(&url_clone, net::ResourceKind::Html, cancel_ref, load_gen)
                     } else {
-                        net::load_with_fallback(&url_clone, upgraded_from_bare, cancel_ref, load_gen)
+                        net::load_with_cancel(&url_clone, net::ResourceKind::Html, cancel_ref, load_gen)
                     };
                     let glass_ctx = if matches!(nav_mode, NavMode::Auto | NavMode::AutoPreferLive)
                         && glass_ready
@@ -1432,6 +1481,8 @@ impl Browser {
         }
         tab.loading_gen = None;
         tab.status.clear();
+        let https_first = tab.https_first && loaded.result.is_err();
+        tab.https_first = https_first;
         self.glass_loading_tabs.remove(&loaded.tab_id);
 
         if loaded.glass_unavailable {
@@ -1692,30 +1743,15 @@ impl Browser {
             Err(err_msg) => {
                 let url_text = loaded.location.text();
                 println!("ladybird: failed {} {err_msg}", url_text);
-                let lower = err_msg.to_ascii_lowercase();
-                let is_tls = lower.contains("tls") || lower.contains("cert") || lower.contains("handshake");
-                let title = if is_tls {
-                    "Security Warning"
-                } else if lower.contains("timeout") || lower.contains("timed out") {
-                    "Connection Timed Out"
-                } else if lower.contains("dns") || lower.contains("resolve") || lower.contains("lookup") {
-                    "Address Not Found"
-                } else {
-                    "Could Not Load Page"
-                };
+                let error = explain_failure(&loaded.location, err_msg, https_first);
                 tab.location = loaded.location;
-                tab.title = title.into();
+                tab.title = error.title.clone();
                 tab.security = SecurityKind::Error;
                 tab.layout = None;
                 tab.reader = None;
                 tab.reader_mode = false;
                 tab.scroll = 0.0;
-                tab.error = Some(ErrorInfo {
-                    title: title.into(),
-                    url: url_text,
-                    reason: err_msg,
-                    is_tls,
-                });
+                tab.error = Some(error);
                 self.close_glass_session(loaded.tab_id);
                 if is_active {
                     self.serial += 1;
@@ -2532,6 +2568,7 @@ impl Browser {
             self.glass_loading_tabs.remove(&tab_id);
             let tab = self.tabs.current_mut();
             tab.loading_gen = None;
+            tab.https_first = false;
             tab.status.clear();
             self.notify("Stopped", "");
             return;
@@ -2540,7 +2577,8 @@ impl Browser {
         let loc = self.tabs.current().location.clone();
         let scroll = self.tabs.current().scroll;
         if loc != Location::Start {
-            self.navigate_tab_opts(tab_id, loc, false, Some(scroll), false, true);
+            let https_first = self.tabs.current().https_first;
+            self.navigate_tab_opts(tab_id, loc, false, Some(scroll), https_first, true);
         }
     }
 
@@ -2702,6 +2740,7 @@ impl Browser {
                 tab.loading_gen = Some(load_gen);
                 tab.status = format!("Submitting to {}…", target.host());
                 tab.error = None;
+                tab.https_first = false;
             }
             let msg_tx = self.msg_tx.clone();
             let cancel = Arc::clone(&self.cancel_gen);
@@ -3209,7 +3248,7 @@ impl Browser {
         let blocked_total = net::blocked_count();
         if is_error {
             let err = self.tabs.current().error.clone().unwrap();
-            let btns = chrome::draw_error_page(
+            let keys = chrome::draw_error_page(
                 cv,
                 &self.fp_fonts,
                 &err,
@@ -3218,7 +3257,7 @@ impl Browser {
                 self.pressed,
                 &self.presses,
             );
-            self.error_btns = Some(btns);
+            self.error_btns = Some(keys);
         } else if is_start {
             let elapsed_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
             let globe_frame = fp::film_frame("browser", elapsed_ms, false);
@@ -3362,13 +3401,8 @@ impl Browser {
         ) {
             return Some(k.press_id());
         }
-        if let Some((retry_r, home_r)) = self.error_btns {
-            if retry_r.contains(x, y) {
-                return Some(ChromeKey::ErrorRetry.press_id());
-            }
-            if home_r.contains(x, y) {
-                return Some(ChromeKey::ErrorHome.press_id());
-            }
+        if let Some(key) = self.error_btns.and_then(|keys| keys.at(x, y)) {
+            return Some(key.press_id());
         }
         if self.tabs.current().location == Location::Start {
             if let Some(h) = self.start_hits.iter().find(|h| h.rect.contains(x, y)) {
@@ -3586,6 +3620,13 @@ impl Browser {
             ChromeKey::ErrorHome => {
                 fp::feel::haptic("press");
                 self.navigate(Location::Start, false, None);
+            }
+            ChromeKey::ErrorHttp => {
+                fp::feel::haptic("press");
+                if let Location::Web(u) = self.tabs.current().location.clone() {
+                    println!("ladybird: opening {} over HTTP, as asked", u.host());
+                    self.navigate(Location::Web(Url { https: false, ..u }), false, None);
+                }
             }
         }
     }
@@ -3987,15 +4028,9 @@ impl Browser {
                 }
 
                 // Error page buttons
-                if let Some((retry_r, home_r)) = self.error_btns {
-                    if retry_r.contains(x, y) {
-                        self.handle_chrome_tap(ChromeKey::ErrorRetry);
-                        return Dirty::Full;
-                    }
-                    if home_r.contains(x, y) {
-                        self.handle_chrome_tap(ChromeKey::ErrorHome);
-                        return Dirty::Full;
-                    }
+                if let Some(key) = self.error_btns.and_then(|keys| keys.at(x, y)) {
+                    self.handle_chrome_tap(key);
+                    return Dirty::Full;
                 }
 
                 // Start page hit
@@ -4352,7 +4387,6 @@ fn render_to_file(input: &str, output: &str, scroll: i32) {
             },
             security: net::SecurityState::InsecureHttp,
             from_cache: false,
-            downgraded: false,
             stripped_params: 0,
         },
         false,
@@ -4384,6 +4418,15 @@ fn render_to_file(input: &str, output: &str, scroll: i32) {
 }
 
 fn main() {
+    // The video decoder's process (decoder.rs): nothing of the browser starts in it.
+    #[cfg(ladybird_video)]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|a| a == decoder::ARG) {
+            decoder::main(&args[1..]);
+        }
+    }
+
     #[cfg(target_os = "macos")]
     {
         let args: Vec<String> = std::env::args().collect();
@@ -4472,6 +4515,9 @@ fn main() {
                 MainMsg::Input(e) => {
                     if e.kind == LIFECYCLE {
                         b.let_go();
+                        if e.focus_gained() || e.focus_lost() {
+                            net::set_behind(e.focus_lost());
+                        }
                         if e.focus_gained() {
                             if fp::refresh() {
                                 b.serial += 1;
@@ -4527,6 +4573,82 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Held by a test that changes the look every test draws with, or checks its colours.
+    pub static LOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The next load to finish, given to the browser.
+    fn finish_load(b: &mut Browser, rx: &mpsc::Receiver<MainMsg>) {
+        loop {
+            if let MainMsg::Loaded(res) = rx.recv_timeout(Duration::from_secs(20)).expect("a load") {
+                b.apply_loaded(res);
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn http_opens_only_when_the_user_asks_for_it() {
+        use std::io::{Read, Write};
+        // A site without HTTPS: it answers plain requests and drops the rest.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in server.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                if s.read(&mut buf).is_ok_and(|n| buf[..n].starts_with(b"GET ")) {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 28\r\nConnection: close\r\n\r\n<title>Plain</title><p>old</");
+                }
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        let mut b = Browser::new(tx, "/dev/null".into());
+        let site = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        let tab_id = b.tabs.current().id;
+
+        // Typed without a scheme: an error page that asks, also after Try Again.
+        b.navigate_tab_opts(tab_id, Location::Web(site.clone()), true, None, true, false);
+        finish_load(&mut b, &rx);
+        for again in [false, true] {
+            if again {
+                b.handle_chrome_tap(ChromeKey::ErrorRetry);
+                finish_load(&mut b, &rx);
+            }
+            let err = b.tabs.current().error.as_ref().expect("an error page");
+            assert_eq!(err.title, "No Secure Connection");
+            assert!(err.over_http);
+        }
+        let mut cv = Canvas::new(violet::W, violet::H);
+        b.draw(&mut cv);
+        let key = b.error_btns.and_then(|k| k.http).expect("the key is on the page");
+        assert_eq!(b.error_btns.unwrap().at((key.x0 + key.x1) / 2, (key.y0 + key.y1) / 2), Some(ChromeKey::ErrorHttp));
+
+        b.handle_chrome_tap(ChromeKey::ErrorHttp);
+        finish_load(&mut b, &rx);
+        let tab = b.tabs.current();
+        assert!(tab.error.is_none());
+        assert_eq!((tab.title.as_str(), tab.security), ("Plain", SecurityKind::InsecureHttp));
+
+        // An https:// link that fails is an error, with no way down to HTTP.
+        b.navigate(Location::Web(site), true, None);
+        finish_load(&mut b, &rx);
+        assert!(!b.tabs.current().error.as_ref().expect("an error page").over_http);
+        b.draw(&mut cv);
+        assert!(b.error_btns.unwrap().http.is_none());
+    }
+
+    #[test]
+    fn the_error_page_explains_refused_redirects() {
+        let at = Location::Web(Url::parse("https://example.com/").unwrap());
+        let down = explain_failure(&at, format!("{} http://example.com/x", net::UNSAFE_REDIRECT), false);
+        assert_eq!(down.title, "Unsafe Redirect Blocked");
+        assert!(down.reason.contains("http://example.com/x") && !down.over_http);
+        let private = explain_failure(&at, format!("{} router.test (192.168.1.1)", net::PRIVATE_ADDRESS), true);
+        assert_eq!(private.title, "Private Address Blocked");
+        assert!(private.reason.contains("192.168.1.1") && !private.over_http);
+        let unknown = explain_failure(&at, "failed to lookup address information".into(), true);
+        assert!(unknown.title == "Address Not Found" && !unknown.over_http);
+    }
 
     // Exercise the same touch and form paths as on the phone. No network or form submission.
     fn check_password_spaces(payload: LoadPayload, url: Url, glass: bool) {
@@ -4586,7 +4708,6 @@ mod tests {
                 },
                 security: net::SecurityState::SecureHttps,
                 from_cache: false,
-                downgraded: false,
                 stripped_params: 0,
             },
             false,
@@ -4617,6 +4738,7 @@ mod tests {
 
     #[test]
     fn start_page_respects_system_band_in_both_themes() {
+        let _look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
         use violet::faceplate::look::{settings_from, wear};
         for pairs in [&[][..], &[("theme", "anthracite"), ("appearance", "dark")][..]] {
             wear(settings_from(pairs));
@@ -4638,6 +4760,7 @@ mod tests {
 
     #[test]
     fn incremental_band_cache_slide_is_pixel_identical_to_full_paint() {
+        let _look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
         let mut html = String::from("<!doctype html><html><body>");
         for i in 0..120 {
             html.push_str(&format!(
@@ -4657,7 +4780,6 @@ mod tests {
                 },
                 security: net::SecurityState::SecureHttps,
                 from_cache: false,
-                downgraded: false,
                 stripped_params: 0,
             },
             false,

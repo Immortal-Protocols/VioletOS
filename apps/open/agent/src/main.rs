@@ -328,7 +328,7 @@ struct Agent {
     shield_checked: Option<Instant>,
     /// Settings › Agent › Speak replies to Mac messages (fp.agentSpeakMac): off by default.
     speak_mac_replies: bool,
-    /// Settings › Agent › Installing › Install apps when ready (`fp.agentAutoApps`, on unless turned off).
+    /// Settings › Agent › Installing › Install apps when ready (`fp.agentAutoApps`, off until turned on).
     auto_apps: bool,
     /// True while the Mac's current speaking turn originated as a typed Mac message.
     speech_origin_mac: bool,
@@ -483,7 +483,7 @@ pub(crate) fn test_agent() -> Agent {
         shield_on: false,
         shield_checked: None,
         speak_mac_replies: false,
-        auto_apps: true,
+        auto_apps: false,
         speech_origin_mac: false,
         me: Identity::from_seed(seed),
         saved: Saved { seed, seed_kept: true, peer: None, pairing: None, peer_name: String::new(), name: "Violet".into(), relay: None },
@@ -1902,6 +1902,23 @@ impl Agent {
         }
     }
 
+    // Route changes, unlike ordinary focus loss, retire the old microphone owner.
+    fn leave_voice_route(&mut self) {
+        self.cancel_dictation();
+        #[cfg(feature = "phone-voice")]
+        if self.phone.is_some() {
+            self.cancel_phone_mic();
+        }
+        if self.home_session || self.held_audio.is_some() || !self.muted
+            || self.awaiting_voice.is_some() || self.pending_mic_wake || self.pending_mic_since.is_some()
+        {
+            self.end_voice_session(true);
+        }
+        self.change_route = false;
+        self.let_go();
+        self.focused = false;
+    }
+
     /// End the active live voice session completely: clear state, stop speaker and mic capture,
     /// optionally notify the paired Mac, and release any wake lock immediately.
     pub(crate) fn end_voice_session(&mut self, tell_mac: bool) {
@@ -2864,6 +2881,20 @@ fn host_relay_up() -> bool {
     false
 }
 
+fn paired_voice(saved: &str) -> &'static str {
+    let choices = violet::faceplate::look::PHONE_VOICES;
+    choices.iter().copied().find(|&name| name == saved.trim()).unwrap_or(choices[0])
+}
+
+#[test]
+fn paired_voice_follows_the_phone_picker() {
+    for &name in violet::faceplate::look::PHONE_VOICES {
+        assert_eq!(paired_voice(&format!("{name}\n")), name);
+    }
+    assert_eq!(paired_voice(""), "bryony");
+    assert_eq!(paired_voice("unknown"), "bryony");
+}
+
 /// Settings' choice for Violet Shield's link to the Mac (runtime "shield-link").
 fn shield_link_on() -> bool {
     violet::sys("shield-link").trim() == "on"
@@ -2875,13 +2906,14 @@ fn speak_mac_replies_on() -> bool {
     violet::sys("get fp.agentSpeakMac").trim() == "on"
 }
 
-/// Settings › Agent › Installing › Install apps when ready (runtime "fp.agentAutoApps"): on unless turned off.
+/// Settings › Agent › Installing › Install apps when ready (runtime "fp.agentAutoApps"): off until somebody
+/// turns it on; until then each app waits for a yes on the phone. A choice made before is kept: it is written there.
 fn auto_apps_on() -> bool {
     app_install_preference(violet::sys)
 }
 
 fn app_install_preference(mut sys: impl FnMut(&str) -> String) -> bool {
-    sys("get fp.agentAutoApps").trim() != "off"
+    sys("get fp.agentAutoApps").trim() == "on"
 }
 
 /// The catalog survives reboot and includes packages and a final free-space row.
@@ -3062,6 +3094,22 @@ fn top_edge_prioritizes_live_voice_and_never_reports_a_build_percentage() {
 
 // Existing paired phones keep Mac on their first upgrade. New, unpaired phones
 // can sign in and use Phone immediately; an explicit Phone selection persists.
+fn settings_model(view: &Agent) -> String {
+    let id = view.models.selected.as_deref().unwrap_or("");
+    let choice = view.models.options.iter().find(|o| o.id == id);
+    let name = choice.and_then(|o| {
+        let selected = o.model.as_deref()?;
+        o.models.iter().find(|m| m.id == selected).map(|m| m.name.as_str()).or(Some(selected))
+    }).unwrap_or_else(|| match id {
+        "" => "On your Mac",
+        "phone" => "ChatGPT",
+        _ => models::label(id),
+    });
+    let mut value = name.split_whitespace().collect::<Vec<_>>().join("~");
+    while value.len() > 64 { value.pop(); }
+    value
+}
+
 fn start_in_phone(paired: bool, saved: Option<&str>) -> bool {
     !paired || saved == Some("phone")
 }
@@ -3316,10 +3364,15 @@ fn main() {
     let mut last_voice_active = false;
     let mut mic_glow_level: f32 = 0.0;
     let mut last_cmd = String::new();
+    let mut settings_snapshot = None;
+    let mut settings_target: Option<String> = None;
     let mut voice_command_token = String::from("-");
     let mut last_voice_command_token = String::new();
     let mut last_voice_muted = true;
     let mut last_voice_connecting = false;
+    let mut mac_voice = None;
+    let mut voice_checked = Instant::now();
+    let mut was_listening = false;
     let mut last_edge = None;
     let mut shown_words = 0;
     let mut last_ui_pub = String::new();
@@ -3563,11 +3616,8 @@ fn main() {
             }
             if (on_phone && view.change_route) || (!on_phone && a.change_route) {
                 let (from,to) = if on_phone { (&mut *view,&mut a) } else { (&mut a,&mut *view) };
-                if from.held_audio.is_some() { from.end_voice_session(true); }
-                from.change_route = false;
-                from.let_go();
                 to.focused = from.focused;
-                from.focused = false;
+                from.leave_voice_route();
                 // Each route already owns its composer, attachments and chat.
                 // Changing routes must not move or overwrite an unsent draft.
                 on_phone = !on_phone;
@@ -3609,6 +3659,62 @@ fn main() {
                     warmed=true;
                 }
             }
+            // Settings owns the request. Switch through the regular route change so
+            // each conversation keeps its draft, model service and voice lifecycle.
+            if !setup.active() {
+                let pref = violet::sys("get agent.prefs");
+                let dest = pref.trim();
+                if matches!(dest, "phone" | "mac" | "account" | "signin" | "model" | "pair") {
+                    if violet::sys("set agent.prefs -").trim() == "ok" {
+                        settings_target = Some(dest.to_owned());
+                    }
+                }
+                if let Some(target) = settings_target.as_deref() {
+                    let phone = enabled && match target {
+                        "phone" | "account" | "signin" => true,
+                        "mac" | "pair" => false,
+                        _ => on_phone,
+                    };
+                    let current = if on_phone { local.as_deref_mut().unwrap() } else { &mut a };
+                    if phone != on_phone {
+                        current.change_route = true;
+                    } else if matches!(target, "phone" | "mac") || current.focused {
+                        match target {
+                            "signin" | "account" if phone => {
+                                current.models.open = false;
+                                current.phone_menu("account");
+                                if target == "signin" && current.phone_settings() {
+                                    current.start_setup_login();
+                                }
+                            }
+                            "model" => {
+                                current.retry_phone_models();
+                                current.models.open = true;
+                                current.composer.attachment_menu = false;
+                            }
+                            _ => {}
+                        }
+                        current.dirty = true;
+                        settings_target = None;
+                    }
+                }
+            }
+            // Use the paired audio channel for the handset's playback preference.
+            // Reannounce on a fresh session in case the Mac worker restarted.
+            let listening = a.listening.load(Ordering::Relaxed);
+            if on_phone || a.session.is_none() {
+                mac_voice = None;
+            } else if mac_voice.is_none() || (listening && !was_listening)
+                || voice_checked.elapsed() >= Duration::from_millis(500)
+            {
+                voice_checked = Instant::now();
+                let name = paired_voice(&violet::sys("get fp.agentVoice"));
+                if mac_voice != Some(name) || (listening && !was_listening) {
+                    a.send_json_sure(json!({"t":"audio_report","msg":{"type":"voice_selection","voice":name}}));
+                    mac_voice = Some(name);
+                }
+            }
+            was_listening = listening;
             if !on_phone { a.receive_send(); }
             let cmd_raw = violet::sys("get agent.cmd");
             let cmd_s = cmd_raw.trim();
@@ -3625,7 +3731,16 @@ fn main() {
                         #[cfg(not(feature="phone-live"))]
                         if matches!(verb,"end"|"mute"|"barge"){local.as_deref_mut().unwrap().cancel_phone_mic();}
                     }
-                    if !on_phone && a.handle_agent_cmd(verb) {
+                    // Settings revokes the saved Mac peer even when Phone is active.
+                    if verb == "unpair" {
+                        a.unpair(true);
+                        if !a.paired() {
+                            if let Some(view) = local.as_deref_mut() {
+                                view.set_phone_paired(false);
+                                if !on_phone { a.change_route = true; }
+                            }
+                        }
+                    } else if !on_phone && a.handle_agent_cmd(verb) {
                         while mic_rx.try_recv().is_ok() {}
                     }
                 }
@@ -3639,6 +3754,21 @@ fn main() {
             }
             let phone_phase = local.as_deref().map_or("idle", |v|v.phone_voice_phase());
             let phone_ready = local.as_deref().is_some_and(|v|v.phone_voice_ready());
+            let active_view = if on_phone { local.as_deref().unwrap() } else { &a };
+            let mac = if a.paired() {
+                let name = a.mac_name().replace(['|', '~'], " ").split_whitespace().collect::<Vec<_>>().join("~");
+                let mut name = name;
+                while name.len() > 62 { name.pop(); }
+                format!("{}|{}", name, u8::from(a.session.is_some()))
+            } else { "-".into() };
+            let snapshot = (phone_ready, on_phone, settings_model(active_view), mac);
+            if settings_snapshot.as_ref() != Some(&snapshot) {
+                let state = if !enabled { "off" } else if phone_ready { "signed" } else { "out" };
+                violet::sys(&format!("set agent.account {state}"));
+                violet::sys(&format!("set agent.model {}", snapshot.2));
+                violet::sys(&format!("set agent.mac {}", snapshot.3));
+                settings_snapshot = Some(snapshot);
+            }
             if on_phone && cfg!(feature="phone-voice") {
                 let voice_mode = if phone_ready { if cfg!(feature="phone-live"){"phone-live"}else{"ptt"} } else { "text" };
                 if violet::sys("get agent.voice").trim() != voice_mode {
@@ -4201,6 +4331,24 @@ pub(crate) mod tests {
         let ended = drain_json(&rx, &mut mac_s);
         assert!(ended.iter().any(|m| *m == serde_json::json!({"t": "mic", "listening": false, "end": true})));
         assert_eq!(*locks.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn switching_from_mac_to_phone_ends_live_capture_and_preserves_draft() {
+        let (mut a, rx, mut mac_s, _, _, locks) = connected_agent();
+        a.handle_agent_cmd("talk");
+        let _ = drain_json(&rx, &mut mac_s);
+        assert!(a.listening.load(Ordering::Relaxed) && a.held_audio.is_none());
+        a.composer.draft = "unsent".into();
+        a.change_route = true;
+        a.leave_voice_route();
+        assert!(!a.listening.load(Ordering::Relaxed));
+        assert!(a.muted && !a.home_session && !a.focused && !a.change_route);
+        assert!(!a.wakelock_held && !a.pending_mic_wake);
+        assert_eq!(a.composer.draft, "unsent");
+        assert_eq!(*locks.lock().unwrap(), vec![true, false]);
+        assert_eq!(drain_json(&rx, &mut mac_s).iter().filter(|v| v["t"] == "mic"
+            && v["listening"] == false && v["end"] == true).count(), 1);
     }
 
     #[test]
@@ -5083,13 +5231,24 @@ pub(crate) mod tests {
             });
         }
 
-        // Unset fp.agentAutoApps -> hello advertises auto_apps=true and never auto_system=true.
+        // Unset fp.agentAutoApps -> hello advertises auto_apps=false and never auto_system=true.
         a.auto_apps = a.read_auto_apps();
         a.say_hello();
         let msgs = drain_json(&rx, &mut mac_s);
         let hello = msgs.iter().find(|m| m["t"] == "hello").expect("hello packet");
-        assert_eq!(hello["auto_apps"], json!(true));
+        assert_eq!(hello["auto_apps"], json!(false));
         assert!(hello.get("auto_system").is_none(), "automatic OS installation must not be advertised");
+        // What cannot be read is no yes either.
+        for (said, on) in [("error\n", false), ("\n", false), ("ON\n", false), ("off\n", false), ("on\n", true)] {
+            assert_eq!(crate::app_install_preference(|_| said.into()), on, "{said:?}");
+        }
+
+        // Turned on before: kept.
+        *pref.lock().unwrap() = String::from("on\n");
+        a.shield_checked = None;
+        a.poll_shield();
+        assert!(a.auto_apps);
+        assert_eq!(drain_json(&rx, &mut mac_s), vec![json!({"t": "install_prefs", "apps": true})]);
 
         // Flip fp.agentAutoApps -> "off" and run real poll_shield(): emits live install_prefs(apps=false).
         *pref.lock().unwrap() = String::from("off\n");

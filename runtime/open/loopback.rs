@@ -50,6 +50,8 @@ pub const WAKE_NS: u64 = 10_000_000_000;
 /// Manifest `serve:` words.
 pub const SERVE_LAN: u8 = 1;
 pub const SERVE_APPS: u8 = 2;
+/// To the Ladybird browser alone (`ladybird`): the Agent's page service.
+pub const SERVE_LADYBIRD: u8 = 4;
 /// The longest backlog a listener keeps.
 pub const MAX_BACKLOG: usize = 8;
 /// The first port a port 0 bind may take (IANA's dynamic range).
@@ -73,7 +75,7 @@ pub fn is_loopback(ip: u32) -> bool {
     ip >> 24 == 127
 }
 
-/// The `serve:` words of a manifest (SERVE_LAN, SERVE_APPS). Unknown words
+/// The `serve:` words of a manifest (SERVE_LAN, SERVE_APPS, SERVE_LADYBIRD). Unknown words
 /// grant nothing.
 pub fn serve_words(manifest: &str) -> u8 {
     let mut m = 0;
@@ -84,6 +86,7 @@ pub fn serve_words(manifest: &str) -> u8 {
                 m |= match w {
                     "lan" => SERVE_LAN,
                     "apps" => SERVE_APPS,
+                    "ladybird" => SERVE_LADYBIRD,
                     _ => 0,
                 };
             }
@@ -100,8 +103,20 @@ pub fn may_reach(same: bool, serves: u8) -> bool {
 
 /// The model listener is reached only through the consent-checked device
 /// channel, which supplies the caller identity. Ordinary app TCP uses this rule.
-pub fn may_reach_tcp(same: bool, serves: u8, port: u16) -> bool {
-    port != AGENT_PORT && may_reach(same, serves)
+/// `ladybird`: the connecting app is the browser (`ladybird` below).
+pub fn may_reach_tcp(same: bool, serves: u8, port: u16, ladybird: bool) -> bool {
+    port != AGENT_PORT && (may_reach(same, serves) || ladybird && serves & SERVE_LADYBIRD != 0)
+}
+
+/// Ladybird's repository on GitHub, whose name the App Store keeps for it (store/names.json).
+pub const LADYBIRD_REPO: u64 = 808045485;
+
+/// Is the app `owner` the Ladybird browser: the image's own, or the App
+/// Store's from its repository (`repo`: the GitHub repository the installed
+/// app of that name came from)? Somebody else's app of that name, sent over
+/// USB or built by the agent, is not.
+pub fn ladybird(owner: &str, image: bool, repo: Option<u64>) -> bool {
+    owner == "ladybird" && (image || repo == Some(LADYBIRD_REPO))
 }
 
 /// Does a UDP socket bound to `local`, connected to `peer` if it is, take a

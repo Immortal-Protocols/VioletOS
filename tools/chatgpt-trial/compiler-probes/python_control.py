@@ -1,4 +1,4 @@
-import json,marshal,sys
+import marshal,sys
 source='def total(n):\n    return sum(i*i for i in range(n))\nanswer = total(6)\n'
 code=compile(source,'on_violet_control.py','exec')
 namespace={};exec(code,namespace)

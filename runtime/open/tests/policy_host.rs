@@ -14,6 +14,9 @@ mod engine;
 use engine::decide as policy;
 #[path = "../fs.rs"]
 mod fs;
+#[allow(dead_code)]
+#[path = "../abi.rs"]
+mod abi;
 #[path = "../sysui.rs"]
 mod sysui;
 /// The errors fs.rs names (runtime/open/syscall.rs).
@@ -270,8 +273,17 @@ fn devices_and_commands() {
     assert_eq!(sys_cap("mic record"), Some(Cap::Mic));
     assert_eq!(sys_cap("sound chime"), Some(Cap::AudioOut));
     assert_eq!(sys_cap("volume up"), Some(Cap::AudioOut));
-    for line in ["home", "status", "get city", "set city Tokyo", "log hi", "time", "wakelock 1", "wifi", "wifi scan", "wifi list", "relay", "running", "installed", "shield", "shield-local", "audio", "  "] {
+    for line in ["home", "status", "get city", "set city Tokyo", "log hi", "time", "wakelock 1", "wifi", "running", "installed", "audio", "  "] {
         assert_eq!(sys_cap(line), None, "{line}");
+    }
+    assert_eq!((sys_cap("wifi scan"), sys_cap("  wifi   list ")), (Some(Cap::Location), Some(Cap::Location)));
+    // The public commands: a capability only for the one that always had it.
+    for verb in abi::SYS_COMMANDS {
+        assert_eq!(sys_cap(verb), (*verb == "location").then_some(Cap::Location), "{verb}");
+    }
+    // Deny by default: what is not named needs `system`, a word nobody knows too.
+    for line in ["relay", "shield", "shield-local", "cellular", "bluetooth", "auto-internet", "ui-tree", "overlay status", "support-package x", "camera flip", "sudo", "Set x y", "wifi scann"] {
+        assert_eq!(sys_cap(line), Some(Cap::System), "{line}");
     }
 }
 

@@ -10,6 +10,10 @@ use crate::testdisk::*;
 use crate::vfsproto::*;
 use std::collections::BTreeMap;
 
+// The Moto G Play's move to a root key of its own.
+#[path = "root_tests.rs"]
+mod root_tests;
+
 /// QEMU's disk of 16 MiB: the volume goes after the installed apps.
 const QEMU: usize = 32768;
 /// A handset's claimed userdata, in the stand-in's numbering.
@@ -19,6 +23,8 @@ std::thread_local! {
     /// What the runtime's random bytes are made from: the same every boot
     /// unless a test changes it.
     static ENTROPY_SEED: std::cell::Cell<u8> = const { std::cell::Cell::new(3) };
+    /// Storage's seed from the hardware random source this boot, if any.
+    static HARDWARE: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
 }
 
 /// Storage's server is a 55 KB static. While it starts as zeros its package
@@ -51,6 +57,9 @@ impl Boot {
         }
         let mut m = Box::new(Mount::new());
         m.set_root(root);
+        if let Some(seed) = HARDWARE.with(|h| h.get()) {
+            m.stir = crate::crypt::Stir::new(seed);
+        }
         let mut why = String::from_utf8_lossy(m.open(&mut d)).into_owned();
         let mut b = Boot { m, d, win: vec![0; WINDOW], epoch: 0 };
         if why.is_empty() {
@@ -541,6 +550,38 @@ fn preserving_a_plaintext_volume_refuses_unlock_without_changing_any_sector() {
     assert_eq!(b.unlock(None).state, CLOSED);
     assert_eq!(&b.win[REPLY + KEYINFO..REPLY + answer(&b.win).len], b"DATA NEEDS MIGRATION");
     assert!(dev.image() == before);
+}
+
+#[test]
+fn a_hardware_seed_goes_into_new_keys_and_changes_none_that_are_there() {
+    // A handset's first boot, with the same bytes from the runtime each time:
+    // what it writes with this hardware seed.
+    let first = |hardware: Option<[u8; 32]>| {
+        HARDWARE.with(|h| h.set(hardware));
+        let dev = TestDisk::from_image(vec![0; (PART.first + PART.count) as usize * 512]);
+        let (mut b, why) = Boot::start(&dev, Some(PART), mount::Root::OnDisk);
+        assert_eq!(why, "");
+        b.put("kept", b"from the first boot");
+        dev
+    };
+    let root = |dev: &TestDisk| dev.bytes(mount::ROOT_SECTOR * 512..(mount::ROOT_SECTOR + 2) * 512);
+    let sent: Vec<u8> = (48..80u8).map(|i| i.wrapping_mul(29).wrapping_add(3)).collect();
+    let made_of = |dev: &TestDisk| root(dev).windows(32).any(|w| w == sent);
+    let (without, with, other) = (first(None), first(Some([1; 32])), first(Some([2; 32])));
+    assert!(made_of(&without), "with no hardware source, the runtime's bytes, as before");
+    assert!(!made_of(&with) && !made_of(&other));
+    assert_ne!(root(&with), root(&other));
+    // Later boots, with another seed or none: the same keys, nothing made again.
+    for dev in [&without, &with] {
+        let keys = root(dev);
+        for hardware in [Some([3; 32]), None] {
+            HARDWARE.with(|h| h.set(hardware));
+            let (mut b, why) = Boot::start(dev, Some(PART), mount::Root::OnDisk);
+            assert_eq!((why.as_str(), b.read("kept")), ("", Ok(b"from the first boot".to_vec())));
+            assert_eq!(root(dev), keys);
+        }
+    }
+    HARDWARE.with(|h| h.set(None));
 }
 
 #[test]

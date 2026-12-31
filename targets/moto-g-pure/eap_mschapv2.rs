@@ -6,6 +6,9 @@
 //! runs it only inside a TLS tunnel whose server certificate was checked.
 //!
 //! Pure `core` code: no allocation, no I/O. Host tests: test_eap.rs.
+#[path = "../../services/storage/crypt/wipe.rs"]
+mod wiping;
+use wiping::{wipe, wipe_words};
 
 fn rounds(parts: &[&[u8]], big_endian_length: bool, state: &mut [u32; 5], compress: fn(&mut [u32; 5], &[u8; 64])) {
     let mut block = [0u8; 64];
@@ -33,7 +36,7 @@ fn rounds(parts: &[&[u8]], big_endian_length: bool, state: &mut [u32; 5], compre
     let bits = total.wrapping_mul(8);
     block[56..].copy_from_slice(&if big_endian_length { bits.to_be_bytes() } else { bits.to_le_bytes() });
     compress(state, &block);
-    block.fill(0);
+    wipe(&mut block);
 }
 
 fn md4_block(s: &mut [u32; 5], block: &[u8; 64]) {
@@ -105,7 +108,7 @@ fn sha1_block(s: &mut [u32; 5], block: &[u8; 64]) {
     for (x, y) in s.iter_mut().zip([a, b, c, d, e]) {
         *x = x.wrapping_add(y);
     }
-    w.fill(0);
+    wipe_words(&mut w);
 }
 
 pub fn sha1(parts: &[&[u8]]) -> [u8; 20] {
@@ -138,7 +141,9 @@ pub fn hmac_sha1(key: &[u8], parts: &[&[u8]]) -> [u8; 20] {
     all[1..1 + count].copy_from_slice(&parts[..count]);
     let inner = sha1(&all[..1 + count]);
     let out = sha1(&[&outer_pad, &inner]);
-    pad.fill(0);
+    wipe(&mut pad);
+    wipe(&mut inner_pad);
+    wipe(&mut outer_pad);
     out
 }
 
@@ -260,7 +265,7 @@ pub fn nt_hash(password: &[u8]) -> Option<[u8; 16]> {
         n += 2;
     }
     let hash = md4(&[&wide[..n]]);
-    wide.fill(0);
+    wipe(&mut wide);
     Some(hash)
 }
 
@@ -287,7 +292,7 @@ pub fn challenge_response(challenge: &[u8; 8], hash: &[u8; 16]) -> [u8; 24] {
     for n in 0..3 {
         out[8 * n..8 * n + 8].copy_from_slice(&des_encrypt(&des_key(&z[7 * n..7 * n + 7]), challenge));
     }
-    z.fill(0);
+    wipe(&mut z);
     out
 }
 

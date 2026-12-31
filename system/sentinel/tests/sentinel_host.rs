@@ -457,6 +457,35 @@ fn the_sealing_key_is_the_phones() {
     assert_eq!(none.grants().answer("notes", decide::Cap::Net), Some(true), "held for this start");
 }
 
+/// The Moto G Play's key comes with /data, after the first requests
+/// (process.rs `sealing_key`). It seals and opens from then on, keeps what
+/// was answered before, and no second key takes its place.
+#[test]
+fn a_key_that_comes_late_is_taken_once() {
+    use engine::seal;
+    let (mine, shared) = (seal::master(&[7; 32]), seal::master(&[8; 32]));
+    let mut before = Engine::new(mine);
+    serve(&mut before, 1, wire::OP_RECORD, Cap::Mic as u8, 1, &[b"notes"]);
+    let store = serve(&mut before, 2, wire::OP_EXPORT, 0, 0, &[]).1;
+
+    let mut late = Engine::unkeyed();
+    assert!(!late.keyed());
+    serve(&mut late, 1, wire::OP_RECORD, Cap::Net as u8, 1, &[b"maps"]);
+    assert_eq!(serve(&mut late, 2, wire::OP_LOAD, 0, 0, &[&store]).0[2], wire::V_DENY);
+    late.key(mine);
+    assert!(late.keyed());
+    assert_eq!(late.grants().answer("maps", decide::Cap::Net), Some(true));
+    assert_eq!(serve(&mut late, 3, wire::OP_EXPORT, 0, 0, &[]).0[2], wire::V_ALLOW);
+    late.key(shared);
+    let forged = serve(&mut Engine::new(shared), 1, wire::OP_SEAL, 0, 0, &[b"shield-mode", b"off"]).1;
+    assert_eq!(serve(&mut late, 4, wire::OP_UNSEAL, 0, 0, &[b"shield-mode", &forged]).0[2], wire::V_DENY);
+
+    let mut late = Engine::unkeyed();
+    late.key(mine);
+    assert_eq!(serve(&mut late, 1, wire::OP_LOAD, 0, 0, &[&store]).0[2], wire::V_ALLOW);
+    assert_eq!(late.grants().answer("notes", decide::Cap::Mic), Some(true));
+}
+
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }

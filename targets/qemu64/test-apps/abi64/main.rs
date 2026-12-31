@@ -193,6 +193,9 @@ fn main() {
         println!("received {:#x}", badge);
         std::process::exit(0);
     }
+    if std::env::args().nth(1).as_deref() == Some("confined") {
+        return confined();
+    }
     if std::env::args().nth(1).as_deref() == Some("fault-forge") {
         let _sleeper = std::thread::spawn(|| std::thread::sleep(Duration::from_secs(20)));
         std::thread::sleep(Duration::from_millis(300));
@@ -273,6 +276,8 @@ fn main() {
         out.is_ok_and(|o| !o.status.success() && !String::from_utf8_lossy(&o.stdout).contains(alive))
     };
     println!("abi64: fault endpoint receive refused {}", refused("fault-recv", "received"));
+    let out = Command::new("/apps/abi64").arg("confined").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    println!("abi64: a confined process: {}", out.unwrap_or_default());
     println!("abi64: a forged message for a waiting thread closed the app {}", refused("fault-forge", "survived"));
     // The network bridge (component 28, services/net): a name answered by
     // the phone's resolver there, and a TCP echo through the socket pages
@@ -427,5 +432,36 @@ fn sync_beside() {
         calls.iter().map(|c| c.1 - c.0).max().unwrap_or(0) / 1000);
     if !ok {
         println!("abi64: the other app's fsyncs said {:?}", out);
+    }
+}
+
+/// runtime/open/confine.rs with the real kernel: once it said "confine" this
+/// process keeps its memory, its threads and its pipes, and nothing else.
+fn confined() {
+    use std::io::{Read, Write};
+    let mut file = std::fs::File::open("/apps/abi64").expect("its own program");
+    let sys = std::fs::OpenOptions::new().read(true).write(true).open("/dev/violet/sys").and_then(|mut f| {
+        f.write_all(b"confine\n")?;
+        let mut answer = [0u8; 64];
+        let n = f.read(&mut answer)?;
+        Ok(answer[..n] == *b"ok\n")
+    });
+    let no = |r: std::io::Result<()>| r.is_err_and(|e| e.raw_os_error() == Some(1));
+    let refused = [
+        sys.is_ok_and(|ok| ok),
+        file.read(&mut [0u8; 4]).is_err(),
+        no(std::fs::File::open("/apps/abi64").map(|_| ())),
+        no(std::fs::write("/data/abi64", b"x")),
+        no(std::fs::File::open("/dev/violet/sys").map(|_| ())),
+        no(std::net::TcpStream::connect("127.0.0.1:7").map(|_| ())),
+        Command::new("/apps/abi64").arg("child").status().is_err(),
+        unsafe { fork() } < 0,
+        unsafe { mmap(0, 4096, 5, 0x22, -1, 0) } == usize::MAX,
+    ];
+    let sum = std::thread::spawn(|| vec![1u64; 1 << 20].iter().sum::<u64>()).join();
+    std::thread::sleep(Duration::from_millis(5));
+    println!("refused {}, works {}", refused.iter().all(|r| *r), sum.is_ok_and(|s| s == 1 << 20));
+    if !refused.iter().all(|r| *r) {
+        println!("{refused:?}");
     }
 }

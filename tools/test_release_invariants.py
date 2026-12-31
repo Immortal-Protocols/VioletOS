@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
-import datetime
 import fcntl
 import hashlib
 import hmac
@@ -22,7 +21,6 @@ import io
 import json
 import os
 import plistlib
-import shutil
 import stat
 import struct
 import subprocess
@@ -349,6 +347,7 @@ class ReleaseBuildGuardrailsTests(unittest.TestCase):
                 ({"timeout_sec": 180}, "--timeout-sec"),
                 ({"timeout_sec": -5}, "--timeout-sec"),
                 ({"fp_probe": True}, "--fp-probe"),
+                ({"allow_any_signed_modem": True}, "--allow-any-signed-modem"),
             ):
                 with self.assertRaisesRegex(SystemExit, needle, msg=kwargs):
                     board.refuse_release_options(rel_env, **kwargs)
@@ -366,6 +365,7 @@ class ReleaseBuildGuardrailsTests(unittest.TestCase):
                 (["--audio-bench"], {}, "--audio-bench"),
                 (["--timeout-sec", "180"], {}, "--timeout-sec"),
                 (["--fp-probe"], {"VIOLET_TURNIP_PLAY": "0"}, "--fp-probe"),
+                (["--allow-any-signed-modem"], {}, "--allow-any-signed-modem"),
             ):
                 res = subprocess.run(
                     [sys.executable, str(self.FOGONA_BUILD), *cli_args],
@@ -379,7 +379,7 @@ class ReleaseBuildGuardrailsTests(unittest.TestCase):
 
             # Positive developer checks: VIOLET_RELEASE=0 and unset keep --audio-bench, --timeout-sec, --fp-probe.
             for dev_env in ({"VIOLET_RELEASE": "0"}, {}):
-                board.refuse_release_options(dev_env, timeout_sec=180, audio_bench=True, fp_probe=True)
+                board.refuse_release_options(dev_env, timeout_sec=180, audio_bench=True, fp_probe=True, allow_any_signed_modem=True)
             with mock.patch.dict(os.environ, {"VIOLET_RELEASE": "0"}, clear=False), \
                     mock.patch.object(board, "require_touch", side_effect=sentinel):
                 with self.assertRaisesRegex(RuntimeError, "reached-downstream-board-setup"):

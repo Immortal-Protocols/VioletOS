@@ -79,6 +79,13 @@ def tree_hashes(root):
     return hashes
 
 
+def origins(entry):
+    """What an entry comes from, in the order it is applied. A file two patches
+    touch names both in a list."""
+    origin = entry.get("from")
+    return origin if isinstance(origin, list) else [origin]
+
+
 def expected_hashes(manifest, archive, repo=REPO, derived=None):
     """{path: sha256} of what every changed and added file must contain.
 
@@ -93,7 +100,11 @@ def expected_hashes(manifest, archive, repo=REPO, derived=None):
     repo, expected = Path(repo), {}
     by_origin = {}
     for path, entry in manifest["changed"].items():
-        by_origin.setdefault(entry.get("from"), []).append(path)
+        for origin in origins(entry):
+            by_origin.setdefault(origin, []).append(path)
+    # Patches of the same file apply in the order the sources are listed.
+    order = {origin: n for n, origin in enumerate(manifest.get("sources", {}))}
+    by_origin = dict(sorted(by_origin.items(), key=lambda item: order.get(item[0], len(order))))
     wanted = {p for paths in by_origin.values() for p in paths}
     copies = {entry["copy_of"] for entry in manifest["added"].values() if entry.get("copy_of")}
     with tempfile.TemporaryDirectory() as scratch, tarfile.open(archive) as tar:
@@ -196,6 +207,34 @@ def build_options(text):
                 raise ValueError(f"a CMake option written in a form the delta check cannot read: {node.value!r}")
             note(match[1], ("value", match[2]))
     return options
+
+
+def entry_errors(manifest, repo=REPO):
+    """The checks every manifest shares: each source has its reviewed hash, each
+    entry an origin and a reason, and each patch touches the files it is listed for."""
+    repo, errors = Path(repo), []
+    for path, digest in manifest["sources"].items():
+        file = repo / path
+        if not file.is_file():
+            errors.append(f"kernel source missing: {path}")
+        elif hashlib.sha256(file.read_bytes()).hexdigest() != digest:
+            errors.append(f"kernel source changed since delta.json was reviewed: {path}")
+    for group in ("changed", "added"):
+        for path, entry in manifest[group].items():
+            for origin in origins(entry):
+                if origin and origin not in manifest["sources"]:
+                    errors.append(f"{path}: its origin {origin} is not under sources")
+            if not entry.get("from") and not entry.get("copy_of") and not entry.get("generated"):
+                errors.append(f"{path}: nothing says what it must contain")
+            if not entry.get("why"):
+                errors.append(f"{path}: no reason given")
+    for patch in [p for p in manifest["sources"] if p.endswith(".patch")]:
+        if (repo / patch).is_file():
+            listed = {p for p, e in manifest["changed"].items() if patch in origins(e)}
+            actual = set(patch_targets((repo / patch).read_text()))
+            if listed != actual:
+                errors.append(f"{patch} touches {sorted(actual)}, delta.json lists {sorted(listed)}")
+    return errors
 
 
 def option_errors(manifest, text):
