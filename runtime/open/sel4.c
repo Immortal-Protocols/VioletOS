@@ -233,16 +233,6 @@ void open_reply64(const seL4_Word *mrs, unsigned length) { IPC_REPLY(REPLY_SLOT,
 void open_send64(unsigned cap, const seL4_Word *mrs, unsigned length) { seL4_Send(cap, load64(mrs, length)); }
 #endif
 
-/* Write back the data cache over [start, end) of the Open Runtime's own
-   address space; the range must lie within one page. */
-int open_clean(unsigned pd, unsigned start, unsigned end) {
-#if defined(__aarch64__)
-  return seL4_ARM_VSpace_Clean_Data(pd, start, end);
-#else
-  return seL4_ARM_PageDirectory_Clean_Data(pd, start, end);
-#endif
-}
-
 /* Copy n bytes (a multiple of 4, both pointers 4-byte aligned): 32 bytes per
    ldm/stm pair, prefetching ahead. The Open Runtime is built for size, and
    its memcpy moved about 350 MB/s on the handset, 13 ms per full frame. */
