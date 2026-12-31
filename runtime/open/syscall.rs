@@ -4021,7 +4021,7 @@ impl Runtime {
         if self.apps[..limit].iter().all(Option::is_some) && self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner)) {
             self.reclaim_slot(i);
         }
-        let Some(j) = self.free_index(limit) else {
+        let Some(j) = self.free_index(limit, Some(i)) else {
             self.no_slot(i, limit);
             return Done(EAGAIN);
         };
@@ -4688,7 +4688,7 @@ impl Runtime {
             if self.apps[..limit].iter().all(Option::is_some) && self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner)) {
                 self.reclaim_slot(i);
             }
-            let Some(j) = self.free_index(limit) else {
+            let Some(j) = self.free_index(limit, Some(i)) else {
                 self.no_slot(i, limit);
                 return Done(EAGAIN);
             };

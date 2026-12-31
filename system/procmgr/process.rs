@@ -405,6 +405,7 @@ mod clients {
         let mut image_va = 0usize;
         let mut cls: Vec<Client> = Vec::new();
         let mut owner = [NONE; SLOTS];
+        let mut pool_owner = 0usize;
         loop {
             let (badge, m) = Message::receive(sys::SLOT_SERVER);
             // The supervisor: a runtime has stopped (or asks what one holds).
@@ -421,6 +422,13 @@ mod clients {
                                 back += (s.pool.available() - before) as u32;
                                 owner[j] = NONE;
                             }
+                        }
+                        // Its drops left their surfaces prepared in its own space: back too.
+                        let before = s.pool.available();
+                        s.drain_surface_pool(usize::MAX);
+                        back += (s.pool.available() - before) as u32;
+                        if pool_owner == c {
+                            pool_owner = 0;
                         }
                         let cl = &mut cls[c];
                         back += take_back(s, &mut cl.heap) + take_back(s, &mut cl.surfaces);
@@ -510,6 +518,14 @@ mod clients {
                     let j = m.key as usize;
                     if m.op == NEW && j < SLOTS {
                         owner[j] = c as u8;
+                    }
+                    // The prepared surfaces (server.rs surface_pool) are mapped in
+                    // the runtime that left them: another's takes them back first.
+                    if matches!(m.op, SURFACE | SURFACE_PREWARM | DROP | DESTROY) && pool_owner != c {
+                        sys::set_client(pool_owner);
+                        s.drain_surface_pool(usize::MAX);
+                        sys::set_client(c);
+                        pool_owner = c;
                     }
                     let r = s.handle(&m, window(c));
                     if m.op == DROP && j < SLOTS && owner[j] as usize == c {

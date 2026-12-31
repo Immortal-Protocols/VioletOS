@@ -249,7 +249,14 @@ def main():
                         r["load_before"], r["load_after"], r["lock_held"] = before, load(), locked
                     finally:
                         lock.close()
-                    (args.out / name).write_text(json.dumps(r, indent=1))
+                    # The whole result under build/; the committed copy with each log's last 2000 characters.
+                    full = work / "full" / args.out.name
+                    full.mkdir(parents=True, exist_ok=True)
+                    (full / name).write_text(json.dumps(r, indent=1))
+                    compact = dict(r, logs={k: v[-2000:] for k, v in r.get("logs", {}).items()},
+                                   run_stderr=r.get("run_stderr", "")[-1000:])
+                    compact.pop("plugin_lines", None)
+                    (args.out / name).write_text(json.dumps(compact, indent=1))
                     errors = r.get("errors", [])
                     print(f"{name}: {r.get('wall_s', 0):.0f} s, load {before[0]:.1f}, {len(errors)} errors {errors[:2]}", flush=True)
     finally:

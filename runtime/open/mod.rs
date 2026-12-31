@@ -1137,12 +1137,23 @@ impl Runtime {
     /// A free app slot below `limit`. Measurement images (cfg measure_rt):
     /// the process manager's slots are one set for every runtime, so it is
     /// claimed there and its number is the index.
-    pub(super) fn free_index(&self, limit: usize) -> Option<usize> {
+    pub(super) fn free_index(&mut self, limit: usize, caller: Option<usize>) -> Option<usize> {
         #[cfg(measure_rt)]
         {
-            let j = memory::claim()?;
-            return (j < limit && self.apps[j].is_none()).then_some(j);
+            // Every slot some runtime's: this runtime closes one of its own
+            // cached apps, as it would with its own table full (it cannot
+            // close another runtime's).
+            loop {
+                if let Some(j) = memory::claim() {
+                    return (j < limit && self.apps[j].is_none()).then_some(j);
+                }
+                if !self.reclaim_for_slot(caller) {
+                    return None;
+                }
+            }
         }
+        #[cfg(not(measure_rt))]
+        let _ = caller;
         #[allow(unreachable_code)]
         self.apps[..limit].iter().position(|a| a.is_none())
     }
@@ -1320,7 +1331,7 @@ impl Runtime {
         let limit = self.app_limit.min(self.untypeds.len());
         while self.pool.available() < RESERVE_PAGES && self.reclaim(caller) {}
         while self.apps[..limit].iter().all(Option::is_some) && self.reclaim_for_slot(caller) {}
-        let index = self.free_index(limit).ok_or("too many apps running")?;
+        let index = self.free_index(limit, caller).ok_or("too many apps running")?;
         // AT_RANDOM and a random address-space layout; without a seeded
         // generator nothing starts, rather than start predictably.
         let mut drawn = [0u8; 40];

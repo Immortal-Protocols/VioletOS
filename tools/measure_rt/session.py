@@ -323,8 +323,10 @@ def main():
     if not until("Home shown", lambda: "home: shown" in log(0), 180):
         return
     event("home_shown")
+    result["home_shown_guest_ns"] = r64(cfg(0), W_NOW_NS)
     ready = until("all runtimes ready", lambda: all(r32(cfg(k), W_STATE) >= 3 for k in range(count)) or r32(CTL_PA, C_LIMIT), 300)
     event("all_ready")
+    result["all_ready_guest_ns"] = max(r64(cfg(k), W_READY_NS) for k in range(count))
     if r32(CTL_PA, C_LIMIT):
         result["limit"] = {"code": r32(CTL_PA, C_LIMIT), "started": [k for k in range(count) if r32(cfg(k), W_STATE) >= 3]}
     result["boot"] = {k: runtime(k) for k in range(count)}

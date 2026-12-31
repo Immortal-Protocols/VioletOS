@@ -57,6 +57,10 @@ def readings(r):
     ev = r.get("events", {})
     for name in ("rt0_ready", "home_shown", "all_ready"):
         out[f"boot_{name}_s"] = ev.get(name)
+    if r.get("home_shown_guest_ns"):
+        out["boot_home_shown_guest_ms"] = r["home_shown_guest_ns"] / 1e6
+    if r.get("all_ready_guest_ns"):
+        out["boot_all_ready_guest_ms"] = r["all_ready_guest_ns"] / 1e6
     boot = r.get("boot", {})
     readies = [v["ready_ns"] - v["enter_ns"] for v in boot.values() if v.get("ready_ns")]
     if readies:
