@@ -107,17 +107,6 @@ pub struct Online {
 }
 
 impl Online {
-    /// Retire the worker without blocking on its current GET. Reuse its
-    /// byte count and geometry if the user later opts back in.
-    pub fn pause(&mut self) {
-        if let Some(job) = &mut self.pending {
-            job.active = None;
-        }
-        self.view.clear();
-        self.retry = None;
-        self.status = "";
-    }
-
     pub fn wake(&self) -> Option<Instant> {
         if self.pending.is_some() {
             Some(Instant::now() + Duration::from_millis(50))
@@ -246,9 +235,9 @@ mod tests {
     }
 
     #[test]
-    fn going_offline_during_metadata_prevents_the_next_get() {
+    fn leaving_maps_during_metadata_prevents_the_next_get() {
         let mut online = Online::default();
-        let (began, started) = mpsc::channel();
+        let (send, requests) = mpsc::channel();
         let (finish, ready) = mpsc::channel();
         let timeout = Duration::from_secs(5);
         online.start(
@@ -256,21 +245,15 @@ mod tests {
             vec![Tile(14, 8414, 5384)],
             Instant::now(),
             move |url, _| {
-                assert_eq!(url, BASE);
-                began.send(()).unwrap();
+                send.send(url.to_owned()).unwrap();
                 ready.recv_timeout(timeout).unwrap();
                 Some(META.to_vec())
             },
         );
-        started.recv_timeout(timeout).unwrap();
-        online.pause();
+        assert_eq!(requests.recv_timeout(timeout).unwrap(), BASE);
+        drop(online);
         finish.send(()).unwrap();
-        let job = online.pending.take().unwrap();
-        assert!(job.active.is_none());
-        let (source, data) = job.reply.recv_timeout(timeout).unwrap();
-        assert!(data.is_none());
-        assert_eq!(source.used, META.len(), "a cancelled GET costs no data");
-        assert!(online.view.is_empty() && online.wake().is_none());
+        assert_eq!(requests.recv_timeout(timeout), Err(mpsc::RecvTimeoutError::Disconnected));
     }
 
     #[test]

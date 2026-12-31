@@ -3,7 +3,7 @@
 //! the list of what is near when pulled up, and the card of a place when one is chosen.
 //! Ported from os/apps/maps.js; the Earth beyond the town is not built (see camera.rs).
 use super::camera::{self, Camera, Sprung, Trail, BOTTOM, HEIGHT, MIDDLE, PEEK, TOP, WIDTH};
-use super::consent::{Action, Consent};
+use super::consent::Consent;
 use super::draw;
 use super::gather::{self, Gathering, Glide, Glides, Spot};
 use super::ground::{self, Ground, Taken, Tones};
@@ -25,10 +25,10 @@ use violet::{device, Canvas, Fonts, Rect};
 pub const TRAY: f32 = 502.0;
 /// The line the tray is pulled by, and the room it has.
 const GRAB: f32 = 20.0;
+const ONLINE_NOTICE: &str = "This area needs online maps";
 /// The key that floats at the top right: 12 from the edge, 8 under the band.
 const KEY: (f32, f32, f32) = (WIDTH - layout::MARGIN - size::CONTROL_MD, TOP + space::S8, size::CONTROL_MD);
-/// The pen under it, a tight seam apart (round 25: how the map is drawn). The reference has
-/// the globe between the two; the Earth beyond the town is not built here, and nor is its key.
+/// The pen under it, a tight seam apart (round 25: how the map is drawn).
 const PEN: (f32, f32, f32) = (KEY.0, KEY.1 + KEY.2 + layout::SEAM_TIGHT, KEY.2);
 /// How far under the pen the list is opened (`openAt({ x, y: bottom + 6 })` in maps.js).
 const UNDER_PEN: f32 = 6.0;
@@ -143,14 +143,14 @@ struct Seen {
 /// What a part is felt as when the finger comes down on it: the square keys and the strong
 /// one press (fp-button's press); the rest give nothing until they act.
 fn key_feel(hold: Hold) -> Option<&'static str> {
-    matches!(hold, Hold::Locate | Hold::Pen | Hold::Close | Hold::Guide | Hold::Consent(_)).then_some("press")
+    matches!(hold, Hold::Locate | Hold::Pen | Hold::Close | Hold::Guide).then_some("press")
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hold {
     Map,
     Locate,
-    Consent(Action),
+    Consent,
     /// The pen: the list of the ways the map is drawn.
     Pen,
     /// One of the rows of the list while it is open.
@@ -191,8 +191,9 @@ pub struct Maps {
     ground: Arc<Ground>,
     online: Option<Online>,
     consent: Consent,
+    notice: glides::Glide,
     tiles: Option<Cache>,
-    loaded: Option<(f64, f64, f64)>,
+    loaded: Option<LocalMaps>,
     pub sites: Vec<Site>,
     names: Vec<(Place, f64, f64)>,
     /// The camera: metres east and north, and the scale kept as its logarithm, so going out
@@ -247,30 +248,41 @@ fn inside(x: f32, y: f32, left: f32, top: f32, w: f32, h: f32) -> bool {
     x >= left && x < left + w && y >= top && y < top + h
 }
 
-fn local_ground(origin: Point, cam: Camera, loaded: Option<(f64, f64, f64)>,
-                lookup: impl FnOnce(Point, f64) -> Option<Scene>) -> Option<(Arc<Ground>, f64)> {
-    let need = f64::from((WIDTH / 2.0 + 12.0).hypot(BOTTOM - MIDDLE.1 + 12.0)) / cam.z;
-    if loaded.is_some_and(|(x, y, reach)| (cam.x - x).hypot(cam.y - y) + need <= reach) {
-        return None;
-    }
-    let reach = (need * 1.6).clamp(1200.0, 9000.0).max(need);
-    let centre = moved(origin, cam.x, cam.y);
-    let ground = lookup(centre, reach).map(|s| Arc::new(Ground::of(&s, origin))).unwrap_or_default();
-    Some((ground, reach))
+/// Keep the read-ahead area independent of the view that chooses the source.
+struct LocalMaps {
+    region: (f64, f64, f64),
+    checked: Camera,
+    grounds: Vec<Arc<Ground>>,
 }
 
-#[test]
-fn local_lookup_follows_camera_only_beyond_loaded_radius() {
-    let origin = Point { lat: 52.37308, lon: 4.89255 };
-    let db = Atlas::open(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/maps/berlin.vmap"))).unwrap();
-    let mut cam = Camera { x: 0., y: 0., z: camera::FIRST };
-    let (ground, reach) = local_ground(origin, cam, None, |p, r| Some(db.around(p, r).unwrap())).unwrap();
-    assert!(ground.is_empty());
-    let loaded = Some((0., 0., reach));
-    cam.x = 5.;
-    assert!(local_ground(origin, cam, loaded, |_, _| panic!()).is_none());
-    cam.x = reach;
-    assert!(local_ground(origin, cam, loaded, |p, _| { assert!(p.lon > origin.lon); None }).is_some());
+impl LocalMaps {
+    fn covers(&self, cam: Camera, need: f64) -> bool {
+        let (x, y, reach) = self.region;
+        (cam.x - x).hypot(cam.y - y) + need <= reach
+    }
+
+    fn select(&mut self, catalog: &[Atlas], origin: Point, cam: Camera) -> Option<Arc<Ground>> {
+        self.checked = cam;
+        // Use the normal tray position so opening search never changes the source.
+        // Leave half a control at the edges for the scale, credits and tools.
+        let inset = size::CONTROL_MD / 2.0;
+        let (west, north) = cam.ground(inset, TOP + inset);
+        let (east, south) = cam.ground(WIDTH - inset, BOTTOM - PEEK - inset);
+        let view = [west as f32, south as f32, east as f32, north as f32];
+        for (i, db) in catalog.iter().enumerate() {
+            // Read the next archive only when the earlier ones miss the view.
+            if i == self.grounds.len() {
+                let (x, y, reach) = self.region;
+                let ground = db.around(moved(origin, x, y), reach)
+                    .map(|scene| Ground::of(&scene, origin)).unwrap_or_default();
+                self.grounds.push(Arc::new(ground));
+            }
+            if self.grounds[i].has_local_geometry(view) {
+                return Some(self.grounds[i].clone());
+            }
+        }
+        None
+    }
 }
 
 impl Maps {
@@ -290,6 +302,7 @@ impl Maps {
             ground: Arc::default(),
             online: None,
             consent: Consent::open("/data/maps.openfreemap".into()),
+            notice: glides::Glide::at(0.0),
             tiles: None,
             loaded: None,
             sites: Vec::new(),
@@ -353,7 +366,7 @@ impl Maps {
             self.panned = false;
             self.loaded = None;
             self.online = None;
-            self.load();
+            self.load(true);
             return;
         };
         self.fix = Some(fix);
@@ -390,6 +403,8 @@ impl Maps {
         self.tiles = None;
         self.ground = Arc::default();
         self.online = None;
+        self.consent.close();
+        self.notice.set(0.0);
         self.loaded = None;
         self.sites.clear();
         self.names.clear();
@@ -426,15 +441,26 @@ impl Maps {
         changed
     }
 
-    /// Read the shapes about the camera, if what is in memory does not reach.
-    fn load(&mut self) {
+    /// Refresh the larger region only as needed. Recheck the visible map after
+    /// a pan or zoom even if it stayed entirely inside that region.
+    fn load(&mut self, settled: bool) {
         let Some(origin) = self.origin else { return };
         let cam = self.camera();
-        let Some((ground, reach)) = local_ground(origin, cam, self.loaded, |centre, reach| {
-            self.catalog.iter().filter_map(|db| db.around(centre, reach).ok()).find(|scene| !scene.shapes.is_empty())
-        }) else { return };
-        if !ground.is_empty() {
+        let need = f64::from((WIDTH / 2.0 + 12.0).hypot(BOTTOM - MIDDLE.1 + 12.0)) / cam.z;
+        let local = match &mut self.loaded {
+            Some(local) if local.covers(cam, need) => {
+                if !settled || local.checked == cam { return; }
+                local
+            }
+            slot => {
+                let reach = (need * 1.6).clamp(1200.0, 9000.0).max(need);
+                slot.insert(LocalMaps { region: (cam.x, cam.y, reach), checked: cam, grounds: Vec::new() })
+            }
+        };
+        if let Some(ground) = local.select(&self.catalog, origin, cam) {
+            if Arc::ptr_eq(&self.ground, &ground) { return; }
             self.online = None;
+            self.consent.close();
             self.tiles = None;
             self.ground = ground;
         } else if self.online.is_none() {
@@ -442,12 +468,13 @@ impl Maps {
             self.ground = Arc::default();
             self.online = Some(Online::default());
         }
-        self.loaded = Some((cam.x, cam.y, reach));
     }
 
     pub fn status(&self) -> &'static str {
+        if let Some(warning) = self.consent.warning() {
+            return warning;
+        }
         if let Some(online) = &self.online {
-            if !self.consent.allowed() && self.ground.is_empty() { return "No offline map here"; }
             return online.status;
         }
         match self.location {
@@ -606,6 +633,11 @@ impl Maps {
 
     // ---------------------------------------------------------------- one frame
 
+    fn camera_moving(&self) -> bool {
+        self.glide.is_some() || self.vx.motion.moving() || self.vy.motion.moving() || self.lz.motion.moving()
+            || self.touch.as_ref().is_some_and(|t| t.hold == Hold::Map && t.slid)
+    }
+
     /// Move what moves: the camera, the tray, the chosen marker, and every place on its way
     /// into a disc or out of one. Returns true while something is still moving.
     pub fn advance(&mut self, now: Instant) -> bool {
@@ -644,13 +676,22 @@ impl Maps {
                 self.glide = None;
             }
         }
-        if self.touch.is_none() {
-            self.load();
-        }
         let cam = self.camera();
-        if self.consent.allowed() && self.touch.is_none() && self.glide.is_none()
-            && !self.vx.motion.moving() && !self.vy.motion.moving() && !self.lz.motion.moving()
-        {
+        let settled = self.touch.is_none() && !self.camera_moving();
+        if self.touch.is_none() {
+            self.load(settled);
+        }
+        moving |= self.consent.step(now);
+        // Keep the exit animation alive even when local coverage just replaced Online.
+        let target = if self.needs_notice() { 1.0 } else { 0.0 };
+        if self.notice.target != target {
+            self.notice.to(target, target > 0.0, 0.0, now);
+        }
+        if self.notice.moving() {
+            self.notice.advance(now);
+            moving = true;
+        }
+        if self.consent.allowed() && settled {
             if let (Some(online), Some(origin)) = (&mut self.online, self.origin) {
                 let before = online.status;
                 if let Some(ground) = online.update(origin, cam, now) {
@@ -727,6 +768,54 @@ impl Maps {
         redraw
     }
 
+    fn needs_notice(&self) -> bool {
+        self.online.is_some() && self.consent.can_offer() && self.ground.is_empty() && !self.camera_moving()
+    }
+
+    // One position for drawing and hit testing, relative to the moving tray.
+    fn notice_frame(&self) -> (f32, f32, f32) {
+        let w = self.fonts.width(draw::plain(fp::t().label), ONLINE_NOTICE) + 2.0 * (space::S20 + size::ICON_XS);
+        let y = self.tray_top() - space::S20 - space::S12 * self.notice.value;
+        ((WIDTH - w) / 2.0, y, w)
+    }
+
+    fn online_hit(&self, x: f32, y: f32) -> bool {
+        if self.notice.value < 0.5 || !self.needs_notice() {
+            return false;
+        }
+        let (left, mid, width) = self.notice_frame();
+        inside(x, y, left, mid - size::ROW_SM / 2.0, width, size::ROW_SM)
+    }
+
+    fn draw_notice(&self, cv: &mut Canvas, pressed: bool) {
+        let alpha = self.notice.value;
+        if alpha <= 0.0 { return; }
+        let (x, y, w) = self.notice_frame();
+        let b = fp::b();
+        let fill = if pressed { b.key_pressed } else { b.key };
+        cv.round_rect_alpha(fp::bounds(x, y - space::S20, w, space::S40), fp::look().corner.key * fp::SCALE, fill, alpha);
+        draw::figure(cv, "globe", x + space::S20, y, PITCH, b.ink_2, alpha);
+        draw::print(cv, &self.fonts, fp::t().label, ONLINE_NOTICE, WIDTH / 2.0, y, 0.0, b.ink_1, None, alpha);
+        draw::figure(cv, "chevron-right", x + w - space::S20, y, PITCH, b.ink_2, alpha);
+    }
+
+    fn draw_online(&self, cv: &mut Canvas, tones: &Tones) {
+        let status = self.status();
+        if status.is_empty() {
+            return;
+        }
+        if self.ground.is_empty() {
+            let style = fp::t().body;
+            let top = (MIDDLE.1 + space::S80).min(self.tray_top() - size::CONTROL_MD - space::S24);
+            self.fonts.label_mid(cv, style, status, 0., WIDTH, top - style.line - space::S12, tones.ink_2);
+        } else {
+            let style = fp::t().label;
+            let w = self.fonts.width(style, status) + 2.0 * space::S12;
+            fp::plate(cv, fp::bounds(layout::MARGIN, KEY.1, w, size::CONTROL_SM), fp::b().key);
+            self.fonts.label(cv, style, status, layout::MARGIN + space::S12, KEY.1 + (size::CONTROL_SM - style.line) / 2., fp::b().ink_2);
+        }
+    }
+
     // ---------------------------------------------------------------- drawing
 
     pub fn draw(&mut self, cv: &mut Canvas, old: &Fonts) {
@@ -757,14 +846,14 @@ impl Maps {
         // the pen under it: how the map is drawn
         let on = pressed == Some(Hold::Pen);
         square_key(cv, (PEN.0, PEN.1, PEN.2), "edit", if on { b.key_pressed } else { b.key }, b.ink_1, on);
-        let status = self.status();
-        let action = if let Some(Hold::Consent(action)) = pressed { Some(action) } else { None };
-        self.consent.draw(cv, &self.fonts, self.online.is_some(), status, action);
-        if self.online.is_none() && !status.is_empty() {
+        self.draw_notice(cv, pressed == Some(Hold::Consent));
+        if self.online.is_some() {
+            self.draw_online(cv, &tones);
+        } else {
+            let status = self.status();
             if matches!(self.location, Location::TestFix(_)) && !self.ground.is_empty() {
-                let top = if self.consent.allowed() { KEY.1 + KEY.2 } else { KEY.1 };
-                self.fonts.label(cv, fp::t().fine, status, layout::MARGIN, top, g.ink_2);
-            } else {
+                self.fonts.label(cv, fp::t().fine, status, layout::MARGIN, KEY.1, g.ink_2);
+            } else if !status.is_empty() {
                 self.fonts.label(cv, fp::t().body, status, layout::PAD_LG, 202.0, g.ink_2);
             }
         }
@@ -793,6 +882,7 @@ impl Maps {
         } else {
             fp::home_indicator(cv);
         }
+        self.consent.draw_sheet(cv, &self.fonts);
     }
 
     /// The list of the ways the map is drawn (`fp-menu`): what floats is the strong surface,
@@ -917,8 +1007,8 @@ impl Maps {
     /// copy another 720 × 1520 pixels for every movement on the handset.
     fn lay_ground(&mut self, cv: &mut Canvas, cam: &Camera, tones: &Tones) {
         if self.tiles.is_none() && !self.ground.is_empty() {
-            if let Some(region) = self.loaded {
-                self.tiles = Cache::new(&self.ground, tones, cam, region);
+            if let Some(local) = &self.loaded {
+                self.tiles = Cache::new(&self.ground, tones, cam, local.region);
             }
         }
         if !self.tiles.as_mut().is_some_and(|tiles| tiles.show(cv, cam, self.frame.unwrap_or_else(Instant::now))) {
@@ -1164,7 +1254,19 @@ impl Maps {
         has
     }
 
-    pub fn down(&mut self, x: f32, y: f32, now: Instant) {
+    pub fn touch(&mut self, kind: u16, x: f32, y: f32, t_us: u64, now: Instant) {
+        if self.consent.touch(&self.fonts, kind, x, y, t_us) {
+            return;
+        }
+        match kind {
+            device::TOUCH_DOWN => self.down(x, y, now),
+            device::TOUCH_MOVE => self.moved(x, y, now),
+            device::TOUCH_UP => self.up(x, y, now),
+            _ => {}
+        }
+    }
+
+    fn down(&mut self, x: f32, y: f32, now: Instant) {
         if self.words_have(device::TOUCH_DOWN, x, y) {
             return;
         }
@@ -1186,8 +1288,8 @@ impl Maps {
                 self.key(key);
             }
             Hold::Keys
-        } else if let Some(action) = self.consent.hit(self.online.is_some(), x, y).filter(|_| y < top) {
-            Hold::Consent(action)
+        } else if self.online_hit(x, y) {
+            Hold::Consent
         } else if inside(x, y, KEY.0, KEY.1, KEY.2, KEY.2) {
             Hold::Locate
         } else if inside(x, y, PEN.0, PEN.1, PEN.2, PEN.2) {
@@ -1248,18 +1350,25 @@ impl Maps {
         self.touch = Some(Touch { hold, start: (x, y), last: (x, y), way: 0.0, slid: caught, from, ox: 0.0, trail: Trail::default() });
     }
 
-    pub fn moved(&mut self, x: f32, y: f32, now: Instant) {
+    fn moved(&mut self, x: f32, y: f32, now: Instant) {
         if self.words_have(device::TOUCH_MOVE, x, y) {
             return;
         }
         let Some(mut touch) = self.touch.take() else { return };
+        // Swiping back often starts on the notice. Hand the entire drag to the map.
+        let off = (x - touch.start.0).hypot(y - touch.start.1);
+        if touch.hold == Hold::Consent && off > gesture::SLOP {
+            touch.hold = Hold::Map;
+            touch.last = touch.start;
+            touch.way = 0.0;
+        }
         let (dx, dy) = (x - touch.last.0, y - touch.last.1);
         touch.last = (x, y);
         touch.way += dx.abs() + dy.abs();
-        let off = (x - touch.start.0).hypot(y - touch.start.1);
         match touch.hold {
             Hold::Map => {
                 if touch.way >= 4.0 {
+                    touch.slid = true;
                     // the ground follows the finger, one to one
                     let cam = self.camera();
                     self.vx.set((cam.x - f64::from(dx) / cam.z) as f32);
@@ -1296,11 +1405,6 @@ impl Maps {
                     self.key(key);
                 }
             }
-            Hold::Consent(action) => {
-                if off > gesture::SLOP || self.consent.hit(self.online.is_some(), x, y) != Some(action) {
-                    touch.hold = Hold::Nothing;
-                }
-            }
             Hold::Ways(row) => {
                 // a row is let go once the finger has left it; the list stays
                 if Self::way_at(x, y) != Some(row) {
@@ -1313,27 +1417,24 @@ impl Maps {
                     touch.hold = Hold::Nothing;
                 }
             }
-            Hold::Nothing => {}
+            Hold::Consent | Hold::Nothing => {}
         }
         self.touch = Some(touch);
     }
 
-    pub fn up(&mut self, x: f32, y: f32, now: Instant) {
+    fn up(&mut self, x: f32, y: f32, now: Instant) {
         if self.words_have(device::TOUCH_UP, x, y) {
             return;
         }
         let Some(touch) = self.touch.take() else { return };
         match touch.hold {
             Hold::Map => self.lift(&touch, x, y, now),
-            Hold::Consent(action) => {
-                if (x - touch.start.0).hypot(y - touch.start.1) <= gesture::SLOP
-                    && y < self.tray_top() && self.consent.hit(self.online.is_some(), x, y) == Some(action)
-                {
+            Hold::Consent => {
+                if (x - touch.start.0).hypot(y - touch.start.1) <= gesture::SLOP && self.online_hit(x, y) {
                     self.last_tap = None;
-                    if let (Action::Offline, Some(online)) = (action, &mut self.online) {
-                        online.pause();
-                    }
-                    self.consent.choose(action);
+                    self.typing = false;
+                    fp::feel::haptic("tick");
+                    self.consent.show(&self.fonts);
                 }
             }
             Hold::Pen => {
@@ -1560,53 +1661,165 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join("maps.openfreemap");
         maps.consent = Consent::open(file.clone());
-        let at = Instant::now();
-        let tap = |maps: &mut Maps, x, y| {
-            maps.down(x, y, at);
-            maps.up(x, y, at);
-            maps.advance(at);
+        let mut at = Instant::now();
+        let advance = |maps: &mut Maps, at: &mut Instant| {
+            for _ in 0..40 {
+                *at += Duration::from_millis(16);
+                maps.advance(*at);
+            }
+        };
+        let tap = |maps: &mut Maps, x, y, t_us, at| {
+            maps.touch(device::TOUCH_DOWN, x, y, t_us, at);
+            maps.touch(device::TOUCH_UP, x, y, t_us, at);
         };
 
         maps.stand(HOME);
         maps.advance(at);
         assert!(maps.online.is_none());
-        assert_eq!(maps.consent.hit(false, 220., 152.), None);
-        maps.stand(Point { lat: 52.37308, lon: 4.89255 });
-        maps.advance(at);
+        assert!(!maps.consent.touch(&maps.fonts, device::TOUCH_DOWN, 260., 750., 0));
+        let amsterdam = Point { lat: 52.37308, lon: 4.89255 };
+        maps.stand(amsterdam);
+        advance(&mut maps, &mut at);
         assert_eq!(maps.online.as_ref().unwrap().status, "");
-        assert_eq!(maps.consent.hit(true, 220., 152.), Some(Action::Allow));
-        maps.down(220., 152., at);
-        maps.moved(80., 152., at);
-        maps.up(220., 152., at);
-        assert!(!file.exists(), "dragging across the buttons cannot grant access");
-        tap(&mut maps, 80., 152.);
+        assert!(maps.online_hit(180., 616.));
+        assert!(!maps.online_hit(180., 446.), "the centre remains free to pan");
+        assert!(!file.exists());
+        tap(&mut maps, 180., 616., 0, at);
+        advance(&mut maps, &mut at);
+        assert!(!maps.needs_notice());
+        assert!(!file.exists(), "opening the sheet is not a decision");
+        tap(&mut maps, 180., 686., 0, at);
+        advance(&mut maps, &mut at);
+        assert!(!maps.needs_notice() && !maps.consent.allowed());
+        assert!(!file.exists(), "reading the privacy details leaves the choice open");
+        assert_eq!(maps.online.as_ref().unwrap().status, "");
+        let camera = maps.camera();
+        maps.touch(device::TOUCH_DOWN, 180., 637., 0, at);
+        maps.touch(device::TOUCH_MOVE, 220., 637., 0, at);
+        maps.touch(device::TOUCH_UP, 220., 637., 0, at);
+        assert_eq!(maps.camera(), camera, "a sheet gesture cannot pan the map");
+        tap(&mut maps, 90., 750., 0, at);
+        advance(&mut maps, &mut at);
+        assert_eq!(std::fs::read(&file).unwrap(), b"offline");
         maps.consent = Consent::open(file.clone());
-        assert_eq!(maps.consent.hit(true, 60., 64.), Some(Action::Review));
-        tap(&mut maps, 60., 64.);
+        assert!(maps.online_hit(180., 616.));
+        assert!(!maps.online_hit(324., 168.), "only one way to reopen the sheet");
+        maps.tray.set(TRAY);
+        assert!(!maps.online_hit(180., 616.), "no target under the open tray");
+        assert!(maps.online_hit(180., 262.));
+        maps.tray.set(PEEK);
+        tap(&mut maps, 180., 616., 0, at);
+        assert!(!maps.online_hit(180., 616.), "the sheet owns all touches");
+        advance(&mut maps, &mut at);
         assert!(!maps.consent.allowed(), "review is not consent");
-        assert_eq!(maps.online.as_ref().unwrap().status, "");
-        tap(&mut maps, 220., 152.);
+
+        // Ask uses wall time as well as the actual touch timestamp to guard against double taps.
+        std::thread::sleep(Duration::from_millis(360));
+        tap(&mut maps, 260., 750., 1, at);
+        assert_eq!(std::fs::read(&file).unwrap(), b"offline", "a tap queued before the sheet cannot grant access");
+        tap(&mut maps, 260., 750., device::monotonic_us(), at);
         assert!(Consent::open(file.clone()).allowed());
+        assert!(!maps.consent.allowed(), "wait for the sheet to leave before asking the OS");
+        assert_eq!(maps.online.as_ref().unwrap().status, "");
+        advance(&mut maps, &mut at);
         assert_eq!(maps.status(), "Network access is off", "the host has no OS grant");
+        assert!(!maps.online_hit(180., 616.));
+        assert!(!maps.online_hit(324., 168.));
         maps.stand(HOME);
         maps.advance(at);
         assert!(maps.online.is_none(), "local coverage still wins");
-        tap(&mut maps, 60., 64.);
-        assert!(!maps.consent.allowed() && !Consent::open(file).allowed());
+        assert!(!maps.needs_notice());
+        assert!(!maps.online_hit(324., 168.));
+        assert!(maps.consent.allowed() && Consent::open(file.clone()).allowed());
+
+        maps.stand(amsterdam);
+        advance(&mut maps, &mut at);
+        assert_eq!(maps.status(), "Network access is off", "saved consent still requires an OS grant");
+        maps.down(324., 168., at);
+        assert_eq!(maps.touch.as_ref().unwrap().hold, Hold::Map, "the area below the pen belongs to the map");
+        maps.up(324., 168., at);
+        assert!(maps.consent.allowed() && Consent::open(file).allowed());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Where the reference's "you" stands: the middle of Lastbook's Berlin set (os/earth.js, round 23).
     const HOME: Point = Point { lat: 52.52, lon: 13.405 };
 
-    /// Maps over the bundled map set, standing at the reference's home, with no handset under it.
-    fn town() -> Maps {
+    fn berlin(fix: Point) -> Maps {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/maps/berlin.vmap");
-        let places = Atlas::open(Path::new(path)).unwrap().places(HOME, REGION).unwrap();
-        let mut maps = Maps::with(Vec::new());
-        maps.place(places, HOME);
-        maps.fix = Some(HOME);
+        let mut maps = Maps::with(vec![Atlas::open(Path::new(path)).unwrap()]);
+        maps.stand(fix);
         maps
+    }
+
+    fn town() -> Maps {
+        berlin(HOME)
+    }
+
+    #[test]
+    fn coverage_can_change_inside_one_loaded_region() {
+        let mut maps = berlin(Point { lat: 52.543, lon: 13.409 });
+        let local = maps.ground.clone();
+        let region = maps.loaded.as_ref().unwrap().region;
+        assert!(!local.is_empty());
+        maps.look_at(0., 700., camera::FIRST);
+        maps.load(true);
+        assert!(maps.online.is_some());
+        assert_eq!(maps.loaded.as_ref().unwrap().region, region);
+        maps.look_at(0., 0., camera::FIRST);
+        maps.load(true);
+        assert!(maps.online.is_none());
+        assert!(Arc::ptr_eq(&local, &maps.ground), "return without reading the archive again");
+        maps.look_at(region.2, 0., camera::FIRST);
+        maps.load(true);
+        assert_ne!(maps.loaded.as_ref().unwrap().region, region, "outside the radius, load a new region");
+    }
+
+    #[test]
+    fn first_drag_past_berlin_offers_online_maps_without_opening_a_sheet() {
+        let _look = crate::worn();
+        let mut maps = berlin(Point { lat: 52.5301, lon: 13.409 });
+        maps.consent = Consent::open(std::path::PathBuf::new());
+        let start = Instant::now();
+        maps.down(177., 115., start);
+        maps.moved(177., 118.5, start + Duration::from_millis(100));
+        maps.moved(177., 617., start + Duration::from_secs(3));
+        maps.advance(start + Duration::from_secs(3));
+        assert!(maps.online.is_none(), "a drag keeps control until release");
+        let end = start + Duration::from_millis(3120);
+        maps.up(177., 617., end);
+        maps.advance(end);
+        let nearby = &maps.loaded.as_ref().unwrap().grounds[0];
+        assert!(!nearby.is_empty(), "the wider archive read still reaches Berlin");
+        assert_eq!(maps.online.as_ref().unwrap().status, "", "no network before consent");
+        assert!(!maps.online_hit(180., 616.), "an invisible notice cannot take a tap");
+        let entering = end + Duration::from_millis(80);
+        assert!(maps.advance(entering));
+        assert!(maps.notice.value > 0.0 && maps.notice.value < 1.0);
+        let halfway = maps.notice_frame().1;
+        let back = end + Duration::from_secs(2);
+        maps.advance(back);
+        assert!(maps.notice_frame().1 < halfway, "the notice rises above the tray");
+        assert!(maps.online_hit(180., 616.));
+        assert!(!maps.consent.allowed());
+
+        // The return drag starts on the notice. Include the distance before crossing slop.
+        let from = maps.camera();
+        maps.down(177., 617., back);
+        assert_eq!(maps.touch.as_ref().unwrap().hold, Hold::Consent);
+        maps.moved(177., 612., back + Duration::from_millis(16));
+        maps.moved(177., 580., back + Duration::from_millis(32));
+        maps.advance(back + Duration::from_millis(32));
+        assert!(!maps.online_hit(180., 616.), "a departing notice cannot take a tap");
+        assert!(maps.advance(back + Duration::from_millis(112)));
+        assert!(maps.notice.value > 0.0 && maps.notice.value < 1.0);
+        maps.moved(177., 115., back + Duration::from_secs(1));
+        let release = back + Duration::from_millis(1120);
+        maps.up(177., 115., release);
+        maps.advance(release);
+        assert!(((from.y - maps.camera().y) * from.z - 502.0).abs() < 0.1);
+        assert_eq!(maps.notice.value, 0.0);
+        assert!(maps.online.is_none() && maps.consent.can_offer(), "back on the installed map without a sheet");
     }
 
     fn groups(maps: &Maps) -> Vec<Vec<String>> {
@@ -1669,8 +1882,16 @@ mod tests {
         for i in 1..200u32 {
             let turn = f64::from(i) * 0.37;
             maps.look_at(2500.0 * turn.cos(), 1800.0 * (turn * 1.7).sin(), camera::FIRST);
-            let moving = maps.advance(start + Duration::from_millis(16) * i);
-            assert!(!moving, "nothing glides while the map is only moved");
+            maps.advance(start + Duration::from_millis(16) * i);
+            // Crossing an archive edge can animate the notice. Every disc must stay put.
+            for group in maps.gathering.groups() {
+                let at_rest = Glide::begin(group.many(), group.x, group.y);
+                for &member in &group.members {
+                    if let Some(glide) = maps.glides.get(&maps.shown[member]) {
+                        assert_eq!(*glide, at_rest);
+                    }
+                }
+            }
             assert_eq!(groups(&maps), before);
         }
         assert_eq!(maps.gathering.worked, 1, "worked out once for the step, not per frame");
