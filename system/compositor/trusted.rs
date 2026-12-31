@@ -546,10 +546,27 @@ impl Pass {
         if mib == 0 {
             return None;
         }
+        // Timed a slice at a time, the fastest slice taken: a slice the
+        // core spent partly on something else (another thread, an interrupt)
+        // would make each pass look dearer than it is, and a passcode get
+        // fewer passes than its second.
         let probe = kdf::PROBE_BLOCKS.min(mib * 1024);
-        let t = now_ns();
-        let _ = argon2::argon2id(b"calibrate", &[0x5a; 16], &[], &[], argon2::Params { kib: probe, passes: 1, lanes: 1 }, memory);
-        let ns = now_ns().saturating_sub(t) * kdf::PROBE_BLOCKS as u64 / probe as u64;
+        let slice = (probe / 8).max(1);
+        let mut job = argon2::Argon2::start(b"calibrate", &[0x5a; 16], &[], &[], argon2::Params { kib: probe, passes: 1, lanes: 1 })?;
+        let _ = job.step(memory, 2); // the first blocks (H0's), not timed
+        let mut fastest = u64::MAX;
+        loop {
+            let (left, t) = (job.left(), now_ns());
+            let done = job.step(memory, slice).is_some();
+            let filled = left - job.left();
+            if filled >= slice as u64 {
+                fastest = fastest.min(now_ns().saturating_sub(t) / filled);
+            }
+            if done {
+                break;
+            }
+        }
+        let ns = fastest.saturating_mul(kdf::PROBE_BLOCKS as u64);
         Some(kdf::Cost::Argon2id { mib, passes: kdf::passes_for(ns, mib) }.code())
     }
     fn memory_blocks(&self) -> usize {

@@ -847,7 +847,13 @@ if "trusted ui: unlocked" in everything()[start:]:
     fail("a wrong passcode unlocked the phone")
 time.sleep(0.45)
 enter("1357")
+checked = time.monotonic()
 until("the passcode unlocks", lambda: "trusted ui: unlocked" in everything()[start:], 60)
+# What the passcode costs here (emulated: slower than the phone, and the
+# passes were timed on this same emulated core): its Argon2id parameters and
+# the time from OK to unlocked, polled.
+kdf = [line for line in everything()[start:].splitlines() if "trusted ui: passcode KDF" in line]
+print(f"AArch64 passcode: {kdf[-1].split('KDF ', 1)[1] if kdf else 'no KDF line'}; unlocked {time.monotonic() - checked:.2f} s after OK", file=sys.stderr)
 time.sleep(0.25)
 if px(2, 2) == ACCENT:
     fail("the lock screen stayed after the passcode")

@@ -1325,11 +1325,20 @@ fn a_new_passcode_is_argon2id_and_one_needing_more_memory_says_so() {
     // The calibration: this build's memory or what was lent, passes within bounds.
     let mut t = 0u64;
     let cost = p.calibrate(&mut || {
-        t += 50_000_000;
+        t += 10_000_000;
         t
     });
-    // (1,024 blocks probed in 50 ms: 50 ms a pass over 1 MiB, 20 to the second)
-    assert_eq!(cost.map(kdf::Cost::decode), Some(kdf::Cost::Argon2id { mib: 1, passes: 20 }));
+    // (each 128-block slice of the probe "takes" 10 ms: 80 ms a pass over 1 MiB, 12 to the second)
+    assert_eq!(cost.map(kdf::Cost::decode), Some(kdf::Cost::Argon2id { mib: 1, passes: 12 }));
+    // A slice the core spent elsewhere does not count: the fastest one does.
+    let mut calls = 0u64;
+    let mut t = 0u64;
+    let cost = p.calibrate(&mut || {
+        calls += 1;
+        t += if calls == 4 { 5_000_000_000 } else { 10_000_000 };
+        t
+    });
+    assert_eq!(cost.map(kdf::Cost::decode), Some(kdf::Cost::Argon2id { mib: 1, passes: 12 }));
     assert_eq!(Pass::new().calibrate(&mut || 0), None, "no memory, no Argon2id");
     // A passcode set with 2 MiB on a build that has 1: refused before anything is asked.
     v.pin = Some(([9; 32], [7; 16], 0x8000_0200 | 1, false));
