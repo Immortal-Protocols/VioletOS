@@ -4,11 +4,15 @@
 //! path and compiled unchanged. What is written here is only what joins
 //! them where the phone's join cannot be built for a host:
 //!
-//!   - runtime/open/mod.rs, syscall.rs, device.rs, sockets.rs, net.rs,
-//!     trusted_ui.rs, data.rs and guard.rs reach
-//!     memory at fixed 32-bit addresses (the pool at 0x2000_0000, the
-//!     framebuffer, the shared pages) or seL4 directly, so they are not
-//!     here. `Runtime` below is the stand-in for mod.rs's: it has the fields
+//!   - Six files, runtime/open/mod.rs, syscall.rs, device.rs, sockets.rs,
+//!     trusted_ui.rs and guard.rs, reach memory at fixed 32-bit addresses
+//!     (the pool at 0x2000_0000, the framebuffer, the shared pages) or seL4
+//!     directly, so they are not here. (net.rs and data.rs are built, for
+//!     the bridges that run them: ../netbridge.rs and ../filebridge.)
+//!   - state.rs and file.rs hold the types that were in mod.rs and
+//!     device.rs. They have no hardware in them, but their fields name
+//!     types of the six files, so they are not here yet either. `Runtime`,
+//!     `App` and `File` below are the stand-ins: `Runtime` has the fields
 //!     the shipped `impl Runtime` blocks use (manifest.rs is one, built
 //!     unchanged against it).
 //!   - `front.rs` is the stand-in for syscall.rs's dispatch: the same Linux
@@ -17,8 +21,11 @@
 //!     a host test cannot vouch for: targets/qemu/test_system.py runs the
 //!     real dispatch.
 //!
-//! When a file moves out of that list (its fixed addresses go behind a
-//! function), add it to `shipped!` and delete its stand-in.
+//! When a file can be built here (its fixed addresses go behind a
+//! function, its field types are here), add it to `shipped!` and delete its
+//! stand-in. The order they can join in: file.rs (for `File`), state.rs
+//! (for `App` and `Runtime`), guard.rs, sockets.rs, syscall.rs (which
+//! deletes front.rs), trusted_ui.rs, and device.rs last.
 pub use crate::kernel::{pool, sys};
 use crate::kernel::clock;
 use alloc::string::String;

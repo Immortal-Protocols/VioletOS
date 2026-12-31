@@ -15,7 +15,7 @@ The refactor has one aim: **make the part that must be proved small, and make th
 2. **One parse.** Bytes and text from an app become a typed value once. The check and the action both take that value.
 3. **Permission is a value.** Only the check can make it, and the function that acts cannot be called without it. A forgotten check is then a compile error, so proving the check covers every caller.
 
-Nine guarantees say what the proofs are for. Eleven steps in six phases follow, ordered by what the guarantees need. The mechanical split of `mod.rs` (step 3) should land before the runtime split's step 2.
+Nine guarantees say what the proofs are for. Eleven steps in six phases follow, ordered by what the guarantees need. The mechanical split of `mod.rs` (step 3) should land before the runtime split's step 2. The split itself is done in the first pull request. Building the dispatch in the host tests follows it, one file at a time.
 
 ## Guarantees
 
@@ -66,7 +66,7 @@ P5 is a second line. The services enforce the contract (M3) and `cap_verify` pro
 | Lines in methods on `Runtime` | 17,272 (26%), in 17 files |
 | Largest of those | `syscall.rs` 4,458, `device.rs` 3,500, `mod.rs` 3,266, `sockets.rs` 1,546 |
 | Fields in `Runtime` / `App` | about 60 / 23 |
-| Files the host tests cannot build | 8: `mod.rs`, `syscall.rs`, `device.rs`, `sockets.rs`, `net.rs`, `trusted_ui.rs`, `data.rs`, `guard.rs` |
+| Files the host tests cannot build | 6: `mod.rs`, `syscall.rs`, `device.rs`, `sockets.rs`, `trusted_ui.rs`, `guard.rs`. (`net.rs` and `data.rs` are built already, for the bridges that run them) |
 | Hand-written stand-ins for them in `tests/integration/open` | 2,886 lines |
 | Clock reads (`sys::now_ns`) | 256, of which 124 are in `syscall.rs`, `device.rs` and `mod.rs` |
 | `unsafe` / `static mut` | 410 / 109 lines, mostly in `scanout.rs`, `sys.rs`, `mod.rs`, `pixels.rs`, `data.rs` |
@@ -78,7 +78,9 @@ Three things follow from this.
 
 **The stand-ins are the gap.** [tests/integration/open/mod.rs](../tests/integration/open/mod.rs) says so itself: `front.rs` copies the system call dispatch, and "it is the part a host test cannot vouch for". A proof attached to a copy proves the copy.
 
-**`mod.rs` is why the others cannot be built.** I added the unbuilt files to the host test crate as an experiment. It stopped at 530 unresolved names before type checking. Nearly all were the types `mod.rs` defines (`Runtime`, `App`, `Wait`, `Outcome`, `FileRef`, `Gate`) and the kernel calls in `sys.rs`. `mod.rs` holds those types in the same file as the boot code, the serve loop and fixed addresses. `guard.rs` is the cheapest case: 12 of its 15 uses of `sys` are the clock.
+**`mod.rs` is why the others cannot be built.** I added the unbuilt files to the host test crate as an experiment. It stopped at 530 unresolved names before type checking. Nearly all were the types `mod.rs` defines (`Runtime`, `App`, `Wait`, `Outcome`, `FileRef`, `Gate`) and the kernel calls in `sys.rs`. `mod.rs` held those types in the same file as the boot code, the serve loop and fixed addresses. They are now in `state.rs`, and the open-file types of `device.rs` in `file.rs`.
+
+**The split is needed but is not enough.** `Runtime`, `App`, `Thread` and `Wait` have fields whose types the host's build of the Open Runtime does not have (`device.rs` `Shell` and `Surface`, `net::Net`, `guard.rs` `ScoreLink`, and about ten more). `guard.rs` looked like the cheapest case, since 13 of its 15 uses of `sys` are the clock, but it also needs the shipped `App` and `Runtime` on the host. So the files join the host build in an order, given under step 3.
 
 **Whole-dispatch proofs are out of reach.** `Runtime` holds strings, vectors and shared cells. Kani is bounded and pays heavily for each. So the proofs go on the cores, and the types carry them to the callers.
 
@@ -110,7 +112,17 @@ No guarantee lands here. These make every later proof a proof of the code the ph
 | --- | --- | --- | --- | --- |
 | 1 | **Run what is written.** The 15 `tests/formal` Kani proofs run in `runtime-proofs.yml`, started by changes to the files they cover (RFC V1) | All 15 pass in CI. They have never run, so expect to fix some | Workflow, `tests/formal` | None |
 | 2 | **Pass the time in.** A rule module takes the time as an argument. The glue (methods on `Runtime`) and the hardware edge read the clock at the point they do today and hand it over, one hop | No rule module reads the clock. Code that measures keeps its own read | `hotswap.rs`, `wifi.rs`, `overlay.rs`, `appstore.rs`, and one line at each caller | Few |
-| 3 | **Split `mod.rs`.** Its types go to a file with no hardware in it. Boot, the serve loop and fixed addresses stay. The host tests then build the real `guard.rs`, `syscall.rs` and `sockets.rs` | `front.rs` is deleted and the host tests pass on the shipped dispatch | `mod.rs`, `tests/integration/open` | 12 |
+| 3 | **Split `mod.rs`.** Its types go to `state.rs`, a file with no hardware in it, the open-file types of `device.rs` go to `file.rs`, and the error numbers to `errno.rs`, which the host tests build. Boot, the serve loop and fixed addresses stay. The host tests then take the shipped files one at a time, in the order below | The split: done in the first pull request, as pure moves. The host build: `front.rs` is deleted and the host tests pass on the shipped dispatch | `mod.rs`, `device.rs`, `syscall.rs`, `tests/integration/open` | 12 |
+
+The order in which the shipped files can join the host build, with what each replaces and needs:
+
+1. `file.rs` replaces the stand-in `File`. It needs `front.rs` ported to `Kind`, a host `usb_serial::Port`, and `data::hclose` in the host's `data`.
+2. `state.rs` replaces the stand-in `App` and `Runtime`. It needs the types its fields name.
+3. `guard.rs`. The fake `sys` gains `tcb_suspend` and `tcb_resume`.
+4. `sockets.rs`, with the Open Runtime's `net` pointed at the net bridge's.
+5. `syscall.rs`, which deletes `front.rs`. The fake `sys` gains about 25 names.
+6. `trusted_ui.rs`.
+7. `device.rs`, last, after its camera, fingerprint, microphone, PCM and drawing parts are cut out.
 
 ### Phase 2: hostile input (G4, and the bundle half of G8)
 
@@ -171,7 +183,7 @@ Steps 1, 4 and the first half of 2 can start now. Step 3 is a move of code with 
 
 ## What this does not give
 
-- A proof of the whole runtime. The glue stays trusted. It is held in by types, and by tests that run the real thing after step 3.
+- A proof of the whole runtime. The glue stays trusted. It is held in by types, and by tests that run the real thing once step 3's host build is done.
 - Anything about the `unsafe` at the edge, `sel4.c`, timing, or two cores racing.
 - Anything about the services. Each proof assumes they answer as their contract says.
 - Unbounded proofs. Kani checks up to a stated size. Where a bound is chosen, the proof's notes must say why it is enough.
