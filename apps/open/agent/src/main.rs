@@ -1149,6 +1149,8 @@ impl Agent {
                 }
             }
             0x33 => self.locomo.part(body),
+            // A piece of an app's speech clip (llm.rs).
+            0x25 => self.llm.piece(body),
             0x32 if self.shield_requested && self.shield_on && body.len() <= 512 => {
                 violet::sys(&format!("shield-agent push {}", secure::hex(body)));
             }
@@ -1277,9 +1279,10 @@ impl Agent {
                 if let Some(message) = v["message"].as_str() { self.locomo.status(message); }
             }
             "locomo_status" | "locomo_track" | "locomo_end" => self.locomo.record(&v),
-            "llm_delta" | "llm_status" | "llm_result" => self.llm.answer(&v),
+            "llm_delta" | "llm_status" | "llm_result" | "tts_status" | "tts_clip" | "tts_result" => self.llm.answer(&v),
             "glass_resp" | "glass_chunk" | "glass_end" => self.glass.answer(&v),
             "llm_available" => self.llm.available = v["enabled"] == true,
+            "tts_available" => self.llm.speech = v["enabled"] == true,
             "voice_status" => {
                 if !self.voice_ack || self.muted || !self.home_session
                     || v["request"].as_u64() != Some(self.voice_request as u64) { return }
@@ -1307,6 +1310,7 @@ impl Agent {
                 self.typed_retry_at = None;
                 self.flush_pending_send();
                 self.llm.available = v["llm"] == true;
+                self.llm.speech = v["tts"] == true;
                 self.locomo.set_available(v["locomo"] == true);
                 self.locomo.set_endpoint(&v);
                 if let Some(request) = self.locomo.resume() {
@@ -1560,7 +1564,11 @@ impl Agent {
     fn llm_request(&mut self, r: llm::Request) {
         match self.llm.start(&r, self.session.is_some()) {
             Ok((id, msg, parts)) => {
-                println!("agent: model request {id} from {} ({} image bytes)", r.app, r.images.iter().map(|i| i.data.len()).sum::<usize>());
+                if msg["t"] == "tts" {
+                    println!("agent: speech request {id} from {} ({} lines)", r.app, msg["lines"].as_array().map_or(0, |l| l.len()));
+                } else {
+                    println!("agent: model request {id} from {} ({} image bytes)", r.app, r.images.iter().map(|i| i.data.len()).sum::<usize>());
+                }
                 self.send_json(msg);
                 for part in parts {
                     self.send(0x40, &part);
@@ -3492,8 +3500,8 @@ fn main() {
                 Msg::Phone(..) => {}
                 Msg::Llm(r) => a.llm_request(r),
                 Msg::LlmCancel(id) => {
-                    if a.llm.cancel(id) {
-                        a.send_json(json!({"t": "llm_cancel", "id": id}));
+                    if let Some(m) = a.llm.cancel(id) {
+                        a.send_json(m);
                     }
                 }
                 Msg::Glass(r) => {

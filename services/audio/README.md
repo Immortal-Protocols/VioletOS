@@ -27,6 +27,8 @@ On AArch64, Settings selects the local output (which follows the jack) or an enc
 
 A manual switch to the local output keeps playback going. On a lost private route the Open Runtime first interrupts writers and sends a media loss event, then Audio discards the mix before re-enabling local playback. A subsequent reconnect waits for the discard acknowledgement. It never resumes a track on its own. Music opts into media events with `AUDIO_IOC_MEDIA` on its own audio descriptor and supplies the interruption token on an explicit resume. An old token cannot resume a newer interruption. Ordinary interrupted streams receive EPIPE and can open a new stream.
 
+Ducking (`AUDIO_IOC_DUCK`) happens in the Open Runtime's mix, before the ring: Audio, and so the A2DP stream, only ever sees the mixed result ([runtime/open/README.md](../../runtime/open/README.md), Sound). A voice over music therefore stays on A2DP at full quality: the microphone is always the phone's own, so a headset is never moved to HFP to speak.
+
 ## Try it
 
 For Bluetooth, use the [QEMU stereo sink](../bluetooth/README.md#qemu-stereo-sink) to capture the encoded stream and send headset controls. Test a manual output change and a dropped link during playback. Only the latter should pause the track.

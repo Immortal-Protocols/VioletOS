@@ -42,11 +42,13 @@ pub enum Kind {
     Screen,
     /// 48 kHz s16 PCM to the Audio service; `pending` holds a partial frame,
     /// `at` the stream's place in the ring, where its next frame is mixed in
-    /// (pcmmix.rs; None until it first writes).
+    /// (pcmmix.rs; None until it first writes). `stream` names it among the
+    /// streams that duck (AUDIO_IOC_DUCK); its duck ends with the description.
     Audio {
         channels: u32,
         pending: Vec<u8>,
         at: Option<u32>,
+        stream: AudioStream,
         #[cfg(target_arch = "aarch64")]
         media: bool,
         #[cfg(target_arch = "aarch64")]
@@ -798,10 +800,57 @@ fn pcm_room(at: Option<u32>) -> u32 {
     }
     super::pcmmix::room(at, written, played, PCM_FRAMES)
 }
+/// The streams that duck the others (pcmmix.rs `Ducks`). The runtime serves
+/// one call at a time, and only it writes the ring.
+static mut DUCKS: super::pcmmix::Ducks = super::pcmmix::Ducks::new();
+fn ducks() -> &'static mut super::pcmmix::Ducks {
+    unsafe { &mut *core::ptr::addr_of_mut!(DUCKS) }
+}
+/// The next audio descriptor's number among the streams.
+static NEXT_STREAM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// An audio descriptor's number among the streams. When the last reference
+/// to the description goes (close, exit), its duck ends with it.
+pub struct AudioStream(u32);
+
+impl AudioStream {
+    pub fn new() -> AudioStream {
+        AudioStream(NEXT_STREAM.fetch_add(1, core::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Drop for AudioStream {
+    fn drop(&mut self) {
+        let ducks = ducks();
+        if !ducks.is_empty() {
+            ducks.release(self.0, pcm_heads().0);
+        }
+    }
+}
+
+/// AUDIO_IOC_DUCK from `stream`, whose next frame goes at `at`: the other
+/// streams down to `gain` (Q15), or back up from 32767 on. False when too
+/// many streams duck already.
+pub fn audio_duck(stream: &AudioStream, at: Option<u32>, gain: u32) -> bool {
+    let (written, played) = pcm_heads();
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+    // The ring is this runtime's to write; Audio only reads it.
+    let ring = unsafe { core::slice::from_raw_parts_mut(PCM_RING, PCM_FRAMES as usize) };
+    let done = ducks().duck(ring, written, played, stream.0, at, gain);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    done
+}
+
+/// The route was lost: every duck ends, so what plays next on the new route is at full level.
+pub fn audio_route_lost() {
+    ducks().release_all(pcm_heads().0);
+}
+
 /// Mix whole frames from `data` (after any partial frame left over) into the
-/// ring at the stream's position `at` (pcmmix.rs). Returns the bytes taken,
-/// which may be fewer than given when the stream's room runs out.
-pub fn audio_write(channels: u32, pending: &mut Vec<u8>, at: &mut Option<u32>, data: &[u8]) -> usize {
+/// ring at the stream's position `at` (pcmmix.rs), brought down where other
+/// streams duck. Returns the bytes taken, which may be fewer than given when
+/// the stream's room runs out.
+pub fn audio_write(stream: &AudioStream, channels: u32, pending: &mut Vec<u8>, at: &mut Option<u32>, data: &[u8]) -> usize {
     let (mut written, played) = pcm_heads();
     core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     // The ring is this runtime's to write; Audio only reads it.
@@ -811,7 +860,9 @@ pub fn audio_write(channels: u32, pending: &mut Vec<u8>, at: &mut Option<u32>, d
         let bytes = super::pcmmix::room(*at, written, played, 48 * 60) as usize * channels as usize * 2;
         &data[..data.len().min(bytes.saturating_sub(pending.len()))]
     } else { data };
-    let take = super::pcmmix::write(ring, &mut written, played, at, channels, pending, data);
+    let ducks = ducks();
+    ducks.settle(played);
+    let take = super::pcmmix::write_ducked(ring, &mut written, played, at, channels, pending, data, ducks, stream.0);
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     unsafe { PCM_HEADER.add(2).write_volatile(written) };
     take
@@ -2563,8 +2614,8 @@ impl Runtime {
             v
         };
         let mut f = f.borrow_mut();
-        let Kind::Audio { channels, pending, at, .. } = &mut f.kind else { return EBADF };
-        audio_write(*channels, pending, at, &data) as i32
+        let Kind::Audio { channels, pending, at, stream, .. } = &mut f.kind else { return EBADF };
+        audio_write(stream, *channels, pending, at, &data) as i32
     }
 
     /// Only the authentic executable built into the image can carry the

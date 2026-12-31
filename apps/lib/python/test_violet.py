@@ -266,6 +266,67 @@ class Llm(unittest.TestCase):
         self.assertEqual(e.exception.code, "unavailable", "the fake screen has no Agent")
 
 
+class Speak(unittest.TestCase):
+    """violet.speak against a stand-in Agent on a socket pair."""
+
+    def agent(self, replies):
+        import socket
+        import threading
+        app, agent = socket.socketpair()
+        self.seen = {}
+
+        def serve():
+            n = int.from_bytes(agent.recv(4, socket.MSG_WAITALL), "little")
+            self.seen["header"] = json.loads(agent.recv(n, socket.MSG_WAITALL))
+            for r in replies:
+                b = json.dumps(r).encode()
+                agent.sendall(len(b).to_bytes(4, "little") + b)
+            agent.close()
+        threading.Thread(target=serve, daemon=True).start()
+        fd = os.dup(app.fileno())
+        app.close()
+        violet._agent_open = lambda: fd
+
+    def setUp(self):
+        self.real = violet._agent_open
+
+    def tearDown(self):
+        violet._agent_open = self.real
+
+    def test_clips_arrive_in_order_of_their_lines(self):
+        heard, seen = [], []
+        self.agent([{"t": "status", "message": "Speaking"},
+                    {"t": "clip", "i": 1, "rate": 24000, "format": "mulaw", "data": "/38A"},
+                    {"t": "clip", "i": 0, "rate": 24000, "format": "mulaw", "data": ""},
+                    {"t": "done", "count": 2}])
+        clips = violet.speak(["Ten seconds.", "Go!"], on_clip=lambda i, c: seen.append(i), on_status=heard.append)
+        self.assertEqual(clips, [b"", b"\xff\x7f\x00"])
+        self.assertEqual((seen, heard), ([1, 0], ["Speaking"]))
+        self.assertEqual(self.seen["header"], {"speak": ["Ten seconds.", "Go!"]})
+
+    def test_bad_lines_and_errors(self):
+        for lines, code in (([], "invalid"), (["  "], "invalid"), (["x" * 241], "too_large"), (["x"] * 49, "too_large")):
+            with self.assertRaises(violet.AgentError) as e:
+                violet.speak(lines)
+            self.assertEqual(e.exception.code, code)
+        self.agent([{"t": "error", "code": "unavailable", "message": "no voice"}])
+        with self.assertRaises(violet.AgentError) as e:
+            violet.speak(["Go"])
+        self.assertEqual(e.exception.code, "unavailable")
+        self.agent([{"t": "clip", "i": 0, "format": "mulaw", "data": "abc"}])
+        with self.assertRaises(violet.AgentError) as e:
+            violet.speak(["Go"])
+        self.assertEqual(e.exception.code, "failed")
+
+    def test_speech_pcm_is_48_khz_stereo(self):
+        import struct
+        pcm = violet.speech_pcm(b"\xff\x00\x80")
+        self.assertEqual(len(pcm), 3 * 8)
+        self.assertEqual(struct.unpack("<4h", pcm[:8]), (0, 0, 0, 0))
+        self.assertEqual(struct.unpack("<4h", pcm[8:16]), (-32124,) * 4)
+        self.assertEqual(struct.unpack("<h", pcm[16:18])[0], 32124)
+
+
 
 class Lists(unittest.TestCase):
     """violet.List: the same rules as the Rust SDK's faceplate::list."""

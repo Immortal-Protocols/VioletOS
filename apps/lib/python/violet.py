@@ -733,6 +733,74 @@ def llm(prompt, system=None, images=None, schema=None, max_tokens=None, on_statu
         os.close(fd)
 
 
+SPEAK_RATE = 24000
+
+
+def speak(lines, on_clip=None, on_status=None):
+    """The app's own lines in Violet's voice, rendered on the paired Mac
+    without the model (the user's chosen voice). Needs `caps: llm`, like llm().
+    At most 48 lines of at most 240 characters, 6000 in all.
+
+    Returns one clip per line, in order: G.711 µ-law bytes at SPEAK_RATE
+    (24 kHz) mono. on_clip(index, clip) hears each as it arrives;
+    speech_pcm(clip) makes one ready for play(). Raises AgentError.
+
+        clips = violet.speak(["Ten seconds.", "Last set."])
+        violet.play(violet.speech_pcm(clips[0]))
+    """
+    lines = list(lines)
+    if not lines or any(not isinstance(t, str) or not t.strip() for t in lines):
+        raise AgentError("invalid", "Each line must be text.")
+    if len(lines) > 48 or any(len(t) > 240 for t in lines) or sum(len(t) for t in lines) > 6000:
+        raise AgentError("too_large", "At most 48 lines of 240 characters, 6000 in all.")
+    import base64
+    import binascii
+    clips = [None] * len(lines)
+    fd = _agent_open()
+    try:
+        body = _json().dumps({"speak": lines}).encode()
+        _write_all(fd, struct.pack("<I", len(body)) + body)
+        while True:
+            (n,) = struct.unpack("<I", _read_exact(fd, 4))
+            msg = _json().loads(_read_exact(fd, n))
+            t = msg.get("t")
+            if t == "clip":
+                i = msg.get("i")
+                if type(i) is not int or not 0 <= i < len(lines) or msg.get("format") != "mulaw":
+                    raise AgentError("failed", "The Agent sent a clip that cannot be read.")
+                try:
+                    clips[i] = base64.b64decode(msg.get("data", ""), validate=True)
+                except (binascii.Error, ValueError):
+                    raise AgentError("failed", "The Agent sent a clip that cannot be read.")
+                if on_clip:
+                    on_clip(i, clips[i])
+            elif t == "done":
+                return clips
+            elif t == "error":
+                raise AgentError(msg.get("code", "failed"), msg.get("message", "The Agent could not speak."))
+            elif t == "status" and on_status:
+                on_status(msg.get("message", ""))
+    finally:
+        os.close(fd)
+
+
+_ULAW = None
+
+
+def speech_pcm(clip):
+    """A speak() clip (24 kHz µ-law) as play() takes it: 48 kHz stereo 16-bit."""
+    global _ULAW
+    if _ULAW is None:
+        table = []
+        for u in range(256):
+            u = ~u & 0xFF
+            mag = (((u & 0x0F) << 3) + 0x84) << ((u >> 4) & 7)
+            v = (0x84 - mag) if u & 0x80 else (mag - 0x84)
+            table.append(struct.pack("<hhhh", v, v, v, v))
+        _ULAW = table
+    return b"".join(_ULAW[b] for b in clip)
+
+
 def _data_dir():
     if FAKE:
         d = os.environ.get("VIOLET_FAKE_DATA") or os.path.join(os.environ.get("TMPDIR", "/tmp"), "violet-data")
@@ -811,6 +879,29 @@ def play(pcm):
     sent = 0
     while sent < len(pcm):
         sent += os.write(_audio, pcm[sent:sent + 16384])
+
+
+# ---- ducking (AUDIO_IOC_DUCK, API level 2) ----
+
+def duck(gain=0.25):
+    """Bring every other app's sound down to gain (0 to 1) under what play()
+    queues next; duck(1) lets it back up. The duck ends by itself when this
+    app ends, and after 30 s unless asked again. False where the system
+    cannot duck (API level 1): play on without it."""
+    if FAKE:
+        return False
+    play(b"")
+    if _audio < 0:
+        return False
+    try:
+        import fcntl
+        q15 = 32767 if not gain < 1 else int(32767 * max(0.0, gain))
+        fcntl.ioctl(_audio, 0x5613, q15)
+        return True
+    except (ImportError, OSError):
+        return False
+
+# ---- end of ducking ----
 
 
 def beep(freq=880, ms=120, volume=0.3):
