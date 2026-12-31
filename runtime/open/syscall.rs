@@ -1045,13 +1045,13 @@ impl Runtime {
                 // Violet Shield. A folder that exists changes nothing and keeps its EEXIST.
                 if self.fs.stat(&p).is_none() { if let Some(o) = self.gate_change(i, &p) { return o; } }
                 // Policy (manifest.rs): a folder the app can see keeps its EEXIST.
-                let seen = self.fs.stat(&p).is_some() && self.path_allowed(i, &p, false).is_ok();
+                let seen = self.fs.stat(&p).is_some() && self.see(i, &p).is_ok();
                 // As on Linux, a name that exists is EEXIST before any write
                 // permission: `mkdir -p` (Ladybird's Core::Directory::create)
                 // makes every parent and expects EEXIST for /data itself, which
                 // the file bridge would refuse as a write.
                 if seen { return Done(EEXIST); }
-                if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); }
+                if let Err(e) = self.change(i, &p) { return Done(e); }
                 if let Err(e) = self.tmp_grow(i, &p, 0) { return Done(e); }
                 let who = self.who(i, &p);
                 Done(match self.fs.mkdir_as(&who, &p) { Ok(()) => 0, Err(e) => e })
@@ -1064,7 +1064,7 @@ impl Runtime {
                 };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
                 if let Some(o) = self.gate_change(i, &p) { return o; } // Violet Shield
-                if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); } // policy (manifest.rs)
+                if let Err(e) = self.change(i, &p) { return Done(e); } // policy (manifest.rs)
                 let who = self.who(i, &p);
                 let kept = match self.keep_open(i, &p, dir) {
                     Ok(k) => k,
@@ -1147,7 +1147,7 @@ impl Runtime {
                 };
                 // Violet Shield: truncate by path never went through open().
                 if matches!(n, 92 | 193) { if let Some(o) = self.gate_change(i, &path) { return o; } }
-                if matches!(n, 92 | 193) { if let Err(e) = self.path_allowed(i, &path, true) { return Done(e); } } // policy
+                if matches!(n, 92 | 193) { if let Err(e) = self.change(i, &path) { return Done(e); } } // policy
                 // ...and by descriptor only if it was opened for writing (the rules are asked again).
                 if matches!(n, 93 | 194) {
                     let flags = self.file(i, a[0] as i32).map_or(0, |f| f.borrow().flags);
