@@ -6124,8 +6124,28 @@ fn all_of_it_comes_into_focus_together() {
 /// being there"). Whatever goes on beside the camera meanwhile, whichever edge it has, however it comes and goes, and while the application under it draws its own right half: the black hangs from the glass's upper edge without
 /// a hole; it is the same on both sides; what a word stands in is there from the first picture to the last, and never parts from it and comes again; and nothing of the picture before is left on the glass.
 /// (The slim one was all that was drawn as long as there was any of it: the black round "Building" got as small as the camera with it, and all of it was there again at once, a moment after.)
+/// (A test for each way it goes, so that they can go at the same time.)
 #[test]
-fn both_halves_of_it_are_there_in_every_picture() {
+fn both_halves_of_it_are_there_in_every_picture_touched_beside() {
+    both_halves_of_it_are_there_in_every_picture("touched beside");
+}
+#[test]
+fn both_halves_of_it_are_there_in_every_picture_thrown_up() {
+    both_halves_of_it_are_there_in_every_picture("thrown up");
+}
+#[test]
+fn both_halves_of_it_are_there_in_every_picture_home() {
+    both_halves_of_it_are_there_in_every_picture("Home");
+}
+#[test]
+fn both_halves_of_it_are_there_in_every_picture_caught() {
+    both_halves_of_it_are_there_in_every_picture("caught");
+}
+#[test]
+fn both_halves_of_it_are_there_in_every_picture_something_in_it_opened() {
+    both_halves_of_it_are_there_in_every_picture("something in it opened");
+}
+fn both_halves_of_it_are_there_in_every_picture(way: &str) {
     let _look = worn();
     let page: Vec<Color> = (0..720 * 1600).map(|i| if i / 720 % 60 < 4 { 0xffb0_b0b0 } else { 0xfff4_f4f4 }).collect();
     // how deep the black is in every column; and that there is no hole in it
@@ -6152,91 +6172,89 @@ fn both_halves_of_it_are_there_in_every_picture() {
     };
     for (slim, wave) in FORMS {
         for beside in ["nothing", "a word", "two at once"] {
-            for way in ["touched beside", "thrown up", "Home", "caught", "something in it opened"] {
-                let mut p = Phone::new();
-                (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
-                p.news("front /apps/maps");
-                if beside != "nothing" {
-                    p.say("work", Say::note("Tide Table", "Violet makes it").sign("made").share(40, "Building").opens("/apps/agent"));
-                }
-                if beside == "two at once" {
-                    p.say("agent", Say::word("Thinking", With::Dots).opens("/apps/agent"));
-                }
-                p.run(3.0);
-                p.idles();
-                p.on_glass(&page);
-                let word = deep(&p, "the word");
-                let (mut n, mut was) = (0, 0);
-                let mut look = |p: &mut Phone, what: &str| {
-                    n += 1;
-                    // (not while that is being read, or out of focus: then it is laid a little later)
-                    if n % 3 == 0 && p.p.hazed == 0 {
-                        let to = 0xffc0_c0c0 + n % 7;
-                        p.whole.as_mut().unwrap().drew(Rect::new(360, 200, 720, 700), |px| (200..700).for_each(|y| px[y * 720 + 360..(y + 1) * 720].fill(to)));
-                    }
-                    p.frame();
-                    let what = format!("slim {slim}, wave {wave}, {beside}, {way}, {what} {n}");
-                    let now = deep(p, &what);
-                    if beside != "two at once" {
-                        // (a finger beside the middle has it lean to that side)
-                        let lean = 2.0 * p.e.liquid.cloth.belly().off.abs() + 3.0;
-                        let (l, r) = ((0..360).map(|x| now[x]).sum::<usize>() as f32 / 360.0, (360..720).map(|x| now[x]).sum::<usize>() as f32 / 360.0);
-                        assert!((l - r).abs() < 1.0 + 2.0 * lean, "{what}: {l} at the left, {r} at the right");
-                    }
-                    // (what stands beside the camera is black all the time, as deep as it is there: no column of it gets bare)
-                    let bare = (0..720).filter(|&x| word[x] > 60 && now[x] < 60).count();
-                    // (as it is pulled down what hangs there draws itself together, a little with each picture)
-                    assert!(if p.e.open || p.e.finger_is_down() { bare < was + 90 } else { bare <= was }, "{what}: {bare} columns of what stands beside the camera are bare, after {was}");
-                    was = bare;
-                    assert!(p.whole.as_mut().unwrap().left_over().is_empty(), "{what}: something was left over");
-                    // (painted a part at a time it is what it is painted at once)
-                    let mut all = vec![0; 720 * 1600];
-                    p.p.paint(&p.e, &mut all, Rect::new(0, 0, 720, 1600));
-                    assert!(all == p.out, "{what}: a part of it was not painted");
-                };
-                p.event(TOUCH_DOWN, 184.0, 6.0, 1);
-                for i in 1..=30 {
-                    p.event(TOUCH_MOVE, 184.0, 6.0 + 9.0 * i as f32, 0);
-                    look(&mut p, "pulled");
-                }
-                p.event(TOUCH_UP, 184.0, 276.0, 0);
-                (0..70).for_each(|_| look(&mut p, "opened"));
-                assert!(p.e.open && p.e.stands() == 1.0);
-                match way {
-                    "touched beside" => {
-                        p.event(TOUCH_DOWN, 180.0, 720.0, 0);
-                        look(&mut p, "a finger");
-                        p.event(TOUCH_UP, 180.0, 720.0, 0);
-                    }
-                    "something in it opened" => p.e.close(),
-                    _ => {
-                        // (Home: a finger from the lower edge of the glass)
-                        let y = if way == "Home" { 797.0 } else { 300.0 };
-                        p.event(TOUCH_DOWN, 180.0, y, 0);
-                        for i in 1..=6 {
-                            p.event(TOUCH_MOVE, 180.0, y - 22.0 * i as f32, 0);
-                            look(&mut p, "pushed");
-                        }
-                        p.event(TOUCH_UP, 180.0, y - 132.0, 0);
-                    }
-                }
-                if way == "caught" {
-                    (0..4).for_each(|_| look(&mut p, "goes"));
-                    p.event(TOUCH_DOWN, 120.0, 40.0, 1);
-                    for i in 1..=8 {
-                        p.event(TOUCH_MOVE, 120.0, 40.0 + 6.0 * i as f32, 0);
-                        look(&mut p, "caught");
-                    }
-                    for i in 1..=6 {
-                        p.event(TOUCH_MOVE, 120.0, 88.0 - 14.0 * i as f32, 0);
-                        look(&mut p, "thrown up");
-                    }
-                    p.event(TOUCH_UP, 120.0, 4.0, 0);
-                }
-                (0..110).for_each(|_| look(&mut p, "goes"));
-                assert!(!p.e.open && !p.e.liquid.cloth.on(), "slim {slim}, wave {wave}, {beside}, {way}");
-                assert!(beside == "nothing" || p.e.card.as_ref().is_some_and(|c| c.stands.small()));
+            let mut p = Phone::new();
+            (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
+            p.news("front /apps/maps");
+            if beside != "nothing" {
+                p.say("work", Say::note("Tide Table", "Violet makes it").sign("made").share(40, "Building").opens("/apps/agent"));
             }
+            if beside == "two at once" {
+                p.say("agent", Say::word("Thinking", With::Dots).opens("/apps/agent"));
+            }
+            p.run(3.0);
+            p.idles();
+            p.on_glass(&page);
+            let word = deep(&p, "the word");
+            let (mut n, mut was) = (0, 0);
+            let mut look = |p: &mut Phone, what: &str| {
+                n += 1;
+                // (not while that is being read, or out of focus: then it is laid a little later)
+                if n % 3 == 0 && p.p.hazed == 0 {
+                    let to = 0xffc0_c0c0 + n % 7;
+                    p.whole.as_mut().unwrap().drew(Rect::new(360, 200, 720, 700), |px| (200..700).for_each(|y| px[y * 720 + 360..(y + 1) * 720].fill(to)));
+                }
+                p.frame();
+                let what = format!("slim {slim}, wave {wave}, {beside}, {way}, {what} {n}");
+                let now = deep(p, &what);
+                if beside != "two at once" {
+                    // (a finger beside the middle has it lean to that side)
+                    let lean = 2.0 * p.e.liquid.cloth.belly().off.abs() + 3.0;
+                    let (l, r) = ((0..360).map(|x| now[x]).sum::<usize>() as f32 / 360.0, (360..720).map(|x| now[x]).sum::<usize>() as f32 / 360.0);
+                    assert!((l - r).abs() < 1.0 + 2.0 * lean, "{what}: {l} at the left, {r} at the right");
+                }
+                // (what stands beside the camera is black all the time, as deep as it is there: no column of it gets bare)
+                let bare = (0..720).filter(|&x| word[x] > 60 && now[x] < 60).count();
+                // (as it is pulled down what hangs there draws itself together, a little with each picture)
+                assert!(if p.e.open || p.e.finger_is_down() { bare < was + 90 } else { bare <= was }, "{what}: {bare} columns of what stands beside the camera are bare, after {was}");
+                was = bare;
+                assert!(p.whole.as_mut().unwrap().left_over().is_empty(), "{what}: something was left over");
+                // (painted a part at a time it is what it is painted at once)
+                let mut all = vec![0; 720 * 1600];
+                p.p.paint(&p.e, &mut all, Rect::new(0, 0, 720, 1600));
+                assert!(all == p.out, "{what}: a part of it was not painted");
+            };
+            p.event(TOUCH_DOWN, 184.0, 6.0, 1);
+            for i in 1..=30 {
+                p.event(TOUCH_MOVE, 184.0, 6.0 + 9.0 * i as f32, 0);
+                look(&mut p, "pulled");
+            }
+            p.event(TOUCH_UP, 184.0, 276.0, 0);
+            (0..70).for_each(|_| look(&mut p, "opened"));
+            assert!(p.e.open && p.e.stands() == 1.0);
+            match way {
+                "touched beside" => {
+                    p.event(TOUCH_DOWN, 180.0, 720.0, 0);
+                    look(&mut p, "a finger");
+                    p.event(TOUCH_UP, 180.0, 720.0, 0);
+                }
+                "something in it opened" => p.e.close(),
+                _ => {
+                    // (Home: a finger from the lower edge of the glass)
+                    let y = if way == "Home" { 797.0 } else { 300.0 };
+                    p.event(TOUCH_DOWN, 180.0, y, 0);
+                    for i in 1..=6 {
+                        p.event(TOUCH_MOVE, 180.0, y - 22.0 * i as f32, 0);
+                        look(&mut p, "pushed");
+                    }
+                    p.event(TOUCH_UP, 180.0, y - 132.0, 0);
+                }
+            }
+            if way == "caught" {
+                (0..4).for_each(|_| look(&mut p, "goes"));
+                p.event(TOUCH_DOWN, 120.0, 40.0, 1);
+                for i in 1..=8 {
+                    p.event(TOUCH_MOVE, 120.0, 40.0 + 6.0 * i as f32, 0);
+                    look(&mut p, "caught");
+                }
+                for i in 1..=6 {
+                    p.event(TOUCH_MOVE, 120.0, 88.0 - 14.0 * i as f32, 0);
+                    look(&mut p, "thrown up");
+                }
+                p.event(TOUCH_UP, 120.0, 4.0, 0);
+            }
+            (0..110).for_each(|_| look(&mut p, "goes"));
+            assert!(!p.e.open && !p.e.liquid.cloth.on(), "slim {slim}, wave {wave}, {beside}, {way}");
+            assert!(beside == "nothing" || p.e.card.as_ref().is_some_and(|c| c.stands.small()));
         }
     }
 }
