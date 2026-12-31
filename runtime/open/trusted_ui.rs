@@ -214,7 +214,7 @@ fn st() -> &'static mut State {
 
 /// A call to Display; its state word is kept.
 pub(super) fn call(m: Message) -> Message {
-    let r = m.call(sys::SLOT_DISPLAY);
+    let r = super::services::call(super::services::Service::Display, m);
     st().word = r.value;
     if m.key == SCREEN_SYNC && r.op == OK && r.data[SYNC_MOVED] != 0 {
         super::device::moving::of_display(&r.data[SYNC_MOVED..]);
