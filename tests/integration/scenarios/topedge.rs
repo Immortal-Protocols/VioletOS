@@ -1,11 +1,16 @@
 //! The phone's top edge over an application (runtime/open/toplayer.rs, topedge.rs): who may say how it
 //! stands, what of the screen is composed again for a frame of it, and how its pixels lie on the
 //! app's. The liquid itself and its fingers are apps/open/topedge's own tests.
-use crate::open::sysui::{may, Caller};
+use crate::open::sysui::{self, Caller};
 use crate::open::fog::{Fog, Haze};
 use crate::open::motion_draw::{Flat, H, W};
 use crate::open::toplayer::*;
 use crate::world::*;
+
+/// sysui.rs `may`, asked with a command's first two words.
+fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str> {
+    sysui::may(&sysui::Command { verb, arg, third: None, line: verb }, c).map(|_| ())
+}
 
 /// The words that come with a frame, as the edge writes them (apps/open/topedge/src/glass.rs). Eleven of them: nothing stands at the foot.
 fn place(text: &str) -> Option<Place> {

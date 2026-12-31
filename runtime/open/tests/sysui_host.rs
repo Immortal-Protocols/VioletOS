@@ -15,6 +15,15 @@ mod abi;
 mod sysui;
 use sysui::*;
 
+/// sysui.rs `may`, asked with a command's first two words, as these tests name them.
+fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str> {
+    sysui::may(&Command { verb, arg, third: None, line: verb }, c).map(|_| ())
+}
+/// sysui.rs `direct_usb_blocked`, asked with a line. A line with no word is no command.
+fn direct_usb_blocked(line: &str, agent: bool) -> bool {
+    Command::parse(line).is_some_and(|cmd| sysui::direct_usb_blocked(&cmd, agent))
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -634,12 +643,30 @@ fn a_command_without_a_rule_is_refused() {
     let everything = Caller { front: true, system: true, opener: true, settings: true, home: true, store: true, edge: true, usb: true, own: own("settings"), locked: false, covered: false };
     for verb in ["camera", "sudo", "", "Set", "get ", "powers"] {
         assert_eq!(may(verb, None, &everything), Err("error not allowed\n"), "{verb:?}");
+        assert_eq!(may(verb, None, &everything), Err(UNLISTED), "{verb:?}");
     }
     // Each command device.rs answers can be given by somebody, or it has no caller left.
     let callers = [front, everything, Caller { own: own("settings"), front: true, system: true, settings: true, ..behind }, Caller { usb: true, ..behind }, Caller { edge: true, system: true, own: own("topedge"), ..behind }];
     for w in &words {
         assert!(callers.iter().any(|c| [None, Some("off")].iter().any(|a| may(w, *a, c).is_ok())), "{w} has no rule");
     }
+}
+
+/// A command is the line's words, as `split_whitespace` gives them: the rules and device.rs read the same ones.
+#[test]
+fn a_command_is_the_words_of_its_line() {
+    for line in ["home", "  wifi   list ", "\tset\tagent.cmd\thome7:offer_try\n", "install-app x abc Some Title", "top take\r\n", "a b c d e"] {
+        let cmd = Command::parse(line).unwrap();
+        let mut w = line.split_whitespace();
+        assert_eq!((Some(cmd.verb), cmd.arg, cmd.third), (w.next(), w.next(), w.next()), "{line:?}");
+        assert_eq!(cmd.line, line);
+        assert_eq!(cmd.words().collect::<Vec<_>>(), line.split_whitespace().skip(1).collect::<Vec<_>>(), "{line:?}");
+    }
+    for line in ["", " ", "\t\n", "   \r\n"] {
+        assert!(Command::parse(line).is_none(), "{line:?}");
+    }
+    assert_eq!((UNLISTED, NO_WORD), ("error not allowed\n", "error unknown command\n"));
+    assert_eq!(core::mem::size_of::<Permit>(), 0);
 }
 
 #[test]
@@ -880,7 +907,6 @@ fn band_look_resolves_studio_elfenbein_dark_and_classic_ground_policy() {
 
 #[test]
 fn agent_unpair_requires_unlocked_foreground_settings() {
-    use sysui::{Caller, may};
     let mut settings = Caller { settings: true, system: true, front: true, ..Default::default() };
     assert!(may("agent-unpair", None, &settings).is_ok());
     settings.front = false;
@@ -965,7 +991,6 @@ fn installs_over_the_cable_need_usb_access() {
 
 #[test]
 fn raw_usb_commands_are_distinct_from_ui_taps() {
-    use sysui::direct_usb_blocked;
     // Settings and Home both install an official update from one tap, keep the system being
     // tried and go back to the one before. (The Agent's systems wait for Display's own question.)
     for line in ["update hand", "update manifest", "update ask", "update ask try", "update keep", "update back"] {
@@ -982,7 +1007,6 @@ fn raw_usb_commands_are_distinct_from_ui_taps() {
 
 #[test]
 fn agent_offer_authority() {
-    use sysui::{may, Caller};
     let home_front = Caller { front: true, system: true, opener: true, home: true, ..Caller::default() };
     let settings_front = Caller { front: true, system: true, settings: true, ..Caller::default() };
     let agent = Caller { system: true, opener: true, ..Caller::default() };

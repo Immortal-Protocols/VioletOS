@@ -1584,12 +1584,11 @@ impl Runtime {
 
     /// The trusted UI's check of a /dev/violet/sys command, before it runs.
     pub fn ui_may(&self, i: usize, line: &str) -> Result<(), &'static str> {
-        let mut w = line.split_whitespace();
-        let Some(verb) = w.next() else { return Ok(()) };
+        let Some(cmd) = sysui::Command::parse(line) else { return Ok(()) };
         let caller = self.caller(i);
-        sysui::may(verb, w.next(), &caller)?;
+        sysui::may(&cmd, &caller)?;
         let agent = self.apps[i].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER);
-        if caller.usb && sysui::direct_usb_blocked(line, agent) {
+        if caller.usb && sysui::direct_usb_blocked(&cmd, agent) {
             note("refused: direct USB command");
             return Err("error touch the phone\n");
         }
