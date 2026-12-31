@@ -805,7 +805,8 @@ fn system_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask) {
         p.centered(y + 120, b"TURN ON", 4, INK);
         p.centered(y + 170, b"USB ACCESS", 4, INK);
         p.centered(y + 260, b"A COMPUTER CAN THEN SEE AND TAP", 3, INK);
-        p.centered(y + 300, b"THE SCREEN AND INSTALL APPS.", 3, INK);
+        p.centered(y + 300, b"THE SCREEN, INSTALL APPS AND", 3, INK);
+        p.centered(y + 340, b"APPROVE SYSTEM CHANGES.", 3, INK);
         return prompt_keys(p, b"DENY", b"ALLOW");
     } else {
         p.centered(y + 120, b"GO BACK TO THE", 4, INK);
@@ -887,7 +888,7 @@ pub fn asked(ask: Option<&Ask>, ongoing: bool) -> Asked<'_> {
         }
         trusted::CAP_USB => {
             it.n = join(line, &[b"Turn on USB access?"]);
-            it.why = b"Any connected computer can see and tap the screen and install apps.";
+            it.why = b"Any connected computer can see and tap the screen, install apps and approve system changes.";
         }
         trusted::CAP_OS_BACK => {
             it.n = join(line, &[b"Go back to the previous system?"]);

@@ -346,18 +346,16 @@ fn a_phone_without_tries_says_so() {
     assert_eq!(h.sys("agent", "update ask"), "ok pending");
 }
 
-/// Trying and keeping are Display's questions like any other: with USB access on, a computer may
-/// tap what leads to them, and neither sees nor answers them.
+/// USB can answer a presented approval. Commands that initiate updates keep their own policy.
 #[test]
-fn a_computer_on_the_cable_neither_tries_nor_keeps_a_system() {
+fn usb_can_answer_try_and_keep_on_an_unlocked_phone() {
     let mut h = phone();
     turn_on(&mut h.w, None);
     assert!(Cable.open());
     assert_eq!(h.put("agent", &fixture(OWNERS), "update manifest"), "ok 1");
     // (what Home tapped for the Mac's system is refused before this: scenarios/usb_access.rs)
     assert_eq!(h.sys("agent", "update ask try"), "ok pending");
-    Cable.kept_out(&mut h.w);
-    h.w.answer_prompt(true);
+    Cable.answer(&mut h.w, true);
     assert_eq!(h.sys("agent", "update answer"), "allowed");
     assert_eq!(h.w.mode(), Mode::App);
     h.w.advance_ms(500);
@@ -372,9 +370,7 @@ fn a_computer_on_the_cable_neither_tries_nor_keeps_a_system() {
     assert!(Cable.touch(540, 1400, true) && Cable.touch(540, 1400, false), "{:#x}", word());
     // No waiting period after a cable tap.
     assert_eq!((h.sys("home", "update hand"), h.sys("home", "update keep")), ("ok".into(), "ok pending".into()));
-    Cable.kept_out(&mut h.w);
-    assert_eq!(state(&mut h), "running=b trial=1 try=on");
-    h.w.answer_prompt(true);
+    Cable.answer(&mut h.w, true);
     assert_eq!((h.sys("home", "update answer"), state(&mut h).as_str()), ("allowed".into(), "running=b trial=0 try=can"));
 }
 
