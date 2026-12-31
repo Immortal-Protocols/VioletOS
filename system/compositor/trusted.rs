@@ -499,7 +499,7 @@ pub struct Pass {
     /// The new passcode is not digits only.
     new_alnum: bool,
     /// The cost a new passcode gets, and a moved one (kdf.rs `Cost::code`:
-    /// Argon2id with its passes timed on this device, server.rs `kdf_cost`,
+    /// Argon2id with its passes timed on this device, server.rs `new_cost`,
     /// at start and again when a change starts). A PBKDF2 cost here (the host
     /// tests' boards) sets PBKDF2 and moves nothing.
     pub new_iterations: u32,
