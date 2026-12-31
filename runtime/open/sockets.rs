@@ -226,12 +226,8 @@ impl Runtime {
                     if !app.space.read(&mut self.k, &mut self.pool, v[3], &mut tv[..n]) {
                         return Done(EFAULT);
                     }
-                    let (sec, usec) = if wide {
-                        (i64::from_le_bytes(tv[..8].try_into().unwrap()), i64::from_le_bytes(tv[8..16].try_into().unwrap()))
-                    } else {
-                        (i32::from_le_bytes(tv[..4].try_into().unwrap()) as i64, i32::from_le_bytes(tv[4..8].try_into().unwrap()) as i64)
-                    };
-                    f.borrow_mut().recv_timeout = (sec.max(0) as u64) * 1_000_000_000 + (usec.max(0) as u64) * 1000;
+                    let Some(timeout) = super::decode::timeval(&tv[..n], wide) else { return Done(EFAULT) };
+                    f.borrow_mut().recv_timeout = timeout;
                 }
                 Done(0)
             }

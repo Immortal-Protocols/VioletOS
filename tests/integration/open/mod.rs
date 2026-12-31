@@ -87,6 +87,8 @@ shipped! {
     loopback = "../../../runtime/open/loopback.rs";
     seqpacket = "../../../runtime/open/seqpacket.rs";
     sockaddr = "../../../runtime/open/sockaddr.rs";
+    // The records apps hand the system calls, as bytes.
+    decode = "../../../runtime/open/decode.rs";
     slots = "../../../runtime/open/slots.rs";
     small = "../../../runtime/open/small.rs";
     names = "../../../runtime/open/names.rs";

@@ -377,8 +377,7 @@ impl Runtime {
         if !super::vma::WIDE {
             return self.rd32(i, va).map(Va::from);
         }
-        let b = self.rd(i, va, 8)?;
-        Some(u64::from_le_bytes(b[..8].try_into().unwrap()))
+        super::decode::u64le(&self.rd(i, va, 8)?)
     }
     fn wr32(&mut self, i: usize, va: Va, v: u32) -> bool {
         self.wr(i, va, &v.to_le_bytes())
@@ -430,31 +429,12 @@ impl Runtime {
         Ok(path)
     }
     fn timespec(&mut self, i: usize, ptr: Va, time64: bool) -> Option<u64> {
-        if time64 {
-            let b = self.rd(i, ptr, 12)?;
-            let sec = i64::from_le_bytes(b[..8].try_into().unwrap());
-            let nsec = u32::from_le_bytes(b[8..12].try_into().unwrap());
-            Some((sec.max(0) as u64) * 1_000_000_000 + u64::from(nsec))
-        } else {
-            let b = self.rd(i, ptr, 8)?;
-            let sec = i32::from_le_bytes(b[..4].try_into().unwrap());
-            let nsec = u32::from_le_bytes(b[4..8].try_into().unwrap());
-            Some((sec.max(0) as u64) * 1_000_000_000 + u64::from(nsec))
-        }
+        let b = self.rd(i, ptr, if time64 { 12 } else { 8 })?;
+        super::decode::timespec(&b, time64)
     }
     fn put_timespec(&mut self, i: usize, ptr: Va, ns: u64, time64: bool) -> bool {
-        let (sec, nsec) = (ns / 1_000_000_000, (ns % 1_000_000_000) as u32);
-        if time64 {
-            let mut b = [0u8; 16];
-            b[..8].copy_from_slice(&(sec as i64).to_le_bytes());
-            b[8..12].copy_from_slice(&nsec.to_le_bytes());
-            self.wr(i, ptr, &b)
-        } else {
-            let mut b = [0u8; 8];
-            b[..4].copy_from_slice(&(sec as i32).to_le_bytes());
-            b[4..].copy_from_slice(&nsec.to_le_bytes());
-            self.wr(i, ptr, &b)
-        }
+        let (b, n) = super::decode::put_timespec(ns, time64);
+        self.wr(i, ptr, &b[..n])
     }
     pub fn clock(&self, id: u32) -> u64 {
         let mono = sys::now_ns();
@@ -534,8 +514,7 @@ impl Runtime {
                     return Done(EPERM);
                 }
                 let Some(mask) = self.rd(i, v[2], 8) else { return Done(EFAULT) };
-                if !mask[0].is_power_of_two() || mask[1..].iter().any(|b| *b != 0) { return Done(EINVAL); }
-                let core = mask[0].trailing_zeros();
+                let Some(core) = super::decode::one_core(&mask) else { return Done(EINVAL) };
                 if core < 2 { return Done(EPERM); }
                 let t = &self.apps[i].as_ref().unwrap().threads[slot];
                 let tier = sys::Tier { core, ..sys::tier_thread(self.tier_of(i), slot) };
@@ -577,9 +556,8 @@ impl Runtime {
             178 | 363 => {
                 // rt_sigqueueinfo(tgid, sig, info), rt_tgsigqueueinfo(tgid, tid, sig, info)
                 let (tid, sig, ptr) = if n == 178 { (None, a[1], v[2]) } else { (Some(a[1]), a[2], v[3]) };
-                let Some(b) = self.rd(i, ptr, 24) else { return Done(EFAULT) };
-                let w = |k: usize| u32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap());
-                let info = Info { signo: sig, code: w(2) as i32, a: w(3), b: w(4), c: w(5) };
+                let Some(q) = self.rd(i, ptr, 24).and_then(|b| super::decode::queued_info(&b)) else { return Done(EFAULT) };
+                let info = Info { signo: sig, code: q.code, a: q.a, b: q.b, c: q.c };
                 self.kill(i, a[0] as i32, tid, sig, Some(info))
             }
             174 => self.sigaction(i, a[0], v[1], v[2], a[3]),
@@ -591,7 +569,7 @@ impl Runtime {
                 let size = if wide { 8 } else { 4 };
                 let set = if v[1] != 0 {
                     let Some(b) = self.rd(i, v[1], size) else { return Done(EFAULT) };
-                    Some(b.iter().rev().fold(0u64, |v, x| v << 8 | u64::from(*x)))
+                    Some(super::decode::sigset(&b))
                 } else {
                     None
                 };
@@ -621,8 +599,8 @@ impl Runtime {
                     if a[1] != 8 {
                         return Done(EINVAL);
                     }
-                    let Some(b) = self.rd(i, v[0], 8) else { return Done(EFAULT) };
-                    Some(u64::from_le_bytes(b[..8].try_into().unwrap()))
+                    let Some(mask) = self.rd(i, v[0], 8).and_then(|b| super::decode::u64le(&b)) else { return Done(EFAULT) };
+                    Some(mask)
                 } else {
                     None
                 };
@@ -759,9 +737,7 @@ impl Runtime {
             }
             78 => {
                 let now = self.clock(0);
-                let mut b = [0u8; 8];
-                b[..4].copy_from_slice(&((now / 1_000_000_000) as u32).to_le_bytes());
-                b[4..].copy_from_slice(&(((now % 1_000_000_000) / 1000) as u32).to_le_bytes());
+                let b = super::decode::put_timeval32(now);
                 if v[0] != 0 {
                     self.wr(i, v[0], &b);
                 }
@@ -2012,11 +1988,8 @@ impl Runtime {
                 written.count as i32
             }
             Kind::Screen => {
-                if data.len() < 24 {
-                    return EINVAL;
-                }
-                let word = |k: usize| u32::from_le_bytes(data[k * 4..k * 4 + 4].try_into().unwrap());
-                let rect = PresentRect { x: word(0), y: word(1), width: word(2), height: word(3), buffer_index: word(4), flags: word(5) };
+                let Some([x, y, width, height, buffer_index, flags]) = super::decode::present_rect(&data) else { return EINVAL };
+                let rect = PresentRect { x, y, width, height, buffer_index, flags };
                 drop(f);
                 if self.is_top(i) {
                     // (the phone's top edge says with its frame how it stands: topedge.rs)
@@ -2081,10 +2054,8 @@ impl Runtime {
                 len as i32
             }
             Kind::EventFd { count } => {
-                if data.len() < 8 {
-                    return EINVAL;
-                }
-                *count = count.saturating_add(u64::from_le_bytes(data[..8].try_into().unwrap()));
+                let Some(add) = super::decode::u64le(&data) else { return EINVAL };
+                *count = count.saturating_add(add);
                 8
             }
             Kind::Pipe { buffer, write: true, .. } => {
@@ -2217,9 +2188,7 @@ impl Runtime {
             },
             // AUDIO_IOC_CONFIG: 48 kHz s16, one or two channels.
             0x5610 => {
-                let Some(b) = self.rd(i, ptr, 16) else { return Done(EFAULT) };
-                let word = |k: usize| u32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap());
-                let (rate, channels, format) = (word(0), word(1), word(2));
+                let Some((rate, channels, format)) = self.rd(i, ptr, 16).and_then(|b| super::decode::audio_config(&b)) else { return Done(EFAULT) };
                 if rate != 48000 || !(1..=2).contains(&channels) || format != AUDIO_FMT_S16LE {
                     return Done(EINVAL);
                 }
@@ -2631,18 +2600,7 @@ impl Runtime {
     }
 
     fn put_stat(&mut self, i: usize, st: fs::Stat, buf: Va) -> i32 {
-        let mut b = [0u8; 104];
-        b[..8].copy_from_slice(&1u64.to_le_bytes());
-        b[12..16].copy_from_slice(&(st.inode as u32).to_le_bytes());
-        b[16..20].copy_from_slice(&st.mode.to_le_bytes());
-        b[20..24].copy_from_slice(&1u32.to_le_bytes());
-        b[48..56].copy_from_slice(&st.size.to_le_bytes());
-        b[56..60].copy_from_slice(&4096u32.to_le_bytes());
-        b[64..72].copy_from_slice(&((st.size + 511) / 512).to_le_bytes());
-        for at in [72usize, 80, 88] {
-            b[at..at + 4].copy_from_slice(&st.mtime.to_le_bytes());
-        }
-        b[96..104].copy_from_slice(&st.inode.to_le_bytes());
+        let b = super::decode::put_stat(st.inode, st.mode, st.size, st.mtime);
         if self.wr(i, buf, &b) { 0 } else { EFAULT }
     }
     fn stat_path(&mut self, i: usize, path: &str, buf: Va) -> i32 {
@@ -2721,10 +2679,8 @@ impl Runtime {
         let mut fds = Vec::new();
         for k in 0..nfds.min(1024) {
             let Some(at) = ptr.checked_add(8 * Va::from(k)) else { return Done(EFAULT) };
-            let Some(b) = self.rd(i, at, 8) else { return Done(EFAULT) };
-            let fd = i32::from_le_bytes(b[..4].try_into().unwrap());
-            let events = i16::from_le_bytes(b[4..6].try_into().unwrap());
-            fds.push((fd, events));
+            let Some(entry) = self.rd(i, at, 8).and_then(|b| super::decode::pollfd(&b)) else { return Done(EFAULT) };
+            fds.push(entry);
         }
         let wait = Wait::Poll { fds, ptr, time64: false };
         if let Some(n) = self.ready(i, &wait) {
@@ -2747,8 +2703,8 @@ impl Runtime {
         let (mask, data) = if op == 2 {
             (0, 0)
         } else {
-            let Some(b) = self.rd(i, event, 16) else { return Done(EFAULT) };
-            (u32::from_le_bytes(b[..4].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap()))
+            let Some(e) = self.rd(i, event, 16).and_then(|b| super::decode::epoll_event(&b)) else { return Done(EFAULT) };
+            e
         };
         if self.file(i, fd).is_none() {
             return Done(EBADF);
@@ -3811,8 +3767,8 @@ impl Runtime {
         if a[3] != 8 {
             return Done(EINVAL);
         }
-        let Some(b) = self.rd(i, v[0], 8) else { return Done(EFAULT) };
-        let set = u64::from_le_bytes(b[..8].try_into().unwrap()) & !signal::UNBLOCKABLE;
+        let Some(set) = self.rd(i, v[0], 8).and_then(|b| super::decode::u64le(&b)) else { return Done(EFAULT) };
+        let set = set & !signal::UNBLOCKABLE;
         let app = self.apps[i].as_mut().unwrap();
         let got = signal::take(&mut app.threads[slot].sig.pending, set).or_else(|| signal::take(&mut app.sig.pending, set));
         if let Some(info) = got {
@@ -3864,18 +3820,13 @@ impl Runtime {
         let (out, value) = if set { (old, new) } else { (new, 0) };
         let cur = self.apps[i].as_ref().unwrap().sig.timers.iter().find(|t| t.id == signal::ITIMER).copied().unwrap_or_default();
         let next = if set && value != 0 {
-            let Some(b) = self.rd(i, value, 16) else { return Done(EFAULT) };
-            let w = |k: usize| u64::from(u32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap()));
-            Some((w(0) * 1_000_000_000 + w(1).min(999_999) * 1000, w(2) * 1_000_000_000 + w(3).min(999_999) * 1000))
+            let Some(next) = self.rd(i, value, 16).and_then(|b| super::decode::itimerval(&b)) else { return Done(EFAULT) };
+            Some(next)
         } else {
             None
         };
         // struct itimerval: the interval, then the time left, as timevals.
-        let mut b = [0u8; 16];
-        for (k, ns) in [cur.every, cur.left(now)].iter().enumerate() {
-            b[8 * k..8 * k + 4].copy_from_slice(&((ns / 1_000_000_000) as u32).to_le_bytes());
-            b[8 * k + 4..8 * k + 8].copy_from_slice(&(((ns % 1_000_000_000) / 1000) as u32).to_le_bytes());
-        }
+        let b = super::decode::put_itimerval(cur.every, cur.left(now));
         if out != 0 && !self.wr(i, out, &b) {
             return Done(EFAULT);
         }
@@ -3899,14 +3850,13 @@ impl Runtime {
         let mut t = signal::Timer { id, sig: signal::SIGALRM, value: id, clock, ..Default::default() };
         if sevp != 0 {
             // struct sigevent: value, signo, notify, thread id.
-            let Some(b) = self.rd(i, sevp, 16) else { return Done(EFAULT) };
-            let w = |k: usize| u32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap());
-            (t.value, t.sig) = (w(0), w(1));
-            match w(2) {
+            let Some(ev) = self.rd(i, sevp, 16).and_then(|b| super::decode::sigevent(&b)) else { return Done(EFAULT) };
+            (t.value, t.sig) = (ev.value, ev.signo);
+            match ev.notify {
                 0 => {}
                 1 => t.silent = true,
                 4 => {
-                    let tid = w(3);
+                    let tid = ev.tid;
                     if !self.apps[i].as_ref().unwrap().threads.iter().any(|th| th.alive && th.tid == tid) {
                         return Done(EINVAL);
                     }

@@ -20,6 +20,8 @@ pub mod contain;
 pub mod appstore;
 pub mod bundle;
 pub mod cmsg;
+/// The records apps hand the system calls, decoded from bytes already read.
+pub mod decode;
 // /data and its write-back to Storage: on AArch64 in the file bridge
 // (component 29, services/files), which datalink.rs asks; on AArch32 here.
 #[cfg_attr(target_arch = "aarch64", path = "datalink.rs")]
