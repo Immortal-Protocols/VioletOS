@@ -1,0 +1,271 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1580 1308" width="1580" height="1308">
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+
+              <marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950" />
+              </marker>
+              <marker id="arr-pri" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#a371f7" />
+              </marker>
+              <marker id="arr-hw" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff" />
+              </marker>
+              <marker id="arr-err" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#f85149" />
+              </marker>
+            
+  </defs>
+
+  <!-- Opaque Dark-Layered Backdrop -->
+  <rect x="0" y="0" width="1580" height="1308" rx="14" fill="#0d1017" />
+
+  <!-- Title Header -->
+  <rect x="16" y="14" width="1548" height="58" rx="10" fill="#161b26" stroke="#2d3446" stroke-width="1.5" />
+  <rect x="30" y="26" width="218" height="22" rx="11" fill="#3fb950" fill-opacity="0.18" stroke="#3fb950" stroke-width="1" />
+  <text x="139" y="41" font-size="12" font-weight="700" text-anchor="middle" fill="#3fb950">DIAGRAM 2 · 5 INVARIANTS</text>
+  <text x="262" y="42" font-size="17" font-weight="700" fill="#f0f6fc">Securing Violet Agent From First Principles — The 5 Structural Invariants</text>
+  <text x="30" y="63" font-size="12" fill="#9aa4b2">Containment Walls (Invariants 1, 3, 4, 5) + Compromise Resistance Across All 15 Ingress Vectors (Invariant 2)</text>
+  <text x="1548" y="63" font-size="12" text-anchor="end" fill="#9aa4b2">✓ Enforced   ★ Formally Proved (CapDL/Kani)   ◆ Silicon / Secure Enclave</text>
+
+  <g transform="translate(0, 80)">
+
+            
+
+            <!-- =================================================================== -->
+            <!-- TOP STRIP: INVARIANT 5 — CRYPTOGRAPHIC SUPPLY-CHAIN INTAKE GATE     -->
+            <!-- =================================================================== -->
+            <g>
+              <rect x="16" y="14" width="1548" height="148" rx="12" fill="#131722" stroke="#58a6ff" stroke-width="2.5" />
+              <rect x="16" y="14" width="1548" height="30" rx="10" fill="#58a6ff" opacity="0.16" />
+              <text x="32" y="34" font-size="13" font-weight="700" fill="#58a6ff">INVARIANT 5 · CRYPTOGRAPHIC SUPPLY-CHAIN GATE (NO UNSIGNED OR FLOATING-HEAD BYTE EVER RUNS)</text>
+              <text x="1548" y="34" font-size="12" font-weight="700" text-anchor="end" fill="#58a6ff">GATES ALL EXTERNAL CODE &amp; WEIGHTS</text>
+
+              <rect x="32" y="56" width="366" height="92" rx="8" fill="#1a2030" stroke="#2d3446" />
+              <text x="44" y="76" font-size="12" font-weight="700" fill="#f0f6fc">1. HuggingFace Speech &amp; Inkling Models</text>
+              <text x="44" y="96" font-size="12" fill="#3fb950">✓ Pin 40-char git commits + local SHA-256</text>
+              <text x="44" y="114" font-size="12" fill="#3fb950">✓ Allowlist *.safetensors &amp; JSON only</text>
+              <text x="44" y="132" font-size="12" fill="#9aa4b2">Kills floating main &amp; poisoned .jinja/weights</text>
+
+              <rect x="412" y="56" width="366" height="92" rx="8" fill="#1a2030" stroke="#2d3446" />
+              <text x="424" y="76" font-size="12" font-weight="700" fill="#f0f6fc">2. Python, Rust &amp; Supply-Chain Vetting</text>
+              <text x="424" y="96" font-size="12" fill="#3fb950">✓ pip --require-hashes lockfile (incl. crypto)</text>
+              <text x="424" y="114" font-size="12" fill="#3fb950">✓ Expand: cargo-vet/deny, SLSA &amp; repro builds</text>
+              <text x="424" y="132" font-size="12" fill="#9aa4b2">Pinning is baseline; audit build.rs &amp; weights</text>
+
+              <rect x="792" y="56" width="372" height="92" rx="8" fill="#1a2030" stroke="#2d3446" />
+              <text x="804" y="76" font-size="12" font-weight="700" fill="#f0f6fc">3. Store Directory &amp; Phone VGZ1 Packages</text>
+              <text x="804" y="96" font-size="12" fill="#3fb950">✓ Fail-closed Ed25519 + P-256 + SHA-256</text>
+              <text x="804" y="114" font-size="12" fill="#3fb950">✓ Covers Python &amp; VGZ1; no /bin,/lib overwrite</text>
+              <text x="804" y="132" font-size="12" fill="#9aa4b2">Kills AppDirectory fail-open &amp; /bin poisoning</text>
+
+              <rect x="1178" y="56" width="370" height="92" rx="8" fill="#1a2030" stroke="#2d3446" />
+              <text x="1190" y="76" font-size="12" font-weight="700" fill="#f0f6fc">4. Mac Sparkle &amp; Phone OTA Updates</text>
+              <text x="1190" y="96" font-size="12" fill="#3fb950">✓ Ed25519 + Notarization + pubDate expiry</text>
+              <text x="1190" y="114" font-size="12" fill="#3fb950">✓ Strict host redirect pin + ≥80b OTA code</text>
+              <text x="1190" y="132" font-size="12" fill="#9aa4b2">Kills feed-freeze replay &amp; off-host redirects</text>
+            </g>
+
+            <!-- =================================================================== -->
+            <!-- MIDDLE ROW: 3 MAIN SECURITY DOMAINS (y: 192..868)                   -->
+            <!--   LEFT:   INVARIANT 1 (Phone Zero-Trust Wall, x: 16..512)           -->
+            <!--   CENTER: INVARIANT 2 (Prompt-Injection Firewall, x: 534..1046)     -->
+            <!--   RIGHT:  INVARIANT 4 (Mac Deny-Default Wall, x: 1068..1564)        -->
+            <!-- =================================================================== -->
+
+            <!-- LEFT DOMAIN: INVARIANT 1 (PHONE PERSPECTIVE) -->
+            <g>
+              <rect x="16" y="192" width="496" height="676" rx="12" fill="#131722" stroke="#a371f7" stroke-width="2.5" />
+              <rect x="16" y="192" width="496" height="34" rx="10" fill="#a371f7" opacity="0.18" />
+              <text x="32" y="214" font-size="13" font-weight="700" fill="#a371f7">INVARIANT 1 · PHONE seL4 CONTAINMENT</text>
+              <text x="498" y="214" font-size="12" font-weight="700" text-anchor="end" fill="#a371f7">OPEN_AGENT CUTOUT</text>
+
+              <!-- Hard Kernel Wall & Secure Input -->
+              <rect x="32" y="240" width="464" height="148" rx="8" fill="#1a2030" stroke="#3fb950" stroke-width="2" />
+              <text x="44" y="260" font-size="12" font-weight="700" fill="#3fb950">1. HARD seL4 WALL &amp; OPEN_SYS SECURE INPUT</text>
+              <text x="44" y="280" font-size="12" fill="#f85149">✕ ZERO CSpace endpoints to OPEN_SYS, TEE, FP, /bin or Vaults</text>
+              <text x="44" y="298" font-size="12" fill="#a371f7">★ cap_verify Theorem G: isolation proved at kernel CSpace</text>
+              <text x="44" y="316" font-size="12" fill="#3fb950">✓ Passwords/passkeys/OAuth ONLY in OPEN_SYS Trusted UI</text>
+              <text x="44" y="334" font-size="12" fill="#3fb950">✓ Secure keyboard + FLAG_SECURE blanked from Agent view</text>
+              <text x="44" y="352" font-size="12" fill="#3fb950">✓ Compositor domain split: SYS/lock/auth never exposed</text>
+              <text x="44" y="370" font-size="12" fill="#9aa4b2">Passwords &amp; secrets are NEVER typed where Agent can see.</text>
+
+              <!-- Zero-Tap Autonomous Zone -->
+              <rect x="32" y="402" width="464" height="136" rx="8" fill="#1a2030" stroke="#a371f7" stroke-width="2" />
+              <text x="44" y="422" font-size="12" font-weight="700" fill="#a371f7">2. ZERO-TAP AUTONOMOUS ZONE (UNBLOCKED AGENT)</text>
+              <text x="44" y="442" font-size="12" fill="#3fb950">✓ Build, hot-reload &amp; run 0-cap apps in agent-apps ns</text>
+              <text x="44" y="460" font-size="12" fill="#3fb950">  (offline/ephemeral OPEN_APP box; no OPEN_SYS/Store clash)</text>
+              <text x="44" y="478" font-size="12" fill="#3fb950">✓ Iterate freely in active dev session &amp; private workspace</text>
+              <text x="44" y="496" font-size="12" fill="#3fb950">✓ Act inside one revocable user-granted APP session lease</text>
+              <text x="44" y="514" font-size="12" fill="#f85149">✕ NO silent hot-reload into persistent Net/Mic/data apps</text>
+
+              <!-- Rare OPEN_SYS Escalation Gate -->
+              <rect x="32" y="552" width="464" height="154" rx="8" fill="#1a2030" stroke="#d29922" stroke-width="2" />
+              <text x="44" y="572" font-size="12" font-weight="700" fill="#d29922">3. RARE OPEN_SYS ESCALATION GATE (PROPOSAL IPC)</text>
+              <text x="44" y="592" font-size="12" fill="#f0f6fc">OPEN_AGENT drops immutable proposals; OPEN_SYS renders</text>
+              <text x="44" y="608" font-size="12" fill="#f0f6fc">exact bytes &amp; prompts ONLY on privilege/code escalation:</text>
+              <text x="44" y="628" font-size="12" fill="#3fb950">✓ Granting sensitive caps OR updating a privileged app</text>
+              <text x="44" y="646" font-size="12" fill="#3fb950">✓ Pairing a new Mac, publisher HMAC signing, or OS/OTA</text>
+              <text x="44" y="664" font-size="12" fill="#3fb950">✓ VGZ1/overlay commits targeting non-agent namespaces</text>
+              <text x="44" y="684" font-size="12" fill="#a371f7">★ Only OPEN_SYS holds write/signing caps (kills rug-pull)</text>
+
+              <!-- Sensor, Egress & OPEN_APP Boundary -->
+              <rect x="32" y="720" width="464" height="132" rx="8" fill="#1a2030" stroke="#2d3446" stroke-width="1.5" />
+              <text x="44" y="740" font-size="12" font-weight="700" fill="#f0f6fc">4. KERNEL-REVOKED SENSORS &amp; OPEN_APP BOUNDARY</text>
+              <text x="44" y="760" font-size="12" fill="#3fb950">✓ Dedicated Shield egress (paired Mac + model host only)</text>
+              <text x="44" y="778" font-size="12" fill="#3fb950">✓ Audio cap revoked by OPEN_SYS on lock / idle (no spy)</text>
+              <text x="44" y="796" font-size="12" fill="#3fb950">✓ Reject \r/\n in violet::sys(); delete set agent.cmd &amp; :7842</text>
+              <text x="44" y="814" font-size="12" fill="#3fb950">✓ OPEN_APP reaches Agent ONLY via isolated /dev/violet/agent</text>
+              <text x="44" y="832" font-size="12" fill="#9aa4b2">Dedicated Ladybird Glass channel; zero path to offer_accept.</text>
+            </g>
+
+            <!-- CENTER DOMAIN: INVARIANT 2 (PROMPT-INJECTION RESISTANCE) -->
+            <g>
+              <rect x="534" y="192" width="512" height="676" rx="12" fill="#131722" stroke="#d29922" stroke-width="2.5" />
+              <rect x="534" y="192" width="512" height="34" rx="10" fill="#d29922" opacity="0.18" />
+              <text x="550" y="214" font-size="13" font-weight="700" fill="#d29922">INVARIANT 2 · PROMPT-INJECTION RESISTANCE</text>
+              <text x="1032" y="214" font-size="12" font-weight="700" text-anchor="end" fill="#d29922">KEEP AGENT UNCOMPROMISED</text>
+
+              <!-- All 15 Ingress Vectors -->
+              <rect x="550" y="240" width="480" height="122" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="1.5" />
+              <text x="562" y="260" font-size="12" font-weight="700" fill="#f85149">ALL 15 UNTRUSTED INGRESS VECTORS (A–F)</text>
+              <text x="562" y="280" font-size="12" fill="#f0f6fc">• Eyes/Ears: screenshots, ui_tree/app_api, camera, speaker audio</text>
+              <text x="562" y="298" font-size="12" fill="#f0f6fc">• External: web/Glass, messages/calendar, shared Chariot state</text>
+              <text x="562" y="316" font-size="12" fill="#f0f6fc">• Code/Local: Store/GitHub, compiler logs, files, caps:llm, links</text>
+              <text x="562" y="334" font-size="12" fill="#f0f6fc">• 2nd-Order: diary.sqlite3, AGENTS.md, subagent returns</text>
+              <text x="562" y="352" font-size="12" fill="#9aa4b2">Goal: prevent hijacking (Inv 1, 3, 4, 5 contain bad behavior).</text>
+
+              <!-- Layer 2A: Eliminate Forged User-Intent Channels -->
+              <rect x="550" y="378" width="480" height="134" rx="8" fill="#1a2030" stroke="#3fb950" stroke-width="2" />
+              <text x="562" y="398" font-size="12" font-weight="700" fill="#3fb950">2A · ELIMINATE FORGED USER-INTENT CHANNELS</text>
+              <text x="562" y="418" font-size="12" fill="#3fb950">✓ caps:llm (/dev/violet/agent): stateless, 0 tools, 0 history</text>
+              <text x="562" y="436" font-size="12" fill="#3fb950">  + pre-spawn thread cap &amp; per-app rate/token budget</text>
+              <text x="562" y="454" font-size="12" fill="#3fb950">✓ Kill /tmp/.faceplate-send &amp; deep-link auto-submit</text>
+              <text x="562" y="472" font-size="12" fill="#3fb950">✓ AEC speaker echo-cancel + foreground mic gate (no audio spoof)</text>
+              <text x="562" y="490" font-size="12" fill="#3fb950">✓ Keep raw Wi-Fi/BT/mDNS/USB strings out of Agent context</text>
+
+              <!-- Layer 2B: Hard Input Hygiene & Provenance Tagging -->
+              <rect x="550" y="528" width="480" height="142" rx="8" fill="#1a2030" stroke="#d29922" stroke-width="2" />
+              <text x="562" y="548" font-size="12" font-weight="700" fill="#d29922">2B · HARD INPUT HYGIENE &amp; PROVENANCE TAGGING</text>
+              <text x="562" y="568" font-size="12" fill="#3fb950">✓ Strictly delimit/spotlight all external text &amp; tool outputs</text>
+              <text x="562" y="586" font-size="12" fill="#3fb950">  (untrusted data never merges into system or user prompt roles)</text>
+              <text x="562" y="604" font-size="12" fill="#3fb950">✓ Strip hidden DOM/CSS, HTML comments &amp; invisible UI nodes</text>
+              <text x="562" y="622" font-size="12" fill="#3fb950">✓ Truncate &amp; scrub external paths from compiler/test stderr</text>
+              <text x="562" y="640" font-size="12" fill="#3fb950">✓ Tag subagent returns (Claude/Antigravity/Vision) untrusted</text>
+              <text x="562" y="658" font-size="12" fill="#9aa4b2">Full agent toolset stays intact — zero brittle tool attenuation.</text>
+
+              <!-- Layer 2C: Un-Injectable Guardrail Judge -->
+              <rect x="550" y="686" width="480" height="166" rx="8" fill="#1a2030" stroke="#a371f7" stroke-width="2" />
+              <text x="562" y="706" font-size="12" font-weight="700" fill="#a371f7">2C · UN-INJECTABLE GUARDRAIL JUDGE (OUTSIDE CONTEXT)</text>
+              <text x="562" y="726" font-size="12" fill="#f0f6fc">Sees ONLY: raw append-only user turns + tool names/action</text>
+              <text x="562" y="744" font-size="12" fill="#f85149">✕ NEVER sees Agent prose, pages, screens, repos or outputs</text>
+              <text x="562" y="764" font-size="12" fill="#3fb950">✓ Flags out-of-scope tool calls &amp; suspicious URLs/exfil params</text>
+              <text x="562" y="782" font-size="12" fill="#3fb950">✓ Gates persistent memory/instruction writes (diary, AGENTS.md)</text>
+              <text x="562" y="800" font-size="12" fill="#3fb950">  stopping 2nd-order "sleeper" injections across future turns</text>
+              <text x="562" y="818" font-size="12" fill="#3fb950">✓ Blocks silent destructive/publish actions (remove/share/deploy)</text>
+              <text x="562" y="838" font-size="12" fill="#9aa4b2">Raw-user transcript solves multi-turn drift w/o Judge taint.</text>
+            </g>
+
+            <!-- RIGHT DOMAIN: INVARIANT 4 (MAC PERSPECTIVE) -->
+            <g>
+              <rect x="1068" y="192" width="496" height="676" rx="12" fill="#131722" stroke="#f85149" stroke-width="2.5" />
+              <rect x="1068" y="192" width="496" height="34" rx="10" fill="#f85149" opacity="0.16" />
+              <text x="1084" y="214" font-size="13" font-weight="700" fill="#f85149">INVARIANT 4 · MAC DENY-DEFAULT WALL</text>
+              <text x="1550" y="214" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">PROTECT MAC FROM AGENT</text>
+
+              <!-- Protected Mac Crown Jewels -->
+              <rect x="1084" y="240" width="464" height="108" rx="8" fill="#1a2030" stroke="#3fb950" stroke-width="2" />
+              <text x="1096" y="260" font-size="12" font-weight="700" fill="#3fb950">MAC CROWN JEWELS (OFF-LIMITS TO AGENT &amp; PREVIEWS)</text>
+              <text x="1096" y="280" font-size="12" fill="#f0f6fc">• ~/.ssh · ~/.aws · ~/.config/gh · ~/.claude · ~/.gemini</text>
+              <text x="1096" y="298" font-size="12" fill="#f0f6fc">• ~/Documents · LaunchAgents · Keychain · Chrome/Mail</text>
+              <text x="1096" y="316" font-size="12" fill="#f0f6fc">• Mac localhost dev ports &amp; internal corporate LAN</text>
+              <text x="1096" y="334" font-size="12" fill="#58a6ff">◆ local-mac-overlay.key in Secure Enclave + Touch ID gate!</text>
+
+              <!-- Deny-Default Build & Preview Sandbox -->
+              <rect x="1084" y="364" width="464" height="176" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+              <text x="1096" y="384" font-size="12" font-weight="700" fill="#f85149">ZERO-TCC HELPER / MICRO-VM FOR UNTRUSTED CODE</text>
+              <text x="1096" y="404" font-size="12" fill="#3fb950">✓ Delete /bin/sh &lt;workspace&gt;/build escape in MacAppBuild</text>
+              <text x="1096" y="422" font-size="12" fill="#3fb950">✓ Run builds, previews &amp; coding agents in zero-TCC XPC</text>
+              <text x="1096" y="440" font-size="12" fill="#3fb950">  helper or Virtualization.framework micro-VM (no Seatbelt</text>
+              <text x="1096" y="458" font-size="12" fill="#3fb950">  TCC inheritance from VioletAgent.app Mic/Screen grants)</text>
+              <text x="1096" y="476" font-size="12" fill="#3fb950">✓ Antigravity explicit tool allowlist + fix --sandbox/monitor</text>
+              <text x="1096" y="494" font-size="12" fill="#3fb950">✓ Strip parent env secrets from Claude/Antigravity children</text>
+              <text x="1096" y="514" font-size="12" fill="#9aa4b2">Real VM/XPC isolation replaces heuristic CloudPathSandbox.</text>
+
+              <!-- Network Boxing for VioletGlass & QEMU -->
+              <rect x="1084" y="556" width="464" height="156" rx="8" fill="#1a2030" stroke="#d29922" stroke-width="2" />
+              <text x="1096" y="576" font-size="12" font-weight="700" fill="#d29922">NETWORK-BOX VIOLETGLASS &amp; BUNDLED QEMU</text>
+              <text x="1096" y="596" font-size="12" fill="#3fb950">✓ VioletGlass: single-resolution IP-pinning proxy (80/443 only)</text>
+              <text x="1096" y="614" font-size="12" fill="#3fb950">  Kills WKContentRuleList subresource SSRF &amp; 60s DNS rebind</text>
+              <text x="1096" y="634" font-size="12" fill="#3fb950">✓ EmulatorNetRelay: block 127.0.0.0/8, ::1, RFC1918 &amp; raw UDP</text>
+              <text x="1096" y="652" font-size="12" fill="#3fb950">  Stops guest apps escaping QEMU to Mac localhost / LAN</text>
+              <text x="1096" y="672" font-size="12" fill="#3fb950">✓ Delete emulator_apps_uninstall hidden target:"phone" bypass</text>
+              <text x="1096" y="692" font-size="12" fill="#3fb950">✓ Restrict .http control paths to workspace allowlist</text>
+
+              <!-- Local Mac Daemon Hygiene -->
+              <rect x="1084" y="728" width="464" height="124" rx="8" fill="#1a2030" stroke="#2d3446" stroke-width="1.5" />
+              <text x="1096" y="748" font-size="12" font-weight="700" fill="#f0f6fc">LOCAL MAC DAEMON &amp; SOCKET HARDENING</text>
+              <text x="1096" y="768" font-size="12" fill="#3fb950">✓ NanoServer: random 256b Bearer token; NO port-8080 attach</text>
+              <text x="1096" y="786" font-size="12" fill="#3fb950">✓ LocalRelayServer: Bearer auth, Origin check &amp; conn cap</text>
+              <text x="1096" y="804" font-size="12" fill="#3fb950">✓ QMP / Unix sockets in per-user 0700 dir (0600 + getpeereid)</text>
+              <text x="1096" y="822" font-size="12" fill="#3fb950">✓ Delete BroAgent insecure LoopbackTrust before any reuse</text>
+              <text x="1096" y="840" font-size="12" fill="#9aa4b2">Stops local same-UID &amp; multi-user Mac takeover vectors.</text>
+            </g>
+
+            <!-- =================================================================== -->
+            <!-- BOTTOM STRIP: INVARIANT 3 — WIRE & AT-REST CONFIDENTIALITY          -->
+            <!-- =================================================================== -->
+            <g>
+              <rect x="16" y="896" width="1548" height="190" rx="12" fill="#131722" stroke="#3fb950" stroke-width="2.5" />
+              <rect x="16" y="896" width="1548" height="32" rx="10" fill="#3fb950" opacity="0.16" />
+              <text x="32" y="917" font-size="13" font-weight="700" fill="#3fb950">INVARIANT 3 · WIRE &amp; AT-REST CONFIDENTIALITY (ONLY PHONE, MAC &amp; EXPLICIT CLOUD PROVIDERS EVER SEE DATA)</text>
+              <text x="1548" y="917" font-size="12" font-weight="700" text-anchor="end" fill="#3fb950">ZERO PLAINTEXT · ZERO HIJACK</text>
+
+              <rect x="32" y="942" width="496" height="128" rx="8" fill="#1a2030" stroke="#2d3446" />
+              <text x="44" y="962" font-size="12" font-weight="700" fill="#f0f6fc">1. Authenticated E2EE Transport (Zero Downgrade)</text>
+              <text x="44" y="982" font-size="12" fill="#3fb950">✓ Keep solid Ed25519 + X25519 + ChaCha20-Poly1305 core</text>
+              <text x="44" y="1000" font-size="12" fill="#3fb950">✓ Ban http:// &amp; ws:// relays, QR CRLF &amp; VioletRelayOpen-</text>
+              <text x="44" y="1018" font-size="12" fill="#3fb950">✓ Chariot: Ed25519 room auth + rotating HKDF epoch rooms</text>
+              <text x="44" y="1036" font-size="12" fill="#3fb950">✓ UDP: nonce PROBE/PROBE_ACK before path roam (no 1000× amp)</text>
+              <text x="44" y="1054" font-size="12" fill="#3fb950">✓ Hard size caps on Content-Length, WS frames &amp; UDP reassembly</text>
+
+              <rect x="544" y="942" width="496" height="128" rx="8" fill="#1a2030" stroke="#2d3446" />
+              <text x="556" y="962" font-size="12" font-weight="700" fill="#f0f6fc">2. Hardware &amp; Keychain Secret Custody</text>
+              <text x="556" y="982" font-size="12" fill="#3fb950">✓ Phone: seal OAuth tokens, Ed25519 seed &amp; OS key in Vault</text>
+              <text x="556" y="1000" font-size="12" fill="#3fb950">✓ Mac: move local-mac-overlay.key to Secure Enclave/Keychain</text>
+              <text x="556" y="1018" font-size="12" fill="#3fb950">✓ Enforce umask 077, 0600 atomic writes &amp; O_NOFOLLOW</text>
+              <text x="556" y="1036" font-size="12" fill="#3fb950">✓ Stop logging pairing URL secrets to stdout; drop plist dev key</text>
+              <text x="556" y="1054" font-size="12" fill="#3fb950">✓ Wipe transcripts &amp; sub cleanly on sign-out (fix re-login bug)</text>
+
+              <rect x="1056" y="942" width="492" height="128" rx="8" fill="#1a2030" stroke="#2d3446" />
+              <text x="1068" y="962" font-size="12" font-weight="700" fill="#f0f6fc">3. Intentional Cloud Boundary &amp; Retention</text>
+              <text x="1068" y="982" font-size="12" fill="#3fb950">✓ Never leak local Inkling turns silently to cloud ChatGPT</text>
+              <text x="1068" y="1000" font-size="12" fill="#3fb950">✓ Redact secrets (incl. violet-agent:1?, ghp_, AKIA, JWTs)</text>
+              <text x="1068" y="1018" font-size="12" fill="#3fb950">  before writing diary.sqlite3, transcripts.py or Shield logs</text>
+              <text x="1068" y="1036" font-size="12" fill="#3fb950">✓ On-phone Shield PII scrubbing switch + opt-in STUN</text>
+              <text x="1068" y="1054" font-size="12" fill="#3fb950">✓ Add retention caps for transcripts, mic.wav &amp; screenshots</text>
+            </g>
+
+            <!-- Connecting Structural Arrows -->
+            <line x1="264" y1="162" x2="264" y2="190" stroke="#58a6ff" stroke-width="2.2" marker-end="url(#arr-hw)" />
+            <line x1="790" y1="162" x2="790" y2="190" stroke="#58a6ff" stroke-width="2.2" marker-end="url(#arr-hw)" />
+            <line x1="1316" y1="162" x2="1316" y2="190" stroke="#58a6ff" stroke-width="2.2" marker-end="url(#arr-hw)" />
+
+            <line x1="512" y1="520" x2="532" y2="520" stroke="#a371f7" stroke-width="2.2" marker-end="url(#arr-pri)" />
+            <line x1="1046" y1="520" x2="1066" y2="520" stroke="#f85149" stroke-width="2.2" marker-end="url(#arr-err)" />
+
+            <line x1="264" y1="868" x2="264" y2="894" stroke="#3fb950" stroke-width="2.2" marker-end="url(#arr-ok)" />
+            <line x1="1316" y1="868" x2="1316" y2="894" stroke="#3fb950" stroke-width="2.2" marker-end="url(#arr-ok)" />
+
+            <!-- Footer Litmus Test & Residual Risk Boundary -->
+            <rect x="16" y="1104" width="1548" height="108" rx="10" fill="#131722" stroke="#2d3446" stroke-width="1.5" />
+            <text x="32" y="1128" font-size="13" font-weight="700" fill="#f0f6fc">LITMUS TEST &amp; HONEST RESIDUAL RISK BOUNDARY</text>
+            <text x="32" y="1150" font-size="12" fill="#9aa4b2">• Prompt injection? Resisted by Inv 2 (hygiene + raw-user Judge); contained by Inv 1 (seL4 OPEN_AGENT + Secure Input) &amp; Inv 4 (Mac XPC/micro-VM).</text>
+            <text x="32" y="1170" font-size="12" fill="#9aa4b2">• Compromised Mac? Contained by Inv 1 (zero OPEN_SYS caps; no silent rug-pull on privileged apps) + Inv 4 (Touch ID overlay key) + Inv 5 (signed builds).</text>
+            <text x="32" y="1192" font-size="12" fill="#d29922">⚠ Residual boundary accepted: semantically valid hijacks &amp; user social engineering (Inv 2), bystander room audio, and cloud LLM plaintext + traffic metadata.</text>
+          
+  </g>
+</svg>
