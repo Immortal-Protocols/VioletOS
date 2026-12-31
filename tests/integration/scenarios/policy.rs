@@ -325,16 +325,41 @@ fn image_apps_get_what_their_manifests_declare() {
 }
 
 #[test]
+fn settings_can_revoke_automatic_internet_for_maps() {
+    let mut w = World::boot(Image::new().app("maps", include_str!("../../../apps/open/maps/manifest.txt")));
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("auto-internet on"), "ok");
+    let maps = w.open_app("maps");
+    let choice = "/data/maps.openfreemap";
+    assert_eq!(w.app(maps).sys("consent net"), "allow");
+    assert_eq!(w.app(maps).read_file(choice), Err(ENOENT));
+    w.app(maps).write_file(choice, b"online").unwrap();
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("auto-internet"), "on");
+    // Use the runtime handlers directly. The host command shim omits consents and consent-set.
+    let all = w.rt.consents(None);
+    let row = all.lines().find(|line| line.starts_with("maps ")).unwrap();
+    assert!(row.split_whitespace().any(|s| s == "net=ask"));
+    assert_eq!(w.rt.consent_set("maps", Cap::Net, "deny"), "ok\n");
+    w.front(Some(maps));
+    assert_eq!(w.app(maps).sys("consent net"), "deny");
+    assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EACCES));
+    assert_eq!(w.app(maps).read_file(choice).unwrap(), b"online");
+    w.front(Some(settings));
+    assert_eq!(w.rt.consent_set("maps", Cap::Net, "ask"), "ok\n");
+    w.front(Some(maps));
+    assert_eq!(w.app(maps).sys("consent net"), "allow");
+}
+
+#[test]
 fn maps_respects_network_consent_and_compass_stays_offline() {
-    // Exercise the prompt with automatic internet access turned off.
+    // A fresh device asks even though Maps is built in.
     let mut w = World::boot(Image::new()
-        .file("/data/.auto-internet", b"off")
         .app("maps", include_str!("../../../apps/open/maps/manifest.txt"))
         .app("compass", include_str!("../../../apps/open/compass/manifest.txt")));
     let maps = w.open_app("maps");
     let choice = "/data/maps.openfreemap";
-    w.app(maps).write_file(choice, b"online").unwrap();
-    assert_eq!(w.app(maps).read_file(choice).unwrap(), b"online");
+    assert_eq!(w.app(maps).sys("consent net"), "pending");
     assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EAGAIN));
     w.answer_prompt(false);
     assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EACCES));
@@ -342,6 +367,9 @@ fn maps_respects_network_consent_and_compass_stays_offline() {
     assert_eq!(w.app(maps).sys("consent net"), "pending");
     w.answer_prompt(true);
     assert_eq!(w.app(maps).sys("consent net"), "allow");
+    assert_eq!(w.app(maps).read_file(choice), Err(ENOENT));
+    w.app(maps).write_file(choice, b"online").unwrap();
+    assert_eq!(w.app(maps).read_file(choice).unwrap(), b"online");
     let mut app = w.app(maps);
     let fd = app.socket(AF_INET, SOCK_STREAM).unwrap();
     app.close(fd).unwrap();
