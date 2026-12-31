@@ -9,12 +9,12 @@ its output from the guest's screen and the Open Runtime's log:
   2. Tapping the start page's first link loads the "CERN" page over HTTP;
      its <style> sheet and table are applied (checked in the pixels).
   3. Tapping a relative link loads the second page from the right path.
-  4. Back returns to the first page; dragging scrolls it.
-  5. The address bar and on-screen keyboard load a typed URL.
-  5b. In an image with the video decoder, a tapped link to an MP4 plays to
+  3b. In an image with the video decoder, a tapped link to an MP4 plays to
      its end: its decoder is a process of its own that gave up its powers
      (runtime/open/confine.rs), and its pictures are on the screen.
      VIOLET_TEST_CLIP names another file to play, for measuring.
+  4. Back returns to the first page; dragging scrolls it.
+  5. The address bar and on-screen keyboard load a typed URL.
   6. With the Mac online, example.com loads over HTTPS with a verified certificate.
   7. Home returns to the Home app.
 
@@ -59,12 +59,12 @@ FIRST = """<!doctype html>
 """
 
 SECOND = """<!doctype html><title>Second page</title>
-<h1 style="background:#ee8800">Second page</h1><p>Reached by a relative link.</p>"""
+<h1 style="background:#ee8800">Second page</h1><p>Reached by a relative link.</p>
+<p><a style="display:block;background:#1188dd;color:white;padding:30px" href="clip.mp4">Play the clip</a></p>"""
 
 LINKED_CSS = ".linked { background: #7744aa; color: white; }"
 
-TYPED = """<!doctype html><title>Typed</title><h1>Typed address</h1>
-<p><a style="display:block;background:#1188dd;color:white;padding:30px" href="clip.mp4">Play the clip</a></p>"""
+TYPED = """<!doctype html><title>Typed</title><h1>Typed address</h1>"""
 
 SCRIPT = r'''#!/usr/bin/env python3
 import json, mmap, os, re, struct, sys, time
@@ -240,6 +240,27 @@ tap(360, green[len(green) // 2])
 until("second page", lambda: loaded("http://info.cern.ch/hypertext/WWW/second.html?from=first", "Second page"), 60)
 until("second page drawn", lambda: len(rows_with(0xee8800)) > 20, 20)
 
+# 3b. A video.
+until("the clip's link", lambda: len(rows_with(0x1188dd)) > 20, 20)
+blue = rows_with(0x1188dd)
+tap(110, blue[len(blue) // 2])  # on its words
+until("the player", lambda: re.search(r"ladybird: video (start|requested)", everything()), 30)
+if "ladybird: video requested" in everything():
+    print("video: skipped (this image has no video decoder)", file=sys.stderr)
+else:
+    until("the video opens", lambda: re.search(r"ladybird: video opened \d+x\d+", everything()), 60)
+    if not re.search(r"ladybird \(pid \d+\) is confined", everything()):
+        fail("the video decoder did not give up its powers")
+    if os.environ["OPEN_CLIP"] == "own":
+        green = lambda p: (p >> 8 & 255) > 130 and (p >> 16) < 70 and (p & 255) < 100
+        until("its pictures on the screen", lambda: any(green(pixel(x, y)) for y in range(200, 1400, 40) for x in (120, 600)), 60)
+    until("the video played to its end", lambda: re.search(r"ladybird: video played (\d+) pictures", everything()), 240)
+    print("video:", re.findall(r"ladybird: video (?:opened|played).*", everything()), file=sys.stderr)
+# The player closes and the page is where it was.
+tap(56, 124)
+until("the player closes", lambda: "ladybird: video closed" in everything(), 20)
+until("the page behind it", lambda: len(rows_with(0xee8800)) > 20, 20)
+
 # 4. Back (bottom dock Back key at 88, 1516), then scroll by dragging.
 before = count(r"ladybird: loaded http://info.cern.ch/hypertext/WWW/TheProject.html ")
 tap(88, 1516)
@@ -259,23 +280,6 @@ print(f"scroll: dragged to {scrolled}", file=sys.stderr)
 # 5. The address bar and keyboard.
 type_address("http://typed.test/form")
 until("typed address", lambda: loaded("http://typed.test/form", "Typed"), 60)
-
-# 5b. A video.
-until("the clip's link", lambda: len(rows_with(0x1188dd)) > 20, 20)
-blue = rows_with(0x1188dd)
-tap(360, blue[len(blue) // 2])
-until("the player", lambda: re.search(r"ladybird: video (start|requested)", everything()), 30)
-if "ladybird: video requested" in everything():
-    print("video: skipped (this image has no video decoder)", file=sys.stderr)
-else:
-    until("the video opens", lambda: re.search(r"ladybird: video opened \d+x\d+", everything()), 60)
-    if not re.search(r"ladybird \(pid \d+\) is confined", everything()):
-        fail("the video decoder did not give up its powers")
-    if os.environ["OPEN_CLIP"] == "own":
-        green = lambda p: (p >> 8 & 255) > 130 and (p >> 16) < 70 and (p & 255) < 100
-        until("its pictures on the screen", lambda: any(green(pixel(x, y)) for y in range(200, 1400, 40) for x in (120, 600)), 60)
-    until("the video played to its end", lambda: re.search(r"ladybird: video played (\d+) pictures", everything()), 240)
-    print("video:", re.findall(r"ladybird: video (?:opened|played).*", everything()), file=sys.stderr)
 
 # 6. HTTPS on the real web.
 if ONLINE:
@@ -316,7 +320,7 @@ class Site(BaseHTTPRequestHandler):
 
     def do_GET(self):
         Site.requests.append((self.headers.get("Host"), self.path))
-        if self.path == "/clip.mp4":
+        if self.path.endswith("/clip.mp4"):
             return self.clip()
         body = self.pages.get(self.path)
         if body is None:
