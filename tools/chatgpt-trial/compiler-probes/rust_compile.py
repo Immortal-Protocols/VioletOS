@@ -1,5 +1,5 @@
 #!/bin/python3
-import base64,hashlib,json,os,subprocess,time
+import base64,hashlib,os,subprocess,time
 root='/data/rnext2/main'
 os.makedirs('/data/rnext2',exist_ok=True)
 env=dict(os.environ,LD_LIBRARY_PATH='/apps/rprobe/lib',RUST_BACKTRACE='0')
