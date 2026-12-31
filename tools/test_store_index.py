@@ -96,6 +96,28 @@ class IndexTests(unittest.TestCase):
         self.assertEqual([r["tag_name"] for r in rows], [f"v{i}" for i in range(10, 1, -1)])
         self.assertEqual(rows[-1]["assets"], [dict(digest="sha256:" + "a"*64)])
 
+    def test_history_is_bounded_and_missing_counts_are_unknown(self):
+        def feed(url):
+            return [dict(tag_name="v2", draft=False, published_at="2026-01-01T00:00:00Z",
+                         body="x"*8000, assets=[dict(name="game.elf")]),
+                    dict(tag_name="v1", draft=False, body=None, assets=[])], False
+
+        _, stats = idx.release_window(feed, 100, [], 121, None)
+        self.assertEqual(stats["downloads"], {"v1": 0})
+        self.assertEqual(stats["history"][0], dict(tag="v2", published_at="2026-01-01T00:00:00Z", notes="x"*384))
+        self.assertEqual(stats["history"][1]["notes"], "")
+
+    def test_discovery_sheds_optional_history_before_exceeding_size_limit(self):
+        stats = dict(downloads={"v1": 2}, history=[dict(tag=t, notes="x"*384, published_at="")
+                                                   for t in ("v1", "v2")])
+        doc = dict(apps=[dict(statistics=stats)])
+        with patch.object(idx, "LIMIT", 180):
+            with self.assertRaisesRegex(ValueError, "Catalogue too large"):
+                idx.catalogue_bytes(doc, discovery=False)
+            data = idx.catalogue_bytes(doc, discovery=True)
+        self.assertEqual(json.loads(data)["apps"][0]["statistics"]["history"],
+                         [dict(tag="v2", notes="", published_at="")])
+
     def test_daily_downloads_use_one_list_without_widening_release_window(self):
         calls = []
         def feed(url):
@@ -108,6 +130,7 @@ class IndexTests(unittest.TestCase):
         selected, stats = idx.release_window(feed, 100, [], 123, None)
         self.assertEqual(len(selected), 8)
         self.assertTrue(stats["truncated"])
+        self.assertEqual([h["tag"] for h in stats["history"]], [f"v{n}" for n in range(10, 1, -1)])
         self.assertEqual(stats["downloads"], {f"v{n}": n+1 for n in range(2, 11)})
         _, same = idx.release_window(feed, 100, [], 234, stats)
         self.assertEqual(same, stats)

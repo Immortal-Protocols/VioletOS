@@ -240,6 +240,7 @@ mod tests {
             repo: 34,
             start: super::super::now() - 10,
             end: super::super::now() + 600,
+            statistics: None,
             choices: vec![row(3, "Not reviewed"), row(2, "Reviewed")],
             installed: None,
             developer: false,
@@ -269,6 +270,9 @@ mod tests {
         assess(&mut p, target);
         assert_eq!(p.release().unwrap().url, p.choices[2].0.url);
         assert!(p.alternative().is_none() && !p.permits("v3"));
+        let visible = p.figures().releases;
+        assert_eq!(visible.len(), 2);
+        assert!(!visible[0].fits && visible[1].fits);
         assess(&mut p, "2 aarch64 900000 phone camera");
         assert_eq!(p.release().unwrap().url, p.choices[1].0.url);
         assert_eq!(p.alternative().unwrap().tag, "v3");
@@ -281,6 +285,7 @@ mod tests {
         assert_eq!(p.update().unwrap().tag, "v2");
         assess(&mut p, "2 aarch32 900000 phone");
         assert!(p.update().is_none() && p.unavailable().unwrap().contains("aarch64"));
+        assert!(p.figures().releases.iter().all(|r| !r.fits));
         assess(&mut p, "");
         assert!(p.release().is_none());
     }
@@ -301,6 +306,19 @@ mod tests {
                 published: crate::made::seconds(&r.published_at),
             }),
         }
+    }
+
+    #[test]
+    fn daily_figures_never_treat_the_reviewed_size_as_a_newer_developer_build() {
+        let mut p = split();
+        assert_eq!(p.figures().size, 0);
+        p.developer = true;
+        assert_eq!(p.figures().size, 345);
+        p.developer = false;
+        let two = receipt(2, false);
+        p.bind(&two.digest, Some(&two));
+        let figures = p.figures();
+        assert!(!figures.releases[0].fits && figures.releases[1].fits);
     }
 
     #[test]
