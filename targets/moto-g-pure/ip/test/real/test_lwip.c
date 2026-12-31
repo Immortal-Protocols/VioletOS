@@ -22,7 +22,6 @@ static unsigned now_ms = 1000, seed = 1;
 unsigned radio_monotonic_ms(void) { return now_ms; }
 u32_t sys_now(void) { return now_ms; }
 unsigned radio_ip_random(void) { return seed = seed * 1103515245 + 12345; }
-int station_relay_info(unsigned char *password, unsigned *len) { return 0; }
 
 // ---- The network ------------------------------------------------------------
 static struct netif nif;
