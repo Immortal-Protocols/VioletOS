@@ -50,6 +50,8 @@ shipped! {
     // Sorting the short lists.
     sort = "../../../runtime/open/sort.rs";
     policy = "../../../runtime/open/policy.rs";
+    // What a process that gave up its powers may still do.
+    confine = "../../../runtime/open/confine.rs";
     manifest = "../../../runtime/open/manifest.rs";
     // What the phone was used for (scenarios/policy.rs), and the phone's own days.
     diary = "../../../runtime/open/diary.rs";
@@ -276,6 +278,8 @@ pub struct App {
     pub sp: u32,
     /// Last color this app presented into its own Surface (World::present).
     pub frame_color: Option<u32>,
+    /// confine.rs
+    pub confined: bool,
     /// True once the app has presented a 3D frame via `/dev/violet/gpu`.
     pub gpu_has_frame: bool,
 }

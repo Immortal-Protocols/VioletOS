@@ -2,6 +2,8 @@
 //! Rust HTML tokenizer and tree builder.
 mod ak_runtime;
 mod chrome;
+#[cfg(any(ladybird_video, test))]
+mod decoder;
 mod dom;
 mod hydrate;
 mod image;
@@ -205,7 +207,17 @@ impl GlassScrollWorker {
                 let job = {
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while guard.pending.is_none() && !guard.shutdown {
-                        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        // The decoder's process ends when nothing has scrolled for a while.
+                        if h264.as_ref().is_some_and(|d| d.running()) {
+                            let (g, late) = cvar.wait_timeout(guard, Duration::from_secs(10)).unwrap_or_else(|e| e.into_inner());
+                            guard = g;
+                            if late.timed_out() && guard.pending.is_none() && let Some(d) = h264.as_mut() {
+                                d.rest();
+                                needs_keyframe = true;
+                            }
+                        } else {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
                     }
                     if guard.shutdown {
                         return;
@@ -234,6 +246,10 @@ impl GlassScrollWorker {
                                     d.reset();
                                 }
                                 needs_keyframe = true;
+                                // Its process keeps ending: JPEG from here on.
+                                if h264.as_ref().is_some_and(|d| d.given_up()) {
+                                    h264 = None;
+                                }
                             }
                             res
                         } else {
@@ -4384,6 +4400,15 @@ fn render_to_file(input: &str, output: &str, scroll: i32) {
 }
 
 fn main() {
+    // The video decoder's process (decoder.rs): nothing of the browser starts in it.
+    #[cfg(ladybird_video)]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|a| a == decoder::ARG) {
+            decoder::main(&args[1..]);
+        }
+    }
+
     #[cfg(target_os = "macos")]
     {
         let args: Vec<String> = std::env::args().collect();

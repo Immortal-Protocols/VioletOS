@@ -2654,6 +2654,13 @@ impl Runtime {
     /// Handle a `/dev/violet/sys` line, returning raw bytes (used for binary
     /// `twin-apps read` chunks while delegating all text commands to `system`).
     pub(super) fn system_bytes(&mut self, i: usize, line: &str) -> Vec<u8> {
+        // A process that gave up its powers asks nothing more; one that wants to needs none.
+        if self.apps[i].as_ref().is_some_and(|a| a.confined) {
+            return b"error confined\n".to_vec();
+        }
+        if line.trim() == "confine" {
+            return if self.confine(i) { b"ok\n".to_vec() } else { b"error holds more than pipes\n".to_vec() };
+        }
         let mut words = line.split_whitespace();
         if words.next() == Some("twin-apps") && words.next() == Some("read") {
             if self.sys_refused(i, line).is_some() || !self.is_image_installer(i) {

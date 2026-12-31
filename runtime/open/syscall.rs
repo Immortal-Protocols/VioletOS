@@ -239,6 +239,9 @@ impl Runtime {
             // the call is made again once none is frozen (`signal_pass`).
             self.apps[i].as_mut().unwrap().threads[slot].sig.held_call = true;
             Block(Wait::Frozen, None)
+        } else if self.apps[i].as_ref().is_some_and(|a| a.confined && !super::confine::permits(number, &mrs[..6], a.pid)) {
+            // A helper that gave up its powers (confine.rs).
+            Done(EPERM)
         } else if self.quarantine_blocks(i, number, mrs[0] as i32) {
             // Violet Shield: a quarantined app cannot send, on old connections either.
             Done(EACCES)
@@ -4153,6 +4156,7 @@ impl Runtime {
             warm: false,
             sig,
             multitouch: false,
+            confined: p.confined, // (it may not fork: never true here)
         }
     }
 

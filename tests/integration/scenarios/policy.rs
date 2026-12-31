@@ -756,3 +756,69 @@ fn automatic_internet_only_answers_undecided_declared_network_access() {
     assert_eq!(w.app(app).sys("consent net"), "deny");
     assert_eq!(w.app(app).socket(AF_INET, SOCK_STREAM), Err(EACCES));
 }
+
+/// runtime/open/confine.rs: what Ladybird's video decoder does before it reads a website's bytes.
+#[test]
+fn a_confined_process_has_only_its_memory() {
+    use crate::open::confine::{keeps, permits, Held};
+    let mut w = World::boot(Image::new().app("probe", "caps: net"));
+    let i = w.open_app("probe");
+    let mut p = w.app(i);
+    p.write_file("/data/probe", b"mine").unwrap();
+    // A file where a pipe belongs: it may not (nothing changed).
+    let low = p.open("/data/probe", O_RDWR).unwrap();
+    assert_eq!(low, 0);
+    assert_eq!(p.sys("confine"), "error holds more than pipes");
+    assert_eq!(p.read(low, 9).unwrap(), b"mine");
+    // Descriptors past 2 are closed, whatever they are.
+    for _ in 0..3 {
+        p.open("/dev/violet/sys", O_RDWR).unwrap();
+    }
+    let kept = p.open("/data/probe", O_RDWR).unwrap();
+    let net = p.socket(AF_INET, SOCK_STREAM).unwrap();
+    assert!(kept > 2 && net > 2);
+    for fd in 0..3 {
+        p.close(fd).unwrap();
+    }
+    let sys = p.open("/dev/violet/sys", O_RDWR).unwrap();
+    p.write(sys, b"confine\n").unwrap();
+    assert_eq!(p.read(sys, 64).unwrap(), b"ok\n");
+    assert_eq!(p.read(kept, 9), Err(EBADF));
+    assert_eq!(p.write(net, b"x"), Err(EBADF));
+
+    // Its own files, the network its manifest names, other processes: all refused.
+    assert_eq!(p.open("/data/probe", 0), Err(EPERM));
+    assert_eq!(p.open("/dev/violet/sys", O_RDWR), Err(EPERM));
+    assert_eq!(p.socket(AF_INET, SOCK_STREAM), Err(EPERM));
+    assert_eq!(p.stat("/data/probe"), Err(EPERM));
+    assert_eq!(p.unlink("/data/probe"), Err(EPERM));
+    let me = p.pid();
+    assert_eq!(p.kill(1, 9), Err(EPERM));
+    assert_eq!(p.kill(me as i32, 9), Err(EPERM));
+    // The descriptor it asked through says nothing more.
+    p.write(sys, b"get city\n").unwrap();
+    assert_eq!(p.read(sys, 64).unwrap(), b"error confined\n");
+    // Memory of its own, never code and never a file's.
+    let m = p.mmap(0, 4096, 3, 0x22, -1).unwrap();
+    assert_eq!(p.mprotect(m, 4096, 1), Ok(0));
+    assert_eq!(p.mprotect(m, 4096, 5), Err(EPERM));
+    assert_eq!(p.mmap(0, 4096, 5, 0x22, -1), Err(EPERM));
+    assert_eq!(p.mmap(0, 4096, 1, 2, 0), Err(EPERM));
+
+    // Through the 64-bit table: openat, socket, execve, ioctl, sendmsg, a process, io_uring, ptrace.
+    for n in [56, 198, 221, 29, 211, 425, 117] {
+        let r = p.syscall64(n, [0; 6]);
+        assert!(r == i64::from(EPERM) || r == -38, "AArch64 call {n}: {r}");
+    }
+    // Of every number there is, only what is listed; a thread, never a process.
+    let listed = (0..1024).filter(|n| permits(*n, &[0; 6], 7)).count();
+    assert_eq!(listed, 35, "what a confined process may call changed: is it meant to?");
+    for refused in [2, 5, 11, 37, 54, 63, 114, 190, 221, 270, 281, 283, 290, 296, 297, 298, 322, 356, 358, 385, 387, 435] {
+        assert!(!permits(refused, &[7; 6], 7), "{refused}");
+    }
+    assert!(permits(120, &[0x7d0f00, 0, 0, 0, 0, 0], 7), "pthread_create");
+    assert!(!permits(120, &[0x4111, 0, 0, 0, 0, 0], 7), "posix_spawn");
+    assert!(permits(268, &[7, 8, 6, 0, 0, 0], 7) && !permits(268, &[9, 9, 6, 0, 0, 0], 7));
+    assert_eq!(keeps([(0, Held::Plain), (1, Held::Plain), (2, Held::Plain), (3, Held::Plain), (4, Held::Other), (5, Held::Sys)].into_iter()), Some(vec![0, 1, 2, 5]));
+    assert_eq!(keeps([(1, Held::Other)].into_iter()), None);
+}
