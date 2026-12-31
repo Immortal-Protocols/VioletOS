@@ -1086,6 +1086,29 @@ notes were audible through wired headphones. The playback graph uses the
 primary render port for the 48 kHz stereo codec DMA endpoint and a separate
 port for the speakers. The WCD937x headphone amplifiers run in Class AB mode.
 
+**Wired microphone (handset check pending).** Auto keeps the onboard mic.
+Radio checks a plug using the WCD937x [accessory ADC](https://github.com/MotorolaMobilityLLC/vendor-qcom-opensource-audio-kernel/blob/MMI-U1TFS34.100-35-14-1-21/asoc/codecs/wcd-mbhc-adc.c#L122-L170)
+with the [Fogona bias voltage](https://github.com/MotorolaMobilityLLC/kernel-audio-devicetree/blob/MMI-U1TFS34.100-35-14-1-21/bengal-fogona-audio-overlay.dtsi#L108-L112).
+This measures the mic contact without starting a recording. Selecting a
+detected headset feeds INP2 through ADC2, SoundWire TX2 channel 2 and
+SWR_MIC5 into the same 16 kHz mono graph. See the Fogona
+[`amic2` mixer route](https://github.com/marcost2/fogona_dump/blob/131ebda4efb926ce711d46793b82237729f6ccd1/vendor/etc/mixer_paths_bengal_idp.xml#L2529-L2539)
+and [SoundWire port parameters](https://github.com/MotorolaMobilityLLC/kernel-audio-devicetree/blob/MMI-U1TFS34.100-35-14-1-21/bengal-audio-overlay.dtsi#L125-L140).
+Inline remote buttons are outside this capture path.
+
+Check on an XT2413-2 with a temporary boot and low playback volume.
+
+1. Connect ordinary three-pole headphones. In Settings → Sound → Audio
+   (Sound and touch → Audio in Faceplate), verify
+   headphones are available and the headset mic is unavailable. Swap to
+   a four-pole CTIA headset and confirm both become available.
+2. In Recorder, try each microphone with both Speaker and Headphones.
+   Speak close to each mic in turn, naming it. Play each clip back and
+   check that the chosen mic is louder and only the chosen output plays.
+3. During a live voice session with Headset mic selected, unplug the headset.
+   Verify the phone mic takes over. Reconnect and confirm the headset mic
+   returns in the same session. Check that both choices survive a reboot.
+
 For bench builds, add `--audio-bench` to the handset build command. The USB
 host tool then accepts `mic-record` (up to four seconds), `mic-stop`,
 `mic-play`, `route-speaker`, and `route-auto`. Restore automatic routing
