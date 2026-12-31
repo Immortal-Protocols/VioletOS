@@ -105,6 +105,19 @@ impl Preview {
         crate::made::signed(sample, releases, self.offer().map(|r| (r.tag.as_str(), r.size)))
     }
 
+    pub(super) fn repository_id(&self) -> u64 { self.repo }
+
+    /// Show one compatible asset per release, in catalogue order.
+    pub fn version_tags(&self) -> Vec<String> {
+        let mut tags = Vec::new();
+        for (row, status) in &self.choices {
+            if *status != "Revoked" && self.available(row) && !tags.contains(&row.tag) {
+                tags.push(row.tag.clone());
+            }
+        }
+        tags
+    }
+
     pub fn source(&self) -> String {
         format!("{}/{}", self.owner, self.repo)
     }
