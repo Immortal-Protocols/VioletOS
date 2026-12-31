@@ -190,6 +190,20 @@ fn a_passcode_is_needed_counted_and_matches_the_reference() {
     assert_eq!(disk.image()[4096..], before[..], "setting a passcode writes only the header");
 }
 #[test]
+fn an_argon2id_passcode_is_version_2_and_matches_the_reference() {
+    let (mut disk, key) = formatted();
+    let made = crypt::kdf::argon2id(b"123456", b"SSSSSSSSSSSSSSSS", 16, 3, &mut blocks(16)).unwrap();
+    assert_eq!(hex(&made), "cbd01127a9d1188a1614bdbbc6a19ef067c2bdaa5a52965ec20785c76fce92f7", "libargon2's value");
+    let secret = PinSecret::new(&made);
+    let salt: [u8; 16] = core::array::from_fn(|i| 0xa0 + i as u8);
+    let new = NewPin { secret: &secret, salt: *b"SSSSSSSSSSSSSSSS", iterations: 0x8000_1003, alnum: false };
+    crypt::set_pin(&mut disk, &root(), None, Some(&new), &salt, &mut Throttle::new(), 0).unwrap();
+    // tools/root_key.py key_block with the same secret and cost.
+    assert_eq!(digest(&sector(&disk, 0)), "2600f79d72f19f26d448cfdff2af52899bd74bd678a481b457935e0f4097e195");
+    assert_eq!(digest(&sector(&disk, 1)), "021dcb62cac6bd8530fc2b14a0c8118b474b9380646fb56eee5db9d2ab2790a2");
+    assert_eq!(key_of(unlock(&disk, Some(&secret))), Ok(*key.expose()));
+}
+#[test]
 fn an_alphanumeric_passcode_is_flagged_and_matches_the_reference() {
     let (mut disk, key) = formatted();
     let pin_salt = *b"SSSSSSSSSSSSSSSS";
@@ -875,8 +889,11 @@ fn the_cost_word_says_which_derivation() {
     assert_eq!(Cost::Argon2id { mib: 16, passes: 3 }.code(), 0x8000_1003);
     assert!(Cost::Pbkdf2 { iterations: 1000 }.code() < 1 << 24, "an earlier build's word is a count");
     assert!(!Cost::Argon2id { mib: 0, passes: 3 }.valid() && !Cost::Argon2id { mib: 16, passes: 0 }.valid() && !Cost::Pbkdf2 { iterations: 999 }.valid());
-    assert!(should_upgrade(Cost::Pbkdf2 { iterations: 500_000 }));
-    assert!(should_upgrade(Cost::Argon2id { mib: 8, passes: 3 }) && !should_upgrade(Cost::Argon2id { mib: ARGON2_MIB, passes: 3 }));
+    let here = Cost::Argon2id { mib: ARGON2_MIB, passes: 5 };
+    assert!(should_upgrade(Cost::Pbkdf2 { iterations: 500_000 }, here));
+    assert!(should_upgrade(Cost::Argon2id { mib: 8, passes: 3 }, here) && !should_upgrade(Cost::Argon2id { mib: ARGON2_MIB, passes: 3 }, here));
+    assert!(!should_upgrade(Cost::Argon2id { mib: 32, passes: 3 }, here), "never to less memory");
+    assert!(!should_upgrade(Cost::Pbkdf2 { iterations: 500_000 }, Cost::Pbkdf2 { iterations: 900_000 }), "only to Argon2id");
     // A second's worth of passes from the probe's timing.
     let blocks_per = ARGON2_MIB as u64 * 1024;
     assert_eq!(passes_for(1_000_000_000 / 10 * PROBE_BLOCKS as u64 / blocks_per, ARGON2_MIB), 10);

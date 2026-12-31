@@ -105,13 +105,15 @@ pub fn passes_for(ns: u64, mib: u32) -> u32 {
 }
 
 /// Whether a passcode kept with `stored` should be moved, at its next
-/// unlock, to what this build sets: PBKDF2, or Argon2id over less memory
-/// than this build has. (The passes are not compared: they are this device's
-/// second, timed when the passcode was set.)
-pub fn should_upgrade(stored: Cost) -> bool {
-    match stored {
-        Cost::Pbkdf2 { .. } => true,
-        Cost::Argon2id { mib, .. } => mib < BUILD_MIB,
+/// unlock, to `to` (what this build sets): from PBKDF2 to Argon2id, or from
+/// Argon2id over less memory to more (a passcode set on a 32-bit build).
+/// The passes are not compared: they are a device's second, timed when the
+/// passcode was set.
+pub fn should_upgrade(stored: Cost, to: Cost) -> bool {
+    match (stored, to) {
+        (Cost::Pbkdf2 { .. }, Cost::Argon2id { .. }) => true,
+        (Cost::Argon2id { mib, .. }, Cost::Argon2id { mib: more, .. }) => more > mib,
+        _ => false,
     }
 }
 
@@ -139,7 +141,8 @@ impl Job {
     /// Start deriving `password`'s secret with `salt` at `cost`; `memory` is
     /// the blocks it will be given (Argon2id needs `mib` x 1024 of them).
     pub fn start(password: &[u8], salt: &[u8; 16], cost: Cost, memory: usize) -> Result<Job, Refused> {
-        if !cost.valid() {
+        // (A PBKDF2 count is run as given: Storage judges what it keeps.)
+        if cost.is_argon2() && !cost.valid() {
             return Err(Refused::Invalid);
         }
         match cost {

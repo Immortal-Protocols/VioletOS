@@ -228,22 +228,40 @@ fn round(v: &mut Block, i: [usize; 16]) {
     gb(v, i[3], i[4], i[9], i[14]);
 }
 
-/// next = G(prev, reference), XORed over what `next` held when `xor`
-/// (every pass after the first, version 0x13).
-fn fill(prev: &Block, reference: &Block, next: &mut Block, xor: bool) {
-    let mut r = [0u64; BLOCK_WORDS];
-    for i in 0..BLOCK_WORDS {
-        r[i] = prev[i] ^ reference[i];
+/// b = P(b) XOR b, in place (the compression of a block with zero, or
+/// the second half of `fill`). One block of the caller's stack.
+fn permute_xor(b: &mut Block) {
+    let r = *b;
+    permute(b);
+    for (x, y) in b.iter_mut().zip(&r) {
+        *x ^= y;
     }
-    let mut z = r;
+    let mut r = r;
+    wipe_words(&mut r);
+}
+
+fn permute(z: &mut Block) {
     for row in 0..8 {
         let b = 16 * row;
-        round(&mut z, core::array::from_fn(|k| b + k));
+        round(z, core::array::from_fn(|k| b + k));
     }
     for col in 0..8 {
         let b = 2 * col;
-        round(&mut z, core::array::from_fn(|k| b + (k / 2) * 16 + (k % 2)));
+        round(z, core::array::from_fn(|k| b + (k / 2) * 16 + (k % 2)));
     }
+}
+
+/// memory[cur] = G(memory[prev], memory[reference]), XORed over what it
+/// held when `xor` (every pass after the first, version 0x13). `cur` is
+/// neither of the others. Two blocks of the caller's stack.
+fn fill(memory: &mut [Block], prev: usize, reference: usize, cur: usize, xor: bool) {
+    let mut r = [0u64; BLOCK_WORDS];
+    for (i, w) in r.iter_mut().enumerate() {
+        *w = memory[prev][i] ^ memory[reference][i];
+    }
+    let mut z = r;
+    permute(&mut z);
+    let next = &mut memory[cur];
     if xor {
         for i in 0..BLOCK_WORDS {
             next[i] ^= z[i] ^ r[i];
@@ -294,9 +312,6 @@ pub struct Argon2 {
     /// The initial blocks are not made yet (the first `step`).
     started: bool,
     done: Option<[u8; 32]>,
-    /// Argon2i's addresses for the data-independent half of the first pass.
-    input: Block,
-    addresses: Block,
 }
 
 impl Argon2 {
@@ -340,8 +355,6 @@ impl Argon2 {
             index: 2,
             started: false,
             done: None,
-            input: [0; BLOCK_WORDS],
-            addresses: [0; BLOCK_WORDS],
         })
     }
 
@@ -364,28 +377,23 @@ impl Argon2 {
         self.pass == 0 && self.slice < SYNC_POINTS / 2
     }
 
-    fn next_addresses(&mut self) {
-        self.input[6] += 1;
-        let zero = [0u64; BLOCK_WORDS];
-        fill(&zero, &self.input, &mut self.addresses, false);
-        let a = self.addresses;
-        fill(&zero, &a, &mut self.addresses, false);
-    }
-
-    /// The first block of a segment: set up its addresses (Argon2i half).
-    fn begin_segment(&mut self) {
-        if self.data_independent() {
-            self.input = [0; BLOCK_WORDS];
-            self.input[0] = self.pass as u64;
-            self.input[1] = self.lane as u64;
-            self.input[2] = self.slice as u64;
-            self.input[3] = self.p.blocks() as u64;
-            self.input[4] = self.p.passes as u64;
-            self.input[5] = TYPE_ID as u64;
-            if self.pass == 0 && self.slice == 0 {
-                self.next_addresses();
-            }
-        }
+    /// Argon2i's addresses for the data-independent half of the first pass:
+    /// block `generation` (1, 2, ...) of the current segment's, each covering
+    /// 128 of its blocks. Made again where needed (on the caller's stack, not
+    /// in this struct: Display keeps its state small), so a step can start
+    /// anywhere in a segment.
+    fn addresses(&self, generation: u64, out: &mut Block) {
+        *out = [0; BLOCK_WORDS];
+        out[0] = self.pass as u64;
+        out[1] = self.lane as u64;
+        out[2] = self.slice as u64;
+        out[3] = self.p.blocks() as u64;
+        out[4] = self.p.passes as u64;
+        out[5] = TYPE_ID as u64;
+        out[6] = generation;
+        // G(0, G(0, input)): with a zero block, G of X is P(X) XOR X.
+        permute_xor(out);
+        permute_xor(out);
     }
 
     fn reference(&self, rand: u64, same_lane: bool) -> u32 {
@@ -436,8 +444,10 @@ impl Argon2 {
                 }
             }
             wipe(&mut bytes);
-            self.begin_segment();
         }
+        // The addresses of the generation `made` (0: none yet).
+        let mut addresses = [0u64; BLOCK_WORDS];
+        let mut made = 0u64;
         let mut budget = n.max(1);
         while budget > 0 {
             if self.index == self.seg_len {
@@ -459,7 +469,7 @@ impl Argon2 {
                 if self.pass == 0 && self.slice == 0 {
                     self.index = 2;
                 }
-                self.begin_segment();
+                made = 0;
                 continue;
             }
             // Fill the block at (pass, slice, lane, index).
@@ -468,22 +478,23 @@ impl Argon2 {
             let cur = lane * lane_len + (self.slice * self.seg_len + i) as usize;
             let prev = if cur % lane_len == 0 { cur + lane_len - 1 } else { cur - 1 };
             let rand = if self.data_independent() {
-                // (pass 0's first segment made its first addresses in begin_segment)
-                if i % BLOCK_WORDS as u32 == 0 {
-                    self.next_addresses();
+                let generation = (i / BLOCK_WORDS as u32) as u64 + 1;
+                if made != generation {
+                    self.addresses(generation, &mut addresses);
+                    made = generation;
                 }
-                self.addresses[i as usize % BLOCK_WORDS]
+                addresses[i as usize % BLOCK_WORDS]
             } else {
                 memory[prev][0]
             };
             let ref_lane = if self.pass == 0 && self.slice == 0 { self.lane } else { ((rand >> 32) % self.p.lanes as u64) as u32 };
             let ref_index = self.reference(rand, ref_lane == self.lane);
             let refi = ref_lane as usize * lane_len + ref_index as usize;
-            let (p, r) = (memory[prev], memory[refi]);
-            fill(&p, &r, &mut memory[cur], self.pass > 0);
+            fill(memory, prev, refi, cur, self.pass > 0);
             budget -= 1;
             self.index += 1;
         }
+        wipe_words(&mut addresses);
         None
     }
 
@@ -514,8 +525,6 @@ impl Argon2 {
 impl Drop for Argon2 {
     fn drop(&mut self) {
         wipe(&mut self.h0);
-        wipe_words(&mut self.input);
-        wipe_words(&mut self.addresses);
         if let Some(d) = self.done.as_mut() {
             wipe(d);
         }

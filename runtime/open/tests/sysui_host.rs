@@ -32,6 +32,11 @@ struct Model {
     /// The disk fails: every answer is Closed.
     broken: bool,
     calls: u32,
+    /// Moves to Argon2id asked for, and what the next one answers instead
+    /// of moving (a write cut short: Unsure, after which either block may be in
+    /// effect; here the old one stays).
+    upgrades: u32,
+    upgrade_fails: Option<State>,
 }
 impl Model {
     fn info(&self, state: State) -> Info {
@@ -69,11 +74,23 @@ impl Vault for Model {
         self.pin = new.map(|n| (n.secret, n.salt, n.iterations, n.alnum));
         self.info(State::Open)
     }
+    fn upgrade(&mut self, current: &[u8; 32], new: &NewSecret) -> Info {
+        self.upgrades += 1;
+        if let Err(i) = self.check(Some(current)) {
+            return i;
+        }
+        if let Some(state) = self.upgrade_fails.take() {
+            return self.info(state);
+        }
+        let Some((_, _, _, alnum)) = self.pin else { return Info { state: State::Closed, ..Info::default() } };
+        self.pin = Some((new.secret, new.salt, new.iterations, alnum));
+        self.info(State::Open)
+    }
 }
 
 fn drive(p: &mut Pass, now: u64, v: &mut Model) -> u8 {
     let mut acts = 0;
-    while p.busy() {
+    while p.working() {
         acts |= p.work(5000, now, v);
     }
     acts
@@ -1179,4 +1196,154 @@ fn settings_requests_are_sent_by_settings_and_consumed_by_agent() {
     assert!(!allowed(&Caller { home: true, ..agent }));
     assert!(!allowed(&Caller { edge: true, ..agent }));
     assert!(!allowed(&Caller { front: true, ..Default::default() }));
+}
+
+// ---- Argon2id, and moving an earlier build's PBKDF2 passcode to it ----
+
+/// Argon2id over 1 MiB, one pass: quick here (the phone: kdf::BUILD_MIB, timed passes).
+const A2: u32 = 0x8000_0100 | 1;
+fn lent(p: &mut Pass, mib: usize) {
+    p.lend(Box::leak(vec![[0u64; argon2::BLOCK_WORDS]; mib * 1024].into_boxed_slice()));
+}
+fn argon(code: &[u8], salt: &[u8; 16]) -> [u8; 32] {
+    kdf::argon2id(code, salt, 1, 1, &mut vec![[0u64; argon2::BLOCK_WORDS]; 1024]).unwrap()
+}
+/// A phone an earlier build left: a PBKDF2 passcode, after a restart on this build.
+fn earlier_build(code: &[u8], alnum: bool) -> (Pass, Model) {
+    let v = Model { pin: Some((kdf::pbkdf2(code, &[5; 16], N), [5; 16], N, alnum)), ..Model::default() };
+    let mut p = reboot(&v, 0);
+    lent(&mut p, 1);
+    p.new_iterations = A2;
+    assert!(p.locked);
+    (p, v)
+}
+
+#[test]
+fn a_pbkdf2_passcode_moves_to_argon2id_at_its_next_unlock() {
+    let (mut p, mut v) = earlier_build(b"2468", false);
+    enter(&mut p, "2468", 0);
+    // The PBKDF2 check opens the phone first; the move follows, in the background.
+    let mut acts = 0;
+    while p.busy() {
+        acts |= p.work(5000, 0, &mut v);
+    }
+    assert!(acts & UNLOCKED != 0 && !p.locked && v.upgrades == 0);
+    assert!(p.working(), "the move runs after the unlock");
+    drive(&mut p, 0, &mut v);
+    assert_eq!(v.upgrades, 1);
+    assert_eq!(v.pin, Some((argon(b"2468", &[5; 16]), [5; 16], A2, false)), "the same passcode and salt, Argon2id's value");
+    assert_eq!(p.stored, Stored::Set { salt: [5; 16], iterations: A2, alnum: false });
+    // From now on the lock screen checks it with Argon2id, and moves nothing.
+    p.lock();
+    enter(&mut p, "1111", 0);
+    drive(&mut p, 0, &mut v);
+    assert_eq!(p.note, "WRONG PASSCODE");
+    enter(&mut p, "2468", 0);
+    assert!(drive(&mut p, 0, &mut v) & UNLOCKED != 0);
+    assert_eq!(v.upgrades, 1);
+    // And after a restart too.
+    let mut q = reboot(&v, 0);
+    lent(&mut q, 1);
+    q.new_iterations = A2;
+    enter(&mut q, "2468", 0);
+    assert!(drive(&mut q, 0, &mut v) & UNLOCKED != 0 && v.upgrades == 1);
+}
+
+#[test]
+fn a_keyboard_passcode_moves_and_stays_on_the_keyboard() {
+    let (mut p, mut v) = earlier_build(b"Violet-pass.2026", true);
+    assert!(p.keyboard);
+    enter(&mut p, "Violet-pass.2026", 0);
+    drive(&mut p, 0, &mut v);
+    assert_eq!(v.pin, Some((argon(b"Violet-pass.2026", &[5; 16]), [5; 16], A2, true)));
+    p.lock();
+    assert!(p.keyboard);
+}
+
+#[test]
+fn only_a_right_passcode_at_the_lock_screen_is_moved() {
+    let (mut p, mut v) = earlier_build(b"2468", false);
+    let before = v.pin;
+    enter(&mut p, "1357", 0);
+    drive(&mut p, 0, &mut v);
+    assert!(p.locked && v.upgrades == 0 && v.pin == before, "a wrong one moves nothing");
+    // A lock before the move is done drops it: the next unlock starts it again.
+    enter(&mut p, "2468", 0);
+    while p.busy() {
+        p.work(5000, 0, &mut v);
+    }
+    assert!(p.working() && !p.locked);
+    p.work(1, 0, &mut v);
+    p.lock();
+    assert!(!p.working() && v.upgrades == 0 && v.pin == before);
+    enter(&mut p, "2468", 0);
+    drive(&mut p, 0, &mut v);
+    assert_eq!(v.upgrades, 1);
+    assert_eq!(v.pin.unwrap().2, A2);
+    // The passcode asked for to allow something moves nothing.
+    // (unlocked first with no memory lent, so with no move)
+    let v0 = Model { pin: Some((kdf::pbkdf2(b"2468", &[5; 16], N), [5; 16], N, false)), ..Model::default() };
+    let (mut p, mut v) = (reboot(&v0, 0), v0);
+    p.new_iterations = A2;
+    enter(&mut p, "2468", 0);
+    assert!(drive(&mut p, 0, &mut v) & UNLOCKED != 0);
+    lent(&mut p, 1);
+    assert!(p.approve());
+    enter(&mut p, "2468", 0);
+    assert!(drive(&mut p, 0, &mut v) & APPROVED != 0);
+    assert!(v.upgrades == 0 && v.pin.unwrap().2 == N);
+}
+
+#[test]
+fn a_move_cut_short_leaves_the_passcode_working() {
+    for fail in [State::Unsure, State::Closed] {
+        let (mut p, mut v) = earlier_build(b"2468", false);
+        v.upgrade_fails = Some(fail);
+        enter(&mut p, "2468", 0);
+        drive(&mut p, 0, &mut v);
+        assert!(!p.locked && v.upgrades == 1, "{fail:?}");
+        assert_eq!(v.pin.unwrap().2, N, "{fail:?}: the old block is in effect");
+        assert_eq!(p.stored, Stored::Set { salt: [5; 16], iterations: N, alnum: false }, "{fail:?}: and the lock screen knows it");
+        // The next unlock checks it with PBKDF2, as the key block says, and moves it.
+        p.lock();
+        enter(&mut p, "2468", 0);
+        assert!(drive(&mut p, 0, &mut v) & UNLOCKED != 0, "{fail:?}");
+        assert_eq!(v.pin.unwrap().2, A2, "{fail:?}");
+    }
+}
+
+#[test]
+fn a_new_passcode_is_argon2id_and_one_needing_more_memory_says_so() {
+    let (mut p, mut v) = open();
+    lent(&mut p, 1);
+    p.new_iterations = A2;
+    assert!(p.begin(Some([7; 16])));
+    enter(&mut p, "13579", 0);
+    enter(&mut p, "13579", 0);
+    assert_eq!(drive(&mut p, 0, &mut v) & CHANGED, CHANGED);
+    assert_eq!(v.pin, Some((argon(b"13579", &[7; 16]), [7; 16], A2, false)));
+    // The calibration: this build's memory or what was lent, passes within bounds.
+    let mut t = 0u64;
+    let cost = p.calibrate(&mut || {
+        t += 50_000_000;
+        t
+    });
+    // (1,024 blocks probed in 50 ms: 50 ms a pass over 1 MiB, 20 to the second)
+    assert_eq!(cost.map(kdf::Cost::decode), Some(kdf::Cost::Argon2id { mib: 1, passes: 20 }));
+    assert_eq!(Pass::new().calibrate(&mut || 0), None, "no memory, no Argon2id");
+    // A passcode set with 2 MiB on a build that has 1: refused before anything is asked.
+    v.pin = Some(([9; 32], [7; 16], 0x8000_0200 | 1, false));
+    let mut q = reboot(&v, 0);
+    lent(&mut q, 1);
+    let calls = v.calls;
+    enter(&mut q, "13579", 0);
+    assert!(!q.busy() && q.note == "NEEDS THE 64-BIT SYSTEM" && v.calls == calls);
+    // No memory lent at all (a board without it): a new Argon2id passcode cannot be saved.
+    let (mut r, mut w) = open();
+    r.new_iterations = A2;
+    assert!(r.begin(Some([7; 16])));
+    enter(&mut r, "13579", 0);
+    enter(&mut r, "13579", 0);
+    drive(&mut r, 0, &mut w);
+    assert!(w.pin.is_none() && r.note == "CANNOT SAVE - TRY AGAIN");
 }

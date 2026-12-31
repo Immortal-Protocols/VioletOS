@@ -234,9 +234,17 @@ pub trait Board: Hardware {
     fn owner_os(&mut self, _m: Message) -> Message {
         Message::error(DENIED)
     }
-    /// PBKDF2 iterations for a new passcode on this device (kdf.rs
-    /// `iterations_for` over a timed kdf::PROBE).
+    /// The cost (kdf.rs `Cost::code`) a new passcode gets on a board that
+    /// lends Argon2id no memory (`kdf_memory`): the host tests' boards, with
+    /// a PBKDF2 count. A board that lends memory is never asked.
     fn kdf_iterations(&mut self) -> u32;
+    /// Argon2id's memory (kdf::BUILD_MIB MiB, mapped into Display alone),
+    /// taken once at start. With it every new passcode is Argon2id, timed on
+    /// this device (trusted.rs `Pass::calibrate`), and one an earlier build
+    /// set with PBKDF2 is moved to Argon2id when it next unlocks the phone.
+    fn kdf_memory(&mut self) -> Option<&'static mut [trusted::argon2::Block]> {
+        None
+    }
     /// The panel's scan line now and the lines it scans a frame (blanking included), where the
     /// board can read it (services/display/process.rs). Display then writes the rows the beam
     /// has just passed, never the rows it is about to scan; None: as before, whenever asked.
@@ -1905,7 +1913,7 @@ impl Display {
         let covered = (self.ui.mode() != Mode::App || self.question_closing()) && self.focused && !self.off;
         let mut ms = None;
         let mut at = |m: u32| ms = Some(ms.map_or(m, |n: u32| n.min(m)));
-        if self.ui.pass.busy() {
+        if self.ui.pass.working() {
             at(CHECKING_MS);
         }
         if self.vault_recovery_pending && ((!self.vault_lock_confirmed && (self.ui.pass.locked || self.off))
@@ -2011,6 +2019,18 @@ impl Display {
         self.vault_lock_confirmed = false;
         self.vault_recovery_pending = false;
         self.ui.pass.boot(info, now);
+        if let Some(memory) = hw.kdf_memory() {
+            self.ui.pass.lend(memory);
+        }
+        self.ui.pass.new_iterations = self.new_cost(hw);
+    }
+
+    /// What a new or moved passcode gets (Board `kdf_memory`, `kdf_iterations`).
+    fn new_cost(&mut self, hw: &mut impl Board) -> u32 {
+        match self.ui.pass.calibrate(&mut || hw.now_ns()) {
+            Some(cost) => cost,
+            None => hw.kdf_iterations(),
+        }
     }
 
     /// Whether the Bluetooth service's pairing prompt may be up: the phone
@@ -2636,7 +2656,7 @@ impl Display {
             if self.ui.pass.locked || self.ui.pass.step.is_some() {
                 return Message::error(DENIED);
             }
-            let n = hw.kdf_iterations();
+            let n = self.new_cost(hw);
             self.ui.pass.new_iterations = n;
             r.arg = n;
             self.ui.pass.begin(Some(salt))
@@ -2648,14 +2668,14 @@ impl Display {
 
     /// A slice of a running passcode check (the key block decides at its end).
     fn work(&mut self, hw: &mut impl Board, now: u64) {
-        if !self.ui.pass.busy() {
+        if !self.ui.pass.working() {
             return;
         }
         let start = hw.now_ns();
         let kek = self.kek;
         let mut vault = KeyBlock { hw, kek, opened_credential:false };
         let mut acts = 0;
-        while self.ui.pass.busy() && vault.hw.now_ns().saturating_sub(start) < SLICE_NS {
+        while self.ui.pass.working() && vault.hw.now_ns().saturating_sub(start) < SLICE_NS {
             acts |= self.ui.pass.work(500, now, &mut vault);
         }
         if vault.opened_credential && !self.ui.pass.locked {
@@ -4742,6 +4762,19 @@ impl<B: Board> Vault for KeyBlock<'_, B> {
             data[ENTROPY + 56..ENTROPY + 88].copy_from_slice(&n.secret);
         }
         data[ENTROPY..ENTROPY + 4].copy_from_slice(&flags.to_le_bytes());
+        let r = key_call(self.hw, vfsproto::SETPIN, &data);
+        trusted::wipe(&mut data);
+        r.unwrap_or(closed())
+    }
+    fn upgrade(&mut self, current: &[u8; 32], new: &trusted::NewSecret) -> Info {
+        use vfsproto::{ENTROPY, KEY_NEW, KEY_OLD, KEY_SAME};
+        // No random bytes: Storage keeps the wrapping salt (keys.rs `upgrade_pin`).
+        let mut data = [0u8; vfsproto::SETPIN_LEN];
+        data[ENTROPY..ENTROPY + 4].copy_from_slice(&(KEY_OLD | KEY_NEW | KEY_SAME).to_le_bytes());
+        data[ENTROPY + 4..ENTROPY + 8].copy_from_slice(&new.iterations.to_le_bytes());
+        data[ENTROPY + 8..ENTROPY + 24].copy_from_slice(&new.salt);
+        data[ENTROPY + 24..ENTROPY + 56].copy_from_slice(current);
+        data[ENTROPY + 56..ENTROPY + 88].copy_from_slice(&new.secret);
         let r = key_call(self.hw, vfsproto::SETPIN, &data);
         trusted::wipe(&mut data);
         r.unwrap_or(closed())

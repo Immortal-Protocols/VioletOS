@@ -933,7 +933,8 @@ def encrypted_at_rest(disk):
     header = raw[DATA_FIRST * 512:DATA_FIRST * 512 + 512]
     if not header.startswith(b"VioletOS data volume v1\n") or header[24:28] != (2).to_bytes(4, "little"):
         fail(f"/data's volume header does not name the cipher: {header[:40]!r}")
-    if raw[(DATA_FIRST + 8) * 512:][:8] != b"VKB1\x01\0\0\0":
+    # (version 2 with an Argon2id passcode, crypt/keys.rs)
+    if raw[(DATA_FIRST + 8) * 512:][:8] not in (b"VKB1\x01\0\0\0", b"VKB1\x02\0\0\0"):
         fail("no key block after /data's volume header")
     if b"abi64" in raw[DATA_FIRST * 512:(DATA_FIRST + 4096) * 512]:
         fail("a file name of /data is on the raw disk in the clear")

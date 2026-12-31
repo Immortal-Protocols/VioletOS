@@ -56,6 +56,9 @@ fn open_index(buf: usize) -> usize {
 }
 const RING: usize = 0x0980_7000;
 const KEY_WINDOW: usize = 0x0981_0000;
+/// Argon2id's memory for the passcode, Display's alone (supervisor.c
+/// `display_kdf_memory`): kdf::BUILD_MIB MiB.
+const KDF_MEMORY: usize = 0x1000_0000;
 /// Handset: Display's status page, which USB Diagnostics reads
 /// (`moto-package display-status`), and the display engine's registers:
 /// DISP_OVL0 (0x1400b000; writable only in a `display_overlay` build on
@@ -2163,9 +2166,18 @@ impl server::Board for Board {
         m.call(SLOT_STORAGE)
     }
     fn kdf_iterations(&mut self) -> u32 {
-        let t = self.now_ns();
-        let _ = trusted::kdf::pbkdf2(b"calibrate", &[0x5a; 16], trusted::kdf::PROBE);
-        trusted::kdf::iterations_for(self.now_ns() - t)
+        // Never asked: this board lends Argon2id its memory. 0 is no cost a
+        // key block takes, so nothing could be set with it.
+        0
+    }
+    fn kdf_memory(&mut self) -> Option<&'static mut [trusted::argon2::Block]> {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static LENT: AtomicBool = AtomicBool::new(false);
+        if LENT.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        // The supervisor mapped it for Display alone; it is lent once, here.
+        Some(unsafe { core::slice::from_raw_parts_mut(KDF_MEMORY as *mut trusted::argon2::Block, trusted::kdf::BUILD_MIB as usize * 1024) })
     }
 }
 
