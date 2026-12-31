@@ -9,6 +9,7 @@
 use super::abi::*;
 use super::device::{Kind, OpenFile, BUFFER_BYTES, HEIGHT, STRIDE, WIDTH};
 use super::fs::{self, S_IFCHR, S_IFDIR, S_IFMT};
+use super::paths::Resolved;
 use super::policy::{AccessMode, Action};
 use super::sys::{self, MR_CPSR, MR_FAULT_IP};
 use super::vma::Va;
@@ -374,7 +375,7 @@ impl Runtime {
         app.fds.len() as i32 - 1
     }
     /// An absolute path for `path` relative to `dirfd` (or the working directory).
-    fn at(&mut self, i: usize, dirfd: i32, path_ptr: Va) -> Result<String, i32> {
+    fn at(&mut self, i: usize, dirfd: i32, path_ptr: Va) -> Result<Resolved, i32> {
         let path = self.rstr(i, path_ptr).ok_or(EFAULT)?;
         let base = if path.starts_with('/') || dirfd == AT_FDCWD {
             self.apps[i].as_ref().unwrap().cwd.clone()
@@ -386,13 +387,11 @@ impl Runtime {
                 _ => return Err(ENOTDIR),
             }
         };
-        let path = fs::normalize(&base, &path);
-        trace_path(&path);
         // The passcode record is the runtime's alone (trusted_ui.rs).
-        if super::trusted_ui::private_path(&path) {
-            return Err(ENOENT);
-        }
-        Ok(path)
+        super::paths::resolve(&base, &path, |p| {
+            trace_path(p);
+            super::trusted_ui::private_path(p)
+        })
     }
     fn timespec(&mut self, i: usize, ptr: Va, time64: bool) -> Option<u64> {
         let b = self.rd(i, ptr, if time64 { 12 } else { 8 })?;
@@ -448,7 +447,7 @@ impl Runtime {
                         _ => return Done(EBADF),
                     }
                 } else {
-                    match self.at(i, dirfd, path) { Ok(p) => p, Err(e) => return Done(e) }
+                    match self.at(i, dirfd, path) { Ok(p) => p.into_string(), Err(e) => return Done(e) }
                 };
                 self.execve(i, slot, p, argv, envp)
             }
@@ -993,7 +992,7 @@ impl Runtime {
                 let (stored, p) = if n == 266 {
                     let p = match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) };
                     if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                    (None, p)
+                    (None, p.into_string())
                 } else {
                     let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
                     let f = f.borrow();
@@ -1024,7 +1023,7 @@ impl Runtime {
             }
             12 | 133 => {
                 let p = if n == 12 {
-                    match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) }
+                    match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p.into_string(), Err(e) => return Done(e) }
                 } else {
                     let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
                     let f = f.borrow();
@@ -1144,7 +1143,7 @@ impl Runtime {
                         _ => return Done(EINVAL),
                     }
                 } else {
-                    match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) }
+                    match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p.into_string(), Err(e) => return Done(e) }
                 };
                 // Violet Shield: truncate by path never went through open().
                 if matches!(n, 92 | 193) { if let Some(o) = self.gate_change(i, &path) { return o; } }
@@ -1664,7 +1663,7 @@ impl Runtime {
                     .enumerate()
                     .filter_map(|(k, slot)| slot.as_ref().map(|_| (alloc::format!("{}", k), false)))
                     .collect();
-                Kind::Dir { path, entries, pos: 0 }
+                Kind::Dir { path: path.into_string(), entries, pos: 0 }
             }
             "/proc/self/task" => {
                 let app = self.apps[i].as_ref().unwrap();
@@ -1676,7 +1675,7 @@ impl Runtime {
                 if entries.is_empty() {
                     entries.push((alloc::format!("{}", app.pid), true));
                 }
-                Kind::Dir { path, entries, pos: 0 }
+                Kind::Dir { path: path.into_string(), entries, pos: 0 }
             }
             _ => {
                 let now = (self.clock(0) / 1_000_000_000) as u32;
@@ -1696,7 +1695,7 @@ impl Runtime {
                         }
                         let who = self.who(i, &path);
                         let names = match self.fs.names(&who, &path) { Ok(n) => n, Err(e) => return Done(e) };
-                        Kind::Dir { entries: self.visible(i, &path, names), path, pos: 0 }
+                        Kind::Dir { entries: self.visible(i, &path, names), path: path.into_string(), pos: 0 }
                     }
                     Some(_) if flags & O_DIRECTORY != 0 => return Done(ENOTDIR),
                     Some(s) if s.mode & S_IFMT == S_IFCHR => Kind::Null,
@@ -1721,7 +1720,7 @@ impl Runtime {
                                         self.fs.note_mutation(&path);
                                         self.file_cut(stat.inode, 0);
                                     }
-                                    let mut file = OpenFile::new(Kind::File { path }, flags);
+                                    let mut file = OpenFile::new(Kind::File { path: path.into_string() }, flags);
                                     file.stored = Some(super::device::Stored(h));
                                     return Done(self.install(i, file, 0));
                                 }
@@ -1737,7 +1736,7 @@ impl Runtime {
                                 return Done(ENOENT);
                             }
                         }
-                        Kind::File { path }
+                        Kind::File { path: path.into_string() }
                     }
                 }
             }
@@ -4494,11 +4493,11 @@ impl Runtime {
         if program != path {
             // The interpreter is a path the caller names too: the same
             // checks as any (a refused or private one is not there).
-            program = fs::normalize(&self.apps[i].as_ref().unwrap().cwd, &program);
-            args[0] = program.clone();
-            if super::trusted_ui::private_path(&program) {
-                return Done(ENOENT);
-            }
+            let named = super::paths::resolve(&self.apps[i].as_ref().unwrap().cwd, &program, |p| {
+                args[0] = String::from(p);
+                super::trusted_ui::private_path(p)
+            });
+            program = match named { Ok(p) => p.into_string(), Err(e) => return Done(e) };
             if let Err(e) = self.path_allowed(i, &program, false) {
                 return Done(e);
             }

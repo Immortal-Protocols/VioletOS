@@ -48,6 +48,10 @@ impl PartialEq<&str> for Resolved {
     }
 }
 impl Resolved {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
     /// The path to keep (an open file's, the working directory's).
     #[inline]
     pub fn into_string(self) -> String {
