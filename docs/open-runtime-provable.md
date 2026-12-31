@@ -96,6 +96,12 @@ Three things follow from this.
 
 Six phases, in the order the guarantees need them. Each step is one pull request or a short series, and each has a check that says it is done. "Others in it" counts open pull requests that touch the file today: `device.rs` 21, `mod.rs` 12, `syscall.rs` 8, `trusted_ui.rs` 7, `sysui.rs` 4.
 
+It lands as three stacked pull requests:
+
+1. **Refactors.** Every step's change of shape, with no change in behaviour. Checked by the host tests, the emulator test, and the runtime's size and speed. The typed command table keeps today's "an unlisted verb is allowed" as a named rule.
+2. **Proofs, with what they find.** A proof that fails is kept, marked as a known failure with its counterexample.
+3. **Fixes.** Each turns a known failure into a pass. Refusing unlisted commands lands here.
+
 ### Phase 1: ground
 
 No guarantee lands here. These make every later proof a proof of the code the phone runs.
@@ -103,7 +109,7 @@ No guarantee lands here. These make every later proof a proof of the code the ph
 | | Step | Done when | Files | Others in it |
 | --- | --- | --- | --- | --- |
 | 1 | **Run what is written.** The 15 `tests/formal` Kani proofs run in `runtime-proofs.yml`, started by changes to the files they cover (RFC V1) | All 15 pass in CI. They have never run, so expect to fix some | Workflow, `tests/formal` | None |
-| 2 | **Pass the time in.** One clock read per pass of the serve loop, handed down. `guard.rs`, `sockets.rs` and `syscall.rs` first, `device.rs` last | No rule reads the clock. Code that measures keeps its own read | Those four | Few, then many |
+| 2 | **Pass the time in.** A rule module takes the time as an argument. The glue (methods on `Runtime`) and the hardware edge read the clock at the point they do today and hand it over, one hop | No rule module reads the clock. Code that measures keeps its own read | `hotswap.rs`, `wifi.rs`, `overlay.rs`, `appstore.rs`, and one line at each caller | Few |
 | 3 | **Split `mod.rs`.** Its types go to a file with no hardware in it. Boot, the serve loop and fixed addresses stay. The host tests then build the real `guard.rs`, `syscall.rs` and `sockets.rs` | `front.rs` is deleted and the host tests pass on the shipped dispatch | `mod.rs`, `tests/integration/open` | 12 |
 
 ### Phase 2: hostile input (G4, and the bundle half of G8)
@@ -173,7 +179,7 @@ Steps 1, 4 and the first half of 2 can start now. Step 3 is a move of code with 
 ## Cost and risk
 
 - **Speed.** No step may make the phone slower, and none was measured for this document. Most steps remove work: one parse of a command where there are three, numbers compared where there are strings, one clock read where a call makes several. Three places can cost time and are the ones to watch:
-  - *Step 2.* A handler that measures something (frame cost, touch-to-frame latency in `frames.rs`, the loop meter) needs the real clock, not the pass's. Those reads stay.
+  - *Step 2.* A caller must read the clock where the rule read it before, so no deadline moves.
   - *Steps 4, 5 and 7.* A decoder or a check that returns a new `String` or `Vec` where today's code works in place.
   - *Step 3.* Moving types between files can change what the compiler inlines.
 
