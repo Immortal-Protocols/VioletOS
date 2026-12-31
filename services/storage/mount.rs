@@ -801,7 +801,12 @@ impl Mount {
         self.lend(d, |m, at| {
             let mut keyed = volume::keyed(Extent(at));
             let pin = new.as_ref().map(|secret| crypt::NewPin { secret, salt, iterations, alnum: flags & proto::KEY_ALNUM != 0 });
-            match crypt::set_pin(&mut keyed, &root, old.as_ref(), pin.as_ref(), &kek_salt, &mut m.throttle, now) {
+            let kept = match (flags & proto::KEY_SAME != 0, old.as_ref(), pin.as_ref()) {
+                (true, Some(current), Some(pin)) => crypt::upgrade_pin(&mut keyed, &root, current, pin, &mut m.throttle, now),
+                (true, _, _) => Err(crypt::Error::Invalid),
+                (false, old, pin) => crypt::set_pin(&mut keyed, &root, old, pin, &kek_salt, &mut m.throttle, now),
+            };
+            match kept {
                 Ok(()) => answer(proto::OPEN, crypt::params(&mut keyed, &root).ok(), b""),
                 Err(crypt::Error::Io) => answer(proto::UNSURE, crypt::params(&mut keyed, &root).ok(), b"DATA KEY WRITE"),
                 Err(crypt::Error::Invalid) => closed(b"DATA PIN INVALID"),

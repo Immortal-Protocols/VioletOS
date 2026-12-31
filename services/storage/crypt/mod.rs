@@ -15,6 +15,8 @@
 use crate::blockdev::{BlockDev, SECTOR};
 
 mod aes;
+#[allow(dead_code)]
+pub mod argon2;
 #[cfg(test)]
 mod kat;
 pub mod kdf;
@@ -25,7 +27,7 @@ mod stir;
 #[cfg_attr(all(test, host_aes), path = "tests/host_aes.rs")] mod xts; // one line: package line numbers stay
 
 #[allow(unused_imports)]
-pub use keys::{backoff_secs, format, move_root, move_root_last, params, set_access, set_pin, unlock, unlock_or_format, Error, NewPin, Params, PinSecret, RootKey, Secret, Throttle, VolumeKey, APPS, DATA, HEADER_SECTORS};
+pub use keys::{backoff_secs, format, move_root, move_root_last, params, set_access, set_pin, unlock, upgrade_pin, unlock_or_format, Error, NewPin, Params, PinSecret, RootKey, Secret, Throttle, VolumeKey, APPS, DATA, HEADER_SECTORS};
 #[allow(unused_imports)]
 pub use sha::{hmac, sha256, Sha256};
 #[allow(unused_imports)]

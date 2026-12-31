@@ -13,23 +13,28 @@
 //!           (VioletFS's metadata tag, the integrity record, the app store's
 //!           directory tag: docs/encryption-at-rest.md "Integrity")
 //!
-//! The passcode secret is the trusted UI's PBKDF2-HMAC-SHA-256 value of the
-//! passcode (kdf.rs, run by runtime/open/sysui.rs), computed with the salt
-//! and iteration count kept here in the key block; with no passcode it is 32 zero bytes
-//! and the flag says so. Changing the passcode wraps the same volume key
-//! again: no sector of the volume is re-encrypted.
+//! The passcode secret is the trusted UI's Argon2id value of the passcode
+//! (kdf.rs, run by Display), or the PBKDF2-HMAC-SHA-256 value an earlier
+//! build set, computed with the salt and cost kept here in the key block;
+//! with no passcode it is 32 zero bytes and the flag says so. Changing the
+//! passcode wraps the same volume key again: no sector of the volume is
+//! re-encrypted. Moving a PBKDF2 passcode to Argon2id (`upgrade_pin`) is such
+//! a change, with the same passcode.
 //!
 //! The key block is one 512-byte sector, kept twice (sectors 0 and 1 of the
 //! device, the rest of the first 4 KiB reserved). Every change is written
 //! over the older copy and flushed, so a power cut leaves the old block or
 //! the new one. Layout, little-endian:
-//!     0  "VKB1"            4  version (1)
+//!     0  "VKB1"            4  version: 1, or 2 when bytes 24..28 hold an
+//!        Argon2id cost (earlier builds know only 1, and refuse a block of
+//!        version 2 as damaged instead of running PBKDF2 on that word)
 //!     8  generation (u64)  16 failed attempts since the last good one
 //!    20  flags (bit 0: a passcode is set; bit 1: it is not digits only,
 //!        so the lock screen opens on the keyboard)
-//!    24  PBKDF2 iterations
+//!    24  the passcode's cost (kdf.rs `Cost`): PBKDF2 iterations, or
+//!        Argon2id's memory and passes; 0 with no passcode
 //!    28  bit 0: USB access is on (`set_access`; the rest zero)
-//!    32  PBKDF2 salt[16]   48 kek salt[16]
+//!    32  passcode salt[16] 48 kek salt[16]
 //!    64  wrapped volume key[32]
 //!    96  wrap tag[32]: HMAC under the wrap tag key of bytes 0..8, 20..28 and
 //!        32..96. It verifies only with the right root key and passcode.
@@ -48,6 +53,7 @@
 //! integrity record cannot help here: the counter is used before the volume
 //! key is known. That needs a counter the disk cannot roll back (RPMB), see
 //! docs/hardware-root-of-trust.md.
+use super::kdf::Cost;
 use super::sha::{hmac, same, wipe};
 use crate::blockdev::{BlockDev, SECTOR};
 
@@ -139,10 +145,11 @@ pub struct Params {
     pub usb: bool,
 }
 
-/// A new passcode: its PBKDF2 value and the parameters that produced it.
+/// A new passcode: its derived value and the parameters that produced it.
 pub struct NewPin<'a> {
     pub secret: &'a PinSecret,
     pub salt: [u8; 16],
+    /// kdf.rs `Cost::code`: PBKDF2 iterations or an Argon2id cost.
     pub iterations: u32,
     /// Not digits only (`Params::alnum`).
     pub alnum: bool,
@@ -237,7 +244,7 @@ impl Block {
     fn fields(&self) -> [u8; SECTOR] {
         let mut s = [0u8; SECTOR];
         s[..4].copy_from_slice(b"VKB1");
-        s[4..8].copy_from_slice(&1u32.to_le_bytes());
+        s[4..8].copy_from_slice(&self.version().to_le_bytes());
         s[8..16].copy_from_slice(&self.generation.to_le_bytes());
         s[16..20].copy_from_slice(&self.failures.to_le_bytes());
         s[20..24].copy_from_slice(&self.flags.to_le_bytes());
@@ -255,12 +262,20 @@ impl Block {
         s[SEALED..SEALED + 32].copy_from_slice(&tag);
         s
     }
+    /// 2 for an Argon2id passcode, 1 otherwise (what earlier builds read).
+    fn version(&self) -> u32 {
+        if self.flags & FLAG_PIN != 0 && Cost::decode(self.pin_iterations).is_argon2() {
+            2
+        } else {
+            1
+        }
+    }
     fn decode(s: &[u8; SECTOR], seal: &Secret<32>) -> Option<Block> {
         let word = |i: usize| u32::from_le_bytes(s[i..i + 4].try_into().unwrap());
         if !marked(s) || !same(&hmac(seal.expose(), &[&s[..SEALED]]), &s[SEALED..SEALED + 32]) {
             return None;
         }
-        Some(Block {
+        let b = Block {
             generation: u64::from_le_bytes(s[8..16].try_into().unwrap()),
             failures: word(16),
             flags: word(20),
@@ -270,7 +285,10 @@ impl Block {
             kek_salt: s[48..64].try_into().unwrap(),
             wrapped: s[64..96].try_into().unwrap(),
             wrap_tag: s[96..128].try_into().unwrap(),
-        })
+        };
+        // The version says how to read the cost: a block whose version does
+        // not match it was not written by this code.
+        (word(4) == b.version()).then_some(b)
     }
     fn params(&self) -> Params {
         Params { pin_set: self.flags & FLAG_PIN != 0, alnum: self.flags & FLAG_ALNUM != 0, failures: self.failures, pin_salt: self.pin_salt, pin_iterations: self.pin_iterations, usb: self.access & ACCESS_USB != 0 }
@@ -305,7 +323,7 @@ impl Block {
 }
 
 fn marked(s: &[u8; SECTOR]) -> bool {
-    &s[..8] == b"VKB1\x01\0\0\0"
+    &s[..4] == b"VKB1" && matches!(&s[4..8], b"\x01\0\0\0" | b"\x02\0\0\0")
 }
 
 /// Whether two blocks wrap the key the same way (only the generation, the
@@ -483,7 +501,7 @@ pub fn unlock_or_format<B: BlockDev>(dev: &mut B, root: &RootKey, pin: Option<&P
 /// `Err(Io)` from the write itself means the device failed mid-write: the
 /// caller cannot know which passcode is in effect and must try both.
 pub fn set_pin<B: BlockDev>(dev: &mut B, root: &RootKey, old: Option<&PinSecret>, new: Option<&NewPin>, kek_salt: &[u8; 16], throttle: &mut Throttle, now: u64) -> Result<(), Error> {
-    if new.is_some_and(|p| !(1000..=10_000_000).contains(&p.iterations)) {
+    if new.is_some_and(|p| !Cost::decode(p.iterations).valid()) {
         return Err(Error::Invalid);
     }
     let (key, mut block, mut at) = attempt(dev, root, old, throttle, now)?;
@@ -491,6 +509,35 @@ pub fn set_pin<B: BlockDev>(dev: &mut B, root: &RootKey, old: Option<&PinSecret>
     block.wrap(root, &key, new, kek_salt);
     store(dev, &seal, &mut block, &mut at)?;
     // In effect from here on; see above for a second copy that fails.
+    let _ = store(dev, &seal, &mut block, &mut at);
+    Ok(())
+}
+
+/// Move the passcode in effect to a new derivation of the same passcode:
+/// `current` is its secret as the key block's cost derives it, `new` the
+/// Argon2id secret, salt and cost (its `alnum` is ignored: the passcode is
+/// the same). Counts as an attempt with `current`, as `set_pin` does. The
+/// wrapping salt is kept, so this needs no random bytes: the key-encryption
+/// key changes with the secret.
+///
+/// Safe to cut at any point, as `set_pin` is: the new block goes over the
+/// older copy, so the newest copy that verifies is the old block or the new
+/// one, and the lock screen reads the cost from that copy (`params`): either
+/// way the passcode opens it. `Err(Io)` from the write leaves either.
+pub fn upgrade_pin<B: BlockDev>(dev: &mut B, root: &RootKey, current: &PinSecret, new: &NewPin, throttle: &mut Throttle, now: u64) -> Result<(), Error> {
+    if !Cost::decode(new.iterations).is_argon2() || !Cost::decode(new.iterations).valid() {
+        return Err(Error::Invalid);
+    }
+    let (key, mut block, mut at) = attempt(dev, root, Some(current), throttle, now)?;
+    if block.flags & FLAG_PIN == 0 {
+        // No passcode: nothing to move (and `attempt` checked nothing).
+        return Err(Error::Invalid);
+    }
+    let same = NewPin { secret: new.secret, salt: new.salt, iterations: new.iterations, alnum: block.flags & FLAG_ALNUM != 0 };
+    let kek_salt = block.kek_salt;
+    let seal = seal_key(root);
+    block.wrap(root, &key, Some(&same), &kek_salt);
+    store(dev, &seal, &mut block, &mut at)?;
     let _ = store(dev, &seal, &mut block, &mut at);
     Ok(())
 }
