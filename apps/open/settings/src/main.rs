@@ -111,6 +111,7 @@ fn status(mut history: battery::History) -> Status {
     let sh = violet::fields(&violet::sys("shield"));
     let bt = violet::fields(&violet::sys("bluetooth"));
     let st = violet::fields(&violet::sys("status"));
+    let account = violet::sys("get agent.account");
     let pw = violet::fields(&violet::sys("power"));
     let battery = battery::level(&st, &pw);
     let visible = st.get("focused").is_some_and(|s| s == "1") && !pw.get("screen").is_some_and(|s| s == "0");
@@ -157,7 +158,11 @@ fn status(mut history: battery::History) -> Status {
         fp_enrolled,
         fp_unlock,
         update_ready: false,
-        agent_paired: violet::sys("get agent.ui").starts_with("1|"),
+        agent_paired: st.get("paired").is_some_and(|v| v == "1"),
+        mac_name: violet::phone::mac(&violet::sys("get agent.mac")).0,
+        phone_available: matches!(account.trim(), "signed" | "out"),
+        phone_signed_in: account.trim() == "signed",
+        phone_selected: violet::sys("get agent.mode").trim() == "text",
         usb_here: usb.get("here").is_some_and(|v| v == "1"),
         usb_on: usb.get("on").is_some_and(|v| v == "1"),
         screen_access: screen.get("on").is_some_and(|v| v == "1"),
@@ -547,8 +552,11 @@ impl App {
                 let _ = violet::faceplate::request_open("agent");
             }
             Action::AgentAt(at) => {
-                let _ = violet::sys(&format!("set ui.agent {at}"));
-                let _ = violet::faceplate::request_open("agent");
+                if violet::sys(&format!("set agent.prefs {at}")).trim() != "ok" {
+                    self.menu.tell("Could not open Violet", "Try again in a moment");
+                } else if !matches!(at, "phone" | "mac") {
+                    let _ = violet::faceplate::request_open("agent");
+                }
             }
             Action::Model(id) => {
                 let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
@@ -582,7 +590,7 @@ impl App {
             Action::UnpairAgent => {
                 let answer = violet::sys("agent-unpair");
                 if answer.trim() == "ok" {
-                    let _ = violet::sys("open /apps/agent");
+                    self.menu.back();
                 } else {
                     self.menu.tell("Could not unpair", "Try again in a moment");
                 }

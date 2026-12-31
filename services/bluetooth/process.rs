@@ -20,6 +20,9 @@ pub mod entropy;
 /// The generator's seed, gathered at the services' priority, not above it (seed.rs).
 #[path = "seed.rs"]
 pub mod seed;
+/// This process's seed from the phone's hardware random source.
+#[path = "../hwseed.rs"]
+mod hwseed;
 /// The bond store's sealing (server.rs `seal`), as the Sentinel seals its own.
 #[path = "../../system/sentinel/seal.rs"]
 pub mod seal;
@@ -91,7 +94,8 @@ fn sha(data: &[u8]) -> [u8; 32] {
 
 /// This process's own random generator, for the Security Manager's keys and
 /// nonces (not the Open Runtime's: a compromised runtime must not choose
-/// them). Seeded from timer jitter, as the Open Runtime's is (entropy.rs);
+/// them). Seeded from the hardware source and timer jitter, as the Open
+/// Runtime's is (entropy.rs), from a hardware seed of its own;
 /// static, so a restart after a fault keeps it.
 static mut DRBG: Option<entropy::Drbg> = None;
 fn drbg() -> &'static mut entropy::Drbg {
@@ -207,6 +211,12 @@ pub fn run() -> ! {
         heap::HEAP.reset();
         heap::HEAP.add(HEAP, HEAP_BYTES)
     };
+    // The supervisor gives a new one after a fault as well. The jitter below
+    // still has to follow before the generator is used.
+    if let Some(mut seed) = unsafe { hwseed::take(hwseed::BLUETOOTH) } {
+        drbg().mix_hardware(&seed);
+        hwseed::wipe(&mut seed);
+    }
     // Serving comes first: the Open Runtime's btlink::boot() waits in its
     // first call for this thread, which gathers its seed only between
     // requests (below).

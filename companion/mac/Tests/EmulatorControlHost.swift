@@ -402,6 +402,13 @@ enum EmulatorControlHost {
     // MARK: - 2. EmulatorOSStore Precedence, VBM1 & Boot Watchdog
 
     private static func testCheckoutImageBuild() throws {
+        for (ms, display, guest, expected) in [
+            (4999, false, false, false), (5000, false, false, true),
+            (6000, true, false, false), (6000, false, true, false), (6000, true, true, false)
+        ] {
+            try check(CheckoutImageBuild.needsUpdate(healthyForMs: ms, displayReady: display,
+                                                    guestReady: guest) == expected, "checkout handshake")
+        }
         let repo = try makeTempDir(tag: "checkout with spaces")
         defer { try? FileManager.default.removeItem(at: repo) }
         let makefile = repo.appendingPathComponent("Makefile")

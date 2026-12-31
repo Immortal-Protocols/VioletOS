@@ -971,7 +971,7 @@ impl Keyboard {
 
     fn touch_with_caret_at(&mut self, kind: u16, x: i32, y: i32, text: &str, caret: &mut usize, now: Instant) -> Vec<Key> {
         self.leading = true;
-        *caret = text.floor_char_boundary(*caret);
+        *caret = crate::boundary::place(text, *caret);
         let out = self.touch_at(kind, x, y, &text[..*caret], now);
         let Some((by, _)) = self.led else {
             self.scrub = None;
@@ -983,9 +983,9 @@ impl Keyboard {
         let mut remaining = left + dx * if quick && self.scrub.is_some() { 2.0 } else { 1.0 };
         while remaining.abs() >= CARET_STEP {
             let next = if remaining < 0.0 {
-                crate::emoji::last_start(&text[..*caret])
+                (*caret > 0).then(|| crate::boundary::prev(text, *caret))
             } else {
-                crate::text::cluster_ends(&text[*caret..]).next().map(|len| *caret + len)
+                (*caret < text.len()).then(|| crate::boundary::next(text, *caret))
             };
             // (at an end no more ticks, and no way to take back when the finger turns round)
             let Some(next) = next else { remaining = 0.0; break };
@@ -1460,7 +1460,7 @@ impl Keyboard {
     /// Edit just the prefix before the caret, reserving room for the unchanged suffix.
     /// This keeps the existing word delete, emoji and double-space rules in one place.
     pub fn press_with_caret(&mut self, key: Key, text: &mut String, caret: &mut usize, max: usize) -> bool {
-        *caret = text.floor_char_boundary(*caret);
+        *caret = crate::boundary::place(text, *caret);
         let suffix = text.split_off(*caret);
         let changed = self.press(key, text, max.saturating_sub(suffix.len()));
         *caret = text.len();
@@ -1569,7 +1569,9 @@ impl Keyboard {
                 self.emoji.remember(value);
             }
             Key::Back if self.row.as_mut().is_some_and(|r| r.brings_back(text)) => {}
-            Key::Back => return if self.emoji_allowed() { crate::emoji::pop(text) } else { text.pop().is_some() },
+            // One logical character, whether or not emoji may be typed here:
+            // what may be entered and what one Backspace takes are separate.
+            Key::Back => return crate::boundary::pop(text),
             Key::BackWord => return delete_word(text),
             Key::Go | Key::Next | Key::Mod => return false,
             Key::Shift => {
@@ -2094,7 +2096,8 @@ mod tests {
         assert!(!secure.press(Key::Emoji("😀"), &mut text, 128));
         text = "❤️".to_string();
         assert!(secure.press(Key::Back, &mut text, 128));
-        assert_eq!(text, "❤");
+        // One logical character goes, even where emoji may not be typed.
+        assert_eq!(text, "");
     }
 
     /// (The owner, 28 December: "Is good: 896 Keyboard: one tone, larger letters and put 897 Keyboard: rounder, closer in the store".) Both stand in the same room, so nothing over the keys moves when one puts on the other.

@@ -3771,7 +3771,7 @@ mod tests {
         assert_eq!(*install_label, Some("Installing"));
         assert_eq!(install_rows.len(), 1, "only ordinary app auto-install is exposed; system approval stays intact");
         assert_eq!(install_rows[0].0.label, "Install apps when ready");
-        assert_eq!(install_rows[0].0.trail, Trail::Switch(1.0), "apps on by default until turned off");
+        assert_eq!(install_rows[0].0.trail, Trail::Switch(0.0), "each app waits for a yes until this is turned on");
         assert!(matches!(install_rows[0].1, Act::Switch { key: "agentAutoApps", on: "on", off: "off" }));
         let Part::Rows { label: voice_label, rows: voice_rows, .. } = &parts[4] else { panic!() };
         assert_eq!(*voice_label, Some("Voice replies"));
@@ -3795,10 +3795,10 @@ mod tests {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
         touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, y);
         touch_at(&mut menu, &st, TOUCH_UP, 300.0, y);
-        assert!(fp::look().is("agentAutoApps", "off"), "turned off");
+        assert!(fp::look().is("agentAutoApps", "on"), "turned on");
         touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, y);
         touch_at(&mut menu, &st, TOUCH_UP, 300.0, y);
-        assert!(fp::look().is("agentAutoApps", "on"), "and on again");
+        assert!(fp::look().is("agentAutoApps", "off"), "and off again");
         look::wear(Settings::default());
         for current in [false, true] {
             let access = page(Page::Agent, &Status { screen_pair_ready: true, screen_access: current, ..st.clone() });

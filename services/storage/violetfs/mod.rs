@@ -119,6 +119,10 @@ pub enum Error {
     /// Nothing was written but what any mount writes (the journal's
     /// replay). Mount again fails the same way.
     Integrity,
+    /// The journal is newer than the integrity record allows (seal.rs): an
+    /// older record put back, or a build without integrity committed since.
+    /// Nothing was written. Mount again fails the same way.
+    Newer,
     NoSpace,
     NoInodes,
     Quota,

@@ -94,9 +94,9 @@ pub fn run(compass: bool) {
             let (x, y) = (evt.x as f32 / 2.0, evt.y as f32 / 2.0);
             let at = Instant::now();
             match (&mut view, evt.kind) {
-                (View::Maps(maps), device::TOUCH_DOWN) => maps.down(x, y, at),
-                (View::Maps(maps), device::TOUCH_MOVE) => maps.moved(x, y, at),
-                (View::Maps(maps), device::TOUCH_UP) => maps.up(x, y, at),
+                (View::Maps(maps), device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) => {
+                    maps.touch(evt.kind, x, y, evt.t_us, at);
+                }
                 (View::Compass(compass), device::TOUCH_DOWN) => compass.down(x, y),
                 (View::Compass(compass), device::TOUCH_MOVE) => compass.moved(x, y, at),
                 (View::Compass(compass), device::TOUCH_UP) => compass.up(at),

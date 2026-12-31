@@ -19,6 +19,8 @@ pub mod vfsproto;
 pub mod volume;
 #[path = "../../../services/storage/legacy.rs"]
 pub mod legacy;
+#[path = "../../../services/storage/reseal.rs"]
+pub mod reseal;
 #[path = "../../../services/storage/vfs.rs"]
 pub mod vfs;
 #[path = "../../../services/storage/mount.rs"]

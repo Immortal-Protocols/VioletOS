@@ -44,6 +44,22 @@ pub fn root_sector(key: &[u8; 32]) -> [u8; 512] {
     s[508..].copy_from_slice(&sum.to_le_bytes());
     s
 }
+/// Byte 64 of a root key's sector: 1 once nothing sealed with the root key
+/// every G Play shared is accepted any more (mount.rs `settle`). An older
+/// image writes the sector without it, and seals with the shared key again:
+/// then it is all moved once more.
+const SETTLED: usize = 64;
+pub fn settled_root_sector(key: &[u8; 32], settled: bool) -> [u8; 512] {
+    let mut s = root_sector(key);
+    s[SETTLED] = settled as u8;
+    let sum = crc32(&s[..508]);
+    s[508..].copy_from_slice(&sum.to_le_bytes());
+    s
+}
+/// Of a sector `parse_root` took.
+pub fn root_settled(s: &[u8; 512]) -> bool {
+    s[SETTLED] == 1
+}
 pub fn parse_root(s: &[u8; 512]) -> Option<RootKey> {
     let sum = u32::from_le_bytes([s[508], s[509], s[510], s[511]]);
     let key: &[u8; 32] = s[32..64].try_into().unwrap();

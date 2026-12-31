@@ -5,6 +5,7 @@
 #include "mcs.h"
 #include "service_core.h"
 #include "incident.h"
+#include "../../services/wipe.h"
 #include <stddef.h>
 
 #if VM_AARCH64 && defined(VIOLET_MOTO)
@@ -25,6 +26,7 @@ extern const struct package recovery_manager;
 extern int memcmp(const void *, const void *, size_t);
 extern void *memset(void *, int, size_t);
 extern void *memcpy(void *, const void *, size_t);
+#include "hwseed.h"
 enum {
   BASE = 0x100000,
   PAGE = 4096,
@@ -78,7 +80,8 @@ enum { FIRST_WORKER = COUNT, USB_DIAG = COUNT + 6, AUDIO = COUNT + 7, OPEN_RT = 
 // there), 64 KiB of private heap, and two windows shared with the Open
 // Runtime: requests (the runtime writes, the Sentinel reads) and replies (the
 // Sentinel writes, the runtime reads). No device but, on QEMU, the root key
-// blob's page read-only (its sealing key), and no other endpoint. A catalog
+// blob's page read-only (its sealing key; on the Moto G Play a page Storage
+// writes, STORAGE_SENTINEL_KEY), and no other endpoint. A catalog
 // with an Open Runtime and no Sentinel is refused (parse).
 enum { SENTINEL = CAMERA + 1, OPEN_SLOT_SENTINEL = 9, SENTINEL_HEAP = 0x02800000,
        SENTINEL_HEAP_BYTES = 0x10000, SENTINEL_WINDOW_PAGES = 2,
@@ -166,7 +169,8 @@ enum { NET = PROCMGR + 1, OPEN_SLOT_NET = 17, NET_HEAP = 0x02800000, NET_HEAP_BY
 // Runtime keeps the host itself and its catalog has no such package.
 enum { BT = COUNT + 8, OPEN_SLOT_BT = 19, BT_SLOT_DISPLAY = 2, BT_SLOT_TCB = 12, BT_HEAP = 0x02800000, BT_HEAP_BYTES = 0xf0000,
        BT_WINDOW = 0x09300000, OPEN_BT_WINDOW = 0x091a0000, BT_WINDOW_PAGES = 16, BT_STACK_PAGES = 16,
-       BT_HCI = 0x09440000, BT_HCI_END = 0x09442000, BT_SEAL_KEY = 0x09320000, STORAGE_BT_KEY = 0x0d330000 };
+       BT_HCI = 0x09440000, BT_HCI_END = 0x09442000, BT_SEAL_KEY = 0x09320000, STORAGE_BT_KEY = 0x0d330000,
+       STORAGE_SENTINEL_KEY = 0x0d331000 };
 // The file bridge (29, services/files/), AArch64 only: open apps' /data and
 // its write-back to Storage. It maps Storage's 64 KiB window (the installed
 // apps' extent and /data's requests: at 0x0d300000 in Storage, here at
@@ -207,12 +211,12 @@ enum { GPU = FINGERPRINT + 1, OPEN_SLOT_GPU = 28, GPU_SLOT_IRQ = 2,
        GPU_OPEN_PAGES = 16, GPU_MMIO_VA = 0x0a000000, GPU_DRAM_VA = 0x10000000 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
-// its image may run on up to 0x1c0000 (768 KiB), still below its IPC buffer
+// its image may run on up to 0x1d0000 (832 KiB), still below its IPC buffer
 // at 0x200000; nothing else of it is mapped there. The services (own_stack)
 // keep their stacks out of the image too, and get 512 KiB (SERVICE_WINDOW,
 // also the most a USB upload may be: only Radio and USB Diagnostics are
 // uploaded, never the Open Runtime).
-enum { OPEN_WINDOW = 0xc0000, SERVICE_WINDOW = 0x80000 };
+enum { OPEN_WINDOW = 0xd0000, SERVICE_WINDOW = 0x80000 };
 // Display's capabilities beside its endpoint (services/display/process.rs),
 // and the badge Touch's signal reaches it with (handset). Display's thread
 // has a notification of its own bound to it: the timekeeper's deadlines and
@@ -616,6 +620,18 @@ static void fill_frame(seL4_CPtr frame, const unsigned char *data, unsigned n) {
   check(seL4_ARM_Page_Unify_Instruction(scratch_slot, 0, PAGE));
   check(seL4_ARM_Page_Unmap(scratch_slot));
   check(seL4_CNode_Delete(seL4_CapInitThreadCNode, scratch_slot, SEL4_DEPTH));
+}
+// A seed from the phone's hardware random source (hwseed.h) for each service
+// that makes keys, in a page only it maps; it takes the seed and wipes it at
+// its start. The Bluetooth service gets a new one when it alone is started
+// again (the Open Runtime keeps its generator then).
+enum { OPEN_SEED = 0x09122000, STORAGE_SEED = 0x0d341000, BT_SEED = 0x09321000 };
+static struct hwseed hwseed;
+static seL4_CPtr bt_seed;
+static void seed_page(seL4_CPtr frame, unsigned id) {
+  unsigned char page[HWSEED_PAGE];
+  fill_frame(frame, page, hwseed_page(&hwseed, id, page));
+  violet_wipe(page, sizeof page);
 }
 static void private_page(struct process *p, unsigned va,
                          const unsigned char *data, unsigned n, bool exec) {
@@ -2272,6 +2288,34 @@ static void storage_dma(void) {
 #ifdef VIOLET_MOTO
 #include "loadmeter.h"
 #endif
+#ifdef VIOLET_MOTO
+static int ellis_random(unsigned words[4]);
+// The MediaTek generator, through the secure monitor: 16 bytes a call.
+static void seed_gather(void) {
+  unsigned words[HWSEED_RAW / 4] = {0};
+  unsigned n = 0;
+  // A call that repeats the last one's words is no random source.
+  while (n < HWSEED_RAW / 4 && ellis_random(words + n) && (!n || memcmp(words + n, words + n - 4, 16))) n += 4;
+  hwseed_add(&hwseed, (const unsigned char *)words, 4 * n);
+  violet_wipe(words, sizeof words);
+}
+#elif !defined(VIOLET_FOGONA)
+#include "../../targets/qemu/virtio_rng.h"
+extern unsigned ticks_per_ms;
+static unsigned seed_ticks(void) { return (unsigned)vm_counter(); }
+// virtio-rng, before Radio has it: `devices` are mapped here until wire()
+// gives them out, each at 0x0c000000 + its row.
+static void seed_gather(void) {
+  volatile unsigned *rng = 0, *dma = 0;
+  for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
+    if (devices[i].pa == VIRTIO_RNG_PA) rng = (void *)(uintptr_t)(0x0c000000 + i * PAGE);
+    if (devices[i].pa == VIRTIO_RNG_DMA_PA) dma = (void *)(uintptr_t)(0x0c000000 + i * PAGE);
+  }
+  unsigned char raw[32];
+  if (rng && dma && virtio_rng_read(rng, dma, raw, seed_ticks, ticks_per_ms * 1000)) hwseed_add(&hwseed, raw, sizeof raw);
+  violet_wipe(raw, sizeof raw);
+}
+#endif
 static void wire(void) {
   build_group();
 #ifdef CONFIG_KERNEL_MCS
@@ -2301,6 +2345,7 @@ static void wire(void) {
     if (bits == 16) check(seL4_ARM_Page_Unmap(devices[i].frame));
 #endif
   }
+  seed_gather();
 #if VM_AARCH64
   device_attrs = seL4_ARM_PageCacheable;
 #endif
@@ -2338,6 +2383,7 @@ static void wire(void) {
 #endif
 #else
   report = handset_report;
+  seed_gather();
   factory_usb = procs[USB_DIAG].package;
   check(!factory_usb);
   // 0x43c00000-0x43e00000: the installed catalog the loader read from its
@@ -2440,6 +2486,16 @@ static void wire(void) {
       }
     }
   }
+  if (procs[STORAGE].task.pd) {
+    seL4_CPtr seed_frame = create(ram, seL4_ARM_SmallPageObject);
+    seed_page(seed_frame, STORAGE);
+    map_shared(seed_frame, &procs[STORAGE].task, STORAGE_SEED, seL4_AllRights);
+  }
+  if (procs[OPEN_RT].task.pd) {
+    seL4_CPtr seed_frame = create(ram, seL4_ARM_SmallPageObject);
+    seed_page(seed_frame, OPEN_RT);
+    map_shared(seed_frame, &procs[OPEN_RT].task, OPEN_SEED, seL4_AllRights);
+  }
   if (procs[BT].package && procs[OPEN_RT].package) {
     // Only the Open Runtime calls the Bluetooth service, and the service
     // calls only Display (the pairing prompt). It runs while the Open
@@ -2466,6 +2522,12 @@ static void wire(void) {
       }
     }
   }
+  bt_seed = 0;
+  if (procs[BT].task.pd) {
+    bt_seed = create(ram, seL4_ARM_SmallPageObject);
+    seed_page(bt_seed, BT);
+    map_shared(bt_seed, &procs[BT].task, BT_SEED, seL4_AllRights);
+  }
   if (procs[STORAGE].task.pd) {
     unsigned frame = create(ram, seL4_ARM_SmallPageObject);
     map_shared(frame, &procs[STORAGE].task, STORAGE_READY, seL4_AllRights);
@@ -2483,6 +2545,17 @@ static void wire(void) {
     map_shared(frame, &procs[STORAGE].task, STORAGE_BT_KEY, seL4_AllRights);
     if (procs[BT].task.pd) map_shared(frame, &procs[BT].task, BT_SEAL_KEY, seL4_CanRead);
   }
+#ifdef VIOLET_FOGONA
+  // The Moto G Play: the root key the Sentinel seals under is this phone's
+  // own, on the disk, so Storage writes it here once /data is open
+  // (storage.rs publish_sentinel_key). The Sentinel only reads it, where
+  // QEMU maps it the device root key's page. Nobody else's.
+  if (procs[STORAGE].task.pd) {
+    unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(frame, &procs[STORAGE].task, STORAGE_SENTINEL_KEY, seL4_AllRights);
+    if (procs[SENTINEL].task.pd) map_shared(frame, &procs[SENTINEL].task, SENTINEL_ROOT_KEY, seL4_CanRead);
+  }
+#endif
 #endif
   if (procs[FILES].package && procs[OPEN_RT].package) {
     // Only the Open Runtime calls the file bridge, and the bridge calls only
@@ -3186,6 +3259,7 @@ static bool bt_warm_restart(void) {
   if (!procs[BT].task.thread ||
       !open_warm_allowed(&bt_warm, ticks64(), (unsigned long long)OPEN_WARM_QUIET_MS * ticks_per_ms))
     return false;
+  if (bt_seed) seed_page(bt_seed, BT);
   seL4_UserContext regs = {.pc = BASE, .sp = stack_top(BT), .VM_ARG0 = BT};
   return !seL4_TCB_WriteRegisters(procs[BT].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
 }
@@ -4113,7 +4187,7 @@ void root_main(seL4_BootInfo *bi) {
           unsigned words[9];
           for (unsigned i = 0; i < 9; ++i) words[i] = seL4_GetMR(4+i);
           if (key == 0x6a && val && n && n <= 32) {
-            memset(profile_key, 0, sizeof(profile_key));
+            violet_wipe(profile_key, sizeof(profile_key));
             memcpy(profile_name, words, n);
             profile_length = n;
             profile_transaction = val;

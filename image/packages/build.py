@@ -377,6 +377,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     retain_symbols = symbols.enabled()
     if volatile_storage and (target != "fogona" or os.environ.get("VIOLET_RELEASE") != "0"):
         raise SystemExit("Volatile storage is only for development trials on the Play.")
+    common = violet_arch.service_c(common)
     common_mapped = list(common) + c_remap + [f for f in symbols.c_flags() if f not in common]
     # The C libraries (BearSSL, hostap, lwIP) and their glue are optimized as one
     # program when a service is linked: 14 KB less in the Moto G Pure's Radio.
@@ -916,6 +917,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             ], env=env_snapshot)
             if name == "gpu" and arch == "aarch64" and page_frames(elf.read_bytes()):
                 raise SystemExit(f"gpu: a function's frame takes a page or more of its two-page stack: {page_frames(elf.read_bytes())}")
+            # The services with C that keeps arrays on its stack (runtime/stack_guard.h).
+            if arch == "aarch64" and tls_objects and name in ("radio", "bluetooth", "open") and not violet_arch.guarded_calls(elf.read_bytes()):
+                raise SystemExit(f"{name}: none of its C checks its stack: an object was built without violet_arch.service_c")
             code_size, image = package_image(elf.read_bytes(), 0x02800000 if moto_radio else None)
             word = code_word(code_size)
             if "entry" in item:

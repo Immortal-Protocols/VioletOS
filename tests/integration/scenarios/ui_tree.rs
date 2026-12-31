@@ -35,7 +35,7 @@ fn sys_ui_tree_returns_published_tree_and_home_fallback_when_unlocked() {
     // Only the boot-image agent may query `ui-tree`.
     assert_eq!(w.app(home).sys("ui-tree"), "error only the agent may query ui-tree");
     assert_eq!(w.app(settings).sys("ui-tree"), "error only the agent may query ui-tree");
-    assert_eq!(w.app(wallet).sys("ui-tree"), "error only the agent may query ui-tree");
+    assert_eq!(w.app(wallet).sys("ui-tree"), "error not allowed (needs system)");
 
     // Foreground app publishes a valid tree; `ui-tree` returns it with compositor state.
     let app_tree = r#"{"schema":"violet.ui_tree.v1","app":"wallet","screen":[720,1600],"elements":[{"id":"save","role":"button","label":"Save","rect":[40,200,200,80],"visible":true}]}"#;

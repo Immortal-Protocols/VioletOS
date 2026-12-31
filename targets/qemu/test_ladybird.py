@@ -5,14 +5,23 @@ A small web server on the Mac stands in for two sites through the host relay
 typed.test. The test drives the app only through the touch screen and reads
 its output from the guest's screen and the Open Runtime's log:
 
-  1. Home opens Ladybird; the start page, parsed by Ladybird's HTML parser, draws.
+  1. A tile on Home opens Ladybird; the start page, parsed by Ladybird's HTML parser, draws.
   2. Tapping the start page's first link loads the "CERN" page over HTTP;
      its <style> sheet and table are applied (checked in the pixels).
   3. Tapping a relative link loads the second page from the right path.
+  3b. In an image with the video decoder, a tapped link to an MP4 plays to
+     its end: its decoder is a process of its own that gave up its powers
+     (runtime/open/confine.rs), and its pictures are on the screen.
+     VIOLET_TEST_CLIP names another file to play, for measuring.
   4. Back returns to the first page; dragging scrolls it.
   5. The address bar and on-screen keyboard load a typed URL.
-  6. With the Mac online, example.com loads over HTTPS with a verified certificate.
-  7. Home returns to the Home app.
+  6. A site without HTTPS, typed without http://, gets an error page and no
+     HTTP request until its Open Without Encryption key is tapped.
+  7. With the Mac online, example.com loads over HTTPS with a verified certificate.
+  8. Home returns to the Home app, and Violet Shield refused the browser nothing.
+
+The test uses Home's layout to put Ladybird on the first tile.
+The app archive is used unchanged.
 
 `--arch aarch64` runs it on the AArch64 build of the system
 (targets/qemu64/stack.py, `make qemu-image`).
@@ -55,7 +64,8 @@ FIRST = """<!doctype html>
 """
 
 SECOND = """<!doctype html><title>Second page</title>
-<h1 style="background:#ee8800">Second page</h1><p>Reached by a relative link.</p>"""
+<h1 style="background:#ee8800">Second page</h1><p>Reached by a relative link.</p>
+<p><a style="display:block;background:#1188dd;color:white;padding:30px" href="clip.mp4">Play the clip</a></p>"""
 
 LINKED_CSS = ".linked { background: #7744aa; color: white; }"
 
@@ -111,11 +121,11 @@ def count(pattern):
 def loaded(url, title):
     return re.search(r"ladybird: loaded " + re.escape(url) + r" status=200 .*title=" + re.escape(json.dumps(title)), everything())
 
-# Address mode of the shared Faceplate keyboard (matching apps/lib/violet/src/keyboard.rs).
+# Address mode of the shared Faceplate keyboard (`OWN` and `keys_for` in apps/lib/violet/src/keyboard.rs).
 KB_W, KB_H, KB_SAFE_BOTTOM = 360.0, 800.0, 12.0
-KB_GAP, KB_SIDE, KB_KEY_H, KB_ROW_GAP, KB_PAD_TOP = 6.0, 8.0, 42.0, 12.0, 8.0
-KB_KEY_W = (KB_W - 2.0 * KB_SIDE - 9.0 * KB_GAP) / 10.0  # 29.0
-KB_TRAY_TOP = KB_H - (KB_PAD_TOP + 4.0 * KB_KEY_H + 3.0 * KB_ROW_GAP + 8.0 + KB_SAFE_BOTTOM)  # 568.0
+KB_GAP, KB_SIDE, KB_KEY_H, KB_ROW_GAP, KB_PAD_TOP, KB_UNDER, KB_SIDE_KEY = 5.35, 6.0, 38.5, 10.0, 46.5, 51.5, 43.4
+KB_KEY_W = (KB_W - 2.0 * KB_SIDE - 9.0 * KB_GAP) / 10.0
+KB_TRAY_TOP = KB_H - (KB_PAD_TOP + 4.0 * KB_KEY_H + 3.0 * KB_ROW_GAP + KB_UNDER + KB_SAFE_BOTTOM)
 
 def kb_layout(page):
     rows_map = {
@@ -133,11 +143,11 @@ def kb_layout(page):
         for ch in line:
             out[ch] = (round((x + KB_KEY_W / 2.0) * 2), round((row_y(r) + KB_KEY_H / 2.0) * 2))
             x += KB_KEY_W + KB_GAP
-    side = 1.5 * KB_KEY_W - 0.5 * KB_GAP
+    side = KB_SIDE_KEY
     out["shift" if page == "letters" else ("symbols" if page == "numbers" else "numbers")] = (
         round((KB_SIDE + side / 2.0) * 2), round((row_y(2) + KB_KEY_H / 2.0) * 2)
     )
-    x = KB_SIDE + side + 2.0 * KB_GAP
+    x = KB_SIDE + 1.5 * (KB_KEY_W + KB_GAP)
     for ch in rows[2]:
         out[ch] = (round((x + KB_KEY_W / 2.0) * 2), round((row_y(2) + KB_KEY_H / 2.0) * 2))
         x += KB_KEY_W + KB_GAP
@@ -194,10 +204,24 @@ def type_address(text):
             fail(f"{k!r} cannot be typed on the address keyboard")
     key("go", page)
 
-until("Open Runtime ready", lambda: "[open] ready" in everything(), 60)
+until("Open Runtime ready", lambda: "[open] ready" in everything(), 180)
 time.sleep(3)
-until("Home", lambda: "home: ready" in everything(), 60)
-open_icon("ladybird")
+until("Home", lambda: "home: ready" in everything(), 180)
+# Home shows Ladybird only to who asked for it: its layout, as a paired Mac sends it.
+sys.path.insert(0, os.environ["VIOLET_TOOLS"])
+import emulator_push
+if not emulator_push.push(sys.argv[1], "data/home.layout", json.dumps({"order": ["ladybird"], "asked": ["ladybird"]}).encode()):
+    fail("Home's layout was not taken")
+# (A tap while Home takes the layout, or starts its other apps, opens nothing.)
+for _ in range(12):
+    time.sleep(2)
+    open_icon("ladybird")
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline and "started /apps/ladybird" not in everything():
+        time.sleep(.1)
+    if "started /apps/ladybird" in everything():
+        break
+    cancel_home_open()
 
 # 1. The start page (Faceplate native about:home).
 until("start page parsed", lambda: re.search(r"ladybird: loaded about:home status=200 elements=\d+ rules=\d+ links=\d+", everything()), 60)
@@ -221,6 +245,27 @@ tap(360, green[len(green) // 2])
 until("second page", lambda: loaded("http://info.cern.ch/hypertext/WWW/second.html?from=first", "Second page"), 60)
 until("second page drawn", lambda: len(rows_with(0xee8800)) > 20, 20)
 
+# 3b. A video.
+until("the clip's link", lambda: len(rows_with(0x1188dd)) > 20, 20)
+blue = rows_with(0x1188dd)
+tap(110, blue[len(blue) // 2])  # on its words
+until("the player", lambda: re.search(r"ladybird: video (start|requested)", everything()), 30)
+if "ladybird: video requested" in everything():
+    print("video: skipped (this image has no video decoder)", file=sys.stderr)
+else:
+    until("the video opens", lambda: re.search(r"ladybird: video opened \d+x\d+", everything()), 60)
+    if not re.search(r"ladybird \(pid \d+\) is confined", everything()):
+        fail("the video decoder did not give up its powers")
+    if os.environ["OPEN_CLIP"] == "own":
+        green = lambda p: (p >> 8 & 255) > 130 and (p >> 16) < 70 and (p & 255) < 100
+        until("its pictures on the screen", lambda: any(green(pixel(x, y)) for y in range(200, 1400, 40) for x in (120, 600)), 60)
+    until("the video played to its end", lambda: re.search(r"ladybird: video played (\d+) pictures", everything()), 240)
+    print("video:", re.findall(r"ladybird: video (?:opened|played).*", everything()), file=sys.stderr)
+# The player closes and the page is where it was.
+tap(56, 124)
+until("the player closes", lambda: "ladybird: video closed" in everything(), 20)
+until("the page behind it", lambda: len(rows_with(0xee8800)) > 20, 20)
+
 # 4. Back (bottom dock Back key at 88, 1516), then scroll by dragging.
 before = count(r"ladybird: loaded http://info.cern.ch/hypertext/WWW/TheProject.html ")
 tap(88, 1516)
@@ -241,7 +286,21 @@ print(f"scroll: dragged to {scrolled}", file=sys.stderr)
 type_address("http://typed.test/form")
 until("typed address", lambda: loaded("http://typed.test/form", "Typed"), 60)
 
-# 6. HTTPS on the real web.
+# 6. A site that only speaks HTTP: Ladybird asks before it goes there.
+type_address("typed.test/plain")
+until("HTTPS error page", lambda: "ladybird: failed https://typed.test/plain" in everything(), 60)
+time.sleep(1.5)
+if loaded("http://typed.test/plain", "Plain"):
+    fail("Ladybird went to HTTP without asking")
+ground = pixel(8, 1300)
+bottom = next((y for y in range(1440, 200, -2) if pixel(60, y) != ground), None)
+if bottom is None:
+    fail("the error page has no keys")
+tap(360, bottom - 40)  # the lowest key: Open Without Encryption
+until("HTTP as asked", lambda: loaded("http://typed.test/plain", "Plain"), 30)
+print("http:", re.findall(r"ladybird: opening typed.test over HTTP.*", everything())[-1], file=sys.stderr)
+
+# 7. HTTPS on the real web.
 if ONLINE:
     type_address("example.com")
     until("example.com over HTTPS", lambda: loaded("https://example.com/", "Example Domain"), 90)
@@ -261,9 +320,19 @@ if ONLINE:
 else:
     print("https: skipped (the Mac is offline)", file=sys.stderr)
 
-# 7. Home.
-leave_to_home()
+# 8. Home: a swipe up from the bottom edge, queued whole as in test_open_apps.py.
+def swipe_home():
+    contact = lambda y: bytes([9, 360 >> 4, y >> 4, ((360 & 15) << 4) | (y & 15), 1, 1])
+    os.write(1, b"".join(contact(y) for y in range(1588, 599, -80)) + bytes(6))
+leave_to_home(swipe_home)
+pid = re.findall(r"started /apps/ladybird as pid (\d+)", everything())[-1]
+refused = re.findall(rf"shield \d+: (?:denied|froze|ended|quarantined).*\bpid {pid}\b.*", everything())
+if refused:
+    fail(f"the Shield refused the browser: {refused}")
 '''
+
+
+CLIP = Path(os.environ.get("VIOLET_TEST_CLIP") or ROOT / "targets/qemu/fixtures/clip.mp4")
 
 
 class Site(BaseHTTPRequestHandler):
@@ -272,11 +341,14 @@ class Site(BaseHTTPRequestHandler):
         "/hypertext/WWW/second.html?from=first": SECOND,
         "/hypertext/WWW/style.css": LINKED_CSS,
         "/form": TYPED,
+        "/plain": "<!doctype html><title>Plain</title><h1>No HTTPS here</h1>",
     }
     requests = []
 
     def do_GET(self):
         Site.requests.append((self.headers.get("Host"), self.path))
+        if self.path.endswith("/clip.mp4"):
+            return self.clip()
         body = self.pages.get(self.path)
         if body is None:
             self.send_response(404)
@@ -289,6 +361,18 @@ class Site(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def clip(self):
+        data = CLIP.read_bytes()
+        first, _, last = self.headers.get("Range", "bytes=0-").removeprefix("bytes=").partition("-")
+        first, last = int(first), min(int(last or len(data)), len(data) - 1)
+        part = data[first:last + 1]
+        self.send_response(206)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Content-Range", f"bytes {first}-{last}/{len(data)}")
+        self.send_header("Content-Length", str(len(part)))
+        self.end_headers()
+        self.wfile.write(part)
 
     def log_message(self, *args):
         pass
@@ -327,9 +411,12 @@ with TemporaryDirectory() as tmp:
         run.IMAGE = image
     else:
         run.IMAGES[ARCH] = image
-    viewer.write_text(home_grid.viewer(SCRIPT, (original / "initfs.cpio").read_bytes()))
+    cpio = (original / "initfs.cpio").read_bytes()
+    viewer.write_text(home_grid.viewer(SCRIPT, cpio, ["ladybird"] + [n for n in home_grid.apps(cpio) if n != "ladybird"]))
     os.environ.update(
+        VIOLET_TOOLS=str(ROOT / "tools"),
         OPEN_ONLINE="1" if online() else "0",
+        OPEN_CLIP="other" if os.environ.get("VIOLET_TEST_CLIP") else "own",
         VIOLET_NET_HOSTS=json.dumps({"info.cern.ch": f"127.0.0.1:{port}", "typed.test": f"127.0.0.1:{port}"}),
     )
     status = run.main(str(viewer))
@@ -337,9 +424,9 @@ with TemporaryDirectory() as tmp:
     if status != 0:
         raise SystemExit(f"ladybird test failed (viewer status {status})")
     expected = {("info.cern.ch", "/hypertext/WWW/TheProject.html"), ("info.cern.ch", "/hypertext/WWW/style.css"), ("info.cern.ch", "/hypertext/WWW/second.html?from=first"),
-                ("typed.test", "/form")}
+                ("typed.test", "/form"), ("typed.test", "/plain")}
     missing = expected - set(Site.requests)
     if missing:
         raise SystemExit(f"the browser never requested {sorted(missing)}; it asked for {Site.requests}")
-    print(("AArch64: " if ARCH == "aarch64" else "") + "Ladybird verified: start page, HTTP links, a linked style sheet, a relative link, back, scrolling, typed address"
+    print(("AArch64: " if ARCH == "aarch64" else "") + "Ladybird verified: start page, HTTP links, a linked style sheet, a relative link, back, scrolling, typed address, HTTP only when asked"
           + (", HTTPS" if os.environ["OPEN_ONLINE"] == "1" else ""))

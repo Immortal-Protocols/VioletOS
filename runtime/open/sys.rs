@@ -715,6 +715,8 @@ pub fn counter_hz() -> u64 {
     unsafe { core::arch::asm!("mrc p15, 0, {f}, c14, c0, 0", f = out(reg) f) };
     u64::from(f.max(1))
 }
+#[path = "../../services/hwseed.rs"]
+mod hwseed;
 /// Seed the runtime's generator from timer jitter: the counter read after
 /// each yield to the other processes (how long a round of them takes varies
 /// with their work, interrupts, caches and the other cores). False, with a
@@ -725,9 +727,14 @@ pub fn entropy_collect(drbg: &mut super::entropy::Drbg) -> bool {
         yield_now();
         counter() as u32
     });
-    // "entropy: seeded from timer jitter" (no hardware source reaches this
-    // process), or "entropy: too little timer jitter": no app will start.
-    let how = if drbg.seeded() { "seeded from" } else { "too little" };
+    // "entropy: seeded from the hardware source and timer jitter", "entropy:
+    // seeded from timer jitter" (the hardware gave nothing this boot), or
+    // "entropy: too little timer jitter": no app will start.
+    let how = match (drbg.seeded(), drbg.hardware) {
+        (true, true) => "seeded from the hardware source and",
+        (true, false) => "seeded from",
+        _ => "too little",
+    };
     crate::log!("entropy: {} timer jitter ({} bits credited to {} samples)", how, bits, samples);
     drbg.seeded()
 }
@@ -735,6 +742,10 @@ pub fn entropy_collect(drbg: &mut super::entropy::Drbg) -> bool {
 /// The runtime's generator, seeded if `entropy_collect` could.
 pub fn entropy_boot() -> super::entropy::Drbg {
     let mut drbg = super::entropy::Drbg::new(super::sentinel::sha256);
+    if let Some(mut seed) = unsafe { hwseed::take(hwseed::OPEN) } {
+        drbg.mix_hardware(&seed);
+        hwseed::wipe(&mut seed);
+    }
     entropy_collect(&mut drbg);
     drbg
 }

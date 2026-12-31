@@ -11,9 +11,14 @@
 //! (timing jitter) until a deliberately low estimate (`Jitter`) says the
 //! samples hold 256 bits, and leaves the generator unseeded if they never do
 //! or if the hash fails its known answer. Every system call's arrival time
-//! is stirred in afterwards. `reseed` takes bytes from a hardware source; no
-//! such source reaches this process yet (README.md, "Memory protection"), so
-//! the seed is only as good as the timing jitter the estimate counted.
+//! is stirred in afterwards.
+//!
+//! Before that, `mix_hardware` takes in this process's seed from the phone's
+//! hardware random source (services/hwseed.rs). The jitter is gathered all
+//! the same and both are in the generator, so it is as good as the better of
+//! the two; with the hardware's 256 bits in, a gather that ends short of its
+//! own credit still seeds. Without a hardware source the jitter must earn all
+//! 256 bits, as before, and `hardware` says which it was.
 
 pub type Sha256 = fn(&[u8]) -> [u8; 32];
 
@@ -81,6 +86,14 @@ impl Drbg {
     /// Mix in bytes from a hardware random source.
     pub fn reseed(&mut self, entropy: &[u8]) {
         self.seed(entropy);
+        self.hardware = true;
+    }
+
+    /// Mix in this process's seed from the hardware random source, before a
+    /// `gather`: only that makes the generator count as seeded.
+    #[allow(dead_code)]
+    pub fn mix_hardware(&mut self, seed: &[u8; 32]) {
+        self.update(seed);
         self.hardware = true;
     }
 
@@ -166,8 +179,8 @@ pub const MAX_SAMPLES: u32 = 32768;
 /// Seed `drbg` from timer samples (`next` gives one after letting something
 /// else happen): every sample goes into the generator, and it counts as
 /// seeded once `Jitter` credits them with SEED_BITS. If MAX_SAMPLES do not
-/// get there, or the hash is not SHA-256, it is left as it was. Returns the
-/// samples taken and the bits credited.
+/// get there and no hardware seed is in, or the hash is not SHA-256, it is
+/// not seeded. Returns the samples taken and the bits credited.
 pub fn gather(drbg: &mut Drbg, next: &mut dyn FnMut() -> u32) -> (u32, u32) {
     // SHA-256("abc"): a wrong hash would make every output guessable.
     if (drbg.sha)(b"abc")[..8] != [0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea] {
@@ -183,10 +196,10 @@ pub fn gather(drbg: &mut Drbg, next: &mut dyn FnMut() -> u32) -> (u32, u32) {
         }
         drbg.update(&block);
         if jitter.bits() >= SEED_BITS {
-            drbg.seeded = true;
             break;
         }
     }
+    drbg.seeded |= drbg.hardware || jitter.bits() >= SEED_BITS;
     (jitter.samples, jitter.bits())
 }
 
@@ -195,7 +208,8 @@ pub fn gather(drbg: &mut Drbg, next: &mut dyn FnMut() -> u32) -> (u32, u32) {
 /// still counts towards the seed, and `next` ends this part by giving None
 /// (its time is up). At most MAX_SAMPLES are taken in one part. Every
 /// sample goes into the generator, which counts as seeded once the credit
-/// of all the parts reaches SEED_BITS. The first sample of a part only
+/// of all the parts reaches SEED_BITS, or after one part with a hardware
+/// seed in. The first sample of a part only
 /// anchors the next step: the gap since the last part is not counted.
 /// Returns the samples this part took.
 #[allow(dead_code)]
@@ -229,9 +243,7 @@ pub fn gather_part(drbg: &mut Drbg, jitter: &mut Jitter, next: &mut dyn FnMut() 
     if at > 0 {
         drbg.update(&block[..at]);
     }
-    if jitter.bits() >= SEED_BITS {
-        drbg.seeded = true;
-    }
+    drbg.seeded |= taken > 0 && drbg.hardware || jitter.bits() >= SEED_BITS;
     taken
 }
 

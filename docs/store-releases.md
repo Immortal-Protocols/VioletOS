@@ -243,13 +243,23 @@ release runs on ([SDK and runtime policies](../README.md#sdk-and-runtime-policie
 }
 ```
 
-Use the number of the app manifest's `min-api:` line. On a phone whose API
-level is lower, the Store refuses the release before downloading it and says
-that it needs a newer VioletOS. A descriptor without `min_api` is offered to
-every phone. The Store does not then look for an older release that would
-run: the owner picks one on the application page. The Open Runtime applies
-the manifest's line itself when the app is started, so a release that leaves
-`min_api` out of its descriptor is still not run on a system below it.
+Use the same minimum API in the descriptor and the app manifest. Store
+checks both, including a manifest with no descriptor. It skips builds that
+cannot run on the target and applies the chosen review preference to the
+remaining releases. It never suggests a downgrade.
+
+Declare mandatory features on a separate manifest line, for example
+`requires: camera, gpu`. Use only features without which the app cannot
+work. The other supported names are `bluetooth`, `phone`, `preview`, `python`
+and `musl`. A camera permission in `caps` alone allows an optional feature.
+The requirement grants no permission. Python scripts and native programs
+using the musl loader also carry an implicit dependency on their interpreter.
+
+The phone and Mac gallery check the actual target before enabling Get.
+Preview and a connected handset can have different capabilities. Opening
+Preview, reconnecting the phone, refreshing the catalog or freeing space
+may change the result. The installer checks the staged program before
+replacing the installed copy.
 
 ## Credential-bound updates
 

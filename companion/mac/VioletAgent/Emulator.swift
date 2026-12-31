@@ -831,13 +831,15 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             throw EmulatorControlError.internalError(why)
         }
         if state == .missing {
-            throw EmulatorControlError.unavailable("No VioletOS emulator image is available.")
+            throw EmulatorControlError.unavailable(buildingImage ? "Building the Preview image." : "No VioletOS emulator image is available.")
         }
     }
 
     @MainActor
     private func startNow(accelOverride: EmulatorAccelPolicy? = nil) {
-        guard !on else { return }
+        guard !on, !buildingImage else { return }
+        rebuildCheckout = nil
+        imageBuildError = nil
         lastActionError = nil
         guard let resolved = resolveSource() else {
             state = .missing
@@ -1054,7 +1056,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             throw EmulatorControlError.internalError(why)
         }
         if state == .missing {
-            throw EmulatorControlError.unavailable("No VioletOS emulator image is available.")
+            throw EmulatorControlError.unavailable(buildingImage ? "Building the Preview image." : "No VioletOS emulator image is available.")
         }
     }
 
@@ -1928,6 +1930,9 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             try p.run()
             process = p
             folder = dir
+            // tools/run.py reports RAM asynchronously. Register this launch now
+            // or updateRamPath will reject its first frame as a stale generation.
+            framebufferPipeline.prepareForGeneration(gen, ramPath: nil, folder: dir)
             ramPath = nil
             activeQMPURL = nil
             activeQMPNeedsCleanup = false
@@ -2460,15 +2465,30 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         start()
     }
 
+    @Published private(set) var disconnectedCheckout: URL?
+    private var rebuildCheckout: URL?
     @Published private(set) var buildingImage = false
     @Published private(set) var imageBuildError: String?
     var imageBuildLog: URL { supportDirectory.appendingPathComponent("emulator-build.log") }
 
     @MainActor
+    func rebuildDisconnectedCheckout() {
+        guard let repo = disconnectedCheckout, !stopping, !buildingImage else { return }
+        disconnectedCheckout = nil
+        Task {
+            await stopAndWait()
+            guard state == .off, resolveSource()?.checkoutRoot == repo else { return }
+            rebuildCheckout = repo
+            state = .missing
+            build()
+        }
+    }
+
+    @MainActor
     func build() {
         guard AppDelegate.shared.hasLocalCheckout else { choose(); return }
         guard state == .missing, !buildingImage else { return }
-        let repo = AppDelegate.shared.repo
+        let repo = rebuildCheckout ?? AppDelegate.shared.repo
         let log = imageBuildLog
         let epoch = currentStopEpoch()
         buildingImage = true
@@ -2651,6 +2671,18 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             }
             if !bootHealthyRecorded {
                 checkBootWatchdog()
+            }
+            if state == .running, let healthy = bootHealthyAtUptime,
+               let source = activeResolved, !source.usesBundledQemu,
+               let repo = source.checkoutRoot, AppDelegate.shared.hasLocalCheckout {
+                let needsUpdate = CheckoutImageBuild.needsUpdate(
+                    healthyForMs: Self.elapsedMs(from: healthy, to: .now()),
+                    displayReady: ramInspector.shmRing.isDisplayReady,
+                    guestReady: ramInspector.shmRing.isGuestReady
+                )
+                if needsUpdate != (disconnectedCheckout != nil) {
+                    disconnectedCheckout = needsUpdate ? repo : nil
+                }
             }
             maybeCaptureSnapshotAfterHealthyBoot()
 
@@ -3202,6 +3234,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     }
 
     private func teardown(deactivateHost: Bool = true) {
+        disconnectedCheckout = nil
         timer?.invalidate()
         timer = nil
         timerInterval = 0
@@ -4646,7 +4679,7 @@ extension Emulator {
             guard await isOwnerValid() else { return "error disconnected\n" }
             let ring = shmRing
             let session = ownerSession
-            let onLate: (@Sendable (ShmCmdResult) -> Void)? = cancelLateCallStart ? { lateRes in
+            let onLate: (@Sendable (ShmCmdResult) -> Void)? = cancelLateCallStart ? { @Sendable (lateRes: ShmCmdResult) in
                 guard lateRes.ok else { return }
                 let text = String(decoding: lateRes.data, as: UTF8.self)
                 if case let .started(lateID) = AppAPIWire.parseShmCall(text) {
@@ -6485,6 +6518,16 @@ struct EmulatorScreen: View {
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Violet.ground)
+                    } else if let repo = emulator.disconnectedCheckout {
+                        VStack(spacing: 14) {
+                            Text("Preview couldn’t connect to the display. Update this checkout and rebuild its emulator image.")
+                                .font(Violet.text(13))
+                            Text(repo.path).font(Violet.text(11)).textSelection(.enabled)
+                            Button("Rebuild and restart Preview") { emulator.rebuildDisconnectedCheckout() }
+                                .buttonStyle(Pill(kind: .raised, height: 32))
+                        }
+                        .multilineTextAlignment(.center).foregroundStyle(.white)
+                        .environment(\.colorScheme, .dark).padding(18)
                     } else if emulator.state == .running || emulator.frame != nil {
                         EmulatorSurfaceView(emulator: emulator)
                             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)

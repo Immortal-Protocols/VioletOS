@@ -690,6 +690,34 @@ mod tests {
         assert_eq!(replay(image.iter().map(String::as_str), Mode::Strict, Origin::Recorded).contained(), 1);
     }
 
+    /// Constructed, not recorded: thirty pages read in front, one in three
+    /// left for Home while it loads. The browser is containable
+    /// (`ROLE_WEB`), and nothing it does here is refused or contained.
+    #[test]
+    fn browsing_is_neither_refused_nor_contained() {
+        let web = |t: u64, kind: &str, flags: u8, detail: &str, target: &str| std::format!("{t}\t120\tladybird\tabcdef01\t{kind}\t{flags}\t0\t{detail}\t{target}");
+        let mut text = std::vec![web(1000, "EXEC", 0, "/apps/ladybird", ""), web(1300, "OPEN_R", 0, "/data/ladybird.json.0", ""), web(1301, "OPEN_R", 0, "/data/ladybird.glass", "")];
+        let mut t = 2000;
+        for page in 0..30u64 {
+            let flags = if page % 3 == 2 { shield::FLAG_BACKGROUND } else { 0 };
+            for n in 0..23u64 {
+                let to = std::format!("{}site{}.example:443", ["", "cdn.", "img."][(n % 3) as usize], page % 7);
+                // Behind another app Ladybird opens 20 at once, then one every 3 s (pace.rs).
+                t += if flags != 0 && n >= 20 { 3000 } else { 40 + 17 * (n % 5) };
+                text.push(web(t, "SOCK_CONN", flags, &to, &to));
+                text.push(web(t + 30, "SOCK_TX", flags, &std::format!("{}B", 330 + 40 * (n % 9)), &to));
+            }
+            t += 20_000;
+            text.push(web(t, "OPEN_W", 0, "/data/ladybird.json.1", ""));
+        }
+        for mode in [Mode::Monitor, Mode::Enforce, Mode::Strict] {
+            let r = replay(text.iter().map(String::as_str), mode, Origin::Recorded);
+            let a = &r.apps[0];
+            assert!(a.records > 1300 && r.scored > 100);
+            assert_eq!((a.contained(), a.denied, a.shadow), (false, 0, 0), "{:?}: {:?}", mode, a);
+        }
+    }
+
     #[test]
     fn code_overwrite_is_refused_and_frozen_offline() {
         let text = lines(&[rec("EXEC", 4, "/apps/themes", ""), rec("MEM_WX", 4, "0x0 len=65536", ""), rec("OPEN_W", 4, "/apps/home/main", ""), rec("OPEN_W", 4, "/bin/python3", "")]);

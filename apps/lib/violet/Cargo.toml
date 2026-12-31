@@ -20,6 +20,9 @@ default = ["net"]
 net = ["dep:rustls", "dep:webpki-roots", "dep:miniz_oxide"]
 python-https = ["net"]
 image-fonts = []
+# Answer HTTPS requests from VIOLET_FAKE_HTTP. For tests on the host only
+# (benchmarks/local-companion/suite/judge_rs.py); a phone build with it fails.
+fake-http = []
 store-index = ["dep:serde", "dep:serde_json"]
 
 [dependencies.serde]

@@ -120,6 +120,35 @@ fn format_refuses_bytes_that_are_not_random_and_devices_too_small() {
 }
 
 #[test]
+fn storages_hardware_seed_goes_into_what_the_runtime_sends() {
+    use crypt::Stir;
+    let sent: [u8; 96] = core::array::from_fn(|i| i as u8);
+    let mix = |stir: &mut Stir, mut b: [u8; 96]| {
+        stir.mix(&mut b);
+        b
+    };
+    // No hardware source: what was sent is used, as before.
+    assert_eq!(mix(&mut Stir::none(), sent), sent);
+    // With one, both decide every part of it, and no request gets the same twice.
+    let mut stir = Stir::new([7; 32]);
+    let (first, second) = (mix(&mut stir, sent), mix(&mut stir, sent));
+    assert_eq!(first, mix(&mut Stir::new([7; 32]), sent));
+    let mut other = sent;
+    other[95] ^= 1;
+    for b in [sent, second, mix(&mut Stir::new([8; 32]), sent), mix(&mut Stir::new([7; 32]), other)] {
+        for part in [0..32, 32..48, 48..80, 80..96] {
+            assert_ne!(first[part.clone()], b[part]);
+        }
+    }
+    assert!(first[..32] != first[32..64] && first[..32] != first[64..]);
+    // A caller without random bytes sends all the same: nothing may be made
+    // with them, hardware or not (`format` refuses them).
+    for same in [[0; 96], [0xff; 96]] {
+        assert_eq!(mix(&mut stir, same), same);
+    }
+}
+
+#[test]
 fn another_root_key_or_a_damaged_block_never_unlocks_and_is_never_blank() {
     let (disk, key) = formatted();
     let other = RootKey::new(&[9; 32]);
@@ -728,6 +757,17 @@ fn each_approval_is_a_bit_of_its_own() {
         crypt::set_access(&mut disk, &root(), which, on).unwrap();
         assert_eq!(has(&disk), want);
     }
+    // A phone that moves to a root key of its own (`move_root`) keeps what was allowed.
+    let mut moved = TestDisk::from_image(disk.image());
+    for which in [crypt::ACCESS_SCREEN, crypt::ACCESS_FINGER] {
+        crypt::set_access(&mut moved, &root(), which, true).unwrap();
+    }
+    let (secret, own) = (pin(4), RootKey::new(&[9; 32]));
+    let key = unlock(&moved, Some(&secret)).unwrap();
+    crypt::move_root(&mut moved, &root(), &own, Some(&secret), &key).unwrap();
+    crypt::move_root_last(&mut moved, &own).unwrap();
+    let kept = crypt::params(&mut moved, &own).unwrap();
+    assert_eq!((kept.usb, kept.screen, kept.finger), (false, true, true));
     // A bit nobody knows is not kept.
     crypt::set_access(&mut disk, &root(), 1 << 20, true).unwrap();
     assert_eq!(sector(&disk, 0)[28..32], [0; 4]);

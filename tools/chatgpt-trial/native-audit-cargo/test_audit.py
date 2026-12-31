@@ -1,7 +1,6 @@
 """Seconds-long host tests for the QA harness, never a device test."""
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile

@@ -357,7 +357,7 @@ impl Typography {
         let mut end = None;
         self.steps(style, value, |at, wide| if wide > width + 2.0 * style.size { end = end.or(Some(at)) });
         let mut text = value[..end.unwrap_or(value.len())].to_string();
-        while crate::emoji::pop(&mut text) && !text.is_empty() {
+        while crate::boundary::pop(&mut text) && !text.is_empty() {
             let trial = text.trim_end().to_string() + "…";
             if self.width(style, &trial) <= width {
                 return trial;
@@ -1279,7 +1279,7 @@ mod tests {
             if f.width(style, value) <= width {
                 return text;
             }
-            while crate::emoji::pop(&mut text) && !text.is_empty() {
+            while crate::boundary::pop(&mut text) && !text.is_empty() {
                 let trial = text.trim_end().to_string() + "…";
                 if f.width(style, &trial) <= width {
                     return trial;

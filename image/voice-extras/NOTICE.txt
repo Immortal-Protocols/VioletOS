@@ -1,0 +1,8 @@
+Zoey, Spencer, Bryony and Easton voice embeddings
+https://huggingface.co/gradium/phonon-voices/tree/0ee17205f254b5abc43b266c8a0f215565c352f7
+Apache License 2.0. See LICENSE-APACHE.txt.
+Voice IDs from the pinned Violet voice catalog
+Zoey NbpkqMVS3CJeq2j8
+Spencer JOW0vchyswkQUMDS
+Bryony gfP44RlHwr2kEwk7
+Easton LMDIYE0Oa377Qh6Z

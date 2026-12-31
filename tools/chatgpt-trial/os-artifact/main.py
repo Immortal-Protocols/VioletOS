@@ -1,5 +1,5 @@
 #!/bin/python3
-import hashlib,json,os,traceback,violet
+import json,os,violet
 import repack
 s=violet.Screen();status='Ready. Build only; never installs.';receipt=None
 bg=violet.rgb(18,27,42);fg=violet.rgb(220,236,247)

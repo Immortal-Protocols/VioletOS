@@ -1,7 +1,7 @@
 //! Only microphone-originated replies are read aloud. A private output descriptor
 //! keeps these turns out of the paired speaker's queue and playback receipts.
 use super::{conversation::Ticket, Result};
-use ptts::{checkpoint::read_config, preprocess::Lang, synth::Synth};
+use ptts::{checkpoint::read_config, preprocess::Lang, synth::{SpeechOptions, Synth}};
 use std::{
     io::Write,
     path::Path,
@@ -149,6 +149,16 @@ impl<W: Write> Write for CaptionOutput<W> {
     fn flush(&mut self) -> std::io::Result<()> { self.0.flush() }
 }
 
+fn voice_options(value: &str) -> SpeechOptions {
+    let voices = violet::faceplate::look::PHONE_VOICES;
+    let name = value.trim();
+    SpeechOptions::default().voice(if voices.contains(&name) { name } else { voices[0] })
+}
+
+fn phone_voice() -> SpeechOptions {
+    voice_options(&violet::sys("get fp.agentVoice"))
+}
+
 fn speculate<W: Write>(
     synth: &Synth,
     candidate: String,
@@ -163,7 +173,9 @@ fn speculate<W: Write>(
     }
     super::timing::mark("spec_start", candidate.len());
     super::timing::mark("synth_start", candidate.len());
-    let mut stream = synth.stream(&spoken(&candidate)).map_err(|_| FAILED)?;
+    // Keep the streamed opening and its confirmed suffix in the same voice.
+    let voice = phone_voice();
+    let mut stream = synth.stream_with(&spoken(&candidate), &voice).map_err(|_| FAILED)?;
     if stream.sample_rate() != 24_000 {
         return Err(FAILED);
     }
@@ -197,7 +209,7 @@ fn speculate<W: Write>(
             return None;
         }
         progress.lock().unwrap().words.piece(1, 2, &tail, &[]);
-        match synth.stream(&tail) {
+        match synth.stream_with(&tail, &voice) {
             Ok(next) if next.sample_rate() == 24_000 => stream = next,
             _ => return Some(Err(FAILED)),
         }
@@ -434,10 +446,19 @@ fn load_with_decoder(root: &Path, inline: bool) -> Result<Synth> {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     start_workers();
     let cfg = read_config(root.join("config.json")).map_err(|_| FAILED)?;
-    Synth::builder(cfg, root.join("model.safetensors"), Lang::En)
-        .tokenizer_file(root.join("tokenizer.json"))
-        .add_voice("zoey", root.join("zoey.safetensors"))
-        .voice("zoey")
+    let voices = violet::faceplate::look::PHONE_VOICES;
+    let mut builder = Synth::builder(cfg, root.join("model.safetensors"), Lang::En)
+        .tokenizer_file(root.join("tokenizer.json"));
+    // The sealed factory pack already contains Zoey and the shared models.
+    #[cfg(not(test))]
+    let extras = Path::new("/etc/voice-extras");
+    #[cfg(test)]
+    let extras = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../image/voice-extras");
+    for &name in voices {
+        let dir: &Path = if name == "zoey" { root } else { &extras };
+        builder = builder.add_voice(name, dir.join(format!("{name}.safetensors")));
+    }
+    builder.voice(voices[0])
         .quant(ptts::synth::Quant::Q80)
         .quantize_mimi(true)
         .inline_decode(inline)
@@ -450,7 +471,7 @@ fn prime(synth: &Synth) -> Result<()> {
     // Do not retain the scratch session.
     drop(
         synth
-            .session_default(&Default::default())
+            .session_default(&phone_voice())
             .map_err(|_| FAILED)?,
     );
     Ok(())
@@ -616,7 +637,7 @@ fn speak<W: Write>(
     super::timing::mark("synth_start", text.len());
     let clean = spoken(text);
     if !clean.contains(char::is_alphanumeric) { return Ok(()); }
-    let stream = synth.stream(&clean).map_err(|_| FAILED)?;
+    let stream = synth.stream_with(&clean, &phone_voice()).map_err(|_| FAILED)?;
     if stream.sample_rate() != 24_000 {
         return Err(FAILED);
     }
@@ -658,6 +679,30 @@ mod tests {
         assert!(input.contains("again") && input.contains("forecast"));
         assert!(!input.contains(['(', ')']) && !input.contains("https"));
     }
+    #[test]
+    fn phone_voice_uses_saved_choice_or_bryony() {
+        for name in ["bryony", "zoey", "spencer", "easton"] {
+            assert_eq!(voice_options(&format!("{name}\n")).voice.as_deref(), Some(name));
+        }
+        for invalid in ["", "unknown", "error"] {
+            assert_eq!(voice_options(invalid).voice.as_deref(), Some("bryony"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local phone voice pack"]
+    fn render_all_phone_voices() {
+        let dir = std::env::var("VIOLET_ZOEY").unwrap();
+        let synth = load_with_decoder(Path::new(&dir), true).unwrap();
+        let mut renders = Vec::new();
+        for &name in violet::faceplate::look::PHONE_VOICES {
+            let pcm = synth.say_with("Hello from Violet.", &voice_options(name)).unwrap();
+            assert!(pcm.iter().all(|v| v.is_finite()) && pcm.iter().any(|v| v.abs() > 0.01));
+            assert!(!renders.contains(&pcm));
+            renders.push(pcm);
+        }
+    }
+
     #[test]
     fn captions_follow_written_audio_across_the_streamed_sentence_boundary() {
         let mut c = Captions::default();

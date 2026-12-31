@@ -116,7 +116,7 @@ void station_wpa_close(void) {
     station_link.sm->cur_pmksa = NULL;
     wpa_sm_deinit(station_link.sm);
   }
-  memset(&station_link, 0, sizeof(station_link));
+  forced_memzero(&station_link, sizeof(station_link));
   forced_memzero(&pmksa_entry, sizeof(pmksa_entry));
 }
 // `pmkid`: SAE's PMKID (sae.rs), which message 1 may name; `pmksa`: keep
