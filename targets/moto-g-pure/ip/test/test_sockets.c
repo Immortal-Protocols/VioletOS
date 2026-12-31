@@ -13,12 +13,6 @@ const ip_addr_t fake_any;
 struct netif *netif_default;
 static unsigned now_ms, live_pbufs, live_tcp, live_udp, refuse_writes, no_pcbs;
 unsigned radio_monotonic_ms(void) { return now_ms; }
-static int relay_known = 1;
-int station_relay_info(unsigned char *password, unsigned *len) {
-  memcpy(password, "secret-pass", 11);
-  *len = 11;
-  return relay_known;
-}
 void sys_check_timeouts(void) {}
 
 struct pbuf *pbuf_alloc(int layer, u16_t length, int type) {
@@ -297,7 +291,6 @@ static void fresh(void) {
   now_ms = 1000;
   made_count = asked_count = full_for = refuse_writes = no_pcbs = 0;
   live_tcp = live_udp = lingering = peers_never_close = table_full = as_owner = 0;
-  relay_known = 1;
   memset(&sent_udp, 0, sizeof sent_udp);
   netif_default = NULL;
   poll();
@@ -464,16 +457,12 @@ static void a_closed_listener_resets_what_waits(void) {
 
 static void listening_is_bounded(void) {
   fresh();
-  // Ports in use, through the relay, and port 0 are refused.
+  // Ports in use and port 0 are refused.
   listen_on(0, 7000, 1);
   listen_on(1, 7000, 1);
   assert(state(0) == OPEN && state(1) == FAILED && slot(1)->error == E_ADDRINUSE);
   listen_on(1, 0, 1);
   assert(state(1) == FAILED && slot(1)->error == E_INVALID);
-  online = 2;
-  listen_on(1, 7001, 1);
-  assert(state(1) == FAILED && slot(1)->error == E_OPNOTSUPP);
-  online = 1;
   // The backlog is at most LISTEN_BACKLOG, and PARKED wait on the whole phone.
   listen_on(1, 7001, 100);
   assert(s[1].listener->backlog == LISTEN_BACKLOG);
@@ -713,138 +702,6 @@ static void an_answer_for_an_earlier_connect_is_ignored(void) {
   assert(state(0) == CONNECTING && pcb_of(0) && !s[0].connected && !s[0].failed);
 }
 
-// Feed the relay's reply a byte at a time, a poll between each.
-static void relay_says(int i, const unsigned char *reply, unsigned n) {
-  for (unsigned k = 0; k < n; k++) {
-    assert(net_deliver(pcb_of(i), reply + k, 1) == ERR_OK);
-    poll();
-  }
-}
-static void relay_handshake_in_pieces(void) {
-  fresh();
-  online = 2;
-  poll();
-  start(0, CMD_CONNECT, 0, 443, "example.com");
-  poll();
-  struct tcp_pcb *pcb = pcb_of(0);
-  assert(remote(pcb) == ip4(192, 168, 77, 2) && pcb->port == 1081 && asked_count == 0);
-  poll();
-  assert(pcb->out_len == 0);  // nothing is said before the connection is up
-  net_connected(pcb);
-  poll();
-  assert(pcb->out_len == 3 && !memcmp(pcb->out, "\5\1\2", 3));
-  relay_says(0, (const unsigned char *)"\5\2", 2);
-  assert(pcb->out_len == 3 + 20 && !memcmp(pcb->out + 3, "\1\6violet\13secret-pass", 20));
-  relay_says(0, (const unsigned char *)"\1\0", 2);
-  static const unsigned char request[] = "\5\1\0\3\13example.com\1\273";
-  assert(pcb->out_len == 23 + 18 && !memcmp(pcb->out + 23, request, 18));
-  assert(state(0) == CONNECTING);
-  // The reply (an IPv4 bound address) and the server's first bytes in one segment.
-  unsigned char reply[15] = {5, 0, 0, 1, 0, 0, 0, 0, 0, 0, 'H', 'E', 'L', 'L', 'O'};
-  relay_says(0, reply, 9);
-  assert(state(0) == CONNECTING && slot(0)->rx_head == 0);
-  assert(net_deliver(pcb, reply + 9, 6) == ERR_OK);
-  poll();
-  assert(state(0) == OPEN);
-  unsigned char buf[32];
-  assert(app_read(0, buf, sizeof buf) == 5 && !memcmp(buf, "HELLO", 5));
-  // After the handshake the bytes are the app's, both ways.
-  app_send(0, "GET /", 5);
-  poll();
-  assert(pcb->out_len == 41 + 5 && !memcmp(pcb->out + 41, "GET /", 5));
-  assert(net_deliver(pcb, "200", 3) == ERR_OK);
-  assert(app_read(0, buf, sizeof buf) == 3 && !memcmp(buf, "200", 3));
-  poll();
-  assert(pcb->rcv_wnd == TCP_WND && live_pbufs == 0);
-
-  // By address, with a domain-name bound address in the reply.
-  start(1, CMD_CONNECT, ip4(8, 8, 4, 4), 53, NULL);
-  poll();
-  pcb = pcb_of(1);
-  net_connected(pcb);
-  poll();
-  relay_says(1, (const unsigned char *)"\5\2\1\0", 4);
-  assert(pcb->out_len == 23 + 10 && !memcmp(pcb->out + 23, "\5\1\0\1\10\10\4\4\0\65", 10));
-  relay_says(1, (const unsigned char *)"\5\0\0\3\3abc\0\0", 9);
-  assert(state(1) == CONNECTING);
-  relay_says(1, (const unsigned char *)"\0", 1);
-  assert(state(1) == OPEN && slot(1)->rx_head == 0);
-}
-
-static void relay_refusals_and_stalls(void) {
-  static const struct {
-    const char *said;
-    unsigned n, error;
-  } cases[] = {
-      {"\5\377", 2, E_REFUSED},                // no acceptable method
-      {"\5\2\1\1", 4, 13},                     // wrong password
-      {"\5\2\1\0\5\5\0\1", 8, E_REFUSED},      // connection refused
-      {"\5\2\1\0\5\4\0\1", 8, E_UNREACH},      // host unreachable
-      {"\5\2\1\0\5\3\0\1", 8, E_NETUNREACH},   // network unreachable
-      {"\5\2\1\0\5\6\0\1", 8, E_TIMEOUT},      // TTL expired
-      {"\5\2\1\0\5\0\0\7", 8, E_REFUSED},      // an address type that does not exist
-      {"\5\2\1\0\4\0\0\1", 8, E_REFUSED},      // not SOCKS5
-  };
-  for (unsigned c = 0; c < sizeof cases / sizeof *cases; c++) {
-    fresh();
-    online = 2;
-    poll();
-    start(0, CMD_CONNECT, 0, 443, "example.com");
-    poll();
-    net_connected(pcb_of(0));
-    poll();
-    for (unsigned k = 0; k < cases[c].n && pcb_of(0); k++) {
-      net_deliver(pcb_of(0), cases[c].said + k, 1);
-      poll();
-    }
-    assert(state(0) == FAILED && slot(0)->error == cases[c].error && live_tcp == 0 && live_pbufs == 0);
-  }
-  // A relay that stops answering at each step; one that hangs up; one unknown.
-  for (unsigned said = 0; said <= 4; said += 2) {
-    fresh();
-    online = 2;
-    poll();
-    start(0, CMD_CONNECT, 0, 443, "example.com");
-    start(1, CMD_CONNECT, 0, 443, "example.org");
-    poll();
-    net_connected(pcb_of(0));
-    poll();
-    relay_says(0, (const unsigned char *)"\5\2\1\0", said);
-    now_ms += RELAY_MS - 1;
-    poll();
-    assert(state(0) == CONNECTING);
-    now_ms++;
-    poll();
-    assert(state(0) == FAILED && slot(0)->error == E_TIMEOUT);
-  }
-  fresh();
-  online = 2;
-  poll();
-  start(0, CMD_CONNECT, 0, 443, "example.com");
-  poll();
-  net_connected(pcb_of(0));
-  poll();
-  pcb_of(0)->recv(pcb_of(0)->arg, pcb_of(0), NULL, ERR_OK);
-  poll();
-  assert(state(0) == FAILED && slot(0)->error == E_REFUSED);
-  relay_known = 0;
-  start(0, CMD_CONNECT, 0, 443, "example.com");
-  poll();
-  assert(state(0) == FAILED && slot(0)->error == E_NETUNREACH);
-  // A handshake message lwIP has no room for is sent on a later poll.
-  relay_known = 1;
-  start(0, CMD_CONNECT, 0, 443, "example.com");
-  poll();
-  refuse_writes = 1;
-  net_connected(pcb_of(0));
-  poll();
-  poll();
-  assert(pcb_of(0)->out_len == 0 && state(0) == CONNECTING);
-  refuse_writes = 0;
-  poll();
-  assert(pcb_of(0)->out_len == 3);
-}
-
 static void received_bytes_hold_no_lwip_buffers(void) {
   fresh();
   open_tcp(0);
@@ -1064,12 +921,6 @@ static void udp_names_resolve_without_waiting(void) {
   app_send(1, "\1\0zz", 4);
   poll();
   assert(slot(1)->tx_tail == slot(1)->tx_head);
-  // Through the phone's relay there is no UDP.
-  online = 2;
-  poll();
-  start(2, CMD_UDP, 0, 0, NULL);
-  poll();
-  assert(state(2) == FAILED && slot(2)->error == E_NETUNREACH);
 }
 
 static void offline_and_restart(void) {
@@ -1432,8 +1283,6 @@ int main(void) {
   RUN(a_connect_that_never_answers_delays_nobody);
   RUN(names_resolve_without_waiting);
   RUN(an_answer_for_an_earlier_connect_is_ignored);
-  RUN(relay_handshake_in_pieces);
-  RUN(relay_refusals_and_stalls);
   RUN(received_bytes_hold_no_lwip_buffers);
   RUN(retry_wrapped_pbuf_chain);
   RUN(stalled_senders_share_the_heap);

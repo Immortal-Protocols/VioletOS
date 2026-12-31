@@ -22,7 +22,7 @@ use violet::{Canvas, Fonts};
 
 /// What they look like in Studio.
 mod page;
-pub use page::{Sees, RELAY};
+pub use page::Sees;
 
 /// Where the list is off the phone, and on a system from before the vault.
 const SAVED: &str = "/data/networks";
@@ -367,12 +367,10 @@ impl App {
         dirty | self.busy()
     }
 
-    /// The joined network's name, or Phone Internet, for the Settings menu.
+    /// The joined network's name, for the Settings menu.
     pub fn summary() -> String {
         let s = wifi::state();
-        if s.hosting {
-            "Phone Internet".into()
-        } else if s.connected != 0 && !s.ssid.is_empty() {
+        if s.connected != 0 && !s.ssid.is_empty() {
             String::from_utf8_lossy(&s.ssid).into_owned()
         } else if s.connected != 0 {
             "Connected".into()
@@ -387,7 +385,6 @@ impl App {
             nets: &self.nets,
             state: &self.state,
             connected_name: String::from_utf8_lossy(&self.state.ssid).into_owned(),
-            hosting: self.state.hosting,
             busy: self.state.busy.as_deref(),
             joining: self.joining.as_ref().map(|j| j.net.id),
             saved: self.saved.0.iter().map(|(s, _)| s.as_slice()).collect(),
@@ -1286,7 +1283,7 @@ mod preview {
         };
         let idle = wifi::State::default();
         let base = |page: &'static Page| ui::View {
-            page, nets: &nets, state: &joined, connected_name: "LouieDog".into(), hosting: false, busy: None,
+            page, nets: &nets, state: &joined, connected_name: "LouieDog".into(), busy: None,
             joining: None, saved: vec![b"LouieDog".as_slice()], message: None, scroll: 0, detail_scroll: 0, pressed: None, presses: &presses, keyboard: &kb,
         };
         let list: &'static Page = Box::leak(Box::new(Page::List));

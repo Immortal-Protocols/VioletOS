@@ -6,15 +6,29 @@ The production public keys are pinned in this directory. Files under
 ## Review and custody
 
 **Reviewed requires the [Violet Docker build](../docs/store-releases.md#store-verification).**
-Use a trusted VioletOS revision and run
-`python3 tools/store_build.py verify OWNER/REPO TAG` yourself. Match its numeric
-owner and repository, commit and digest to the source and exact download you
-reviewed. Inspect the app’s Cargo.lock and dependency changes, including any
-build scripts and procedural macros in registry crates. Include the successful output and trusted VioletOS revision in the
-verdict PR. Only after completing the other checks below, copy the output
-into `reviewed` with the review date. The payload tool requires the matching
-`docker` evidence as documentation. It cannot authenticate that evidence, so
-the signer must check it independently. Revocations need no build.
+Resolve the release `builder_sha256` with
+`python3 tools/store_build.py resolve FINGERPRINT`, check out that allowlisted
+VioletOS revision and run `python3 tools/store_build.py verify OWNER/REPO TAG`
+yourself. Match its numeric owner and repository, commit and digest to the
+source and exact download you reviewed. Inspect the app’s Cargo.lock and
+dependency changes, including any build scripts and procedural macros in
+registry crates. Include the successful output and trusted VioletOS revision
+in the verdict PR. Only after completing the other checks below, copy the
+output into `reviewed` with the review date. The payload tool requires the
+matching `docker` evidence as documentation. It cannot authenticate that
+evidence, so the signer must check it independently. Revocations need no
+build.
+
+The accepted builder revisions live in [`builders.json`](builders.json) on
+`main`. Each row is a full commit and the fingerprint produced by that
+revision’s own builder code. The review workflow never reads this file from
+a pull request or from an app repository. Unknown fingerprints are rejected.
+A listed commit must be an ancestor of reviewed `main`. To accept another
+revision after it is on `main`, check it out, run
+`python3 tools/store_build.py fingerprint`, add the commit and fingerprint,
+and land that change through a reviewed `main` pull request. The workflow
+then rebuilds matching releases with that revision’s tooling and still
+requires byte-identical output.
 
 The initial signed set is empty. A maintainer must check the source,
 the exact release binary and its SHA-256, its permissions and its observed
@@ -47,10 +61,12 @@ Keep incomplete, sensitive or failing reviews private. Do not submit them.
 
 Only a new comment from the configured numeric bot identity can start the
 review jobs. They read the event as data and never fetch PR code. A fresh
-GitHub-hosted ARM64 job independently runs the fixed VioletOS verifier
-without deployment or signing credentials. A different job checks release
-identity again, verifies the latest signed Pages snapshot, rejects blocks
-and duplicates, then signs the existing approvals plus the one new row.
+GitHub-hosted ARM64 job independently resolves the release builder
+fingerprint through `store/builders.json`, checks out that allowlisted
+VioletOS revision and runs its verifier without deployment or signing
+credentials. A different job checks release identity again, verifies the
+latest signed Pages snapshot, rejects blocks and duplicates, then signs the
+existing approvals plus the one new row.
 The Pages job verifies the signed set, confirms the new download is still
 listed, and publishes through the regular combined site. A failure leaves
 the previous site in place. Inspect the job and published digest before
@@ -59,8 +75,9 @@ retrying. Submit a fresh comment if the original is older than an hour.
 ### Owner setup and recovery
 
 1. Keep `STORE_DELEGATION_ENABLED` unset during testing. Validate the
-   bot identity and pinned builder revision on a trusted branch. Use
-   `python3 tools/test_store_review.py` for offline synthetic checks.
+   bot identity and `store/builders.json` allowlist on a trusted branch. Use
+   `python3 tools/test_store_review.py` and `python3 tools/test_store_build.py`
+   for offline synthetic checks.
 2. Provision a distinct Ed25519 key in a main-only `store-review`
    environment as `STORE_REVIEW_KEY` (PEM). Protect main, the environment,
    the workflow and all signing code. The Pages key must remain separate.

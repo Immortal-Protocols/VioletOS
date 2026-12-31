@@ -49,7 +49,7 @@ final class LocalCompanion {
             let relayPort = try localRelay.start()
             relayServer = localRelay
 
-            let listener = RelayServer(port: 0, username: "violet", password: password, loopbackOnly: true) { [weak self] respond in
+            let listener = RelayServer(port: 0, username: "violet", password: password) { [weak self] respond in
                 DispatchQueue.main.async { respond(self?.invitation()) }
             }
             listener.onReady = { [weak self] socksPort in

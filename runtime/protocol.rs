@@ -458,29 +458,7 @@ pub const CELL_FLAG_PROBE_ONLY: u32 = 1 << 15;
 /// means there is none, not that the card has not been read yet.
 pub const CELL_FLAG_SIM_KNOWN: u32 = 1 << 28;
 
-/// Phone internet: Radio hosts a Wi-Fi network for a phone running Violet Relay.
-/// GET: value is RELAY_OFF..=RELAY_ONLINE, arg the last failure code.
-/// EXECUTE 1 turns it on with the pairing code in the text (12 characters: the
-/// network tag, then the relay password); EXECUTE 0 turns it off; EXECUTE 2 returns
-/// a new random pairing code. The launcher and the Open Runtime (for Settings) may send it.
-pub const RELAY: u32 = 29;
-pub const RELAY_OFF: u32 = 0;
-pub const RELAY_STARTING: u32 = 1;
-pub const RELAY_WAITING: u32 = 2;
-pub const RELAY_JOINED: u32 = 3;
-pub const RELAY_ONLINE: u32 = 4;
-pub const RELAY_CODE_LEN: usize = 12;
-/// Network name for a pairing code: "VioletRelayOpen-" + its first four characters.
-pub fn relay_ssid(code: &[u8], out: &mut [u8; 32]) -> usize {
-    let prefix = b"VioletRelayOpen-";
-    out[..prefix.len()].copy_from_slice(prefix);
-    out[prefix.len()..prefix.len() + 4].copy_from_slice(&code[..4]);
-    prefix.len() + 4
-}
-pub fn valid_relay_code(code: &[u8]) -> bool {
-    code.len() >= RELAY_CODE_LEN
-        && code[..RELAY_CODE_LEN].iter().all(|c| matches!(c, b'0'..=b'9' | b'A'..=b'F'))
-}
+// 29 was Phone Internet (RELAY), removed: do not reuse it for another key.
 
 pub const STORAGE_DIAGNOSTIC: u32 = 0x300;
 
@@ -756,9 +734,24 @@ pub const SHARE_CONSUME: u32 = 1;
 /// count), and the last chunk consumes the authorization. The signed Agent's
 /// process ID is in request data[0..4] on all operations.
 pub const SCREEN_SNAPSHOT: u32 = 0x5c0c;
-/// Enable or disable fingerprint lock-screen unlock (value 1 on, 0 off).
-/// Refused (`DENIED`) while locked or in passcode entry. Reply arg is 1 if on.
+/// Fingerprints (value FINGER_*, arg the finger's id for FINGER_REMOVE). Unlock off is done at
+/// once. All else waits for the passcode on Display's own pad: reply arg 1, and the answer
+/// comes as a question's does (EV_ANSWER, EV_ALLOW, from FINGER_PID); Display then has Storage
+/// keep the switch, or gives the Fingerprint service the order itself, on a page nobody else
+/// writes. With no passcode set there is none to ask for: fingers are only removed (reply arg
+/// 0, done), and the rest is INVALID, as is everything on a phone with no sensor. DENIED: not
+/// now (locked, asleep, a pad or a question up).
 pub const SCREEN_FP: u32 = 0x5c0e;
+pub const FINGER_OFF: u32 = 0;
+pub const FINGER_ON: u32 = 1;
+// The next four are the Fingerprint service's commands, by its own numbers.
+pub const FINGER_ENROL: u32 = 2;
+/// (Display's to the service, never asked of Display.)
+pub const FINGER_CANCEL: u32 = 3;
+pub const FINGER_REMOVE: u32 = 6;
+pub const FINGER_CLEAR: u32 = 7;
+/// Who the answer is for: no app's pid (nor sysui.rs's or trusted_ui.rs's other ones).
+pub const FINGER_PID: u32 = 0x7fff_fffa;
 /// Whether the system before this one can be gone back to, for an app that
 /// would offer it: the reply's arg is 1 or 0. SCREEN_PROMPT then asks the
 /// person (trusted.rs CAP_OS_BACK; CAP_OWNER_OS for a system of their own,
@@ -798,11 +791,17 @@ pub const SNAPSHOT_BEGIN: u32 = 0;
 pub const SNAPSHOT_STATUS: u32 = 1;
 pub const SNAPSHOT_READ: u32 = 2;
 pub const SNAPSHOT_CANCEL: u32 = 3;
-/// Open Runtime checked a persistent user grant for the authenticated pairing.
+/// A capture with no question of its own. Display takes it only while it holds the
+/// person's standing approval, which it collected itself (ST_SCREEN_ALLOWED); else DENIED.
+/// The Open Runtime asks only for the pairing that approval was given for.
 pub const SNAPSHOT_BEGIN_GRANTED: u32 = 4;
-/// Settings asks for trusted confirmation of a persistent grant, with no capture.
+/// Settings asks for trusted confirmation of a standing approval, with no capture. After the
+/// person's yes TAKE_GRANT puts it in force (INVALID: Storage could not keep it, so it is not).
 pub const SNAPSHOT_ASK_GRANT: u32 = 5;
 pub const SNAPSHOT_TAKE_GRANT: u32 = 6;
+/// The standing approval is off, now and from now on: never a question. INVALID: off, but
+/// Storage could not keep it, so a restart may find it on.
+pub const SNAPSHOT_REVOKE_GRANT: u32 = 7;
 /// STATUS response op when the user explicitly pressed Cancel.
 pub const SNAPSHOT_DECLINED: u32 = 0x100;
 /// BEGIN response op for a screen with credential entry or a pairing code.
@@ -868,6 +867,10 @@ pub const ST_MULTI: u32 = 1 << 17;
 pub const ST_SCREEN_SHARE: u32 = 1 << 18;
 /// Lock-screen fingerprint attempts exhausted until unlocked by passcode.
 pub const ST_FP_LOCKOUT: u32 = 1 << 19;
+/// Display holds the person's standing approval of screen captures (SNAPSHOT_BEGIN_GRANTED).
+pub const ST_SCREEN_ALLOWED: u32 = 1 << 20;
+/// A finger opens the phone (SCREEN_FP). Known once /data is open.
+pub const ST_FINGER: u32 = 1 << 21;
 /// USB access is on, /data is open and the phone is not locked.
 pub const ST_USB: u32 = 1 << 24;
 /// The passcode was set, changed or removed (ST_PIN_SET says which).

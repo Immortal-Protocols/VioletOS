@@ -54,10 +54,7 @@ def ensure_xcodeproj(mac_dir: Path, xcodegen_bin: Path | None) -> bool:
         for p in sources_root.rglob("*")
         if p.is_file() and not p.name.startswith(".")
     )
-    for extra in (
-        mac_dir.parent / "ios" / "App" / "Socks5Server.swift",
-        mac_dir / "scripts" / "publishing_account.py",
-    ):
+    for extra in (mac_dir / "scripts" / "publishing_account.py",):
         if extra.is_file():
             rel_files.append(str(extra.relative_to(mac_dir.parent)))
     h.update("\n".join(rel_files).encode("utf-8"))

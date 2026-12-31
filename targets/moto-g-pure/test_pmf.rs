@@ -9,7 +9,6 @@ mod pmf;
 mod sae;
 #[path = "test_radio_bus.rs"]
 mod radio_io;
-mod softap;
 mod station;
 mod wlan_axi;
 /// The firmware download is not under test here (test_radio.rs has it, with

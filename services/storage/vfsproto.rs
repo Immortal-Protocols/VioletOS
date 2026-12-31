@@ -141,11 +141,18 @@ pub const APPS_FIRST: u64 = 4;
 /// handset). The Open Runtime's, at any time. Reply data: 32 bytes.
 pub const DISK_INFO: u32 = 24;
 
-/// Turn USB access on or off (Settings > USB access): one byte, 1 or 0, and
-/// nothing else. Display's only, over an open volume; it is kept in the
-/// sealed key block (crypt/keys.rs). The answer is UNLOCK's: OPEN with
-/// `KeyInfo.usb` as it now is. Any other state: it may not have been kept.
-pub const USB_ACCESS: u32 = 32;
+/// Turn one thing the person allows on Display on or off: one byte, GIVE_*
+/// (off) or GIVE_* | 1 (on), and nothing else. Display's only, over an open
+/// volume; it is kept in the sealed key block (crypt/keys.rs). The answer is
+/// UNLOCK's: OPEN with `KeyInfo` as it now is. Any other state: it may not
+/// have been kept.
+pub const SET_ACCESS: u32 = 32;
+/// Settings > USB access (`KeyInfo.usb`).
+pub const GIVE_USB: u8 = 0;
+/// Settings > Fingerprint, a finger opens the phone (`KeyInfo.finger`).
+pub const GIVE_FINGER: u8 = 2;
+/// Settings > Agent > screen access (`KeyInfo.screen`).
+pub const GIVE_SCREEN: u8 = 4;
 
 /// /data is open and served (and a passcode given was right).
 pub const OPEN: u64 = 0;
@@ -177,6 +184,10 @@ pub struct KeyInfo {
     pub seal: u8,
     /// USB access is on. Said with OPEN only: until then it is off.
     pub usb: bool,
+    /// Violet may see the screen. Said with OPEN only, as `usb` is.
+    pub screen: bool,
+    /// A finger opens the phone. Said with OPEN only, as `usb` is.
+    pub finger: bool,
     pub failures: u32,
     pub iterations: u32,
     pub wait: u32,
@@ -184,7 +195,7 @@ pub struct KeyInfo {
 }
 impl KeyInfo {
     pub fn encode(&self, out: &mut [u8]) {
-        let flags = self.pin_set as u32 | (self.alnum as u32) << 1 | (self.formatted as u32) << 2 | ((self.seal & 3) as u32) << 3 | (self.usb as u32) << 12;
+        let flags = self.pin_set as u32 | (self.alnum as u32) << 1 | (self.formatted as u32) << 2 | ((self.seal & 3) as u32) << 3 | (self.usb as u32) << 12 | (self.finger as u32) << 13 | (self.screen as u32) << 14;
         put32(out, 0, flags);
         put32(out, 4, self.failures);
         put32(out, 8, self.iterations);
@@ -203,6 +214,8 @@ impl KeyInfo {
             formatted: flags & 4 != 0,
             seal: (flags >> 3 & 3) as u8,
             usb: state == OPEN && flags & 1 << 12 != 0,
+            screen: state == OPEN && flags & 1 << 14 != 0,
+            finger: state == OPEN && flags & 1 << 13 != 0,
             failures: le32(b, 4),
             iterations: le32(b, 8),
             wait: le32(b, 12),

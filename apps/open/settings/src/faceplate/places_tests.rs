@@ -97,8 +97,8 @@ fn everything_is_found_by_the_words_it_had_before() {
     let st = Status { frozen: vec!["Rounds".into()], vpn: "routing".into(), meter_allowed: Some(true), ..full() };
     let mut lost = Vec::new();
     for (was, is) in [
-        ("connections", "Mobile data"), ("cellular", "Mobile data"), ("wireguard", "VPN"), ("phone link", "Your iPhone\u{2019}s internet"), ("phone link", WATCHES),
-        ("phone internet", "Your iPhone\u{2019}s internet"), ("pairing code", "Your iPhone\u{2019}s internet"), ("applications", "Apps"),
+        ("connections", "Mobile data"), ("cellular", "Mobile data"), ("wireguard", "VPN"), ("phone link", WATCHES),
+        ("applications", "Apps"),
         ("dark appearance", "Dark"), ("theme", "Dark"), ("touch signals", "Vibration"), ("sound and touch", "Sound"),
         ("gap between tiles everywhere", "Spacing in apps"), ("layout", "Tiles or a list"), ("search bar", "Search field"),
         ("privacy", MAY_USE), ("app permissions", MAY_USE), ("position", MAY_USE), ("violet shield", WATCHES), ("strict", BREAKS), ("agent", "Violet"),
@@ -136,7 +136,8 @@ fn a_search_brings_the_control_itself() {
     // the same on the pages that hold a device of their own
     let code = row("passcode");
     assert_eq!((code.end, code.act), (End::Switch(true), Some(Act::Passcode("off"))));
-    assert_eq!(row("your iphone").act, Some(Act::GotoIn(Section::Wifi, "Your iPhone\u{2019}s internet".into())));
+    // Phone Internet is gone: nothing is the iPhone's internet any more.
+    assert!(found("iphone", &st).is_empty());
     // a choice goes by what it is about
     let layout = row("tiles or");
     assert_eq!((layout.act, layout.line.as_str()), (Some(Act::Goto(Page::Home, "home".into())), "Home screen"));
@@ -153,7 +154,7 @@ fn a_phone_shows_what_it_has() {
     let (all, few) = (first_page(&full()), first_page(&bare()));
     let missing: Vec<&str> = all.iter().filter(|n| !few.contains(n)).map(String::as_str).collect();
     assert_eq!(missing, ["Mobile data", "Storage"]);
-    for name in missing.into_iter().chain(["Fingers", "VPN", "Your iPhone\u{2019}s internet", "A computer may use this phone", WATCHES, "Violet Shield", "Unpair this Mac", MAY_USE]) {
+    for name in missing.into_iter().chain(["Fingers", "VPN", "A computer may use this phone", WATCHES, "Violet Shield", "Unpair this Mac", MAY_USE]) {
         assert!(names(name, &full()).iter().any(|n| n == name), "{name} is found where it is");
         assert!(!names(name, &bare()).iter().any(|n| n == name), "{name} is not found where it is not");
     }

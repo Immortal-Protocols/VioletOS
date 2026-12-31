@@ -122,26 +122,17 @@ impl super::Runtime {
     }
 
     fn screen_granted(&self, pairing: Pairing) -> bool {
-        if self.screen_access.blocked == Some(pairing) {
-            return false;
-        }
-        // Only confirmed absence or a valid record can enable the paired Agent.
-        // Keep legacy global Off until unpair; pairing-specific Off expires on re-pair.
-        let bytes = match self.screen_record(GRANT_FILE, 100) {
-            Ok(None) => return true,
-            Ok(Some(bytes)) => bytes,
-            Err(()) => return false,
-        };
-        let off = bytes.strip_prefix(b"off ");
-        let owner = off.unwrap_or(&bytes);
-        bytes == b"phone" || (owner.len() == 96 && lower_hex(owner)
-            && (off.is_none() || owner != pairing.0))
+        // The record says whom the person's approval was for: this very pairing. A new one,
+        // no record, and one that does not read are all no.
+        self.screen_access.blocked != Some(pairing)
+            && matches!(self.screen_record(GRANT_FILE, 100), Ok(Some(v)) if v == pairing.0)
     }
 
-    // One Settings switch. Without a pairing, only an explicit Display
-    // approval enables access. A Mac cannot use the unpaired capture route.
+    // One Settings switch, which only the person's yes on Display's own sheet turns on. Display
+    // holds that and refuses without it; the record here binds it to who was paired then.
+    // A Mac cannot use the unpaired capture route.
     fn allowed_for(&self, pairing: Option<Pairing>) -> bool {
-        match pairing {
+        super::trusted_ui::screen_allowed() && match pairing {
             Some(p) => self.screen_granted(p),
             None => !self.screen_access.unpaired_blocked
                 && matches!(self.screen_record(GRANT_FILE, 100), Ok(Some(v)) if v == b"phone"),
@@ -183,8 +174,8 @@ impl super::Runtime {
                 self.screen_access.confirm = Some(Capture { id: r.arg, requester, pairing, standing: false });
                 String::from("pending\n")
             }
-            Some("off") if settings => self.revoke_screen_permission(),
-            Some("forget") if agent => self.forget_screen_permission(),
+            Some("off") if settings => self.revoke_screen_permission(requester),
+            Some("forget") if agent => self.forget_screen_permission(requester),
             Some("release") if agent => {
                 let id = words.next().and_then(|id| id.parse().ok());
                 if let Some((capture, until)) = self.screen_access.release.filter(|(c, _)| Some(c.id) == id && c.requester == requester) {
@@ -211,14 +202,15 @@ impl super::Runtime {
                 if r.op != BUSY {
                     self.screen_access.confirm = None;
                 }
-                if r.op == OK && confirm.call(SNAPSHOT_TAKE_GRANT).op == OK {
+                if r.op == OK {
                     let grant = pairing.as_ref().map_or(&b"phone"[..], |p| &p.0[..]);
-                    if self.save_screen_grant(grant) {
+                    if confirm.call(SNAPSHOT_TAKE_GRANT).op == OK && self.save_screen_grant(grant) {
                         self.screen_access.unpaired_blocked = false;
                         self.screen_access.blocked = None;
                     } else {
                         self.screen_access.blocked = pairing;
                         self.screen_access.unpaired_blocked = pairing.is_none();
+                        self.revoke_display_grant(requester);
                         save_failed = true;
                     }
                 }
@@ -228,11 +220,17 @@ impl super::Runtime {
             self.allowed_for(pairing) as u8, save_failed as u8)
     }
 
-    fn revoke_screen_permission(&mut self) -> String {
+    /// Display's own approval goes: whether it is certain to be gone after a restart too.
+    fn revoke_display_grant(&self, requester: u32) -> bool {
+        super::trusted_ui::call(request(SNAPSHOT_REVOKE_GRANT, 0, requester)).op == OK
+    }
+
+    fn revoke_screen_permission(&mut self, requester: u32) -> String {
         let pairing = self.screenshot_pairing();
         self.screen_access.blocked = pairing;
         self.screen_access.unpaired_blocked = true;
         self.cancel_display_capture();
+        let gone = self.revoke_display_grant(requester);
         let saved = match pairing {
             Some(p) => {
                 let rec = off_record(p);
@@ -240,15 +238,17 @@ impl super::Runtime {
             }
             None => self.save_screen_grant(b"off"),
         };
-        if saved {
+        // (either one kept is enough: both have to say yes)
+        if saved || gone {
             String::from("ok\n")
         } else {
             String::from("error revocation not saved\n")
         }
     }
 
-    fn forget_screen_permission(&mut self) -> String {
+    fn forget_screen_permission(&mut self, requester: u32) -> String {
         self.cancel_display_capture();
+        self.revoke_display_grant(requester);
         // The Agent writes the unpaired record before asking us to forget.
         // A failed read must never clear a saved Off.
         let Ok(Some(record)) = self.screen_record("/data/agent", super::vma::FILE_MAX) else {

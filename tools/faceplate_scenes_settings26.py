@@ -4,15 +4,13 @@ tools/faceplate_scenes.py).
 The handset of these scenes answers what the reference's Settings shows (handset.js `sim`):
 four applications built by the agent (Tide table 412 KB, Bread timer 96, Weather 688, Meld
 734), Weather allowed the network and where you are; Violet Shield off, waiting, linked, or
-linked with Maps and Chess frozen, its mode Enforce; Phone internet off, waiting, online or
-failed; the pairing code 3FA9 4C0B 17DE; a passcode set or not.
+linked with Maps and Chess frozen, its mode Enforce; a passcode set or not.
 
 "consents NAME" is the verb Settings asks for an application's answers with; the runtime has
 no such verb yet (the port's needs), so here it is answered as the reference's sim has it.
 """
 from faceplate_scenes import CATALOG, app
 
-CODE = "3FA94C0B17DE"
 APPS = "".join(f"{n}\t{kb * 1024}\t{t}\n" for n, kb, t in [
     ("tide", 412, "Tide table"), ("bread", 96, "Bread timer"), ("weather", 688, "Weather"), ("meld", 734, "Meld")])
 USES = {"weather": "net=allow location=allow mic=ask camera=ask bluetooth=ask install-apps=ask",
@@ -30,7 +28,7 @@ ROOT = {"Agent": 446, "Applications": 502}
 LIST = {"Tide table": 198, "Weather": 310}
 
 
-def handset(name="settings", apps=APPS, shield="off", relay="off", failure=0, net_on=False, passcode=False,
+def handset(name="settings", apps=APPS, shield="off", passcode=False,
             settings=None, then=None):
     """Settings on a handset in the state of the reference's sim."""
     def make(Session):
@@ -43,16 +41,13 @@ def handset(name="settings", apps=APPS, shield="off", relay="off", failure=0, ne
                     return SHIELD[shield] + "\n"
                 if line == "shield-mode":
                     return "mode=enforce quarantined=- denied=0 reported=0 scored=0 warned=0 model=00000000\n"
-                if line == "relay":
-                    return f"state={relay} failure={failure}\n"
                 if line == "passcode":
                     return f"set={int(passcode)} busy=0\n"
                 if words[:1] == ["consents"] and len(words) == 2:
                     return USES.get(words[1], "net=ask location=ask mic=ask camera=ask bluetooth=ask install-apps=ask") + "\n"
                 return super().answer(line)
 
-        session = Handset(name, settings={"fp.reduce": "on", **(settings or {})}, catalog=CATALOG,
-                          files={"relay": f"{'on' if net_on else 'off'} {CODE}\n"})
+        session = Handset(name, settings={"fp.reduce": "on", **(settings or {})}, catalog=CATALOG)
         session.settle()
         if then:
             then(session)
@@ -101,9 +96,9 @@ SCENES = {
     "applications-delete": handset(then=tap((180, ROOT["Applications"]), (180, LIST["Tide table"]), (180, 720))),
     # Phone Link
     "phone-link": handset(then=found("Phone Link")),
-    "phone-link-on": handset(shield="linked", relay="online", net_on=True, then=found("Phone Link")),
-    "phone-link-waiting": handset(shield="waiting", relay="waiting", net_on=True, then=found("Phone Link")),
-    "phone-link-froze": handset(shield="froze", relay="off", failure=1, net_on=True, then=found("Phone Link")),
+    "phone-link-on": handset(shield="linked", then=found("Phone Link")),
+    "phone-link-waiting": handset(shield="waiting", then=found("Phone Link")),
+    "phone-link-froze": handset(shield="froze", then=found("Phone Link")),
     # Passcode
     "passcode-on": handset(passcode=True, then=found("Passcode")),
     "passcode-off": handset(then=found("Passcode")),

@@ -20,7 +20,6 @@ targets:
       - path: MacGames
         type: folder
         buildPhase: resources
-      - ../ios/App/Socks5Server.swift
       - path: ../../store/index.pub
         buildPhase: resources
       - path: ../../store/verdict.pub

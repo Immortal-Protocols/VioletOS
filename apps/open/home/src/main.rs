@@ -4393,7 +4393,6 @@ mod preview {
         let off = violet::wifi::State { link: "down".into(), ..Default::default() };
         let joining = violet::wifi::State { link: "connecting".into(), busy: Some("joining".into()), ..Default::default() };
         let up = violet::wifi::State { link: "up".into(), connected: 3, rssi: Some(-55), ..Default::default() };
-        let hosting = violet::wifi::State { link: "down".into(), hosting: true, ..Default::default() };
         let no_radio = violet::wifi::State::default();
         let unavailable = violet::wifi::State { link: "unavailable".into(), ..Default::default() };
 
@@ -4405,7 +4404,6 @@ mod preview {
         assert_eq!(Setup::needed(&up, None), Setup::Ready);
         assert_eq!(Setup::needed(&no_radio, Some(true)), Setup::Ready);
         assert_eq!(Setup::needed(&unavailable, Some(false)), Setup::Pair);
-        assert_eq!(Setup::needed(&hosting, Some(true)), Setup::Ready);
 
         // QEMU/emulator mode suppresses physical-handset Wi-Fi and pairing onboarding cards
         // while leaving real handset onboarding (`emulator == false`) intact.

@@ -525,7 +525,7 @@ impl Runtime {
 
     /// listen(2): connections from apps on the phone, and, for a socket on
     /// the wildcard while the phone is on a network, from the network through
-    /// Radio (one of the app's slots; not through the phone's relay).
+    /// Radio (one of the app's slots; not through the emulator's SOCKS relay).
     fn listen(&mut self, i: usize, fd: i32, backlog: i32) -> Outcome {
         if self.is_packet(i, fd) { return Done(EOPNOTSUPP); }
         let Some(f) = self.socket_file(i, fd) else { return Done(EBADF) };
@@ -834,7 +834,7 @@ impl Runtime {
     /// The result of a blocking connect, once it is known.
     /// Also of a listen or a UDP bind Radio was asked to take on the network:
     /// one it refused leaves the socket as it was before the call (a
-    /// listener through the phone's relay, which cannot listen, stays a
+    /// listener through the emulator's SOCKS relay, which cannot listen, stays a
     /// loopback listener).
     pub fn connect_result(&mut self, i: usize, fd: i32) -> Option<i32> {
         let f = self.socket_file(i, fd)?;

@@ -430,7 +430,7 @@ fn usb_access_is_displays_to_change_and_only_over_an_open_volume() {
     let dev = TestDisk::new(QEMU);
     let (mut b, _) = Boot::new(&dev, None);
     let ask = |b: &mut Boot, data: &[u8], who: mount::Caller| -> Option<KeyInfo> {
-        let r = Req { op: USB_ACCESS, ..Req::default() };
+        let r = Req { op: SET_ACCESS, ..Req::default() };
         let n = encode(&mut b.win, &r, b"", b"", b"", data).unwrap();
         b.m.serve(&mut b.d, &mut b.win, n, 0, who).then(|| {
             let a = answer(&b.win);
@@ -445,13 +445,26 @@ fn usb_access_is_displays_to_change_and_only_over_an_open_volume() {
         assert_eq!(ask(&mut b, &[1], who), None, "{who:?}");
         assert_eq!(ask(&mut b, &[1u8; ENTROPY], who), None, "{who:?}");
     }
-    // Display, but nothing other than one byte of 0 or 1.
-    for bad in [&[][..], &[2], &[1, 0], &[1; 4]] {
+    // Display, but nothing other than one byte that names an approval.
+    for bad in [&[][..], &[6], &[8], &[255], &[1, 0], &[1; 4]] {
         assert_eq!(ask(&mut b, bad, mount::Caller::Display).unwrap().state, CLOSED);
     }
     assert_eq!(dev.image(), image, "nothing was written");
     let k = ask(&mut b, &[1], mount::Caller::Display).unwrap();
-    assert!(k.state == open && k.usb);
+    assert!(k.state == open && k.usb && !k.screen);
+    // Violet seeing the screen is another bit, on and off by itself.
+    for on in [1, 0] {
+        let k = ask(&mut b, &[GIVE_SCREEN | on], mount::Caller::Display).unwrap();
+        assert!(k.state == open && k.usb && k.screen == (on == 1));
+        assert_eq!(ask(&mut b, &[GIVE_SCREEN | 1], mount::Caller::Runtime), None);
+        assert_eq!(Boot::new(&dev, None).0.unlock(None).screen, on == 1);
+    }
+    // So is a finger opening the phone, which goes with the passcode (below).
+    let k = ask(&mut b, &[GIVE_FINGER | 1], mount::Caller::Display).unwrap();
+    assert!(k.state == open && k.usb && k.finger && !k.screen);
+    for who in [mount::Caller::Runtime, mount::Caller::Fingerprint] {
+        assert_eq!(ask(&mut b, &[GIVE_FINGER | 1], who), None, "{who:?}");
+    }
     // The next start says it again, once the volume is open.
     let (mut c, _) = Boot::new(&dev, None);
     assert!(c.unlock(None).usb);
@@ -797,6 +810,36 @@ fn live_mount_credential_wire_checks_badges_and_reboot() {
     let saved=b.read("vaultproof.vlt").unwrap();
     assert_eq!(saved,sealed);
     assert_eq!(call(&mut b,VAULT_UNWRAP,epoch,Caller::Runtime,Some(&binding),&saved),Some(Ok(key.to_vec())));
+}
+
+/// The fingerprint templates are the Fingerprint service's alone: the Open Runtime can neither
+/// read them, take them away nor put an older copy back, by any request that names a path.
+#[test]
+fn the_fingerprint_templates_are_out_of_the_open_runtimes_reach() {
+    let dev = TestDisk::new(QEMU);
+    let (mut b, _) = Boot::new(&dev, None);
+    let ask = |b: &mut Boot, who, op, flags, path: &str, path2: &str, data: &[u8]| {
+        let mode = if op == READ { DATA_MAX as u32 } else { 0o600 };
+        let r = Req { op, flags, offset: 0, len: 0, mode, time: 9, epoch: b.epoch };
+        let n = encode(&mut b.win, &r, path.as_bytes(), path2.as_bytes(), b"", data).unwrap();
+        assert!(b.m.serve(&mut b.d, &mut b.win, n, 0, who), "op {op} {path}");
+        let a = answer(&b.win);
+        (a.status, b.win[REPLY..REPLY + a.len].to_vec())
+    };
+    let (finger, open) = (mount::Caller::Fingerprint, mount::Caller::Runtime);
+    assert_eq!(ask(&mut b, finger, PUT, FIRST | LAST, ".fp.db", "", b"two fingers").0, 0);
+    b.put("/old", b"three fingers");
+    for path in ["/.fp.db", ".fp.db", "/.fp.db.tmp"] {
+        for (op, flags) in [(STAT, 0), (READ, 0), (REMOVE, 0), (PUT, FIRST | LAST), (PUT, FIRST | LAST | FORCE), (WRITE, CREATE), (MKDIR, 0), (HOPEN, WANT_READ), (HOPEN, CREATE | TRUNC | WANT_WRITE)] {
+            assert_ne!(ask(&mut b, open, op, flags, path, "", b"").0, 0, "op {op} {path}");
+        }
+        assert_ne!(ask(&mut b, open, RENAME, 0, "/old", path, b"").0, 0);
+        assert_ne!(ask(&mut b, open, RENAME, 0, path, "/new", b"").0, 0);
+    }
+    assert_eq!(b.read("/old").unwrap(), b"three fingers");
+    // And the service still has them, whoever asked last.
+    assert_eq!(ask(&mut b, finger, READ, 0, ".fp.db", "", b""), (0, b"two fingers".to_vec()));
+    assert_eq!(ask(&mut b, open, READ, 0, "/.fp.db", "", b"").0, -2);
 }
 
 /// The system's own secrets (saved Wi-Fi, the Agent's identity, WireGuard)

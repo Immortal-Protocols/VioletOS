@@ -6,10 +6,9 @@ VioletOS has no cellular radio support. It cannot place or receive calls, send o
 
 ## What exists
 
-- **Phone Internet.** The handset hosts a WPA2 Wi-Fi network. An iPhone running [Violet Relay](../companion/ios/README.md) joins it and relays the handset's TCP connections over its own cellular data through SOCKS5. TLS runs end to end from VioletOS; the iPhone sees only encrypted bytes. See the [relay plan](cellular-relay-plan.md).
 - **Wi-Fi** as a station: WPA2-Personal on the phone; WPA3-Personal and WPA2/WPA3-Enterprise are host-tested only.
 
-That is all. Data depends on a second phone with its own SIM and plan.
+That is all: the Moto G Pure has data only on Wi-Fi. (Phone Internet, which borrowed an iPhone's cellular data through an iPhone app, has been removed.)
 
 ## What does not exist
 
@@ -18,7 +17,7 @@ That is all. Data depends on a second phone with its own SIM and plan.
 | Baseband driver | None. No code in this repository talks to the MT6765's modem (CCCI). |
 | Modem firmware loading | None. `md1img`, `nvdata`, `nvcfg`, `protect1` and `protect2` are never read or written. |
 | SIM | None. No card reader, no PIN handling, no carrier profiles. |
-| Mobile data | Only through the iPhone relay. |
+| Mobile data | None. |
 | Voice | None. |
 | SMS | None. |
 | Emergency calls (E911) | None. |
@@ -46,30 +45,12 @@ All of this is read from the stock firmware for this build (S3RHS32.20-42-13-2-3
 
 **6. Testing.** QEMU has no model of the modem. Anything beyond the CCCI handshake needs a SIM and a live network, and testing calls, emergency calls and RF behaviour properly needs a network test set or a shielded room. Placing a test call to 911 from uncertified software is not something to try.
 
-## What the iPhone relay covers
-
-[Phone Internet](cellular-relay-plan.md) gives the phone data, and only data:
-
-| | Through the iPhone relay | Native on the Moto |
-|---|---|---|
-| TCP to the Internet | Yes: SOCKS5 CONNECT to Violet Relay on the iPhone over the phone's own WPA2 network; names are looked up on the iPhone; TLS runs end to end from VioletOS | No |
-| UDP (DNS from apps, QUIC, the Agent's direct path) | No: the relay is CONNECT only | No |
-| Calls, SMS, MMS | No | No |
-| Emergency calls and alerts | No | No |
-| A phone number, SIM identity | No: the iPhone's, which VioletOS never sees | No |
-
-The relay works only while the iPhone is near, on, running Violet Relay and has cellular data; the iPhone's carrier sees an iPhone's traffic.
-
 ## What software can still do
 
-All of it stays inside the relay design:
-
-- Reconnect and status for the relay link.
-- Hardening the pairing between handset and companion ([VSP1](shield-pairing.md) is specified for the Shield's key; the relay's own pairing code is separate).
-- A data-only modem over USB would still need a USB host stack VioletOS does not have, and would carry the same certification questions as soon as it is built into a product.
+- A data-only modem over USB would need a USB host stack VioletOS does not have, and would carry the same certification questions as soon as it is built into a product.
 
 ## What must stay true in the product
 
 - No dialler, call screen or SMS app.
-- Settings and any description of the device say "data through a paired phone", not "cellular".
+- Settings and any description of the device say "Wi-Fi", not "cellular".
 - Nothing suggests the device can reach emergency services.

@@ -2046,7 +2046,7 @@ impl Runtime {
                 drop(f);
                 let mut answer = String::new();
                 for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                    answer.push_str(&super::device::fp::command(line));
+                    answer.push_str(&super::device::fp::command(line, self.foreground == Some(i)));
                 }
                 if let Some(f) = self.file(i, fd) {
                     if let Kind::Bio { pending } = &mut f.borrow_mut().kind {

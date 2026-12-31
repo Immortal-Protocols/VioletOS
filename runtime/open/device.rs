@@ -518,6 +518,8 @@ pub mod camera {
 
 /// Shared state/command pages for the isolated Fingerprint service (ID 30).
 pub mod fp {
+    use super::super::trusted_ui;
+    use crate::protocol::{FINGER_CANCEL, FINGER_CLEAR, FINGER_ENROL, FINGER_REMOVE};
     use alloc::string::String;
     use core::sync::atomic::{fence, AtomicU32, Ordering};
 
@@ -633,25 +635,32 @@ pub mod fp {
         ]);
         s.push_str(" err=");
         super::super::appstore::push_hex(&mut s, get(23));
+        // (what Display says of the last change that needed the passcode)
+        s.push_str(" ask=");
+        s.push_str(trusted_ui::finger_answer());
+        super::push_kv_u(&mut s, " unlock=", trusted_ui::finger_opens() as u64);
         s.push('\n');
         s
     }
 
-    pub fn command(line: &str) -> String {
+    /// A line of /dev/violet/bio. Which fingers there are changes only by Display, after the
+    /// passcode, and only for the app in front (`front`): its pad comes up over that one.
+    pub fn command(line: &str, front: bool) -> String {
         if cfg!(moto_board) {
             return String::new(); // (nobody can have it open: `present`)
         }
+        let change = |op, id| String::from(if front { trusted_ui::finger(op, id) } else { "error not in front\n" });
         let mut w = line.split_whitespace();
         match (w.next(), w.next()) {
             (Some("status"), None) => status_line(),
             (Some("wakeup"), None) => { send_cmd(1, 0); String::from("ok\n") }
-            (Some("enrol"), Some("start")) => { send_cmd(2, 0); String::from("ok\n") }
-            (Some("enrol"), Some("cancel")) => { send_cmd(3, 0); String::from("ok\n") }
+            (Some("enrol"), Some("start")) => change(FINGER_ENROL, 0),
+            (Some("enrol"), Some("cancel")) => { send_cmd(FINGER_CANCEL, 0); String::from("ok\n") }
             (Some("identify"), Some("start")) => { send_cmd(4, 0); String::from("ok\n") }
             (Some("identify"), Some("stop")) => { send_cmd(5, 0); String::from("ok\n") }
-            (Some("delete"), Some("all")) => { send_cmd(7, 0); String::from("ok\n") }
+            (Some("delete"), Some("all")) => change(FINGER_CLEAR, 0),
             (Some("delete"), Some(id_s)) => match id_s.parse::<u32>() {
-                Ok(id) if id != 0 => { send_cmd(6, id); String::from("ok\n") }
+                Ok(id) if id != 0 => change(FINGER_REMOVE, id),
                 _ => String::from("error invalid id\n"),
             },
             (Some("sleep"), None) => { send_cmd(8, 0); String::from("ok\n") }
@@ -670,7 +679,7 @@ pub mod fp {
         unsafe {
             // Stop any app-initiated enrollment when covered by system UI or sleeping.
             if (covered || asleep) && !COVERED_CANCELED && get(1) == 4 {
-                send_cmd(3, 0); // CMD_ENROL_CANCEL
+                send_cmd(FINGER_CANCEL, 0);
             }
             COVERED_CANCELED = covered || asleep;
 
@@ -2780,11 +2789,6 @@ impl Runtime {
                 s.push('\n');
                 s
             }
-            // Phone Internet (runtime/open/wifi.rs).
-            Some("relay") => {
-                let admin = self.holds(i, Cap::WifiAdmin);
-                self.wifi.relay(admin, &mut words)
-            }
             Some("auto-internet") => self.auto_internet(i, words.next()),
             #[cfg(fogona_board)]
             Some("meter") => {
@@ -4031,9 +4035,6 @@ impl Runtime {
                 super::trusted_ui::time_city_set(city);
             }
         }
-        if key == "fp.unlock" {
-            super::trusted_ui::fp_unlock_set(matches!(value.trim(), "1" | "on" | "true"));
-        }
         if key == "fp.battery" {
             super::trusted_ui::battery_set(value);
         }
@@ -4057,6 +4058,10 @@ impl Runtime {
         }
         if value.len() > 64 || words.next().is_some() {
             return String::from("error\n");
+        }
+        // Display asks for the passcode before a finger opens the phone, and Storage keeps it.
+        if key == "fp.unlock" {
+            return String::from(super::trusted_ui::finger(if matches!(value, "1" | "on" | "true") { FINGER_ON } else { FINGER_OFF }, 0));
         }
         // Revocation must come through Settings' authorized command, never a
         // generic setting another foreground application can write.

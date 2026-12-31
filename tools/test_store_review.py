@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import store_build as builder
 import store_index as idx
 import store_updates as updates
 import store_review as review
@@ -64,6 +65,32 @@ class ReviewTests(unittest.TestCase):
             bad["docker"][field] = "wrong"
             with self.assertRaises(ValueError):
                 review.compare(data, bad)
+
+    def test_rebuild_uses_only_the_allowlisted_builder(self):
+        data = review.request(self.event, BOT, 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp) / "trusted-builder"
+            checkout.mkdir()
+            with patch.object(review.builder, "resolve_builder", return_value="0" * 40) as resolve, \
+                    patch.object(review.builder, "git", return_value=b"0" * 40 + b"\n"), \
+                    patch.object(review.builder, "fingerprint_checkout", return_value=data["builder_sha256"]):
+                self.assertEqual(review.confirm_builder(data, checkout), "0" * 40)
+                resolve.assert_called_once_with(data["builder_sha256"])
+            with patch.object(review.builder, "resolve_builder", return_value="0" * 40), \
+                    patch.object(review.builder, "git", return_value=b"1" * 40 + b"\n"):
+                with self.assertRaisesRegex(ValueError, "allowlisted revision"):
+                    review.confirm_builder(data, checkout)
+            with patch.object(review.builder, "resolve_builder",
+                              side_effect=ValueError("Unknown builder fingerprint")):
+                with self.assertRaisesRegex(ValueError, "Unknown builder fingerprint"):
+                    review.confirm_builder(data, checkout)
+            with patch.object(review.builder, "resolve_builder", return_value="0" * 40), \
+                    patch.object(review.builder, "git", return_value=b"0" * 40 + b"\n"), \
+                    patch.object(review.builder, "fingerprint_checkout", return_value="ff" * 32):
+                with self.assertRaisesRegex(ValueError, "fingerprint"):
+                    review.confirm_builder(data, checkout)
+        with self.assertRaisesRegex(ValueError, "Unknown builder fingerprint"):
+            builder.resolve_builder("ab" * 32)
 
     def test_untrusted_and_incomplete(self):
         for bot, now in [(BOT + 1, 2), (BOT, 3602)]:

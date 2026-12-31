@@ -30,8 +30,6 @@ pub fn full() -> Status {
         shield_linked: true,
         shield_rules: 3,
         shield_mode: Some(0),
-        relay: "off".into(),
-        code: "3FA94C0B17DE".into(),
         tongues: vec!["en", "de"],
         boards: violet::keyboard::boards::KEYS.into_iter().chain(violet::keyboard::boards::MORE).collect(),
         battery: 62,
@@ -77,7 +75,7 @@ pub fn full() -> Status {
 }
 /// A phone on which there is nothing, and that says nothing.
 pub fn bare() -> Status {
-    Status { battery: -1, volume: -1, brightness: 100, relay: "unavailable".into(), relay_at: "relay.chariots.sh".into(), powers: Some(Vec::new()), ..Status::default() }
+    Status { battery: -1, volume: -1, brightness: 100, relay_at: "relay.chariots.sh".into(), powers: Some(Vec::new()), ..Status::default() }
 }
 
 /// A reading of the charge a minute; -1: it could not be read then.

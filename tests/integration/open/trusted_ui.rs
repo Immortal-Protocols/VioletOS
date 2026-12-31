@@ -139,6 +139,14 @@ pub fn ask_system(by: &str, what: sysui::System) -> u32 {
 pub fn usb_access() -> bool {
     with(|s| s.word & ST_USB != 0)
 }
+/// trusted_ui.rs `word`.
+pub fn word() -> u32 {
+    with(|s| s.word)
+}
+/// trusted_ui.rs `screen_allowed`.
+pub fn screen_allowed() -> bool {
+    with(|s| s.word & ST_SCREEN_ALLOWED != 0)
+}
 fn ask_usb() -> &'static str {
     if with(|s| s.consent.prompt.is_some()) {
         return "error not now\n";

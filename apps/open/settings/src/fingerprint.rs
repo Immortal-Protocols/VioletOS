@@ -54,6 +54,36 @@ pub struct BioStatus {
     pub hat_ready: bool,
     pub event_seq: u32,
     pub last_err: u32,
+    /// A finger opens the phone, as Display has it.
+    pub unlock: bool,
+    /// How the last change that Display wanted the passcode for went: pending, allowed or denied.
+    pub ask: String,
+}
+
+/// What came of a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Refused,
+    Done,
+    /// The system asks for the passcode over this page; `BioStatus::ask` says how it goes.
+    Asks,
+}
+impl Reply {
+    fn of(line: &str) -> Reply {
+        match line.trim() {
+            "ok pending" => Reply::Asks,
+            l if l.starts_with("ok") => Reply::Done,
+            _ => Reply::Refused,
+        }
+    }
+}
+
+/// A change that waits for the passcode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    Enroll,
+    Delete(u32),
+    Unlock,
 }
 
 impl BioStatus {
@@ -99,6 +129,8 @@ impl BioStatus {
             hat_ready: f.get("hat").is_some_and(|v| v == "1"),
             event_seq: get_u("event_seq"),
             last_err: get_hex("err"),
+            unlock: f.get("unlock").is_some_and(|v| v == "1"),
+            ask: get_str("ask"),
         }
     }
 }
@@ -106,13 +138,12 @@ impl BioStatus {
 /// Hardware `/dev/violet/bio` transport (real device or host test mock).
 pub trait Bio {
     fn status(&mut self) -> Option<BioStatus>;
-    fn cmd(&mut self, line: &str) -> bool;
+    fn cmd(&mut self, line: &str) -> Reply;
 }
 
 /// System setting + label storage transport (real `/dev/violet/sys` + `/data` or mock).
 pub trait Sys {
-    fn unlock_get(&self) -> bool;
-    fn unlock_set(&mut self, on: bool) -> bool;
+    fn unlock_set(&mut self, on: bool) -> Reply;
     fn load_labels(&self) -> String;
     fn save_labels(&mut self, text: &str) -> bool;
 }
@@ -137,8 +168,8 @@ impl Bio for DeviceBio {
         st.ready.then_some(st)
     }
 
-    fn cmd(&mut self, line: &str) -> bool {
-        Self::io(&format!("{line}\n")).is_some_and(|r| r.trim_start().starts_with("ok"))
+    fn cmd(&mut self, line: &str) -> Reply {
+        Self::io(&format!("{line}\n")).map_or(Reply::Refused, |r| Reply::of(&r))
     }
 }
 
@@ -146,12 +177,8 @@ impl Bio for DeviceBio {
 pub struct DeviceSys;
 
 impl Sys for DeviceSys {
-    fn unlock_get(&self) -> bool {
-        matches!(violet::sys("get fp.unlock").trim(), "1" | "on" | "true")
-    }
-
-    fn unlock_set(&mut self, on: bool) -> bool {
-        violet::sys(if on { "set fp.unlock 1" } else { "set fp.unlock 0" }) == "ok"
+    fn unlock_set(&mut self, on: bool) -> Reply {
+        Reply::of(&violet::sys(if on { "set fp.unlock 1" } else { "set fp.unlock 0" }))
     }
 
     fn load_labels(&self) -> String {
@@ -166,8 +193,7 @@ impl Sys for DeviceSys {
 /// Fast summary tuple queried for top-level Settings & Passcode rows: `(ready, enrolled, unlock_on)`.
 pub fn probe_summary() -> (bool, u32, bool) {
     let bio = DeviceBio::io("status\n").map(|s| BioStatus::parse(&s)).unwrap_or_default();
-    let unlock = DeviceSys.unlock_get();
-    (bio.ready, bio.enrolled, unlock)
+    (bio.ready, bio.enrolled, bio.unlock)
 }
 
 /// Parse persisted finger labels (`<id>\t<name>\n`).
@@ -256,6 +282,7 @@ pub struct FingerprintApp<B: Bio, S: Sys> {
     pub enroll_done: Option<u32>,
     pub enroll_error: Option<String>,
     enrol_seen_active: bool,
+    asked: Option<Asked>,
     progress_anim: Glide,
     switch_anim: Glide,
     rename_text: String,
@@ -315,6 +342,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             enroll_done: None,
             enroll_error: None,
             enrol_seen_active: false,
+            asked: None,
             progress_anim: Glide::at(0.0),
             switch_anim: Glide::at(0.0),
             rename_text: String::new(),
@@ -360,7 +388,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
         self.verify_note = None;
         self.passcode_set = passcode_set;
         self.labels = parse_labels(&self.sys.load_labels());
-        self.unlock_enabled = self.sys.unlock_get();
+        self.asked = None;
         self.refresh_status();
         self.switch_anim.set(if self.can_unlock() && self.unlock_enabled { 1.0 } else { 0.0 });
         self.sync_sensor_mode();
@@ -369,7 +397,8 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
     pub fn leave(&mut self) {
         self.keyboard.cancel();
         self.field.cancel();
-        if self.screen == Screen::Enroll && self.enroll_done.is_none() && self.enroll_error.is_none() {
+        // (covered by the system's own pad for it, it has not begun yet)
+        if self.screen == Screen::Enroll && self.enroll_done.is_none() && self.enroll_error.is_none() && self.asked.is_none() {
             let _ = self.bio.cmd("enrol cancel");
         }
         if self.identifying {
@@ -389,7 +418,6 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             self.leave();
         } else {
             self.passcode_set = passcode_set;
-            self.unlock_enabled = self.sys.unlock_get();
             self.refresh_status();
             self.sync_sensor_mode();
         }
@@ -448,18 +476,35 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
     fn refresh_status(&mut self) {
         let st = self.bio.status().unwrap_or_default();
         let prev_seq = self.last_event_seq;
-        let was_empty = self.status.ids.is_empty();
         self.status = st;
+        self.unlock_enabled = self.status.unlock;
         if self.status.ready {
             self.reconcile_labels();
         }
         if self.status.event_seq != prev_seq {
             self.last_event_seq = self.status.event_seq;
-            self.handle_sensor_event(was_empty);
+            self.handle_sensor_event();
         } else if self.screen == Screen::Enroll {
             self.handle_enroll_progress();
         }
         self.last_poll = Instant::now();
+        if self.status.ask != "pending" {
+            if let Some(asked) = self.asked.take() {
+                self.answered(asked, self.status.ask == "allowed");
+            }
+        }
+    }
+
+    /// The passcode was typed on the system's pad, or the pad went without it.
+    fn answered(&mut self, asked: Asked, yes: bool) {
+        match asked {
+            Asked::Enroll if !yes => self.finish_enroll(false),
+            Asked::Delete(id) if yes => self.removed(id),
+            Asked::Unlock if yes => {
+                violet::faceplate::feel::haptic("commit");
+            }
+            _ => {}
+        }
     }
 
     /// How far the picture of the finger is filled: on the glide, under Reduce motion at once.
@@ -485,7 +530,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
         }
     }
 
-    fn handle_sensor_event(&mut self, was_empty: bool) {
+    fn handle_sensor_event(&mut self) {
         let now = Instant::now();
         let st = self.status.clone();
         match self.screen {
@@ -499,11 +544,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
                         self.enroll_done = Some(st.last_id);
                         self.enroll_error = None;
                         self.reconcile_labels();
-                        // Automatically enable fingerprint unlock on first enrolled print when passcode is set.
-                        if self.passcode_set && (was_empty || !self.unlock_enabled) && self.sys.unlock_set(true) {
-                            self.unlock_enabled = true;
-                            self.switch_anim.to(1.0, true, 0.0, now);
-                        }
+                        // (it opens the phone from now on: the system turned that on with it)
                         violet::faceplate::feel::haptic("commit");
                     }
                     "bad_quality" => {
@@ -551,7 +592,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             && !self.status.ids.is_empty();
         if want_identify {
             if self.status.svc_state != "identifying" && self.status.svc_state != "enrolling" {
-                self.identifying = self.bio.cmd("identify start");
+                self.identifying = self.bio.cmd("identify start") == Reply::Done;
             } else {
                 self.identifying = self.status.svc_state == "identifying";
             }
@@ -659,11 +700,12 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
         self.last_enrol_steps = 0;
         self.last_event_seq = self.status.event_seq;
         self.progress_anim.set(0.0);
-        if !self.bio.cmd("enrol start") {
-            self.enroll_error = Some("Could not start fingerprint enrollment.".into());
-        } else {
-            self.refresh_status();
+        match self.bio.cmd("enrol start") {
+            Reply::Refused => return self.enroll_error = Some("Could not start fingerprint enrollment.".into()),
+            Reply::Asks => self.asked = Some(Asked::Enroll),
+            Reply::Done => {}
         }
+        self.refresh_status();
     }
 
     fn finish_enroll(&mut self, back: bool) {
@@ -680,28 +722,34 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
     }
 
     fn delete_finger(&mut self, id: u32) {
-        let name = self.finger_name(id);
         if self.identifying {
             let _ = self.bio.cmd("identify stop");
             self.identifying = false;
         }
-        let ok = self.bio.cmd(&format!("delete {id}"));
-        if ok {
-            self.labels.remove(&id);
-            let _ = self.sys.save_labels(&format_labels(&self.labels));
-            self.screen = Screen::Main;
-            self.scroll = 0.0;
-            self.refresh_status();
-            if self.status.ids.is_empty() && self.unlock_enabled {
-                let _ = self.sys.unlock_set(false);
-                self.unlock_enabled = false;
-                self.switch_anim.to(0.0, true, 0.0, Instant::now());
+        match self.bio.cmd(&format!("delete {id}")) {
+            Reply::Done => self.removed(id),
+            Reply::Asks => {
+                self.screen = Screen::Main;
+                self.scroll = 0.0;
+                self.asked = Some(Asked::Delete(id));
             }
-            self.tell(format!("Removed {name}"), "");
-        } else {
-            self.tell("Could not remove fingerprint", "Try again");
+            Reply::Refused => self.tell("Could not remove fingerprint", "Try again"),
         }
         self.sync_sensor_mode();
+    }
+
+    /// Finger `id` goes: the sensor's service has been told.
+    fn removed(&mut self, id: u32) {
+        let name = self.finger_name(id);
+        self.labels.remove(&id);
+        let _ = self.sys.save_labels(&format_labels(&self.labels));
+        self.screen = Screen::Main;
+        self.scroll = 0.0;
+        if self.unlock_enabled && self.status.ids.iter().all(|&i| i == id) {
+            let _ = self.sys.unlock_set(false);
+        }
+        self.refresh_status();
+        self.tell(format!("Removed {name}"), "");
     }
 
     fn toggle_unlock(&mut self) {
@@ -714,12 +762,15 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             return;
         }
         let next = !self.unlock_enabled;
-        if self.sys.unlock_set(next) {
-            self.unlock_enabled = next;
-            self.switch_anim.to(if next { 1.0 } else { 0.0 }, true, 0.0, Instant::now());
-            violet::faceplate::feel::haptic("commit");
-        } else {
-            self.tell("Could not update setting", "");
+        match self.sys.unlock_set(next) {
+            Reply::Done => {
+                self.unlock_enabled = next;
+                self.switch_anim.to(if next { 1.0 } else { 0.0 }, true, 0.0, Instant::now());
+                violet::faceplate::feel::haptic("commit");
+            }
+            // (the switch goes over when the passcode was right)
+            Reply::Asks => self.asked = Some(Asked::Unlock),
+            Reply::Refused => self.tell("Could not update setting", ""),
         }
     }
 
@@ -1466,28 +1517,41 @@ mod tests {
         pub cmds: Vec<String>,
         pub unlock: bool,
         pub labels: String,
+        /// The system wants the passcode for a change (`status.ask` is how that goes).
+        pub passcode: bool,
+    }
+    impl MockState {
+        fn change(&mut self) -> Reply {
+            if !self.passcode {
+                return Reply::Done;
+            }
+            self.status.ask = "pending".into();
+            Reply::Asks
+        }
     }
 
     pub(super) struct MockBio(pub Rc<RefCell<MockState>>);
     impl Bio for MockBio {
         fn status(&mut self) -> Option<BioStatus> {
-            let s = self.0.borrow().status.clone();
-            s.ready.then_some(s)
+            let s = self.0.borrow();
+            s.status.ready.then(|| BioStatus { unlock: s.unlock, ..s.status.clone() })
         }
-        fn cmd(&mut self, line: &str) -> bool {
-            self.0.borrow_mut().cmds.push(line.to_string());
-            true
+        fn cmd(&mut self, line: &str) -> Reply {
+            let mut s = self.0.borrow_mut();
+            s.cmds.push(line.to_string());
+            if line == "enrol start" || line.starts_with("delete") { s.change() } else { Reply::Done }
         }
     }
 
     pub(super) struct MockSys(pub Rc<RefCell<MockState>>);
     impl Sys for MockSys {
-        fn unlock_get(&self) -> bool {
-            self.0.borrow().unlock
-        }
-        fn unlock_set(&mut self, on: bool) -> bool {
-            self.0.borrow_mut().unlock = on;
-            true
+        fn unlock_set(&mut self, on: bool) -> Reply {
+            let mut s = self.0.borrow_mut();
+            let said = if on { s.change() } else { Reply::Done };
+            if said == Reply::Done {
+                s.unlock = on;
+            }
+            said
         }
         fn load_labels(&self) -> String {
             self.0.borrow().labels.clone()
@@ -1536,7 +1600,7 @@ mod tests {
     }
 
     #[test]
-    fn enroll_adds_default_name_and_auto_enables_unlock() {
+    fn enroll_adds_default_name_and_shows_unlock_on() {
         let _held = look::hold_worn();
         look::wear(look::Settings::default());
         let shared = Rc::new(RefCell::new(MockState {
@@ -1575,13 +1639,65 @@ mod tests {
             st.status.enrol_rem = 0;
             st.status.op_status = "done".into();
             st.status.event_seq = 2;
+            // (Display does, by the passcode the enrolment began with)
+            st.unlock = true;
         }
         app.last_poll = Instant::now() - Duration::from_secs(1);
         app.tick();
         assert_eq!(app.enroll_done, Some(1));
-        assert!(app.unlock_enabled, "first enrollment enables lock-screen unlock");
+        assert!(app.unlock_enabled);
         assert_eq!(app.finger_name(1), "Finger 1");
         assert!(shared.borrow().labels.contains("1\tFinger 1"));
+    }
+
+    /// The system's pad comes up over the page (it hears FOCUS_LOST), and what was asked for
+    /// happens only when the passcode was right.
+    #[test]
+    fn changes_wait_for_the_passcode_on_the_systems_pad() {
+        let _held = look::hold_worn();
+        look::wear(look::Settings::default());
+        let shared = Rc::new(RefCell::new(MockState { status: ready_status(&[1]), labels: "1\tThumb\n".into(), passcode: true, ..MockState::default() }));
+        let mut app = FingerprintApp::with_backends(MockBio(shared.clone()), MockSys(shared.clone()));
+        app.enter(true);
+        let sent = |line: &str| shared.borrow().cmds.iter().filter(|c| *c == line).count();
+        let answer = |app: &mut FingerprintApp<MockBio, MockSys>, said: &str| {
+            app.set_behind(true, true);
+            app.set_behind(false, true);
+            assert!(app.asked.is_some(), "still up");
+            app.set_behind(true, true);
+            shared.borrow_mut().status.ask = said.into();
+            app.set_behind(false, true);
+            assert_eq!(app.asked, None);
+        };
+        // adding one: refused it is back where it was, allowed the sensor waits for the finger
+        app.start_enroll();
+        assert_eq!((&app.screen, app.asked), (&Screen::Enroll, Some(Asked::Enroll)));
+        answer(&mut app, "denied");
+        assert_eq!((&app.screen, &app.enroll_error), (&Screen::Main, &None));
+        app.start_enroll();
+        answer(&mut app, "allowed");
+        assert_eq!((&app.screen, sent("enrol cancel")), (&Screen::Enroll, 0), "the pad over it does not end it");
+        app.set_behind(true, true);
+        assert_eq!(sent("enrol cancel"), 1, "anything else over it does");
+        app.finish_enroll(false);
+        app.set_behind(false, true);
+        // the switch
+        app.toggle_unlock();
+        answer(&mut app, "denied");
+        assert!(!app.unlock_enabled);
+        app.toggle_unlock();
+        shared.borrow_mut().unlock = true;
+        answer(&mut app, "allowed");
+        assert!(app.unlock_enabled);
+        // removing the last one
+        app.delete_finger(1);
+        answer(&mut app, "denied");
+        assert!(app.finger_name(1) == "Thumb" && app.unlock_enabled);
+        app.delete_finger(1);
+        shared.borrow_mut().status.ids.clear();
+        shared.borrow_mut().status.enrolled = 0;
+        answer(&mut app, "allowed");
+        assert!(!shared.borrow().labels.contains("Thumb") && app.status.ids.is_empty());
     }
 
     #[test]
