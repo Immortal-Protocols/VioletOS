@@ -15,7 +15,7 @@ The refactor has one aim: **make the part that must be proved small, and make th
 2. **One parse.** Bytes and text from an app become a typed value once. The check and the action both take that value.
 3. **Permission is a value.** Only the check can make it, and the function that acts cannot be called without it. A forgotten check is then a compile error, so proving the check covers every caller.
 
-Nine guarantees say what the proofs are for. Nine steps follow, ordered so the first three collide with nobody and each one lands something provable. The mechanical split of `mod.rs` (step 3) should land before the runtime split's step 2.
+Nine guarantees say what the proofs are for. Eleven steps in six phases follow, ordered by what the guarantees need. The mechanical split of `mod.rs` (step 3) should land before the runtime split's step 2.
 
 ## Guarantees
 
@@ -23,15 +23,15 @@ Decided on December 31, 2026. These are what the Open Runtime promises about app
 
 | | Guarantee | Proved through | Steps |
 | --- | --- | --- | --- |
-| G1 | **Data stays with its app.** One app gets another's data only through a listed channel, and each channel is either consented by a system prompt or declared in the manifest. No app changes another's data, memory or execution | P2, P5, and a new list of channels | 4, 6, 9 |
+| G1 | **Data stays with its app.** One app gets another's data only through a listed channel, and each channel is either consented by a system prompt or declared in the manifest. No app changes another's data, memory or execution | P2, P5, and the list of channels | 7, 8, 6, 11 |
 | G2 | **Authority is fixed.** What an app may do is set by its sealed manifest and the user's answers. Nothing the app says raises it: not a command, a path, a name, exec or fork. A public app reaches no privileged call | P3, P5 | 5, 6 |
-| G3 | **Limits hold.** An app gets no more memory, app slots, descriptors or storage than it was given, and cannot use up the runtime's own heap | P7 | 8 |
-| G4 | **No input from an app crashes or stalls the runtime.** Every call gets one answer or one block, in bounded time | P1 | 1 |
-| G5 | **The prompt cannot be faked.** No app draws over a prompt or the top band or answers one, and a grant is recorded only from Display's answer | P4, with Display's own proofs (RFC V3) | 7 |
-| G6 | **Sensors follow consent and focus.** Microphone, camera, location and biometrics only after consent and under the foreground rule, and cut off at lock, loss of focus or revocation, open descriptors included | P4 | 7 |
-| G7 | **Locked means locked.** While locked, no app gets touches, the screen or unlocked storage, and nothing an app does unlocks | P4 | 7 |
-| G8 | **An app runs only the code that was sealed.** No page is writable and executable, JIT only where assigned, bundle chunks are checked before they run, and an app cannot write its own program files | P6, P1, P2 | 1, 4 |
-| G9 | **Nothing survives an app.** When it ends or is removed, its grants, sensor sessions, sockets and shared memory end, and memory is cleared before reuse | P8 | 8 |
+| G3 | **Limits hold.** An app gets no more memory, app slots, descriptors or storage than it was given, and cannot use up the runtime's own heap | P7 | 10 |
+| G4 | **No input from an app crashes or stalls the runtime.** Every call gets one answer or one block, in bounded time | P1 | 4 |
+| G5 | **The prompt cannot be faked.** No app draws over a prompt or the top band or answers one, and a grant is recorded only from Display's answer | P4, with Display's own proofs (RFC V3) |9 |
+| G6 | **Sensors follow consent and focus.** Microphone, camera, location and biometrics only after consent and under the foreground rule, and cut off at lock, loss of focus or revocation, open descriptors included | P4 |9 |
+| G7 | **Locked means locked.** While locked, no app gets touches, the screen or unlocked storage, and nothing an app does unlocks | P4 |9 |
+| G8 | **An app runs only the code that was sealed.** No page is writable and executable, JIT only where assigned, bundle chunks are checked before they run, and an app cannot write its own program files | P6, P1, P2 | 4, 7 |
+| G9 | **Nothing survives an app.** When it ends or is removed, its grants, sensor sessions, sockets and shared memory end, and memory is cleared before reuse | P8 | 10 |
 
 Three terms, as decided:
 
@@ -94,24 +94,68 @@ Three things follow from this.
 
 ## Steps
 
-Each is one pull request or a short series. "Others in it" counts open pull requests that touch the file today: `device.rs` 21, `mod.rs` 12, `syscall.rs` 8, `trusted_ui.rs` 7, `sysui.rs` 4.
+Six phases, in the order the guarantees need them. Each step is one pull request or a short series, and each has a check that says it is done. "Others in it" counts open pull requests that touch the file today: `device.rs` 21, `mod.rs` 12, `syscall.rs` 8, `trusted_ui.rs` 7, `sysui.rs` 4.
 
-| | Step | Proves | Files | Others in it |
+### Phase 1: ground
+
+No guarantee lands here. These make every later proof a proof of the code the phone runs.
+
+| | Step | Done when | Files | Others in it |
 | --- | --- | --- | --- | --- |
-| 0 | Run the 15 `tests/formal` Kani proofs in `runtime-proofs.yml`, and start it on changes to the files they cover (RFC V1) | What is already written. They have never run, so expect to fix some | Workflow, `tests/formal` | None |
-| 1 | Parsers. Move `bundle.rs`'s tables and SHA-256 into their own files. Lift the inline decoders in `syscall.rs` and `sockets.rs` (time values, signal actions, poll and epoll records, I/O vectors) into functions over `&[u8]`. Add Kani harnesses for all of them (RFC V4) | P1 | `bundle.rs`, a new decode module, small cuts in `syscall.rs` | Few |
-| 2 | Pass the time in. One clock read per pass of the serve loop, handed down. Start with `guard.rs`, `sockets.rs`, `syscall.rs` | Nothing alone. Makes every later core a function | Those three, then `device.rs` last | Few, then many |
-| 3 | Split `mod.rs`. Its types go to a file with no hardware in it. Boot, the serve loop and fixed addresses stay. Then build the real `guard.rs`, `syscall.rs` and `sockets.rs` in the host tests and delete `front.rs` piece by piece | Nothing alone. Tests and proofs then run the shipped dispatch | `mod.rs`, `tests/integration/open` | 12 |
-| 4 | Paths. `at()` returns a checked path, and the file operations in `vfs.rs` and `fileops.rs` accept only that | P2 | `syscall.rs`, `vfs.rs`, `fileops.rs` | Few |
-| 5 | Commands. `sysui.rs` parses a line into a `Command` once. `may` takes the `Command` and returns a permit. The `match` in `device.rs` takes both, and its per-arm conditions move into `may`. A verb that does not parse is refused, which is the default-deny the RFC's first workstream asks for (RFC V2) | P3 | `sysui.rs`, `device.rs`, `trusted_ui.rs` | Most. Do it with whoever owns the default-deny change |
-| 6 | One module for calls to other services, with the operation as a type and a table of which tier may send it | P5 | 12 files, mostly `memory.rs`, `datalink.rs`, `netlink.rs`, `btremote.rs` | Few |
-| 7 | State machines. Owners become small numbers, and the lock and cover state become arguments. Then walk every state, as `scene_proofs.rs` does (RFC V3) | P4 | `mic_policy.rs`, `sysui.rs`, `lock.rs`, `snapshot.rs` | Some |
-| 8 | Limits and cleanup. One table of what an app can hold, with its limit and the call that releases it. Taking goes through a function that checks the limit, and ending an app walks the table | P7, P8 | `mod.rs`, `syscall.rs`, `loopback.rs`, `sockets.rs` | Many. After step 3 |
-| 9 | Break `Runtime` into parts (processes, files, screen, policy) so a handler's signature says what it can change | That one app's call leaves another app's state alone | The four large files | All. Last, and only if 1 to 8 leave G1 unproved |
+| 1 | **Run what is written.** The 15 `tests/formal` Kani proofs run in `runtime-proofs.yml`, started by changes to the files they cover (RFC V1) | All 15 pass in CI. They have never run, so expect to fix some | Workflow, `tests/formal` | None |
+| 2 | **Pass the time in.** One clock read per pass of the serve loop, handed down. `guard.rs`, `sockets.rs` and `syscall.rs` first, `device.rs` last | No rule reads the clock. Code that measures keeps its own read | Those four | Few, then many |
+| 3 | **Split `mod.rs`.** Its types go to a file with no hardware in it. Boot, the serve loop and fixed addresses stay. The host tests then build the real `guard.rs`, `syscall.rs` and `sockets.rs` | `front.rs` is deleted and the host tests pass on the shipped dispatch | `mod.rs`, `tests/integration/open` | 12 |
 
-Steps 0, 1 and the first half of 2 can start now. They touch nothing the security work is changing.
+### Phase 2: hostile input (G4, and the bundle half of G8)
 
-Step 3 is a move of code with no change in behaviour, in the file a dozen branches touch. It should be one fast pull request, announced first, on a quiet day.
+Runs beside phase 1. It touches nothing the security work is changing.
+
+| | Step | Done when | Files | Others in it |
+| --- | --- | --- | --- | --- |
+| 4 | **Parsers and decoders.** `bundle.rs`'s tables and SHA-256 move to their own files. The decoding written inline in `syscall.rs` and `sockets.rs` (time values, signal actions, poll and epoll records, I/O vectors) becomes functions over `&[u8]` (RFC V4) | Kani shows no panic, overflow or out-of-bounds read in `elf`, `bundle`, `inflate`, `shm_ring`, `cmsg`, `sockaddr` and the decoders, for both app widths, and that a chunk is checked before it is used | `bundle.rs`, a new decode module, small cuts in `syscall.rs` | Few |
+
+### Phase 3: authority (G2)
+
+First of the guarantees about what an app may do, because it closes a hole that is open today (an unlisted command is allowed) and the runtime split needs its table.
+
+| | Step | Done when | Files | Others in it |
+| --- | --- | --- | --- | --- |
+| 5 | **Commands.** `sysui.rs` parses a `/dev/violet/sys` line into a `Command` once. `may` takes the `Command` and returns a permit. The `match` in `device.rs` takes both, and its per-arm conditions move into `may`. A line that does not parse is refused (RFC V2, and the default-deny of Workstream 1) | Proved: a public app gets a permit for no privileged command, whatever it writes, and exec and fork never widen what a process holds | `sysui.rs`, `device.rs`, `trusted_ui.rs`, `manifest.rs` | Most. Do it with whoever owns the default-deny change |
+| 6 | **Service calls.** One module for calls to other services, with the operation as a type and a table of which tier may send it | Proved: a runtime sends only what the split's badge contract allows its tier. No call to a service is made outside the module | 12 files, mostly `memory.rs`, `datalink.rs`, `netlink.rs`, `btremote.rs` | Few |
+
+### Phase 4: separation (G1, and the rest of G8)
+
+Step 7 collides with little and can start as soon as step 3 lands.
+
+| | Step | Done when | Files | Others in it |
+| --- | --- | --- | --- | --- |
+| 7 | **Paths.** `at()` returns a checked path, and the file operations in `vfs.rs` and `fileops.rs` accept only that | Proved: no path reaches another app's files or an app's own program files for writing. No file operation compiles without a checked path | `syscall.rs`, `vfs.rs`, `fileops.rs` | Few |
+| 8 | **Channels.** Write the closed list of ways data passes between apps: reserved `/tmp` names, shared `/data` files, the clipboard, loopback, shared memory, passed descriptors, signals, `/proc`. Each gets one gate that takes both apps and returns a permit | The list is in the code as one type. Proved: each gate allows a crossing only with consent or a manifest entry on both sides, or within one app | `loopback.rs`, `shm.rs`, `sockets.rs`, `syscall.rs`, `manifest.rs` | Some |
+
+### Phase 5: state (G5, G6, G7, then G3 and G9)
+
+| | Step | Done when | Files | Others in it |
+| --- | --- | --- | --- | --- |
+| 9 | **State machines.** Owners become small numbers, and the lock and cover state become arguments (RFC V3) | Every state walked, as `scene_proofs.rs` does: no sensor without consent and focus, a grant only from Display's answer, nothing an app sends leaves the locked state | `mic_policy.rs`, `sysui.rs`, `lock.rs`, `snapshot.rs` | Some |
+| 10 | **Limits and cleanup.** One table of what an app can hold, with its limit and the call that releases it. Taking goes through a function that checks the limit, and ending an app walks the table | Proved: no count passes its limit, `/tmp` and the runtime's heap included, and after an app ends every row for it is empty | `mod.rs`, `syscall.rs`, `loopback.rs`, `sockets.rs` | Many |
+
+### Phase 6: only if needed
+
+| | Step | Done when | Files | Others in it |
+| --- | --- | --- | --- | --- |
+| 11 | **Break up `Runtime`** into processes, files, screen and policy, so a handler's signature says what it can change | A call from one app cannot borrow another app's state. Do it only if steps 7 and 8 leave the second half of G1 (no app changes another) unproved | The four large files | All |
+
+### What lands when
+
+| After | Guarantees with a proof |
+| --- | --- |
+| Phase 2 | G4. G8's bundle check, with the page rule already proved |
+| Phase 3 | G2 |
+| Phase 4 | G1 for data, G8 whole |
+| Phase 5 | G5, G6, G7, G3, G9 |
+| Phase 6 | The rest of G1, if it was left |
+
+Steps 1, 4 and the first half of 2 can start now. Step 3 is a move of code with no change in behaviour, in the file a dozen branches touch: one fast pull request, announced first, on a quiet day.
 
 ## How this fits the runtime split
 
@@ -130,7 +174,7 @@ Step 3 is a move of code with no change in behaviour, in the file a dozen branch
 
 - **Speed.** No step may make the phone slower, and none was measured for this document. Most steps remove work: one parse of a command where there are three, numbers compared where there are strings, one clock read where a call makes several. Three places can cost time and are the ones to watch:
   - *Step 2.* A handler that measures something (frame cost, touch-to-frame latency in `frames.rs`, the loop meter) needs the real clock, not the pass's. Those reads stay.
-  - *Steps 1, 4 and 5.* A decoder or a check that returns a new `String` or `Vec` where today's code works in place.
+  - *Steps 4, 5 and 7.* A decoder or a check that returns a new `String` or `Vec` where today's code works in place.
   - *Step 3.* Moving types between files can change what the compiler inlines.
 
   Each step is measured before and after on both phones with the runtime's own meters: `tools/loop_bench.py` (time per system call and per pass of the serve loop, in a `VIOLET_LOOP_METER=1` image) and the frame figures from `frames.rs`. A step that is slower beyond the noise of two runs does not land.
