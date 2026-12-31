@@ -881,7 +881,7 @@ impl Runtime {
             let image_agent = self.apps[i].as_ref().is_some_and(|a| {
                 !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::INSTALLER
             });
-            if self.sys_refused(i, line).is_some() || !image_agent {
+            if self.sys_refused_line(i, line).is_some() || !image_agent {
                 return b"ERR\n".to_vec();
             }
             let (Some(name), Some(off_s), Some(len_s), None) = (words.next(), words.next(), words.next(), words.next()) else {
@@ -912,7 +912,7 @@ impl Runtime {
 
     pub fn system(&mut self, i: usize, line: &str) -> String {
         // The capability each command needs (policy.rs `sys_cap`).
-        if let Some(refused) = self.sys_refused(i, line) {
+        if let Some(refused) = self.sys_refused_line(i, line) {
             return refused;
         }
         // Who may give it, in front or not, locked or not (sysui.rs `may`).

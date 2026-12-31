@@ -2562,7 +2562,7 @@ impl Runtime {
         }
         let mut words = line.split_whitespace();
         if words.next() == Some("twin-apps") && words.next() == Some("read") {
-            if self.sys_refused(i, line).is_some() || !self.is_image_installer(i) {
+            if self.sys_refused_line(i, line).is_some() || !self.is_image_installer(i) {
                 return b"ERR\n".to_vec();
             }
             let (Some(name), Some(off_s), Some(len_s), None) = (words.next(), words.next(), words.next(), words.next()) else {
@@ -2598,7 +2598,7 @@ impl Runtime {
     /// A command written to /dev/violet/sys. Answers are read back from it.
     pub fn system(&mut self, i: usize, line: &str) -> String {
         // The capability each command needs (policy.rs `sys_cap`).
-        if let Some(refused) = self.sys_refused(i, line) {
+        if let Some(refused) = self.sys_refused_line(i, line) {
             return refused;
         }
         // Who may give it, in front or not, locked or not (trusted_ui.rs, sysui.rs `may`).

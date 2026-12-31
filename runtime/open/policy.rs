@@ -268,8 +268,12 @@ fn clip(s: &str, max: usize) -> &[u8] {
 /// that is refused too.
 pub fn sys_cap(line: &str) -> Option<Cap> {
     let mut w = line.split_whitespace();
-    let verb = w.next()?;
-    let fields = [clip(verb, 64), clip(w.next().unwrap_or(""), 64)];
+    sys_cap_of(w.next()?, w.next())
+}
+
+/// `sys_cap` of a command whose words are split already (sysui.rs `Command`).
+pub fn sys_cap_of(verb: &str, arg: Option<&str>) -> Option<Cap> {
+    let fields = [clip(verb, 64), clip(arg.unwrap_or(""), 64)];
     match call(OP_SYS, 0, 0, if fields[1].is_empty() { &fields[..1] } else { &fields[..] }) {
         Some((V_ALLOW, cap)) => client::cap_of(cap).unwrap_or(Some(Cap::System)),
         _ => Some(Cap::System),
