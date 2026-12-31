@@ -99,6 +99,16 @@ impl<'a> Seen<'a> {
     pub(super) fn own(path: &'a str) -> Seen<'a> {
         Seen(path)
     }
+    /// For syscall.rs `open` alone, where it makes a file. An open with
+    /// O_CREAT is asked about for writing when the runtime finds no file
+    /// (shield.rs `open_mode`), and makes one when the app's own look
+    /// finds none. Under /data the two can differ, and then the path was
+    /// asked about for reading only. The file bridge asks the rule again
+    /// before it makes anything.
+    #[inline]
+    pub(super) fn to_make(self) -> Writ<'a> {
+        Writ(self.0)
+    }
 }
 
 impl<'a> Writ<'a> {

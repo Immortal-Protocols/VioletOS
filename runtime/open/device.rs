@@ -2259,7 +2259,7 @@ impl Runtime {
             },
             Kind::File { path } => {
                 let who = self.who(i, path);
-                let Some(c) = self.fs.read_at_as(&who, path, offset, len.min(RW_SLICE) as usize) else { return EIO };
+                let Some(c) = self.fs.read_at_as(&who, super::paths::Seen::held(path), offset, len.min(RW_SLICE) as usize) else { return EIO };
                 c
             }
             Kind::MemFd { shm, .. } | Kind::Detached { shm, .. } => shm.read(offset, len.min(RW_SLICE) as usize),

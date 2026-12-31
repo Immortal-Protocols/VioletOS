@@ -9,7 +9,7 @@
 use super::abi::*;
 use super::device::{Kind, OpenFile, BUFFER_BYTES, HEIGHT, STRIDE, WIDTH};
 use super::fs::{self, S_IFCHR, S_IFDIR, S_IFMT};
-use super::paths::Resolved;
+use super::paths::{Resolved, Seen, Writ};
 use super::policy::{AccessMode, Action};
 use super::sys::{self, MR_CPSR, MR_FAULT_IP};
 use super::vma::Va;
@@ -914,7 +914,7 @@ impl Runtime {
                     match &f.kind {
                         #[cfg(target_arch = "aarch64")]
                         Kind::File { .. } if f.handle().is_some() => super::data::hstat(f.handle().unwrap_or(0)).map_or(0, |s| s.size) as i64,
-                        Kind::File { path } => self.fs.stat_as(&self.who(i, path), path).map_or(0, |s| s.size) as i64,
+                        Kind::File { path } => self.fs.stat_as(&self.who(i, path), Seen::held(path)).map_or(0, |s| s.size) as i64,
                         Kind::MemFd { shm, .. } | Kind::Detached { shm, .. } => shm.size() as i64,
                         Kind::Dir { .. } => 0,
                         _ => return Done(ESPIPE),
@@ -989,27 +989,31 @@ impl Runtime {
             397 => Done(ENOSYS), // statx: C libraries fall back to fstatat64
             266 | 267 => {
                 // statfs64(path), fstatfs64(fd).
-                let (stored, p) = if n == 266 {
+                let room = if n == 266 {
                     let p = match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) };
-                    if let Err(e) = self.see(i, &p) { return Done(e); } // policy (manifest.rs)
-                    (None, p.into_string())
+                    let s = match self.see(i, &p) { Ok(s) => s, Err(e) => return Done(e) }; // policy (manifest.rs)
+                    let who = self.who(i, super::data::DIR);
+                    self.fs.space_as(&who, None, s)
                 } else {
                     let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
-                    let f = f.borrow();
-                    (f.handle(), match &f.kind { Kind::File { path } | Kind::Dir { path, .. } => path.clone(), _ => String::new() })
+                    let (stored, p) = {
+                        let f = f.borrow();
+                        (f.handle(), match &f.kind { Kind::File { path } | Kind::Dir { path, .. } => path.clone(), _ => String::new() })
+                    };
+                    let who = self.who(i, super::data::DIR);
+                    self.fs.space_as(&who, stored, Seen::held(&p))
                 };
-                let who = self.who(i, super::data::DIR);
-                let room = match self.fs.space_as(&who, stored, &p) { Ok(s) => s, Err(e) => return Done(e) };
+                let room = match room { Ok(s) => s, Err(e) => return Done(e) };
                 Done(if self.wr(i, v[2], &fs::statfs64(room)) { 0 } else { EFAULT })
             }
             33 | 334 | 439 => {
                 let (dirfd, ptr) = if n == 33 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
-                if let Err(e) = self.see(i, &p) { return Done(e); } // policy (manifest.rs)
+                let s = match self.see(i, &p) { Ok(s) => s, Err(e) => return Done(e) }; // policy (manifest.rs)
                 if p == "/dev/violet/gpu" {
                     return Done(if super::gpu::present() { 0 } else { ENOENT });
                 }
-                Done(self.fs.look(&self.who(i, &p), &p).err().unwrap_or(0))
+                Done(self.fs.look(&self.who(i, &p), s).err().unwrap_or(0))
             }
             217 | 141 => self.getdents(i, a[0] as i32, v[1], a[2]),
             183 => {
@@ -1029,8 +1033,8 @@ impl Runtime {
                     let f = f.borrow();
                     match &f.kind { Kind::Dir { path, .. } => path.clone(), _ => return Done(ENOTDIR) }
                 };
-                if let Err(e) = self.see(i, &p) { return Done(e); } // policy (manifest.rs)
-                match self.fs.look(&self.who(i, &p), &p) {
+                let s = match self.see(i, &p) { Ok(s) => s, Err(e) => return Done(e) }; // policy (manifest.rs)
+                match self.fs.look(&self.who(i, &p), s) {
                     Ok(s) if s.mode & S_IFMT == S_IFDIR => {
                         self.apps[i].as_mut().unwrap().cwd = p;
                         Done(0)
@@ -1051,10 +1055,10 @@ impl Runtime {
                 // makes every parent and expects EEXIST for /data itself, which
                 // the file bridge would refuse as a write.
                 if seen { return Done(EEXIST); }
-                if let Err(e) = self.change(i, &p) { return Done(e); }
+                let w = match self.change(i, &p) { Ok(w) => w, Err(e) => return Done(e) };
                 if let Err(e) = self.tmp_grow(i, &p, 0) { return Done(e); }
                 let who = self.who(i, &p);
-                Done(match self.fs.mkdir_as(&who, &p) { Ok(()) => 0, Err(e) => e })
+                Done(match self.fs.mkdir_as(&who, w) { Ok(()) => 0, Err(e) => e })
             }
             40 | 10 | 328 => {
                 let (dirfd, ptr, dir) = match n {
@@ -1064,13 +1068,13 @@ impl Runtime {
                 };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
                 if let Some(o) = self.gate_change(i, &p) { return o; } // Violet Shield
-                if let Err(e) = self.change(i, &p) { return Done(e); } // policy (manifest.rs)
+                let w = match self.change(i, &p) { Ok(w) => w, Err(e) => return Done(e) }; // policy (manifest.rs)
                 let who = self.who(i, &p);
-                let kept = match self.keep_open(i, &p, dir) {
+                let kept = match self.keep_open(i, w, dir) {
                     Ok(k) => k,
                     Err(e) => return Done(e),
                 };
-                Done(match self.fs.unlink_as(&who, &p, dir) {
+                Done(match self.fs.unlink_as(&who, w, dir) {
                     Ok(()) => {
                         if let Some(k) = kept { k.detach(); }
                         0
@@ -1084,18 +1088,18 @@ impl Runtime {
                 let to = match self.at(i, ta, tp) { Ok(p) => p, Err(e) => return Done(e) };
                 // Violet Shield: a rename changes both names and takes the contents along.
                 if let Some(o) = self.gate_rename(i, &from, &to) { return o; }
-                if let Err(e) = self.change(i, &from).and(self.change(i, &to)) { return Done(e); } // policy
+                let (old, new) = match (self.change(i, &from), self.change(i, &to)) { (Ok(f), Ok(t)) => (f, t), (Err(e), _) | (_, Err(e)) => return Done(e) }; // policy
                 let who = self.who(i, if from.starts_with(super::data::DIR) { &from } else { &to });
                 // What comes into /tmp from elsewhere is written there; within it a file only changes its name.
                 if to.starts_with("/tmp/") && !from.starts_with("/tmp/") {
-                    let size = self.fs.stat_as(&who, &from).map_or(0, |s| s.size);
+                    let size = self.fs.stat_as(&who, old.seen()).map_or(0, |s| s.size);
                     if let Err(e) = self.tmp_grow(i, &to, size) { return Done(e); }
                 }
-                let kept = match self.keep_open(i, &to, from == to) {
+                let kept = match self.keep_open(i, new, from == to) {
                     Ok(k) => k,
                     Err(e) => return Done(e),
                 };
-                Done(match self.fs.rename_as(&who, &from, &to) {
+                Done(match self.fs.rename_as(&who, old, new) {
                     Ok(()) => {
                         if let Some(k) = kept { k.detach(); }
                         self.retarget(&from, &to);
@@ -1114,8 +1118,8 @@ impl Runtime {
                     let count = bytes.len() as i32;
                     return Done(if self.wr(i, buf, bytes) { count } else { EFAULT });
                 }
-                if let Err(e) = self.see(i, &p) { return Done(e); } // policy (manifest.rs)
-                Done(self.fs.look(&self.who(i, &p), &p).err().unwrap_or(EINVAL))
+                let s = match self.see(i, &p) { Ok(s) => s, Err(e) => return Done(e) }; // policy (manifest.rs)
+                Done(self.fs.look(&self.who(i, &p), s).err().unwrap_or(EINVAL))
             }
             92 | 93 | 193 | 194 => {
                 let len = match n {
@@ -1147,7 +1151,7 @@ impl Runtime {
                 };
                 // Violet Shield: truncate by path never went through open().
                 if matches!(n, 92 | 193) { if let Some(o) = self.gate_change(i, &path) { return o; } }
-                if matches!(n, 92 | 193) { if let Err(e) = self.change(i, &path) { return Done(e); } } // policy
+                let w = if matches!(n, 92 | 193) { match self.change(i, &path) { Ok(w) => w, Err(e) => return Done(e) } } else { Writ::held(&path) }; // policy
                 // ...and by descriptor only if it was opened for writing (the rules are asked again).
                 if matches!(n, 93 | 194) {
                     let flags = self.file(i, a[0] as i32).map_or(0, |f| f.borrow().flags);
@@ -1172,10 +1176,10 @@ impl Runtime {
                 }
                 if let Err(e) = self.tmp_grow(i, &path, len) { return Done(e); }
                 let who = self.who(i, &path);
-                let r = self.fs.resize_as(&who, &path, len, now);
+                let r = self.fs.resize_as(&who, w, len, now);
                 #[cfg(target_arch = "aarch64")]
                 if r.is_ok() {
-                    if let Some(s) = self.fs.stat_as(&who, &path) {
+                    if let Some(s) = self.fs.stat_as(&who, w.seen()) {
                         self.file_cut(s.inode, len);
                     }
                 }
@@ -1525,15 +1529,18 @@ impl Runtime {
         }
         // The capability policy (manifest.rs): after the Shield, so its
         // telemetry still sees the attempt; files by namespace, devices by capability.
-        if let Err(e) = self.see_open(i, &path, mode == AccessMode::Write) {
-            // The user is being asked (trusted_ui.rs): wait for the answer, then open again.
-            let asking = super::policy::device_cap(&path).ok().flatten().and_then(|c| self.consent_wait(i, c));
-            return match asking {
-                Some(_) if flags & O_NONBLOCK != 0 => Done(EAGAIN),
-                Some(w) if e == EACCES => Block(w, None),
-                _ => Done(e),
-            };
-        }
+        let (seen, writ) = match self.see_open(i, &path, mode == AccessMode::Write) {
+            Ok(checked) => checked,
+            Err(e) => {
+                // The user is being asked (trusted_ui.rs): wait for the answer, then open again.
+                let asking = super::policy::device_cap(&path).ok().flatten().and_then(|c| self.consent_wait(i, c));
+                return match asking {
+                    Some(_) if flags & O_NONBLOCK != 0 => Done(EAGAIN),
+                    Some(w) if e == EACCES => Block(w, None),
+                    _ => Done(e),
+                };
+            }
+        };
         // Small read-only /proc texts (`proc_text`), read like a file to its end.
         if let Some(text) = self.proc_text(i, &path) {
             if flags & O_ACCMODE != 0 {
@@ -1679,7 +1686,7 @@ impl Runtime {
             }
             _ => {
                 let now = (self.clock(0) / 1_000_000_000) as u32;
-                let existing = match self.fs.look(&self.who(i, &path), &path) {
+                let existing = match self.fs.look(&self.who(i, &path), seen) {
                     Ok(s) => Some(s),
                     Err(ENOENT) => None,
                     Err(e) => return Done(e), // it may well be there
@@ -1694,7 +1701,7 @@ impl Runtime {
                             return Done(EISDIR);
                         }
                         let who = self.who(i, &path);
-                        let names = match self.fs.names(&who, &path) { Ok(n) => n, Err(e) => return Done(e) };
+                        let names = match self.fs.names(&who, seen) { Ok(n) => n, Err(e) => return Done(e) };
                         Kind::Dir { entries: self.visible(i, &path, names), path: path.into_string(), pos: 0 }
                     }
                     Some(_) if flags & O_DIRECTORY != 0 => return Done(ENOTDIR),
@@ -1732,7 +1739,7 @@ impl Runtime {
                                 if let Err(e) = self.tmp_grow(i, &path, 0) { return Done(e); }
                             }
                             let who = self.who(i, &path);
-                            if !self.fs.create_as(&who, &path, flags & O_CREAT != 0, flags & O_TRUNC != 0, now) {
+                            if !self.fs.create_as(&who, writ.unwrap_or(seen.to_make()), flags & O_CREAT != 0, flags & O_TRUNC != 0, now) {
                                 return Done(ENOENT);
                             }
                         }
@@ -1938,7 +1945,7 @@ impl Runtime {
                 }
                 // The offset is the app's: bounded and fallible (vma.rs
                 // `resize_file`), never a wrap or an abort.
-                let written = match stored.unwrap_or_else(|| self.fs.write_as(&who, &path, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now)) {
+                let written = match stored.unwrap_or_else(|| self.fs.write_as(&who, Writ::held(&path), at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now)) {
                     Ok(w) => w,
                     Err(e) => return e,
                 };
@@ -2400,7 +2407,7 @@ impl Runtime {
                     if !super::shield::fd_reads(f.borrow().flags) { return Done(EACCES); }
                     let path = path.clone();
                     let who = self.who(i, &path);
-                    self.fs.read_at_as(&who, &path, offset as u64, usize::try_from(len).unwrap_or(usize::MAX))
+                    self.fs.read_at_as(&who, Seen::held(&path), offset as u64, usize::try_from(len).unwrap_or(usize::MAX))
                 }
                 Kind::Detached { .. } if !super::shield::fd_reads(f.borrow().flags) => return Done(EACCES),
                 Kind::Detached { shm, .. } | Kind::MemFd { shm, .. } => Some(shm.read(u64::from(offset), usize::try_from(len).unwrap_or(usize::MAX))),
@@ -2569,9 +2576,10 @@ impl Runtime {
         if self.wr(i, buf, &b) { 0 } else { EFAULT }
     }
     fn stat_path(&mut self, i: usize, path: &str, buf: Va) -> i32 {
-        if let Err(e) = self.see(i, path) {
-            return e; // policy (manifest.rs): another app's files do not exist
-        }
+        let seen = match self.see(i, path) {
+            Ok(s) => s,
+            Err(e) => return e, // policy (manifest.rs): another app's files do not exist
+        };
         if path == "/dev/violet/gpu" {
             return if super::gpu::present() {
                 self.put_stat(i, fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: 0x6472_6980 }, buf)
@@ -2579,7 +2587,7 @@ impl Runtime {
                 ENOENT
             };
         }
-        match self.fs.look(&self.who(i, path), path) {
+        match self.fs.look(&self.who(i, path), seen) {
             Ok(st) => self.put_stat(i, st, buf),
             Err(e) => e,
         }
@@ -2589,7 +2597,7 @@ impl Runtime {
         let st = match &f.borrow().kind {
             #[cfg(target_arch = "aarch64")]
             Kind::File { .. } if f.borrow().handle().is_some() => super::data::hstat(f.borrow().handle().unwrap_or(0)),
-            Kind::File { path } | Kind::Dir { path, .. } => match self.fs.look(&self.who(i, path), path) { Ok(st) => Some(st), Err(e) => return e },
+            Kind::File { path } | Kind::Dir { path, .. } => match self.fs.look(&self.who(i, path), Seen::held(path)) { Ok(st) => Some(st), Err(e) => return e },
             Kind::Detached { shm, stat } => Some(fs::Stat { size: shm.size(), ..*stat }),
             Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1 }),
             // Sockets and pipes say what they are, as on Linux: a helper that
@@ -2774,23 +2782,23 @@ impl Runtime {
 
     /// Before unlink or replacement, prepare one object for all open
     /// descriptions. A failed read or allocation must leave the name intact.
-    fn keep_open(&self, i: usize, path: &str, skip: bool) -> Result<Option<Kept>, i32> {
+    fn keep_open(&self, i: usize, path: Writ<'_>, skip: bool) -> Result<Option<Kept>, i32> {
         if skip {
             return Ok(None);
         }
         let mut files = Vec::new();
         for f in self.open_descriptions() {
             // (A file Storage holds open stays whole there: nothing to keep.)
-            if f.borrow().stored.is_none() && matches!(&f.borrow().kind, Kind::File { path: p } if p == path) && !files.iter().any(|o| Rc::ptr_eq(o, f)) {
+            if f.borrow().stored.is_none() && matches!(&f.borrow().kind, Kind::File { path: p } if p == path.as_str()) && !files.iter().any(|o| Rc::ptr_eq(o, f)) {
                 files.push(f.clone());
             }
         }
         if files.is_empty() {
             return Ok(None);
         }
-        let who = self.who(i, path);
-        let stat = self.fs.stat_as(&who, path).ok_or(EIO)?;
-        let shm = super::memory::Shm::preserve(stat.size, |at, len| self.fs.read_at_as(&who, path, at, len))?;
+        let who = self.who(i, path.as_str());
+        let stat = self.fs.stat_as(&who, path.seen()).ok_or(EIO)?;
+        let shm = super::memory::Shm::preserve(stat.size, |at, len| self.fs.read_at_as(&who, path.seen(), at, len))?;
         Ok(Some(Kept { files, shm: Rc::new(shm), stat }))
     }
 

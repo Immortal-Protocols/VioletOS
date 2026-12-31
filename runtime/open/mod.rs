@@ -2090,12 +2090,12 @@ impl Runtime {
                 cur.push_str(part);
                 let _ = self.fs.mkdir(&cur);
             }
-            let _ = self.fs.create_as(&rt_who, &path, true, true, now);
+            let _ = self.fs.create_as(&rt_who, paths::Writ::own(&path), true, true, now);
         }
         let mut pos = 0usize;
         while pos < data.len() {
             let chunk = (data.len() - pos).min(56 * 1024);
-            if !self.fs.write_as(&rt_who, &path, (offset + pos) as u64, append, &data[pos..pos + chunk], now).is_ok_and(|w| w.count == chunk) {
+            if !self.fs.write_as(&rt_who, paths::Writ::own(&path), (offset + pos) as u64, append, &data[pos..pos + chunk], now).is_ok_and(|w| w.count == chunk) {
                 return false;
             }
             pos += chunk;
