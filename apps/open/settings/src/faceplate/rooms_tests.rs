@@ -38,6 +38,7 @@ pub fn full() -> Status {
         warm: Some(29),
         drain: Some((10, 2 * 3600)),
         volume: 6,
+        audio: pages::Audio::parse("input=0 output=0 mic=1 speaker=1"),
         brightness: 72,
         clock_set: true,
         // 14:02 in San Francisco on Thursday 24 December 2026
@@ -127,7 +128,7 @@ fn at(name: &str, st: &Status) -> Rooms {
     rooms
 }
 /// All of them.
-const EVERY: [&str; 24] = ["root", "keyboard", "languages", "mobile", "display", "night", "home", "sound", "agent", "mac", "model", "apps", "app rounds", "app maps", "may location", "shield", "battery", "battery-details", "storage", "sizes", "about", "time", "developers", "no-bluetooth"];
+const EVERY: [&str; 25] = ["root", "keyboard", "languages", "mobile", "display", "night", "home", "sound", "audio", "agent", "mac", "model", "apps", "app rounds", "app maps", "may location", "shield", "battery", "battery-details", "storage", "sizes", "about", "time", "developers", "no-bluetooth"];
 
 /// Every page, light and dark, with everything there is and with nothing: drawn without a word that runs into another or out of its box
 /// (which is looked at in the pictures it writes).
@@ -156,6 +157,7 @@ pub fn busy() -> Status {
     st.vpn = "routing".into();
     st.battery = 100;
     st.charge = "full".into();
+    st.audio = pages::Audio::parse("input=2 output=2 mic=1 speaker=1 bluetooth=1");
     st.night.on = true;
     st.shield_mode = Some(1);
     st.cell_sim = "pin".into();
@@ -1059,6 +1061,28 @@ fn report_on_system_is_local_details_are_separate_and_clear_asks_first() {
         assert_eq!(tap(&mut rooms, &st, |a| *a == Act::AskClearIncident), None);
         rest(&mut rooms, &st);
         assert_eq!(answer(&mut rooms, &st, yes), yes.then_some(Action::ClearIncident));
+    }
+    look::wear(look::Settings::default());
+}
+
+#[test]
+fn audio_from_sound_keeps_the_other_picker() {
+    let _held = look::hold_worn();
+    for dark in [false, true] {
+        calm(dark);
+        let mut st = full();
+        st.audio = pages::Audio::parse("input=1 output=2 mic=1 speaker=1 bluetooth=1");
+        assert!(st.audio.unwrap().output_note.contains("Bluetooth"));
+        let mut rooms = Rooms::new();
+        for page in [Page::Sound, Page::Audio] {
+            assert_eq!(tap(&mut rooms, &st, |a| *a == Act::Open(page)), Some(Action::App));
+            rest(&mut rooms, &st);
+            assert_eq!(rooms.page(), page);
+        }
+        for (key, i, expected) in [("audioInput", 2, Action::Audio(2, 2)), ("audioOutput", 1, Action::Audio(1, 1))] {
+            assert_eq!(tap(&mut rooms, &st, |a| *a == Act::Choose(key, i)), Some(expected));
+            rest(&mut rooms, &st);
+        }
     }
     look::wear(look::Settings::default());
 }

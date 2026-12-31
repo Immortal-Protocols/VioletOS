@@ -623,6 +623,8 @@ impl Rooms {
             Act::Grant(name, cap, allow) => Some(Action::Consent(name, cap, allow)),
             Act::Retest => Some(Action::NetTest),
             Act::Choose("shieldMode", i) => Some(Action::ShieldMode(i)),
+            Act::Choose("audioInput", i) => Some(Action::Audio(i, st.audio?.output)),
+            Act::Choose("audioOutput", i) => Some(Action::Audio(st.audio?.input, i)),
             Act::Choose("apnPreset", i) => Some(Action::CellularApnPreset(i)),
             Act::Choose("ipFamily", i) => Some(Action::CellularIpFamily(i)),
             // (the form before Studio's alone)

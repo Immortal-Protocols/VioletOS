@@ -131,6 +131,7 @@ fn status(mut history: battery::History) -> Status {
         history,
         charge: pw.get("charge").cloned().unwrap_or_default(),
         volume: st.get("volume").and_then(|v| v.parse().ok()).unwrap_or(-1),
+        audio: pages::Audio::parse(&violet::sys("audio")),
         brightness: violet::sys("brightness").trim().parse::<u8>().ok().filter(|&b| b <= 100).unwrap_or(100),
         city: violet::sys("get time.city").parse().ok().filter(|&n: &usize| n < CITIES.len()).unwrap_or(0),
         clock_set: violet::time::network_time().is_some(),
@@ -560,6 +561,12 @@ impl App {
                 self.refresh();
             }
             Action::Sound => self.refresh(),
+            Action::Audio(input, output) => {
+                if violet::sys(&format!("audio-route {input} {output}")).trim() != "ok" {
+                    self.menu.tell("Could not save audio choices", "Try again in a moment");
+                }
+                self.refresh();
+            }
             Action::Shield(on) => {
                 let answer = violet::sys(if on { "shield-link on" } else { "shield-link off" });
                 println!("settings: Violet Shield {} -> {answer}", if on { "on" } else { "off" });

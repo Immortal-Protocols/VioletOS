@@ -29,7 +29,7 @@ pub struct Seen {
 }
 
 /// The pages the search looks through, in the order of the first page.
-const PAGES: [Page; 18] = [Page::Cellular, Page::Display, Page::Night, Page::Sound, Page::Home, Page::Agent, Page::Mac, Page::Model, Page::Apps, Page::Battery, Page::Measured, Page::Storage, Page::Memory, Page::About, Page::Time, Page::Keyboard, Page::Languages, Page::Dev];
+const PAGES: [Page; 19] = [Page::Cellular, Page::Display, Page::Night, Page::Sound, Page::Audio, Page::Home, Page::Agent, Page::Mac, Page::Model, Page::Apps, Page::Battery, Page::Measured, Page::Storage, Page::Memory, Page::About, Page::Time, Page::Keyboard, Page::Languages, Page::Dev];
 
 /// Where a name in a deep link leads ("ui.settings battery"): a page of the menu, and what of it is meant. (Names of pages that are part of another one now still lead there.)
 pub fn by_name(name: &str) -> Option<(Page, &'static str)> {
@@ -39,6 +39,7 @@ pub fn by_name(name: &str) -> Option<(Page, &'static str)> {
         "night" => (Page::Night, ""),
         "home" => (Page::Home, ""),
         "sound" => (Page::Sound, ""),
+        "audio" => (Page::Audio, ""),
         "agent" => (Page::Agent, ""),
         "model" => (Page::Model, ""),
         "apps" => (Page::Apps, ""),
@@ -75,6 +76,7 @@ pub fn title(page: Page) -> &'static str {
         Page::Night => "Night light",
         Page::Home => "Home screen",
         Page::Sound => "Sound",
+        Page::Audio => "Audio",
         Page::Agent => "Violet",
         Page::Model => "Model",
         Page::Apps | Page::Sizes => "Apps",
@@ -369,7 +371,18 @@ pub fn page(page: Page, st: &Status, seen: &Seen) -> Vec<P> {
         }
         Page::Display => display(st),
         Page::Night => night(st),
-        Page::Sound => vec![Piece::Slider(slide("volume", st)), wears("Vibration", "haptics", "on", "off")],
+        Page::Sound => vec![
+            Piece::Slider(slide("volume", st)),
+            wears("Vibration", "haptics", "on", "off"),
+            leads("Audio", "Mic and output", Act::Open(Page::Audio)),
+        ],
+        Page::Audio => {
+            let Some(a) = st.audio else { return vec![note("Audio is unavailable.")] };
+            vec![
+                label("Microphone"), chooses("audioInput", &pages::INPUTS, a.input), note(a.input_note),
+                label("Output"), chooses("audioOutput", &pages::OUTPUTS, a.output), note(a.output_note),
+            ]
+        }
         Page::Home => home(st),
         Page::Agent => agent(st),
         Page::Mac if st.agent_paired => vec![does("Unpair this Mac", Act::AskUnpairAgent)],
@@ -944,6 +957,7 @@ const WORDS: &[(&str, &str)] = &[
     ("Apps on Home", "missing gone lost add show put back tile"),
     ("Spacing in apps", "gap between tiles everywhere boxes"),
     ("Sound", "touch volume loud quiet silent mute"),
+    ("Audio", "speaker mic microphone headset headphones input output"),
     ("Volume", "sound loud quiet silent mute"),
     ("Vibration", "touch signals haptics haptic buzz tap feedback"),
     ("Violet", "agent assistant ai mac summon she"),
@@ -1056,6 +1070,8 @@ fn called(key: &str) -> Option<&'static str> {
         "home" => "Tiles or a list",
         "agentKey" => "Violet\u{2019}s key",
         "nightWhen" => "When the night light is on",
+        "audioInput" => "Microphone",
+        "audioOutput" => "Output",
         "ipFamily" => "IP version",
         _ => return None,
     })
