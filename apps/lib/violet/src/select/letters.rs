@@ -2,56 +2,20 @@
 //! its letter, and a face of seven signs is a single one.
 use std::ops::Range;
 
-/// What goes with the letter before it: accents, the tone of a skin, what makes one picture out of several.
-fn joins(c: char) -> bool {
-    matches!(c, '\u{300}'..='\u{36f}' | '\u{483}'..='\u{489}' | '\u{591}'..='\u{5bd}' | '\u{610}'..='\u{61a}' | '\u{64b}'..='\u{65f}' | '\u{93c}' | '\u{93e}'..='\u{94d}'
-        | '\u{e31}' | '\u{e34}'..='\u{e3a}' | '\u{e47}'..='\u{e4e}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{200d}' | '\u{20d0}'..='\u{20ff}' | '\u{3099}' | '\u{309a}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{fe20}'..='\u{fe2f}' | '\u{1f3fb}'..='\u{1f3ff}' | '\u{e0020}'..='\u{e007f}')
-}
-/// Half of a flag.
-fn flag(c: char) -> bool {
-    matches!(c, '\u{1f1e6}'..='\u{1f1ff}')
-}
-/// It can be joined to the picture before it.
-fn picture(c: char) -> bool {
-    matches!(c, '\u{2190}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}')
-}
+pub(crate) use crate::boundary::{flag, joins, picture};
 
-/// Where the letter that begins at `at` ends.
+/// Where the letter that begins at `at` ends: the shared logical character
+/// boundary (see `crate::boundary`).
 pub fn next(text: &str, at: usize) -> usize {
-    let mut chars = text[at..].char_indices();
-    let Some((_, first)) = chars.next() else { return at };
-    let (mut last, mut half) = (first, flag(first));
-    for (i, c) in chars {
-        if !(joins(c) || last == '\u{200d}' && picture(c) || half && flag(c) || last == '\r' && c == '\n') {
-            return at + i;
-        }
-        half &= !flag(c);
-        last = c;
-    }
-    text.len()
+    crate::boundary::next(text, at)
 }
 /// Where the letter that ends at `at` begins.
 pub fn prev(text: &str, at: usize) -> usize {
-    // (from a space on: nothing is joined over one)
-    let mut from = text[..at].char_indices().rev().skip(1).find(|(_, c)| c.is_whitespace()).map_or(0, |(i, _)| i);
-    while from < at {
-        let end = next(text, from);
-        if end >= at {
-            break;
-        }
-        from = end;
-    }
-    from
+    crate::boundary::prev(text, at)
 }
 /// The place between two letters that is `at`, or the one before it.
 pub fn place(text: &str, at: usize) -> usize {
-    let mut at = at.min(text.len());
-    while !text.is_char_boundary(at) {
-        at -= 1;
-    }
-    let from = prev(text, at);
-    if next(text, from) == at { at } else { from }
+    crate::boundary::place(text, at)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

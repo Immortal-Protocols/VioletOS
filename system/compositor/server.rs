@@ -4773,9 +4773,9 @@ pub fn key_call(hw: &mut impl Board, op: u32, data: &[u8]) -> Option<Info> {
     let answer = vfsproto::answer(win);
     let k = vfsproto::KeyInfo::decode(answer.value, win.get(vfsproto::REPLY..vfsproto::REPLY + answer.len.min(vfsproto::KEYINFO)).unwrap_or(&[]));
     // Nothing of the request (a secret) stays in the window.
-    win[..vfsproto::REPLY].fill(0);
+    trusted::wipe(&mut win[..vfsproto::REPLY]);
     if let Some(rest) = win.get_mut(vfsproto::HEAD..n) {
-        rest.fill(0);
+        trusted::wipe(rest);
     }
     match code {
         OK if answer.status == 0 => {}

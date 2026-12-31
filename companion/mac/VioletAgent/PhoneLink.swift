@@ -44,6 +44,15 @@ final class PhoneLink {
     private var session: Session?
     /// The key of the offer `session` came from.
     private var answered: Data?
+    /// The phone can go on with a session on a new connection to the relay.
+    private var resumes = false
+    /// The relay does not reach the phone, until it asks to resume: the session keeps what it seals.
+    private var held = false
+    /// The wait for that, while the direct path does not reach it either.
+    private var apart: DispatchWorkItem?
+    /// A session without a way to the phone ends after this; a little longer than the phone's own
+    /// (RESUME_WITHIN in main.rs), which leads.
+    var resumeWithin: TimeInterval = 30
     private var pairing: Invitation?
     /// Showing our own code: its secret and relay.
     private var inviting: (secret: Data, relay: String)?
@@ -132,6 +141,7 @@ final class PhoneLink {
         relay?.stop()
         relay = nil
         session = nil
+        metAgain()
         stopDirect()
         onEvent(.online(false))
     }
@@ -149,21 +159,83 @@ final class PhoneLink {
         case .connected:
             onEvent(.relay(true))
         case .peerUp:
-            break // the phone leads the handshake; its HELLO follows
+            // The phone leads: its word to resume follows, or a HELLO.
+            if session != nil, resumes { hold() }
         case .peerDown:
             onEvent(.note("relay: the phone left"))
-            session = nil
-            stopDirect()
-            onEvent(.online(false))
+            lostTheRelay()
         case .lost(let why):
             onEvent(.note("relay: \(why)"))
-            session = nil
-            stopDirect()
             onEvent(.relay(false))
-            onEvent(.online(false))
+            lostTheRelay()
         case .message(let m):
-            if m.first == Wire.hello { onHello(m) } else if let s = session, let p = s.open(m) { onRecord(p) } else { dropped += 1 }
+            if m.first == Wire.hello { onHello(m) } else if let s = session, let p = s.open(m) {
+                onRecord(p)
+                if resumes, session === s, let n = s.tell() { send(["t": "got", "n": n]) }
+            } else { dropped += 1 }
         }
+    }
+
+    // MARK: a session that outlives the relay
+
+    /// The relay, or the phone in its room, went away. A phone that can resume keeps its half of the session:
+    /// this Mac keeps the other, with the conversation and the direct path.
+    private func lostTheRelay() {
+        if session != nil, resumes { hold() } else { endSession() }
+    }
+
+    private func endSession() {
+        session = nil
+        bulkQueue = []
+        metAgain()
+        stopDirect()
+        onEvent(.online(false))
+    }
+
+    private func hold() {
+        held = true
+        guard direct?.isOpen != true, apart == nil else { return }
+        let end = DispatchWorkItem { [weak self] in
+            guard let self, self.held, self.session != nil else { return }
+            self.apart = nil
+            if self.direct?.isOpen == true { return }
+            self.onEvent(.note("the phone did not come back"))
+            self.endSession()
+        }
+        apart = end
+        DispatchQueue.main.asyncAfter(deadline: .now() + resumeWithin, execute: end)
+    }
+
+    private func metAgain() {
+        held = false
+        apart?.cancel()
+        apart = nil
+    }
+
+    /// The phone is back in the room and says what it has: say what we have, send the rest, go on.
+    private func onResume(_ got: UInt64) {
+        guard let s = session else { return }
+        var missed: [Data] = []
+        // With the direct path open its own acknowledgements see to what is on the way.
+        if direct?.isOpen != true {
+            guard let m = s.missed(got) else {
+                // No answer: the phone starts a new session.
+                onEvent(.note("relay: too much was lost to resume"))
+                return endSession()
+            }
+            missed = m
+        }
+        metAgain()
+        if let d = try? JSONSerialization.data(withJSONObject: ["t": "resume", "got": s.got]) {
+            relay?.send(s.seal(Data([0x10]) + d))
+        }
+        for m in missed { relay?.send(m) }
+        onEvent(.note("relay: resumed; \(missed.count) records go again"))
+        pumpBulk()
+    }
+
+    private func relayRecord(_ m: Data) {
+        if !held { relay?.send(m) } // else the session has it
     }
 
     private func onHello(_ m: Data) {
@@ -224,6 +296,8 @@ final class PhoneLink {
             onEvent(.online(false))
         }
         session = s
+        resumes = false // until its hello says so
+        metAgain()
         answered = h.x
         bulkQueue = []
         stopDirect()
@@ -251,9 +325,11 @@ final class PhoneLink {
     private func onDirect(_ o: [String: Any]) {
         if let why = o["down"] as? String {
             onEvent(.note("direct: the phone gave up on the path: \(why)"))
-            for m in direct?.stop() ?? [] { relay?.send(m) }
+            let left = direct?.stop() ?? []
             if direct != nil { onEvent(.direct(nil)) }
             direct = nil
+            if held { hold() }
+            for m in left { relayRecord(m) }
             return
         }
         guard let keyHex = o["key"] as? String, let key = Data(hex: keyHex), key.count == 32 else { return }
@@ -283,7 +359,8 @@ final class PhoneLink {
             direct = nil
             onEvent(.note("direct: \(why); using the relay"))
             onEvent(.direct(nil))
-            for m in left { relay?.send(m) }
+            if held { hold() }
+            for m in left { relayRecord(m) }
             send(["t": "direct", "down": why])
             pumpBulk()
         }
@@ -307,7 +384,16 @@ final class PhoneLink {
         switch kind {
         case 0x10:
             if let o = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
-                if o["t"] as? String == "direct" { onDirect(o) } else { onEvent(.json(o)) }
+                switch o["t"] as? String {
+                case "direct": onDirect(o)
+                case "resume": if let got = o["got"] as? UInt64 { onResume(got) }
+                case "got": if let n = o["n"] as? UInt64 { session?.confirmed(n) }
+                case "hello":
+                    resumes = o["resume"] as? Bool == true
+                    if !resumes { session?.keepNothing() }
+                    onEvent(.json(o))
+                default: onEvent(.json(o))
+                }
             }
         case 0x25 where body.count > 4 && body.count <= 4100 && body.count.isMultiple(of: 2):
             let id = body.prefix(4).enumerated().reduce(UInt32(0)) { $0 | UInt32($1.element) << (8 * $1.offset) }
@@ -360,6 +446,8 @@ final class PhoneLink {
     }
 
     func send(_ json: [String: Any], bulk: Bool = false) {
+        var json = json
+        if json["t"] as? String == "hello" { json["resume"] = true }
         guard let d = try? JSONSerialization.data(withJSONObject: json) else { return }
         send(kind: 0x10, d, bulk: bulk)
         if direct?.isOpen != true, let kind = json["t"] as? String, kind == "glass_resp" || kind == "glass_end" {
@@ -387,7 +475,7 @@ final class PhoneLink {
     private func sendNow(_ plain: Data) {
         guard let s = session else { return }
         let sealed = s.seal(plain)
-        if let d = direct, d.isOpen { d.send(sealed) } else { relay?.send(sealed) }
+        if let d = direct, d.isOpen { d.send(sealed) } else { relayRecord(sealed) }
     }
 
     /// Bulk records go out one at a time while the direct path has room
@@ -395,7 +483,7 @@ final class PhoneLink {
     private func pumpBulk() {
         guard session != nil else { return bulkQueue = [] }
         while !bulkQueue.isEmpty {
-            if let d = direct, d.isOpen, !d.hasRoom { return }
+            if let d = direct, d.isOpen { if !d.hasRoom { return } } else if held { return }
             sendNow(bulkQueue.removeFirst())
         }
     }

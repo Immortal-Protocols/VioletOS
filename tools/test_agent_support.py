@@ -23,6 +23,20 @@ def bundle(root, name, content=b"#!/bin/python3\n"):
 
 
 class AgentSupport(unittest.TestCase):
+    def test_voice_choices_ship_without_replacing_factory_pack(self):
+        from build_initfs import add_voice_extras
+        files = {}
+        add_voice_extras(files)
+        self.assertEqual({key for key in files if key.endswith(".safetensors")},
+                         {f"etc/voice-extras/{name}.safetensors" for name in ("bryony", "easton", "spencer")})
+        for data, mode in files.values():
+            self.assertTrue(data)
+            self.assertEqual(mode, 0o100444)
+        base = json.loads((support.ROOT / "image/phone-voice-files.json").read_text())["files"]
+        self.assertIn("zoey.safetensors", base)
+        self.assertFalse({Path(key).name for key in files} & base.keys())
+
+
     def test_handsets_have_both_modes_without_private_build_flags(self):
         for board in ("play", "pure"):
             env = {}

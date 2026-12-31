@@ -111,17 +111,40 @@ def cmake_cache_matches(cache, expected):
     return True
 
 
+# In the order they are applied; kernel/sel4/fogona/delta.json lists what each changes.
+KERNEL_PATCHES = (
+    "kernel/sel4/aarch64/linux-svc.patch",
+    "kernel/sel4/aarch64/ellis-timer.patch",
+    "targets/moto-g-play-2024/fogona-reset.patch",
+    "targets/moto-g-play-2024/fogona-idle-tick.patch",
+)
+
+
+def kernel_options(cores=8):
+    """Every kernel option the build sets, besides the paths of its own tools
+    (kernel/sel4/fogona/delta.json has the reason for each)."""
+    return {
+        "TRIPLE": "aarch64-none-elf",
+        "KernelPlatform": "fogona",
+        "KernelSel4Arch": "aarch64",
+        "KernelIsMCS": "OFF",
+        "KernelPrinting": "OFF",
+        "KernelDebugBuild": "OFF",
+        "KernelVerificationBuild": "OFF",
+        "KernelIRQReporting": "OFF",
+        "KernelColourPrinting": "OFF",
+        "KernelArmExportVCNTUser": "ON",
+        "KernelArmExportPTMRUser": "OFF",
+        "KernelAllowSMCCalls": "ON",
+        "KernelMaxNumNodes": str(cores),
+        "KernelRootCNodeSizeBits": "16",
+        "KernelArmHypervisorSupport": "OFF",
+    }
+
+
 def kernel_source(parent, out):
     """Cache the patched source by its pinned archive and ordered patch contents."""
-    patches = [
-        path.read_bytes()
-        for path in (
-            REPO / "kernel/sel4/aarch64/linux-svc.patch",
-            REPO / "kernel/sel4/aarch64/ellis-timer.patch",
-            HERE / "fogona-reset.patch",
-            HERE / "fogona-idle-tick.patch",
-        )
-    ]
+    patches = [(REPO / path).read_bytes() for path in KERNEL_PATCHES]
     key = hashlib.sha256(parent.KERNEL[2].encode("ascii"))
     for patch in patches:
         key.update(hashlib.sha256(patch).digest())
@@ -177,28 +200,15 @@ def build_kernel(out, timeout_sec=0, cores=8):
 
     # seL4's default tick period is 2 ms (500 Hz).
     el1_ticks = timeout_sec * 500 if timeout_sec > 0 else 0
-    parent.update(
-        src / "include/fogona_timeout.h",
-        f"#pragma once\n#undef VIOLET_FOGONA_EL1_TIMEOUT_TICKS\n#define VIOLET_FOGONA_EL1_TIMEOUT_TICKS {el1_ticks}\n".encode(),
-    )
+    timeout_header = f"#pragma once\n#undef VIOLET_FOGONA_EL1_TIMEOUT_TICKS\n#define VIOLET_FOGONA_EL1_TIMEOUT_TICKS {el1_ticks}\n".encode()
+    parent.update(src / "include/fogona_timeout.h", timeout_header)
     kernel = src.parent / "kernel"
     cache = kernel / "CMakeCache.txt"
-    kernel_options = {
-        "KernelPlatform": "fogona",
-        "KernelSel4Arch": "aarch64",
-        "KernelIsMCS": "OFF",
-        "KernelPrinting": "ON",
-        "KernelDebugBuild": "OFF",
-        "KernelVerificationBuild": "OFF",
-        "KernelIRQReporting": "ON",
-        "KernelColourPrinting": "OFF",
-        "KernelArmExportVCNTUser": "ON",
-        "KernelArmExportPTMRUser": "OFF",
-        "KernelAllowSMCCalls": "ON",
-        "KernelMaxNumNodes": str(cores),
-        "KernelRootCNodeSizeBits": "16",
-        "KernelArmHypervisorSupport": "OFF",
-    }
+    options = kernel_options(cores)
+    # Upstream plus exactly what delta.json lists, before anything is compiled.
+    check = module("fogona_kernel_check", REPO / "kernel/sel4/fogona/check.py")
+    archive = parent.ensure_archive(parent.KERNEL)
+    check.enforce_tree(src, archive, options, {"include/fogona_timeout.h": timeout_header})
     watched_keys = (
         "KernelMaxNumNodes",
         "KernelDebugBuild",
@@ -206,19 +216,20 @@ def build_kernel(out, timeout_sec=0, cores=8):
         "KernelIRQReporting",
         "KernelColourPrinting",
     )
-    if cache.is_file() and not cmake_cache_matches(cache, {k: kernel_options[k] for k in watched_keys}):
+    if cache.is_file() and not cmake_cache_matches(cache, {k: options[k] for k in watched_keys}):
         shutil.rmtree(kernel)
     subprocess.run(
         [
             str(cmake_bin or "cmake"), "-GNinja", "-S", src, "-B", kernel,
             "-DCMAKE_TOOLCHAIN_FILE=" + str(src / "llvm.cmake"),
-            symbols.kernel_flags(src), "-DTRIPLE=aarch64-none-elf",
+            symbols.kernel_flags(src),
             "-DPYTHON3=" + str(py),
-            *[f"-D{k}={v}" for k, v in kernel_options.items()],
+            *[f"-D{k}={v}" for k, v in options.items()],
         ],
         env=env,
         check=True,
     )
+    check.enforce_configuration(cache.read_text(), archive)
     generated = [
         "include/sel4/" + f for f in ("shared_types_gen.h", "syscall.h", "invocation.h")
     ] + [
@@ -232,8 +243,13 @@ def build_kernel(out, timeout_sec=0, cores=8):
         env=env,
         check=True,
     )
-    # The DT reserves the whole console even when seL4 maps only one frame.
-    # Check the compiled board's actual mappings before packaging it.
+    objdump = tc.find_llvm_bin("llvm-objdump", repo=REPO)
+    if objdump is None:
+        sys.exit("The kernel's secure-monitor calls cannot be checked: no llvm-objdump next to clang.")
+    check.enforce_smc(subprocess.check_output([str(objdump), "-d", kernel / "kernel.elf"], text=True))
+    # The board reserves all 64 KiB of the RAM console, so none of it is ever
+    # ordinary memory. A bench kernel with KernelPrinting maps every page of it
+    # too: with only the first it froze (README.md, "Kernel console freeze").
     devices = (kernel / "gen_headers/plat/machine/devices_gen.h").read_text()
     frames = {int(pa, 16) for pa in re.findall(r"\.paddr = (0x[0-9a-fA-F]+),", devices)}
     if not all(pa in frames for pa in range(0xaf000000, 0xaf010000, 4096)):
@@ -353,9 +369,15 @@ def pack_fptz(data):
 
 
 def make_vrk(path):
-    """Create a deterministic valid VRK1 64-byte device root key blob if missing."""
-    if path.exists() and len(path.read_bytes()) == 64:
-        return
+    """The root key every G Play shared until each made its own, as a VRK1 blob.
+
+    It is in this source and in every image, so it protects nothing. Storage
+    alone gets it, and only to open what an earlier image made under it and
+    move that to the phone's own key (services/storage/mount.rs `settle`).
+    Drop it, and the loader's copy, once no phone's USB status says
+    `root_key` 1 or 2: a phone that has not been through that boot can then
+    no longer be opened.
+    """
     head = b"VRK1\x01\x00\x00\x00" + hashlib.sha256(b"violetos-fogona-dev-root-key").digest()
     blob = head + hashlib.sha256(head).digest()[:24]
     path.write_bytes(blob)
@@ -395,6 +417,7 @@ def refuse_release_options(
     skip_initfs=False,
     no_radio=False,
     no_gpu=False,
+    allow_any_signed_modem=False,
 ):
     """Refuse board-level test, bench, and incomplete-input options in a VIOLET_RELEASE=1 build."""
     if environ.get("VIOLET_RELEASE") != "1":
@@ -411,6 +434,8 @@ def refuse_release_options(
         raise SystemExit("--no-radio is for bare bring-up images. A release requires radio firmware.")
     if no_gpu:
         raise SystemExit("--no-gpu omits Adreno 610 GPU bring-up. A release requires GPU firmware.")
+    if allow_any_signed_modem:
+        raise SystemExit("--allow-any-signed-modem starts modem firmware nobody reviewed. A release takes only the builds pinned in fw_manifest.py.")
     if environ.get("VIOLET_OPEN_SKIP", "").strip():
         raise SystemExit("VIOLET_OPEN_SKIP is for developer/CI builds. A release uses the canonical app lineup.")
     if environ.get("VIOLET_OPEN_NO_PYTHON", "0") not in ("", "0"):
@@ -432,7 +457,7 @@ def usb_test_defines(environ):
     return ["-DFOGONA_USB_TEST_PROMPTS"]
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=True, initfs_layout="auto", bt_firmware=None, volatile_storage=False):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=None, initfs_layout="auto", bt_firmware=None, volatile_storage=False):
     pkg = packages_build()
     pkg.refuse_diagnostics(os.environ)
     refuse_release_options(
@@ -441,7 +466,10 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         audio_bench=audio_bench,
         fp_probe=fp_probe,
         skip_initfs=skip_initfs,
+        allow_any_signed_modem=allow_any_signed_modem,
     )
+    if allow_any_signed_modem is None:  # not asked for either way
+        allow_any_signed_modem = os.environ.get("VIOLET_RELEASE") != "1"
     if volatile_storage and (timeout_sec <= 0 or os.environ.get("VIOLET_RELEASE") != "0"
                              or wlan_firmware is not None or gpu_firmware is not None or fp_service):
         raise SystemExit("--volatile-storage requires a timed, no-radio, no-GPU development image without fingerprint.")
@@ -530,6 +558,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
         "-fno-pic", "-ffunction-sections", "-fdata-sections",
     ]
+    # C linked into a service, not into the supervisor (runtime/stack_guard.h).
+    service = violet_arch.service_c(common)
     platform_include = REPO / "platform/sel4/include"
     loader_dir = REPO / "platform/sel4/loader"
     defines = [
@@ -574,7 +604,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     if fp_service:
         defines.append("-DFOGONA_FP_SERVICE")
         fp_smc_obj = out / "component-fp_smc.c.o"
-        run(common + incs + defines + [
+        run(service + incs + defines + [
             "-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-I", HERE,
             "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-c", HERE / "fp_smc.c", "-o", fp_smc_obj,
         ])
@@ -592,17 +622,17 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         for source in ["modem_smem.c", "firmware_services.c", "radio_platform.c", "qmi_cellular.c", "qmap.c", "ipa_gsi.c"] + (["audio_transport.c", "../ssc_wire.c", "../fastrpc_vfs.c"] if daily_audio else []):
             src_path = HERE / source[3:] if source.startswith("../") else wlan / source
             obj = out / (src_path.name + ".o")
-            run(common + (["-DFOGONA_GPU_GOVERNOR"] if governor else []) + (["-DFG_GPU_VOTE_RELEASE=1"] if vote_release else []) + (["-DFOGONA_METER"] if meter_enabled else [])
+            run(service + (["-DFOGONA_GPU_GOVERNOR"] if governor else []) + (["-DFG_GPU_VOTE_RELEASE=1"] if vote_release else []) + (["-DFOGONA_METER"] if meter_enabled else [])
                 + (["-DFOGONA_DAILY_AUDIO"] if daily_audio else []) + ["-DFOGONA_RADIO", "-DFOGONA_JOIN", "-DFOGONA_WPA",
                           "-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding",
                           "-I", wlan, "-I", HERE, "-c", src_path, "-o", obj])
             radio_objects.append(obj)
-        radio_objects.extend(supplicant_objects(REPO, out, common))
+        radio_objects.extend(supplicant_objects(REPO, out, service))
         # Wide socket rings (runtime/open/net.rs `fogona_wide_sockets`, fogona_supervisor.h).
-        radio_objects.extend(ip_objects(REPO, out, [*common, "-DVIOLET_WIDE_SOCKETS", "-DVIOLET_FOGONA_WIDE_SOCKETS"]))
+        radio_objects.extend(ip_objects(REPO, out, [*service, "-DVIOLET_WIDE_SOCKETS", "-DVIOLET_FOGONA_WIDE_SOCKETS"]))
         sys.path.insert(0, str(REPO / "services/radio"))
         from build_tls import build as radio_tls
-        radio_objects.extend(radio_tls(REPO, out, common))
+        radio_objects.extend(radio_tls(REPO, out, service))
 
     shims = []
     for source in [
@@ -613,7 +643,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         loader_dir / "strings.c",
     ]:
         obj = out / ("component-" + source.name + ".o")
-        run(common + incs + defines + [
+        run(service + incs + defines + [
             "-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-I", HERE,
             "-std=gnu11", "-c", source, "-o", obj,
         ])
@@ -761,7 +791,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     if fw_mod is not None:
         manifest_path = out / "fw-manifest.bin"
         manifest_path.write_bytes(fw_mod.build_manifest(
-            wlan_firmware, audio_firmware, allow_any_signed=allow_any_signed_modem
+            wlan_firmware, audio_firmware, allow_any_signed=allow_any_signed_modem,
+            pinned_only=os.environ.get("VIOLET_RELEASE") == "1",
         ))
         manifest_inc = (
             '.balign 16\n.global fg_fw_manifest_blob,fg_fw_manifest_blob_end\n'
@@ -1276,8 +1307,8 @@ def main():
     p.add_argument("--gpu-zap-dir", type=Path, help="optional directory containing Motorola-signed a610_zap.{mdt,b02} (defaults to --gpu-firmware)")
     p.add_argument("--firmware-source", choices=("ufs", "embed"), default="ufs",
                    help="load modem/adsp/wlanmdsp verified from UFS modem_{a,b} (default: ufs) or embed FGZ4 blobs")
-    p.add_argument("--strict-fw-manifest", dest="allow_any_signed_modem", action="store_false", default=True,
-                   help="require UFS modem/adsp/wlanmdsp to match a pinned FGFW1 SHA-256 entry (default: allow any Qualcomm TrustZone PAS-signed factory build, checking pinned entries first)")
+    p.add_argument("--strict-fw-manifest", dest="allow_any_signed_modem", action="store_false", default=None,
+                   help="require UFS modem/adsp/wlanmdsp to match a pinned FGFW1 SHA-256 entry (always so in a release; a developer build otherwise allows any Qualcomm TrustZone PAS-signed factory build, checking pinned entries first)")
     p.add_argument("--allow-any-signed-modem", dest="allow_any_signed_modem", action="store_true",
                    help=argparse.SUPPRESS)
     p.add_argument("--initfs-layout", choices=("auto", "image", "ramdisk"), default="auto",
@@ -1297,6 +1328,7 @@ def main():
         skip_initfs=args.skip_initfs,
         no_radio=args.no_radio,
         no_gpu=args.no_gpu,
+        allow_any_signed_modem=args.allow_any_signed_modem,
     )
     if os.environ.get("VIOLET_RELEASE") == "1":
         pkg.companion_key_path(REPO, os.environ)

@@ -92,6 +92,7 @@ pub enum Hit {
     Shop,
     /// The page's one key: get it, open it, or have it built; or have the newest version of it.
     Do,
+    ReleaseChoice,
     Update,
     /// The same at the end of its row in My apps.
     Start(u16),
@@ -251,6 +252,7 @@ pub struct Front<'a> {
     /// Those of which no picture was found: their sign stands for them.
     pub none: HashSet<String>,
     pub about: HashMap<String, About>,
+    pub signed_figures: HashMap<String, made::Figures>,
     /// The address that is typed.
     pub link: String,
     pub link_keys: Keyboard,
@@ -366,6 +368,7 @@ impl<'a> Front<'a> {
             pics: HashMap::new(),
             none: HashSet::new(),
             about: HashMap::new(),
+            signed_figures: HashMap::new(),
             link: String::new(),
             link_keys: Keyboard::with_action("done").without_emoji().without_words().leading().travels(keyboard::FOOT_WAY),
             link_field: Field::new(120),
@@ -447,6 +450,20 @@ impl<'a> Front<'a> {
         if !self.store.remote.is_empty() {
             self.kept.only(&repos, &ids, now);
         }
+        // Rebuild from the verified snapshot, never an old response for the same repository name.
+        self.signed_figures.clear();
+        let mut followed = Vec::new();
+        for a in self.apps.iter().filter(|a| a.indexed) {
+            let Some(preview) = self.store.entries.iter().find(|e| e.key == a.key).and_then(|e| e.preview.as_ref()) else { continue };
+            let figures = preview.figures();
+            if self.follows(a) {
+                followed.push((a.key.clone(), preview.source(), figures));
+            } else {
+                self.signed_figures.insert(a.key.clone(), figures);
+            }
+        }
+        self.kept.samples(followed.iter_mut().map(|(_, source, f)| (source.clone(), f)), &self.clock);
+        self.signed_figures.extend(followed.into_iter().map(|(key, _, f)| (key, f)));
         // since when the phone has the build it has of each, and what the store installed under its name
         let here: Vec<(String, String, u64)> = self.followed().into_iter().filter(|a| a.here).filter_map(|a| Some((a.id.clone(), a.repo.clone(), a.size?))).collect();
         self.copies.clear();
@@ -471,11 +488,11 @@ impl<'a> Front<'a> {
                 mine.push((format!("{}.open", a.id), "yes".into()));
             }
             let room = mine.iter().filter(|m| m.0.ends_with(".out")).count() < FIGURES;
-            let figures = self.kept.get(&a.repo).filter(|_| room && !a.own && !a.repo.is_empty());
+            let figures = self.figures(a).filter(|_| room && !a.own && !a.repo.is_empty());
             if let Some([out, by]) = figures.and_then(|f| f.told(self.stars.count(&a.repo, a.stars), a.forks)) {
                 mine.extend([(format!("{}.out", a.id), out), (format!("{}.by", a.id), by)]);
             }
-            if let Some(is) = self.copies.get(&a.id).filter(|_| room && !a.own).and_then(|c| made::which(c, self.kept.get(&a.repo), a.pushed)) {
+            if let Some(is) = self.copies.get(&a.id).filter(|_| room && !a.own).and_then(|c| made::which(c, self.figures(a), a.pushed)) {
                 mine.push((format!("{}.is", a.id), is));
             }
         }
@@ -497,7 +514,7 @@ impl<'a> Front<'a> {
     fn tells_known(&mut self) {
         let Some(file) = looks::shared() else { return };
         let here: Vec<(&App, Option<String>)> = self.followed().into_iter().filter(|a| a.here && a.removable && !a.own).map(|a| (a, (!self.mine(a)).then(|| self.is(a).unwrap_or_default()))).collect();
-        let told: Vec<made::Told> = here.iter().filter_map(|(a, is)| Some(made::Told { id: &a.id, since: &a.since, line: &a.line, text: &a.text, is: is.as_deref(), figures: self.kept.get(&a.repo)? })).collect();
+        let told: Vec<made::Told> = here.iter().filter_map(|(a, is)| Some(made::Told { id: &a.id, since: &a.since, line: &a.line, text: &a.text, is: is.as_deref(), figures: self.figures(a)? })).collect();
         let known = made::known(&told, self.clock.day(violet::time::now_utc()));
         if self.told_known.as_ref() != Some(&known) {
             violet::shop::apart::write(file, known.clone());
@@ -778,6 +795,15 @@ impl<'a> Front<'a> {
     }
     /// Its line in that list, as wide as there is room between the sign and the word at the end.
     fn under_its_name(&self, f: &Typography, app: &App) -> String {
+        if app.indexed {
+            if let Some(e) = self.entry(app).filter(|e| !e.revoked) {
+                if let Some(p) = e.preview {
+                    if let Some(label) = p.installed_label() {
+                        return p::short(f, &label, TW - p::BY_SIGN - p::end_of(p::ROW_H) - 12.0 - p::pill_width(f, "Update"));
+                    }
+                }
+            }
+        }
         let line = if !app.line.is_empty() { app.line.clone() } else if self.mine(app) { "Made by me".into() } else if !app.by.is_empty() { format!("@{}", app.by) } else { "Added by Violet".into() };
         p::short(f, &line, TW - p::BY_SIGN - p::end_of(p::ROW_H) - 12.0 - p::pill_width(f, if self.update(app).is_some() { "Update" } else { "Open" }))
     }
@@ -852,7 +878,10 @@ impl<'a> Front<'a> {
         match app.here {
             true if self.brought.as_ref() != Some(&app.key) && self.update(app).is_some() => key(Says::icon("Update", "get"), Hit::Update),
             true => key(Says::word("Open"), Hit::Do),
+            false if s.entries.iter().any(|e| e.key == app.key && e.unavailable().is_some()) =>
+                (Goal::Off(Says::word("Unavailable")), Hit::Do),
             false if s.no_release.contains(&app.key) => key(Says::violet("Build it with Violet"), Hit::Do),
+            false if app.indexed => key(Says::icon("Get", "get"), Hit::Do),
             false => key(Says::icon("Install", "get"), Hit::Do),
         }
     }
@@ -1463,6 +1492,7 @@ impl<'a> Front<'a> {
                 (self.wrong, self.bringing) = (None, None);
                 if app.here { self.store.open(&app.id) } else { self.store.fetch(&entry) }
             }
+            Hit::ReleaseChoice => self.store.release_choice(&entry?),
             Hit::Update => {
                 self.store.message.clear();
                 (self.wrong, self.bringing) = (None, None);
@@ -1655,7 +1685,7 @@ impl<'a> Front<'a> {
         y.clamp(0.0, page.max())
     }
 
-    /// GitHub is asked for the figures of what its owner made, and of what is on this phone, one after the other: the one whose page is open first, then those
+    /// For legacy entries only, GitHub is asked for the figures of what its owner made, and of what is on this phone, one after the other: the one whose page is open first, then those
     /// that are old. (Where the list of them is not looked at, only those on this phone of which nothing is known yet, that changed since, or
     /// that are a day old: My Violet shows them. Of what others made the list of the store says when it changed last, so without that nobody asks.) It is not asked again
     /// within a minute, not before it answers again, and the last questions of the hour are kept for getting applications.
@@ -1666,7 +1696,7 @@ impl<'a> Front<'a> {
         }
         let old = |a: &&App, most: i64| {
             let age = self.kept.get(&a.repo).map_or(i64::MAX, |f| (now - f.at).abs());
-            !a.own && !a.repo.is_empty() && age > most && self.tried.get(&a.repo).is_none_or(|t| t.elapsed() > Duration::from_secs(60))
+            !a.indexed && !a.own && !a.repo.is_empty() && age > most && self.tried.get(&a.repo).is_none_or(|t| t.elapsed() > Duration::from_secs(60))
         };
         let open = self.stack.last().and_then(|o| if let Scr::App(n) | Scr::Versions(n) = o.scr { self.app(n) } else { None }).filter(|a| self.follows(a) && old(a, made::PAGE_OLD));
         let few = self.left.is_some_and(|n| n <= made::LEFT);
@@ -1948,7 +1978,7 @@ impl<'a> Front<'a> {
         self.led(f, id);
         let Some((app, number)) = self.shown().filter(|a| a.id == id && !a.own).cloned().zip(number) else { return };
         if let Some(entry) = self.store.entries.iter().find(|e| e.key == app.key).cloned() {
-            self.store.browse_versions(&entry);
+            self.store.request_number(&entry, number);
             self.wants = Some((app.key.clone(), number.to_string()));
             self.bringing = Some((app.key, number.to_string()));
             self.stands(self.scr());
@@ -2099,7 +2129,7 @@ pub fn in_short(why: &str) -> &'static str {
     } else if has(&["not found"]) {
         "Not on GitHub any more"
     } else if has(&["fresh installs only", "remove existing version"]) {
-        "Delete the old one first"
+        "Existing app kept"
     } else {
         "Could not install it"
     }

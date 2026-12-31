@@ -87,6 +87,10 @@ Use separate shells for ordinary development and unrelated tests.
   or [Moto G Pure](../targets/moto-g-pure/README.md) release build with
   `VIOLET_RELEASE=1`, the approved signing setup, firmware and explicit increasing
   `VIOLET_SYSTEM_VERSION`. Keep board versions, channel checks and Key ID 1.
+  A G Play release starts only the modem and audio DSP firmware pinned in
+  [fw_manifest.py](../targets/moto-g-play-2024/fw_manifest.py) and refuses
+  `--allow-any-signed-modem`. A phone on another factory build has no Wi-Fi
+  or cellular until that build is reviewed and pinned.
   The initfs records both `/etc/violet-commit` and `/etc/violet-release`.
   With the builder's existing release environment, run the following preflight.
   It signs a bundle locally. It does not upload or tag.

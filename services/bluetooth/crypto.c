@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "bearssl.h"
+#include "../wipe.h"
 
 // One block, in place: AES-128 with `key` (both in the byte order the
 // Bluetooth Core spec writes them, most significant byte first).
@@ -14,7 +15,7 @@ void bt_aes128(const uint8_t key[16], uint8_t block[16]) {
   uint8_t iv[16] = {0};
   br_aes_ct_cbcenc_init(&k, key, 16);
   br_aes_ct_cbcenc_run(&k, iv, block, 16);
-  memset(&k, 0, sizeof k);
+  violet_wipe(&k, sizeof k);
 }
 
 // The public key 0x04 || X || Y (big-endian) of the private scalar `priv`
@@ -30,10 +31,10 @@ int bt_p256_shared(const uint8_t priv[32], const uint8_t peer[65], uint8_t x[32]
   uint8_t p[65];
   memcpy(p, peer, 65);
   if (p[0] != 4 || br_ec_prime_i31.mul(p, 65, priv, 32, BR_EC_secp256r1) != 1) {
-    memset(p, 0, sizeof p);
+    violet_wipe(p, sizeof p);
     return 0;
   }
   memcpy(x, p + 1, 32);
-  memset(p, 0, sizeof p);
+  violet_wipe(p, sizeof p);
   return 1;
 }

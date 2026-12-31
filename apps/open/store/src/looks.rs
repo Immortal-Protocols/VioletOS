@@ -297,7 +297,7 @@ impl Looks {
             return;
         }
         // (a question only where there is something to hear)
-        let (figures, forks) = (!follows, app.forks > 0);
+        let (figures, forks) = (!app.indexed && !follows, app.forks > 0);
         if figures || forks {
             let _ = self.ask.send(Want::About { key: app.key.clone(), id: app.id.clone(), repo: app.repo.clone(), figures, forks });
         }
@@ -353,4 +353,18 @@ mod tests {
         assert!(forks(b"{}").is_empty());
         assert!(file("../x").is_none());
     }
+}
+
+#[test]
+fn opening_an_indexed_page_never_asks_for_release_counts() {
+    let (ask, requests) = channel();
+    let (_, got) = channel();
+    let mut looks = Looks { ask, got, asked: HashSet::new() };
+    let mut app = crate::shelf::App { id: "moonlander".into(), key: "indexed".into(), repo: "a/b".into(), indexed: true, ..Default::default() };
+    looks.open(&app, false);
+    assert!(requests.try_recv().is_err());
+    app.key = "direct".into();
+    app.indexed = false;
+    looks.open(&app, false);
+    assert!(matches!(requests.try_recv(), Ok(Want::About { figures: true, .. })));
 }

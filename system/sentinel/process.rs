@@ -4,8 +4,8 @@
 //! One thread, one endpoint. The supervisor gives this process the receive
 //! side of that endpoint, read-only sight of the Open Runtime's request
 //! window, a reply window only this process can write, and 64 KiB of private
-//! memory for its heap, and on QEMU read-only sight of the device root key's
-//! page (for its sealing key): no other device, no storage, no network, no
+//! memory for its heap, and on QEMU and the Moto G Play read-only sight of the page
+//! with the root key its sealing key comes from: no other device, no storage, no network, no
 //! other service's endpoint. (Like every process it also holds the send side
 //! of the supervisor's fault endpoint, which the kernel uses to report its
 //! faults.) It answers the Open Runtime and nobody else.
@@ -39,6 +39,11 @@ mod heap;
 
 use crate::protocol::*;
 use alloc::vec::Vec;
+#[cfg(device_root_key)]
+#[path = "../../services/storage/crypt/wipe.rs"]
+mod wiping;
+#[cfg(device_root_key)]
+use wiping::wipe;
 use engine::common::{reply_words, REQ_MAGIC, V_BAD, WINDOW};
 
 /// The Open Runtime's badge on this endpoint (supervisor.c OPEN_RUNTIME_BADGE).
@@ -50,30 +55,30 @@ const REPLY: usize = 0x0931_0000;
 /// Zeroed private memory from the supervisor (prepare_process).
 const HEAP: usize = 0x0280_0000;
 const HEAP_BYTES: usize = 0x1_0000;
-/// QEMU: the device root key blob's page, read-only (supervisor.c SENTINEL_ROOT_KEY).
+/// The page with the root key this phone's sealing key comes from, read-only
+/// (supervisor.c SENTINEL_ROOT_KEY). QEMU: the device root key blob, there
+/// from the start. The Moto G Play: Storage writes it once /data is open.
 #[cfg(device_root_key)]
 const ROOT_KEY: usize = 0x0932_0000;
 
-/// The engine with its sealing key. QEMU: derived from the device root key,
-/// which no package, update or Open Runtime page holds; with no valid blob
-/// there, no key at all (nothing is sealed or opened). The handset has no
-/// device key yet: the build secret in this package (README.md, "The key").
-fn keyed_engine() -> engine::Engine {
-    #[cfg(device_root_key)]
-    {
-        let mut blob = [0u8; 64];
-        for (i, b) in blob.iter_mut().enumerate() {
-            *b = unsafe { core::ptr::read_volatile((ROOT_KEY + i) as *const u8) };
-        }
-        let key = engine::seal::root_key(&blob);
-        blob.fill(0);
-        match key {
-            Some(root) => engine::Engine::new(engine::seal::master(&root)),
-            None => engine::Engine::unkeyed(),
-        }
+/// The sealing key, derived from the root key in that page, which no package,
+/// update or Open Runtime page holds. `None` with no valid blob there: then
+/// nothing is sealed or opened.
+#[cfg(device_root_key)]
+fn sealing_key() -> Option<[u8; 32]> {
+    let mut blob = [0u8; 64];
+    for (i, b) in blob.iter_mut().enumerate() {
+        *b = unsafe { core::ptr::read_volatile((ROOT_KEY + i) as *const u8) };
     }
-    #[cfg(not(device_root_key))]
-    engine::Engine::new(engine::seal::master(&crate::sentinel_key::SEAL_SECRET))
+    let key = engine::seal::root_key(&blob);
+    wipe(&mut blob);
+    key.map(|root| engine::seal::master(&root))
+}
+/// The Moto G Pure has no device key here yet: the build secret in this
+/// package (README.md, "The key").
+#[cfg(not(device_root_key))]
+fn sealing_key() -> Option<[u8; 32]> {
+    Some(engine::seal::master(&crate::sentinel_key::SEAL_SECRET))
 }
 
 fn reply(words: [u32; 6]) {
@@ -85,7 +90,7 @@ fn reply(words: [u32; 6]) {
 
 pub fn run() -> ! {
     unsafe { heap::HEAP.add(HEAP, HEAP_BYTES) };
-    let mut engine = keyed_engine();
+    let mut engine = engine::Engine::unkeyed();
     let mut scoring = scoring::Scoring::new();
     let mut frame: Vec<u8> = Vec::with_capacity(WINDOW);
     let mut out: Vec<u8> = Vec::with_capacity(WINDOW);
@@ -100,6 +105,14 @@ pub fn run() -> ! {
         if m.op != EXECUTE || m.key != REQ_MAGIC || len > WINDOW {
             reply(reply_words(m.value, V_BAD, 0, &[]));
             continue;
+        }
+        // The Moto G Play's key comes after the first requests. Storage writes
+        // it before it answers anything from the /data it just opened, so it
+        // is here before the runtime can have a sealed text to show.
+        if !engine.keyed() {
+            if let Some(key) = sealing_key() {
+                engine.key(key);
+            }
         }
         frame.clear();
         frame.extend_from_slice(unsafe { core::slice::from_raw_parts(REQUEST as *const u8, len) });

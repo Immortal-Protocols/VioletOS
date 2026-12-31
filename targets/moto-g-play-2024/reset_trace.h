@@ -37,3 +37,17 @@ struct fg_trace {
     uint32_t usb_phase, usb_reset, usb_connect, usb_setup, usb_cmd_error, wire_stage;
 };
 _Static_assert(sizeof(struct fg_trace) <= 0x10000 - FG_TRACE_OFFSET, "console reservation");
+
+/* The console text before both: "CGBD", where the text starts, how much there
+ * is, then the text (Linux's persistent_ram_buffer, as the loader writes it).
+ * It starts again when full. */
+#define FG_RING_SIG 0x43474244u
+#define FG_RING_LIMIT (FG_NOTE_OFFSET - 16u)
+static inline void fg_ring_putc(volatile uint32_t *ring, unsigned char c) {
+    uint32_t n = ring[2];
+    if (ring[0] != FG_RING_SIG || n >= FG_RING_LIMIT) n = 0;
+    ((volatile unsigned char *)ring)[12 + n] = c;
+    __sync_synchronize();
+    ring[1] = ring[2] = n + 1;
+    ring[0] = FG_RING_SIG;
+}

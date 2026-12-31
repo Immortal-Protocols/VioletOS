@@ -2,6 +2,10 @@
 //! VioletOS, backed by pre-built AArch64 static FFmpeg (`ffshim.c`, NEON
 //! YUV420P->BGRA + 48 kHz stereo `swresample`) when `cfg(ladybird_video)` is
 //! active, and a clean compile-safe stub on host builds without FFmpeg.
+//! FFmpeg runs in a process of its own without network, files or devices
+//! (decoder.rs); this one fetches the stream, shows the pictures and plays
+//! the sound. If that process ends, the player says so, the page stays, and
+//! play starts another.
 //!
 //! Safety & resource discipline:
 //! - Zero external crates (`std::ffi::{c_int, c_void}`, `violet::http` via `crate::net`).
@@ -490,7 +494,6 @@ mod range_io {
 
 #[cfg(ladybird_video)]
 mod ffmpeg_impl {
-    use std::ffi::{c_int, c_void};
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::Relaxed};
@@ -499,46 +502,15 @@ mod ffmpeg_impl {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::range_io::{HttpRangeReader, RangeFetcher, AVERROR_EOF};
+    use super::range_io::{HttpRangeReader, RangeFetcher};
     use super::{SharedMeta, VideoFrame, VideoSource};
+    use crate::decoder::{Decoder, Info, Lost, Next, Source, STREAM_IN};
     use crate::net;
     use crate::url::Url;
 
-    type IoReadFn = extern "C" fn(*mut c_void, *mut u8, c_int) -> c_int;
-    type IoSeekFn = extern "C" fn(*mut c_void, i64, c_int) -> i64;
-
-    #[repr(C)]
-    struct FfStream {
-        _priv: [u8; 0],
-    }
-
-    unsafe extern "C" {
-        fn ff_init_once();
-        fn ff_open_stream(
-            opaque: *mut c_void,
-            read_fn: IoReadFn,
-            seek_fn: Option<IoSeekFn>,
-            max_w: c_int,
-            max_h: c_int,
-            threads: c_int,
-        ) -> *mut FfStream;
-        fn ff_duration_ms(s: *mut FfStream) -> i64;
-        fn ff_video_width(s: *mut FfStream) -> c_int;
-        fn ff_video_height(s: *mut FfStream) -> c_int;
-        fn ff_seek_ms(s: *mut FfStream, target_ms: i64) -> c_int;
-        fn ff_set_skip_nonref(s: *mut FfStream, enable: c_int);
-        fn ff_next_ex(
-            s: *mut FfStream,
-            out_ptr: *mut *const u8,
-            out_len: *mut c_int,
-            out_w: *mut c_int,
-            out_h: *mut c_int,
-            out_pts_ms: *mut i64,
-            skip_video_convert: c_int,
-            audio_only: c_int,
-        ) -> c_int;
-        fn ff_close(s: *mut FfStream);
-    }
+    /// The largest picture (a larger one is made smaller).
+    const MAX_W: i32 = 640;
+    const MAX_H: i32 = 360;
 
     struct NetRangeFetcher {
         url: Url,
@@ -551,21 +523,59 @@ mod ffmpeg_impl {
         }
     }
 
-    extern "C" fn cb_read(opaque: *mut c_void, buf: *mut u8, buf_size: c_int) -> c_int {
-        if opaque.is_null() || buf.is_null() || buf_size <= 0 {
-            return AVERROR_EOF;
+    /// The stream, and the time spent waiting for it.
+    struct Stream {
+        reader: HttpRangeReader<NetRangeFetcher>,
+        waited: Duration,
+    }
+    impl Source for Stream {
+        fn read(&mut self, into: &mut [u8]) -> i32 {
+            let t = Instant::now();
+            let n = self.reader.read_bytes(into);
+            self.waited += t.elapsed();
+            n
         }
-        let reader = unsafe { &mut *(opaque as *mut HttpRangeReader<NetRangeFetcher>) };
-        let dst = unsafe { std::slice::from_raw_parts_mut(buf, buf_size as usize) };
-        reader.read_bytes(dst)
+        fn seek(&mut self, offset: i64, whence: i32) -> i64 {
+            self.reader.seek_pos(offset, whence)
+        }
     }
 
-    extern "C" fn cb_seek(opaque: *mut c_void, offset: i64, whence: c_int) -> i64 {
-        if opaque.is_null() {
-            return -1;
+    /// A decoder at the stream's start. Ok(None): it is no video it knows.
+    fn begin(stream: &mut Stream, stop: &Arc<AtomicBool>) -> Result<Option<(Decoder, Info)>, Lost> {
+        // At most 2 decode threads on Fogona keep RAM & thread count lean.
+        let threads = thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 2) as i32;
+        stream.reader.seek_pos(0, 0);
+        let mut d = Decoder::start(STREAM_IN, (MAX_W * MAX_H * 4) as usize, stop.clone())?;
+        Ok(d.open(stream, MAX_W, MAX_H, threads)?.map(|info| (d, info)))
+    }
+
+    /// What a playback cost, for the log.
+    #[derive(Default)]
+    struct Stat {
+        begun: Option<Instant>,
+        pictures: u32,
+        busy: Duration,
+        longest: Duration,
+    }
+    impl Stat {
+        fn took(&mut self, begun: Instant, busy: Duration, next: &Next) {
+            self.begun.get_or_insert(begun);
+            self.busy += busy;
+            self.longest = self.longest.max(busy);
+            self.pictures += u32::from(matches!(next, Next::Picture { .. }));
         }
-        let reader = unsafe { &mut *(opaque as *mut HttpRangeReader<NetRangeFetcher>) };
-        reader.seek_pos(offset, whence)
+        fn say(&mut self) {
+            if let Some(t) = self.begun {
+                println!(
+                    "ladybird: video played {} pictures in {} ms, decoding {} ms, longest {} ms",
+                    self.pictures,
+                    t.elapsed().as_millis(),
+                    self.busy.as_millis(),
+                    self.longest.as_millis()
+                );
+            }
+            *self = Stat::default();
+        }
     }
 
     struct AudioPacket {
@@ -586,8 +596,6 @@ mod ffmpeg_impl {
         audio_gen: Arc<AtomicU32>,
         stop: Arc<AtomicBool>,
     ) {
-        unsafe { ff_init_once() };
-
         let (stream_url, ua, known_len, label) = match source {
             VideoSource::YouTube { id, .. } => {
                 {
@@ -622,7 +630,7 @@ mod ffmpeg_impl {
             m.status = "Buffering…".into();
         }
 
-        let mut reader = Box::new(match HttpRangeReader::new(NetRangeFetcher { url: stream_url, ua }, known_len, stop.clone()) {
+        let reader = match HttpRangeReader::new(NetRangeFetcher { url: stream_url, ua }, known_len, stop.clone()) {
             Ok(r) => r,
             Err(e) => {
                 let mut m = meta.lock().unwrap();
@@ -630,34 +638,35 @@ mod ffmpeg_impl {
                 m.error = Some(format!("Stream open failed: {e}"));
                 return;
             }
-        });
-
-        // Cap decode threads at 2 on Fogona to keep RAM & thread count lean.
-        let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-        let ff_threads = cores.clamp(1, 2) as c_int;
-        let opaque = (&mut *reader as *mut HttpRangeReader<NetRangeFetcher>) as *mut c_void;
-        let ff = unsafe { ff_open_stream(opaque, cb_read, Some(cb_seek), 640, 360, ff_threads) };
-        if ff.is_null() {
-            let mut m = meta.lock().unwrap();
-            m.status.clear();
-            m.error = Some("Could not decode MP4 stream".into());
-            return;
-        }
-
-        let ff_dur = unsafe { ff_duration_ms(ff) };
-        let total_dur_ms = if ff_dur > 0 { ff_dur as u32 } else { 0 };
-        duration_ms.store(total_dur_ms, Relaxed);
-        let vw = unsafe { ff_video_width(ff) };
-        let vh = unsafe { ff_video_height(ff) };
-        println!("ladybird: video opened {}x{} dur={}ms bytes={} threads={}", vw, vh, total_dur_ms, reader.total_size, ff_threads);
-        {
-            let mut m = meta.lock().unwrap();
-            if vh > 0 {
-                m.quality = format!("{vh}p");
+        };
+        let mut stream = Stream { reader, waited: Duration::ZERO };
+        // None: the decoder ended. The player says so, and play or a seek starts another.
+        let (mut decoder, total_dur_ms) = match begin(&mut stream, &stop) {
+            Ok(Some((d, info))) => {
+                println!("ladybird: video opened {}x{} dur={}ms bytes={}", info.width, info.height, info.duration_ms, stream.reader.total_size);
+                duration_ms.store(info.duration_ms, Relaxed);
+                let mut m = meta.lock().unwrap();
+                if info.height > 0 {
+                    m.quality = format!("{}p", info.height);
+                }
+                m.status.clear();
+                m.error = None;
+                (Some(d), info.duration_ms)
             }
-            m.status.clear();
-            m.error = None;
-        }
+            r => {
+                let mut m = meta.lock().unwrap();
+                m.status.clear();
+                m.error = Some(r.err().map_or("Could not decode MP4 stream".into(), |Lost(why)| why));
+                return;
+            }
+        };
+        let lost = |why: Lost| {
+            paused.store(true, Relaxed);
+            audio_gen.fetch_add(1, Relaxed);
+            let mut m = meta.lock().unwrap();
+            m.status = "Stopped".into();
+            m.error = Some(why.0);
+        };
 
         // Open `/dev/violet/audio` ONLY inside this active playback thread; drops immediately on exit!
         let (aud_tx, aud_rx) = mpsc::sync_channel::<AudioPacket>(24);
@@ -698,12 +707,7 @@ mod ffmpeg_impl {
             drop(dev);
         });
 
-        let mut ptr: *const u8 = std::ptr::null();
-        let mut len: c_int = 0;
-        let mut fw: c_int = 0;
-        let mut fh: c_int = 0;
-        let mut pts_ms: i64 = 0;
-
+        let mut stat = Stat::default();
         let mut clock_anchor: Option<(Instant, i64)> = None;
         let mut seek_floor_ms: i64 = -1;
         let mut preview_one_frame = false;
@@ -715,21 +719,39 @@ mod ffmpeg_impl {
         while !stop.load(Relaxed) {
             let req_seek = seek_target_ms.swap(-1, Relaxed);
             if req_seek >= 0 {
-                let ret = unsafe { ff_seek_ms(ff, req_seek) };
+                if decoder.is_none() {
+                    match begin(&mut stream, &stop) {
+                        Ok(d) => decoder = d.map(|(d, _)| d),
+                        Err(why) => {
+                            lost(why);
+                            continue;
+                        }
+                    }
+                }
+                let Some(d) = decoder.as_mut() else {
+                    lost(Lost("Could not decode MP4 stream".into()));
+                    continue;
+                };
+                let sought = d.seek(&mut stream, req_seek).and_then(|ok| d.skip_unneeded(false).map(|()| ok));
                 cur_gen = audio_gen.load(Relaxed);
                 clock_anchor = None;
                 skip_nonref = false;
-                unsafe { ff_set_skip_nonref(ff, 0) };
-                if ret >= 0 {
-                    seek_floor_ms = req_seek;
-                    preview_one_frame = paused.load(Relaxed);
-                    position_ms.store(req_seek as u32, Relaxed);
-                    ended.store(false, Relaxed);
-                    let mut m = meta.lock().unwrap();
-                    m.status.clear();
-                    m.error = None;
-                } else {
-                    preview_one_frame = false;
+                match sought {
+                    Ok(true) => {
+                        seek_floor_ms = req_seek;
+                        preview_one_frame = paused.load(Relaxed);
+                        position_ms.store(req_seek as u32, Relaxed);
+                        ended.store(false, Relaxed);
+                        let mut m = meta.lock().unwrap();
+                        m.status.clear();
+                        m.error = None;
+                    }
+                    Ok(false) => preview_one_frame = false,
+                    Err(why) => {
+                        preview_one_frame = false;
+                        decoder = None;
+                        lost(why);
+                    }
                 }
                 continue;
             }
@@ -745,17 +767,33 @@ mod ffmpeg_impl {
                 cur_gen = audio_gen.load(Relaxed);
                 continue;
             }
+            let Some(d) = decoder.as_mut() else {
+                // Play after an error: a new decoder, where the last one was.
+                seek_target_ms.compare_exchange(-1, i64::from(position_ms.load(Relaxed)), Relaxed, Relaxed).ok();
+                continue;
+            };
 
-            let skip_convert = if seek_floor_ms >= 0 { 1 } else { 0 };
-            let kind = unsafe { ff_next_ex(ff, &mut ptr, &mut len, &mut fw, &mut fh, &mut pts_ms, skip_convert, 0) };
-            buffered_ms.store(reader.buffered_fraction_ms(total_dur_ms), Relaxed);
+            let (begun, waited) = (Instant::now(), stream.waited);
+            let next = match d.next(&mut stream, seek_floor_ms >= 0) {
+                Ok(n) => n,
+                Err(why) => {
+                    if !stop.load(Relaxed) {
+                        stat.say();
+                        lost(why);
+                    }
+                    preview_one_frame = false;
+                    decoder = None;
+                    continue;
+                }
+            };
+            stat.took(begun, begun.elapsed().saturating_sub(stream.waited - waited), &next);
+            buffered_ms.store(stream.reader.buffered_fraction_ms(total_dur_ms), Relaxed);
 
-            if kind == 2 && !ptr.is_null() && len > 0 {
+            if let Next::Sound { pcm, ms: pts_ms } = next {
                 if preview_one_frame || (seek_floor_ms >= 0 && pts_ms + 40 < seek_floor_ms) {
                     continue;
                 }
-                let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-                let mut pending = Some(AudioPacket { gen_id: cur_gen, pcm: slice.to_vec() });
+                let mut pending = Some(AudioPacket { gen_id: cur_gen, pcm });
                 while let Some(p) = pending.take() {
                     if stop.load(Relaxed) || seek_target_ms.load(Relaxed) >= 0 || paused.load(Relaxed) {
                         break;
@@ -772,7 +810,7 @@ mod ffmpeg_impl {
                 continue;
             }
 
-            if kind == 1 && !ptr.is_null() && fw > 0 && fh > 0 {
+            if let Next::Picture { w, h, px, ms: pts_ms } = next {
                 if seek_floor_ms >= 0 && pts_ms + 60 < seek_floor_ms {
                     continue;
                 }
@@ -792,12 +830,13 @@ mod ffmpeg_impl {
                         }
                         if skip_nonref {
                             skip_nonref = false;
-                            unsafe { ff_set_skip_nonref(ff, 0) };
+                            // (A decoder that ended here is reported by the next picture's request.)
+                            let _ = d.skip_unneeded(false);
                         }
                     } else if elapsed_ms > pts_ms + 140 {
                         if !skip_nonref {
                             skip_nonref = true;
-                            unsafe { ff_set_skip_nonref(ff, 1) };
+                            let _ = d.skip_unneeded(true);
                         }
                         if elapsed_ms > pts_ms + 600 {
                             clock_anchor = Some((Instant::now(), pts_ms));
@@ -808,9 +847,7 @@ mod ffmpeg_impl {
                     continue;
                 }
 
-                let npx = (fw as usize) * (fh as usize);
-                let slice = unsafe { std::slice::from_raw_parts(ptr as *const u32, npx) };
-                let frame = VideoFrame { w: fw as usize, h: fh as usize, px: Arc::new(slice.to_vec()) };
+                let frame = VideoFrame { w, h, px: Arc::new(px) };
                 fps_frames += 1;
                 let dt = fps_start.elapsed().as_millis() as u32;
                 let fps_x10 = if dt >= 600 {
@@ -837,7 +874,7 @@ mod ffmpeg_impl {
                 continue;
             }
 
-            if kind == 3 {
+            if let Next::Skipped { ms: pts_ms } = next {
                 if seek_floor_ms >= 0 && pts_ms + 120 >= seek_floor_ms {
                     seek_floor_ms = -1;
                     clock_anchor = Some((Instant::now(), pts_ms));
@@ -847,7 +884,8 @@ mod ffmpeg_impl {
 
             // EOF or interrupted network stream
             preview_one_frame = false;
-            if let Some(err) = reader.last_err.take() {
+            stat.say();
+            if let Some(err) = stream.reader.last_err.take() {
                 let mut m = meta.lock().unwrap();
                 m.error = Some(format!("Network interrupted: {err}"));
                 paused.store(true, Relaxed);
@@ -877,99 +915,71 @@ mod ffmpeg_impl {
             }
         }
 
+        stat.say();
+        drop(decoder);
         drop(aud_tx);
         let _ = audio_thread.join();
-        unsafe { ff_close(ff) };
-        drop(reader);
     }
 }
 
-/// Low-latency Annex-B H.264 stream decoder for VioletGlass Canvas mode, backed by
-/// statically linked ARM NEON `ff_h264_decoder` + `yuv420_to_bgra_scaled` on AArch64
-/// VioletOS (`cfg(ladybird_video)`) and cleanly unavailable on host builds.
+/// Low-latency Annex-B H.264 stream decoder for VioletGlass Canvas mode: ARM
+/// NEON `ff_h264_decoder` + `yuv420_to_bgra_scaled` on AArch64 VioletOS
+/// (`cfg(ladybird_video)`), in a process of its own (decoder.rs) that starts
+/// with the first access unit; cleanly unavailable on host builds.
 #[cfg(ladybird_video)]
 pub struct H264StreamDecoder {
-    raw: *mut std::ffi::c_void,
-}
-
-#[cfg(ladybird_video)]
-unsafe impl Send for H264StreamDecoder {}
-
-#[cfg(ladybird_video)]
-mod h264_ffi {
-    use std::ffi::{c_int, c_void};
-
-    unsafe extern "C" {
-        pub fn ff_h264_stream_open(max_w: c_int, max_h: c_int) -> *mut c_void;
-        pub fn ff_h264_stream_reset(s: *mut c_void);
-        pub fn ff_h264_stream_decode(
-            s: *mut c_void,
-            data: *const u8,
-            len: c_int,
-            out_ptr: *mut *const u8,
-            out_w: *mut c_int,
-            out_h: *mut c_int,
-        ) -> c_int;
-        pub fn ff_h264_stream_close(s: *mut c_void);
-    }
+    process: Option<crate::decoder::Decoder>,
+    max: (u32, u32),
+    /// Processes lost in a row.
+    lost: u32,
 }
 
 #[cfg(ladybird_video)]
 impl H264StreamDecoder {
     pub fn open(max_w: u32, max_h: u32) -> Option<Self> {
-        let raw = unsafe { h264_ffi::ff_h264_stream_open(max_w as i32, max_h as i32) };
-        if raw.is_null() {
-            None
-        } else {
-            Some(Self { raw })
-        }
+        Some(Self { process: None, max: (max_w, max_h), lost: 0 })
+    }
+    pub fn running(&self) -> bool {
+        self.process.is_some()
+    }
+    /// End the process; the next access unit, a key frame, starts another.
+    pub fn rest(&mut self) {
+        self.process = None;
+    }
+    pub fn given_up(&self) -> bool {
+        self.lost >= 3
     }
 
     pub fn reset(&mut self) {
-        if !self.raw.is_null() {
-            unsafe { h264_ffi::ff_h264_stream_reset(self.raw) };
+        if self.process.as_mut().is_some_and(|p| p.unit_reset().is_err()) {
+            self.process = None;
         }
     }
 
     pub fn decode(&mut self, annex_b: &[u8]) -> Option<crate::image::DecodedImage> {
-        if self.raw.is_null() || annex_b.is_empty() || annex_b.len() > (4 << 20) {
-            return None;
-        }
-        let mut ptr: *const u8 = std::ptr::null();
-        let mut w: std::ffi::c_int = 0;
-        let mut h: std::ffi::c_int = 0;
-        let rc = unsafe {
-            h264_ffi::ff_h264_stream_decode(
-                self.raw,
-                annex_b.as_ptr(),
-                annex_b.len() as std::ffi::c_int,
-                &mut ptr,
-                &mut w,
-                &mut h,
-            )
+        use crate::decoder::{Lost, Next, UNIT_IN};
+        let (w, h) = self.max;
+        let unit = |p: &mut Option<crate::decoder::Decoder>| -> Result<Next, Lost> {
+            if p.is_none() {
+                let mut d = crate::decoder::Decoder::start(UNIT_IN, w as usize * h as usize * 4, Arc::default())?;
+                if !d.unit_open(w as i32, h as i32)? {
+                    return Ok(Next::End);
+                }
+                *p = Some(d);
+            }
+            p.as_mut().unwrap().unit(annex_b)
         };
-        if rc != 1 || ptr.is_null() || w <= 0 || h <= 0 {
-            return None;
-        }
-        let count = (w as usize).checked_mul(h as usize)?;
-        if count > 4_000_000 {
-            return None;
-        }
-        let slice = unsafe { std::slice::from_raw_parts(ptr as *const u32, count) };
-        Some(crate::image::DecodedImage {
-            width: w as u32,
-            height: h as u32,
-            pixels: slice.to_vec(),
-        })
-    }
-}
-
-#[cfg(ladybird_video)]
-impl Drop for H264StreamDecoder {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe { h264_ffi::ff_h264_stream_close(self.raw) };
-            self.raw = std::ptr::null_mut();
+        match unit(&mut self.process) {
+            Ok(Next::Picture { w, h, px, .. }) => {
+                self.lost = 0;
+                Some(crate::image::DecodedImage { width: w as u32, height: h as u32, pixels: px })
+            }
+            Ok(_) => None,
+            Err(_) => {
+                self.process = None;
+                self.lost += 1;
+                None
+            }
         }
     }
 }
@@ -984,6 +994,13 @@ impl H264StreamDecoder {
     }
 
     pub fn reset(&mut self) {}
+    pub fn running(&self) -> bool {
+        false
+    }
+    pub fn rest(&mut self) {}
+    pub fn given_up(&self) -> bool {
+        false
+    }
 
     pub fn decode(&mut self, _annex_b: &[u8]) -> Option<crate::image::DecodedImage> {
         None

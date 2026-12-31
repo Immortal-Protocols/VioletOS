@@ -1,6 +1,9 @@
 # The Chariot relay
 
-[relay.py](relay.py) pairs a phone and a Mac in a room and forwards their messages ([protocol](../../docs/agent-protocol.md)). It never sees keys or plaintext. Standard library only.
+Pairs a phone and a Mac in a room and forwards their messages ([protocol](../../docs/agent-protocol.md)). It never sees keys or plaintext. There are two programs with the same protocol:
+
+- **The service** ([src](src), Rust) behind `https://relay.chariots.sh`. Its rooms are in Redis, so any number of instances can serve them and any one may go at any time.
+- **[relay.py](relay.py)** (Python, standard library only) for one Mac, the tests and a Chariot agent. Its rooms are in memory, so it runs as one process.
 
 ```sh
 python3 tools/chariot-relay/relay.py --port 8787          # on a local network
@@ -10,21 +13,63 @@ tools/chariot-relay/deploy.sh violet-chariot              # on a Chariot agent
 
 The phone and Mac default to `https://relay.chariots.sh` for new pairings. A pairing code carries its relay URL, and both clients keep that URL for reconnects.
 
-## Permanent Chariot service
+## How the service works
 
-Deploy the relay from this repository to Chariot's Cloud Run project. The process keeps rooms in memory, so keep one warm instance and send all production traffic to one revision. Clients reconnect after an instance replacement. Continuous CPU allocation lets the relay expire disconnected peers between requests.
+An instance holds only its own sockets. Everything about a room is in Redis and changes only in the Lua scripts in [src](src) ([rooms.lua](src/rooms.lua) lists the keys), each of which runs as one step whichever instance calls it.
 
-From the repository root, with deployment access to the `chariot-500921` project:
+- **Who is in a room.** A key per role names the connection that has it, refreshed every 10 s and gone after 45 s without. A newer connection takes the role from the older one, on any instance.
+- **Messages to a WebSocket** go through pub/sub, one channel per instance, and are not stored. If nobody listens there, that instance has died and the sender's client is told its peer is down.
+- **Messages to a polling client** wait in its inbox in Redis, since each of its requests may reach another instance.
+- **Backpressure.** Pub/sub has none, so Redis counts the bytes each connection has yet to take. Above 1 MiB the relay stops reading the sender's socket; an upload over 16 MiB is answered 503, and the client sends it again.
+- **Losing Redis.** An instance hears its own beat on its channel every 2 s. When it stops, messages may have been lost, so it closes its connections, answers `/health` with 503 and lets the clients come back. A WebSocket upgrade is still accepted and held for up to 10 s until Redis is back, because older clients take an HTTP error there for a proxy that refuses WebSockets, and poll from then on. A socket closed right after its upgrade would not do: Google's front end answers the client 502 instead. A forced Memorystore failover on staging (December 30, 2026) took the relay away for about 15 s, after which both instances came back by themselves.
+- **Stopping.** On SIGTERM it leaves the rooms and closes its sockets; the clients reconnect to another instance.
+
+## Test
+
+`make test-unit` runs the tests, except in the short CI selection. [tests/instances.rs](tests/instances.rs) starts two relays on one Redis and puts the phone and the Mac on different ones; it needs a `redis-server` 7 on `PATH`, in `REDIS_SERVER` or built in `build/redis/src`, and is skipped without. Run alone:
 
 ```sh
-gcloud run deploy violet-relay --project=chariot-500921 --region=us-central1 \
-  --source=tools/chariot-relay --port=8080 --min=1 --max=1 \
-  --no-cpu-throttling --concurrency=500 --timeout=600 --no-invoker-iam-check
+RELAY_TESTS_NEED_REDIS=1 cargo test --manifest-path tools/chariot-relay/Cargo.toml --target-dir build/tests/relay
 ```
 
-Keep the timeout short. Cloud Run has twice stopped routing to a healthy instance, for a reason not yet known. Open WebSockets then hold that instance until they reach the timeout, and `--max=1` appears to block a replacement until then, so every new connection gets 429 "Rate exceeded". With a 60-minute timeout this locked clients out for 43 minutes on December 9, 2026 and again on December 29. Do not raise `--max` instead: rooms are in memory, so a phone and its Mac could land on different instances. To recover sooner, deploy a new revision.
+To run the service locally: `REDIS_URL=redis://127.0.0.1:6379 PORT=8787 chariot-relay`.
 
-Cloud Run serves `violet-relay` in `us-central1`. Its custom domain mapping is `relay.chariots.sh`. The mapping requires a CNAME named `relay` pointing to `ghs.googlehosted.com.` in the `chariots.sh` zone. To recreate or inspect the mapping:
+## Deploy the service
+
+It runs on Cloud Run as `violet-relay` in `us-central1`, project `chariot-500921`, with Memorystore for Redis on the `default` network. Once, to set up Redis (Standard tier: a standby takes over when the primary fails), its address in Secret Manager, and an identity that can read only that:
+
+```sh
+gcloud services enable redis.googleapis.com --project=chariot-500921
+gcloud redis instances create violet-relay --project=chariot-500921 --region=us-central1 \
+  --tier=standard --size=1 --redis-version=redis_7_2 --network=default --enable-auth
+gcloud iam service-accounts create violet-relay --project=chariot-500921
+(host=$(gcloud redis instances describe violet-relay --project=chariot-500921 --region=us-central1 --format='value(host)')
+ auth=$(gcloud redis instances get-auth-string violet-relay --project=chariot-500921 --region=us-central1 --format='value(authString)')
+ printf 'redis://:%s@%s:6379' "$auth" "$host" | gcloud secrets create violet-relay-redis-url --project=chariot-500921 --data-file=-)
+gcloud secrets add-iam-policy-binding violet-relay-redis-url --project=chariot-500921 \
+  --member=serviceAccount:violet-relay@chariot-500921.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor
+```
+
+Then, from the repository root, first as `violet-relay-staging` and, once a phone and a Mac have been tried on it, as `violet-relay`:
+
+```sh
+gcloud run deploy violet-relay-staging --project=chariot-500921 --region=us-central1 \
+  --source=tools/chariot-relay --port=8080 --min=2 --max=10 \
+  --no-cpu-throttling --concurrency=500 --timeout=3600 --no-invoker-iam-check \
+  --service-account=violet-relay@chariot-500921.iam.gserviceaccount.com \
+  --set-secrets=REDIS_URL=violet-relay-redis-url:latest \
+  --network=default --subnet=default --vpc-egress=private-ranges-only
+```
+
+Staging and production must not share a room, or a client on one would replace its other self on the other; a phone and a Mac paired on the staging URL have a room of their own.
+
+During a deploy, sockets stay on the old revision until they reach the timeout. Between two revisions of this service that does not matter. When moving from or back to `relay.py`, whose rooms are its own, a pair can be apart until both ends have reconnected, up to the old revision's timeout.
+
+**Keep the timeout at 60 minutes and more than one instance.** Cloud Run cuts every WebSocket at the timeout, 60 minutes at most, and apps from before [resuming](../../docs/agent-protocol.md#records) then end their voice conversation and their direct path; newer ones go on after a second or two. A 10-minute timeout did that to everyone on December 29 and 30, 2026. It was there because on December 9 and 29 Cloud Run stopped sending connections to a healthy instance until its last WebSocket ended: with `--max=1` every new connection got 429 "Rate exceeded", for 43 minutes the first time. With more instances the others should take new connections. The cause is not known; [others have seen it](https://discuss.google.dev/t/cloud-run-stops-routing-requests-to-a-healthy-instance-after-an-abruptly-rejected-websocket-upgrade/402422) after a WebSocket upgrade that was dropped without an HTTP answer, so the service always gives one.
+
+**Alerts.** Cloud Monitoring checks `/health` every minute from several regions (uptime check "Violet relay health"). The alert policy "Violet relay is down" sends mail when more than one region has failed for 2 minutes; add people under its notification channels.
+
+The custom domain mapping is `relay.chariots.sh`. It requires a CNAME named `relay` pointing to `ghs.googlehosted.com.` in the `chariots.sh` zone. To recreate or inspect the mapping:
 
 ```sh
 gcloud beta run domain-mappings create --project=chariot-500921 --region=us-central1 \
@@ -33,7 +78,7 @@ gcloud beta run domain-mappings describe --project=chariot-500921 --region=us-ce
   --domain=relay.chariots.sh --format='yaml(status.resourceRecords,status.conditions)'
 ```
 
-Check `curl --fail https://relay.chariots.sh/health` for `"ok": true`. Updated clients move pairings from the legacy `violet-chariot` endpoint to the production relay on startup, preserving the pairing keys. Custom and emulator relay URLs stay with their pairings.
+Check `curl --fail https://relay.chariots.sh/health` for `"ok": true`; the counts are those of the instance that answers. Updated clients move pairings from the legacy `violet-chariot` endpoint to the production relay on startup, preserving the pairing keys. Custom and emulator relay URLs stay with their pairings.
 
 ## Agent-hosted relay
 

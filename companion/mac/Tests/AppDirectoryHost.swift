@@ -24,29 +24,6 @@ enum AppDirectoryHost {
             "published_at": "2026-12-19T00:00:00Z", "assets": [["name": asset, "size": size,
             "browser_download_url": "https://" + host + "/" + repo + "/releases/download/v1/" + asset]]]])
     }
-    actor ReleaseFeed {
-        var calls = 0
-        func fetch(_ repo: String) -> Data {
-            calls += 1
-            return repo == "jo/tea-timer" ? Data("[]".utf8) : releases(repo)
-        }
-        func count() -> Int { calls }
-    }
-
-    actor BoundedFeed {
-        var active = 0
-        var maximum = 0
-        var calls = 0
-        func fetch(_ repo: String) async throws -> Data {
-            active += 1
-            maximum = max(maximum, active)
-            calls += 1
-            try await Task.sleep(nanoseconds: 2_000_000)
-            active -= 1
-            return releases(repo)
-        }
-        func stats() -> (Int, Int) { (calls, maximum) }
-    }
 
     static func bundledMoonLander() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -175,11 +152,7 @@ enum AppDirectoryHost {
         let noReleases = items.map { item -> [String: Any] in var copy = item; copy["releases"] = []; return copy }
         let absent = try HostedDirectory.parse(payload(noReleases), allowOld: true)
         precondition(absent.apps.isEmpty)
-        let pinned = selection.apply(absent.apps)
-        precondition(pinned.map(\.package) == ["madmax"])
-        let chase = pinned[0]
-        precondition(chase.release?.size == 9642768)
-        precondition(AppDirectory.isCompatibleRelease(chase.release!, repo: chase.repo, package: chase.package))
+        precondition(selection.apply(absent.apps).isEmpty, "curation cannot invent a missing download")
         precondition(selected.filter { $0.package == "madmax" }.count == 1)
         let draftItems = items.map { item -> [String: Any] in
             var copy = item
@@ -190,7 +163,7 @@ enum AppDirectoryHost {
         }
         let drafts = try HostedDirectory.parse(payload(draftItems), allowOld: true)
         precondition(drafts.apps.isEmpty)
-        // Exercise the actual refresh entry point with the review selection, without touching user state.
+        // Exercise the offline bundle entry point with the review selection, without touching user state.
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temporary) }
@@ -210,12 +183,10 @@ enum AppDirectoryHost {
         let matches = selection.apply(native.apps).filter { $0.package == "mulholland" }
         precondition(matches.count == 1 && matches[0].title == "Mulholland Drive")
         precondition(matches[0].release?.name == "mulholland-aarch64.elf")
-        let futurePayload = try payload(items)
-        let store = AppDirectoryStore(cache: temporary.appendingPathComponent("cache.json"), hosted: { futurePayload }, bundled: nil)
-        precondition(store.apps.isEmpty)
-        let fixtureTime = ISO8601DateFormatter().date(from: "2026-12-20T10:01:00Z")!
-        await store.refresh(now: fixtureTime)
-        precondition(store.apps == selected, "qualified releases become visible through normal hosted refresh")
+        let bundle = temporary.appendingPathComponent("snapshot.json")
+        try payload(items).write(to: bundle)
+        let store = AppDirectoryStore(cache: temporary.appendingPathComponent("cache.json"), bundled: bundle)
+        precondition(store.apps == selected && store.gallery.allSatisfy { $0.unavailable != nil })
         let path = ProcessInfo.processInfo.environment["VIOLET_GALLERY_CATALOG"]
         let snapshot = path.map { URL(fileURLWithPath: $0) } ?? resources.appendingPathComponent("catalog-snapshot.json")
         let production = try HostedDirectory.parse(Data(contentsOf: snapshot), allowOld: true)
@@ -232,30 +203,68 @@ enum AppDirectoryHost {
         let hash = Data(repeating: 7, count: 32)
         let repoID = Data([11,0,0,0,0,0,0,0])
         func hex(_ bytes: Data) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
-        func signed(_ seq: Int, _ version: UInt8, block: Data? = nil, asset: Int? = 42) throws -> DirectoryRank.Snapshot {
+        func signed(_ seq: Int, _ version: UInt8, block: Data? = nil, asset: Int? = 42, newer: Bool = false) throws -> DirectoryRank.Snapshot {
             let header = Data("VVT1".utf8) + Data([version,0,0,0,0,0,0,0,1,0,block == nil ? 0 : 1,0])
             let decisions = header + repoID + hash + (block ?? Data())
             let sig = try offline.signature(for: decisions).derRepresentation
             var release: [String: Any] = ["url": url, "size": 1000, "asset": name, "sha256": hex(hash)]
+            let facts: [String: Any] = ["program": "aarch64", "min_api": 1, "requires": [], "staged_bytes": 131072]
+            release["compatibility"] = facts
             release["asset_id"] = asset
+            release["tag"] = "v1"
+            release["published_at"] = "2026-12-19T00:00:00Z"
+            var entry: [String: Any] = ["repo_id": 11, "owner_id": 21, "owner": "maker", "repo": "radio", "releases": [release]]
+            if newer {
+                var macFacts = facts
+                macFacts["staged_bytes"] = (9 << 20) + 65536
+                let mac: [String: Any] = ["compatibility": macFacts, "asset_id": 44, "tag": "v2", "published_at": "2026-12-20T00:00:00Z",
+                                 "asset": name, "size": 9 << 20, "sha256": hex(Data(repeating: 8, count: 32)),
+                                 "url": url.replacingOccurrences(of: "/v1/", with: "/v2/")]
+                entry["mac_releases"] = [mac]
+            }
             let time = Int(now.timeIntervalSince1970)
             let body = try JSONSerialization.data(withJSONObject: [
                 "schema_version": 1, "sequence": seq, "generated_at": time, "expires": time + 3600,
                 "verdicts": ["body": hex(decisions), "signature": hex(sig)],
-                "apps": [["repo_id": 11, "releases": [release]]]])
+                "apps": [entry]])
             return try DirectoryRank.Snapshot(body: body, signature: index.signature(for: body))
         }
-        var item = repo("maker/radio")
-        item["private"] = false
-        item["id"] = 11
-        item["releases"] = [["draft": false, "prerelease": false, "published_at": "2026-12-19T00:00:00Z",
-                             "assets": [["id": 42, "name": name, "size": 1000, "browser_download_url": url]]]]
-        let feed = try JSONSerialization.data(withJSONObject: ["version": 1, "generatedAt": ISO8601DateFormatter().string(from: now), "items": [item]])
         let cache = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: cache) }
         let file = cache.appendingPathComponent("apps.json")
         let snapshot = try signed(1, 1)
-        let store = AppDirectoryStore(cache: file, hosted: { feed }, fetchRank: { snapshot }, keys: keys, bundled: nil)
+        let delegate = Curve25519.Signing.PrivateKey()
+        func granting(_ source: DirectoryRank.Snapshot, tamper: Bool = false) throws -> DirectoryRank {
+            var doc = try JSONSerialization.jsonObject(with: source.body) as! [String: Any]
+            let encoded = (doc["verdicts"] as! [String: String])["body"]!
+            let raw = Array(encoded.utf8)
+            let bytes = Data(stride(from: 0, to: raw.count, by: 2).map {
+                UInt8(String(decoding: raw[$0..<$0+2], as: UTF8.self), radix: 16)!
+            })
+            let parent = Data(SHA256.hash(data: bytes))
+            let key = delegate.publicKey.rawRepresentation
+            let cert = try offline.signature(for: Data("VDA1".utf8) + parent + key)
+            let digest = Data(repeating: 8, count: 32)
+            var payload = Data("VRA1".utf8) + parent
+            payload.append(repoID)
+            payload.append(digest)
+            let approval: [String: Any] = ["repo_id": tamper ? 12 : 11, "sha256": hex(digest), "tag": "v2"]
+            doc["delegated"] = ["key": hex(key), "certificate": hex(cert.derRepresentation),
+                                "signature": hex(try delegate.signature(for: payload)), "reviews": [approval]] as [String: Any]
+            let body = try JSONSerialization.data(withJSONObject: doc)
+            return try DirectoryRank(.init(body: body, signature: index.signature(for: body)), keys: keys)
+        }
+        let approved = try granting(signed(1, 1, newer: true))
+        precondition(approved.apps.first?.release?.store?.reviewed == true)
+        let proof = StoreDownload(owner: 21, repo: 11, digest: hex(Data(repeating: 8, count: 32)), tag: "v2", reviewed: false)
+        precondition(approved.installedLabel(proof, now: now) == "v2 · Reviewed")
+        let withdrawn = try granting(signed(2, 2, block: repoID + Data(count: 32)))
+        precondition(withdrawn.installedLabel(proof, now: now) == "v2 · Revoked")
+        let dropped = try DirectoryRank(signed(2, 1), keys: keys)
+        precondition(!dropped.accepts(after: approved, now: now))
+        precondition((try? granting(snapshot, tamper: true)) == nil)
+        var next = snapshot
+        let store = AppDirectoryStore(cache: file, keys: keys, bundled: nil) { _ in next }
         await store.refresh(now: now)
         let rank = store.rank!
         var app = store.apps.first!
@@ -264,6 +273,131 @@ enum AppDirectoryHost {
         precondition(restored.rank?.includes(app) == true)
         let later = now.addingTimeInterval(3601)
         precondition(!rank.includes(app, now: later) && !rank.accepts(after: nil, now: later))
+        func replaceApps(_ apps: [[String: Any]], sequence: Int) throws -> DirectoryRank.Snapshot {
+            var doc = try JSONSerialization.jsonObject(with: snapshot.body) as! [String: Any]
+            doc["apps"] = apps
+            doc["sequence"] = sequence
+            let body = try JSONSerialization.data(withJSONObject: doc)
+            return try .init(body: body, signature: index.signature(for: body), etag: "test")
+        }
+        let sources: [[String: Any]] = (1...12).map { n in
+            ["repo_id": n + 100, "owner_id": 42, "owner": "source", "repo": "meter-\(n)",
+             "title": "Sound meter", "description": "Decibel display", "topics": ["audio"],
+             "stars": n, "language": "Rust", "releases": [] as [String]]
+        }
+        let projects = try replaceApps(sources, sequence: 2)
+        var requests = 0
+        let directory = AppDirectoryStore(cache: nil, keys: keys, bundled: nil) { _ in
+            requests += 1
+            await Task.yield()
+            return projects
+        }
+        let opening = Task { @MainActor in await directory.refresh() }
+        await Task.yield()
+        let results = await directory.search("SOUND  rust AUDIO decibel")
+        await opening.value
+        precondition(results?.count == 10 && results?.first?["repo"] as? String == "source/meter-12")
+        let narrowed = await directory.search("source/meter-7")
+        precondition(narrowed?.count == 1 && requests == 1 && directory.gallery.isEmpty)
+        precondition(directory.rank?.search("no-match")?.isEmpty == true)
+        precondition(directory.rank?.search("", now: later) == nil)
+        let original = try JSONSerialization.jsonObject(with: snapshot.body) as! [String: Any]
+        var row = (original["apps"] as! [[String: Any]])[0]
+        row["name"] = "radio"
+        let py = "radio-violet.py"
+        var mac: [String: Any] = ["asset_id": 71, "asset": py, "tag": "v3", "size": 1234,
+                                  "published_at": "2026-12-21T00:00:00Z", "updated_at": "2026-12-21T01:00:00Z",
+                                  "url": "https://github.com/maker/radio/releases/download/v3/" + py,
+                                  "sha256": hex(Data(repeating: 9, count: 32))]
+        mac["compatibility"] = ["program": "python", "min_api": 1, "requires": [], "staged_bytes": 131072] as [String: Any]
+        row["mac_releases"] = [mac]
+        next = try replaceApps([row], sequence: 2)
+        await store.refresh(now: now.addingTimeInterval(61))
+        precondition(store.gallery[0].unavailable != nil)
+        let preview = StoreTarget("1 aarch64 500000 preview")
+        let room = ["store-fit radio 131072": "ok"]
+        store.previewInventory([], target: preview, storage: room)
+        let reviewed = store.gallery[0]
+        precondition(reviewed.release?.store?.tag == "v1" && store.permits(reviewed))
+        let developer = reviewed.choosing(reviewed.alternative!)
+        precondition(developer.release?.architecture == "python" && developer.release?.store?.tag == "v3")
+        precondition(developer.release?.modified == "2026-12-21T01:00:00Z" && store.permits(developer))
+        let cached = AppDirectoryStore(cache: file, keys: keys, bundled: nil) { previous in
+            precondition(previous?.etag == "test")
+            return previous!
+        }
+        cached.previewInventory([], target: preview, storage: room)
+        await cached.refresh(now: now.addingTimeInterval(122))
+        precondition(cached.status == .idle && cached.gallery == [reviewed])
+        await cached.refresh(now: later)
+        guard case .failed = cached.status else { preconditionFailure("304 must not extend expiry") }
+        for (offset, bad) in [snapshot, try replaceApps([], sequence: 2), try replaceApps([row, row], sequence: 3),
+                    .init(body: next.body, signature: snapshot.signature)].enumerated() {
+            next = bad
+            await store.refresh(now: now.addingTimeInterval(180 + 61 * Double(offset)))
+            guard case .failed = store.status else { preconditionFailure("invalid transition") }
+            precondition(store.gallery == [reviewed])
+        }
+        var copy = row
+        copy["repo_id"] = 12
+        copy["owner"] = "second"
+        copy["name"] = "radio2"
+        copy["releases"] = []
+        mac["url"] = "https://github.com/second/radio/releases/download/v3/" + py
+        copy["mac_releases"] = [mac]
+        let conflict = try DirectoryRank(replaceApps([copy, row], sequence: 3), keys: keys)
+        precondition(conflict.apps.count == 2 && conflict.selected(using: nil).map(\.repo) == ["maker/radio"])
+        mac["asset"] = "radio.vbdl"
+        mac["url"] = "https://github.com/second/radio/releases/download/v3/radio.vbdl"
+        copy["releases"] = [mac]
+        copy["mac_releases"] = nil
+        next = try replaceApps([copy], sequence: 3)
+        await store.refresh(now: now.addingTimeInterval(600))
+        precondition(store.gallery.isEmpty && !store.permits(developer) && !store.permits(reviewed))
+        precondition(store.installedModCandidates(package: "radio").count == 1)
+        next = try replaceApps([], sequence: 4)
+        await store.refresh(now: now.addingTimeInterval(700))
+        precondition(store.installedModCandidates(package: "radio").isEmpty)
+        let empty = AppDirectoryStore(cache: file, keys: keys, bundled: URL(fileURLWithPath: "companion/mac/VioletAgent/catalog-snapshot.json"))
+        precondition(empty.rank != nil && empty.gallery.isEmpty, "a removed listing must not return offline")
+        let split = try DirectoryRank(signed(2, 2, newer: true), keys: keys)
+        var raw = app
+        let target = StoreTarget("1 aarch64 12000000 preview")
+        let storage = ["store-fit radio 131072": "ok", "store-fit radio 9502720": "ok"]
+        let limited = split.listing(app, target: StoreTarget("1 aarch64 500000 preview"), storage: storage)
+        precondition(limited.release?.store?.tag == "v1" && limited.alternative == nil)
+        precondition(split.storageQueries(for: [app], target: target!, installed: []) == Set(storage.keys))
+        precondition(split.listing(app, target: target, storage: [:]).unavailable != nil)
+        precondition(split.listing(app, target: target, storage: storage.mapValues { _ in "App storage full" }).unavailable == "App storage full")
+        precondition(split.listing(app, target: nil, storage: storage).unavailable != nil)
+        precondition(split.listing(app, target: StoreTarget("0 aarch64 500000 preview"), storage: storage).unavailable != nil)
+        precondition(split.listing(app, target: StoreTarget("1 aarch32 500000 phone"), storage: storage).unavailable != nil)
+        precondition(split.listing(app, target: StoreTarget("1 aarch64 1000 preview"), storage: storage).unavailable != nil)
+        raw.release = split.listing(app, target: target, storage: storage).alternative
+        let primary = split.listing(raw, target: target, storage: storage)
+        precondition(primary.release?.store?.tag == "v1" && split.includes(primary))
+        precondition(primary.alternative?.store?.tag == "v2" && primary.alternative?.store?.reviewed == false)
+        precondition(split.listing(raw, target: target, storage: storage, now: later).unavailable != nil)
+        let dev = primary.choosing(primary.alternative!)
+        precondition(!split.includes(dev))
+        var choices = CatalogReceipts(directory: cache)
+        try choices.record(primary)
+        precondition(!choices.offersUpdate(primary))
+        try choices.toggle(primary)
+        choices = CatalogReceipts(directory: cache)
+        precondition(choices.offersUpdate(primary) && choices.candidate(primary) == dev)
+        try choices.record(dev)
+        try choices.toggle(primary)
+        precondition(!choices.offersUpdate(primary), "switching must not downgrade")
+        precondition(!choices.developer(primary))
+        try choices.toggle(primary)
+        var transferred = primary
+        transferred.release?.store = StoreDownload(owner: 99, repo: 11, digest: "changed", tag: "v9", reviewed: true)
+        precondition(!choices.developer(transferred) && !choices.offersUpdate(transferred))
+        try choices.record(primary, replacing: false)
+        precondition(!choices.developer(primary), "a new install must clear prior preferences")
+        let identical = StoreDownload(owner: 21, repo: 11, digest: hex(hash), tag: "v8", reviewed: false)
+        precondition(!identical.newer(than: primary.release!.store!))
         var other = app
         other.repositoryID = 12
         precondition(!rank.includes(other))
@@ -288,6 +422,7 @@ enum AppDirectoryHost {
         precondition((try? DirectoryRank(.init(body: snapshot.body + Data([32]), signature: snapshot.signature), keys: keys)) == nil)
         for block in [repoID + Data(count: 32), Data(count: 8) + hash] {
             let revoked = try DirectoryRank(signed(2, 2, block: block), keys: keys)
+            precondition(revoked.search("radio")?.isEmpty == true)
             precondition(revoked.accepts(after: rank, now: now) && !revoked.includes(app))
             precondition(!rank.accepts(after: revoked, now: now))
             let rollback = try DirectoryRank(signed(3, 3), keys: keys)
@@ -389,7 +524,7 @@ enum AppDirectoryHost {
         let directoryCache = temp.appendingPathComponent("app-directory.json")
         let marked = DirectorySelection.load(beside: directoryCache, bundled: resource)!
         precondition(marked.entries.count == 22)
-        precondition(marked.apply([ink, lander]).map(\.package) == ["madmax"], "unrelated repositories cannot replace catalog packages")
+        precondition(marked.apply([ink, lander]).isEmpty, "unrelated repositories cannot replace catalog packages")
         try JSONEncoder().encode(selection).write(to: local)
         precondition(DirectorySelection.load(beside: directoryCache, bundled: resource)?.entries.count == selection.entries.count)
         try Data("invalid".utf8).write(to: local)
@@ -443,38 +578,9 @@ enum AppDirectoryHost {
         precondition(AppDirectory.detail(for: shared[0], now: dates.date(from: "2027-01-02T00:00:00Z")!, calendar: utc) == "Tools · Updated December 12, 2026")
         precondition(AppDirectory.detail(for: builtIn[0]) == "Games")
 
-        // the store: fetches, keeps the list on disk, and keeps the last list when a refresh fails
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("app-directory-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let cache = dir.appendingPathComponent("nested/directory.json")
-        var answers: [Result<Data, Error>] = [.success(data), .failure(AppDirectory.Malformed()), .success(search([repo("jo/tea-timer")]))]
-        var calls = 0
-        let store = AppDirectoryStore(cache: cache, fetch: {
-            calls += 1
-            return try answers.removeFirst().get()
-        }, fetchReleases: { releases($0) })
-        precondition(store.apps.isEmpty && store.status == .idle)
-        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
-        await store.refresh(now: t0)
-        precondition(store.apps.count == 5 && store.status == .idle && calls == 1)
-        await store.refresh(now: t0.addingTimeInterval(300))
-        precondition(calls == 1, "a list ten minutes old or newer is not fetched again")
-        await store.refresh(now: t0.addingTimeInterval(601))
-        precondition(calls == 2 && store.apps.count == 5, "a failed refresh keeps the last list")
-        guard case .failed(let message) = store.status, message.hasPrefix("Showing the last list") else { preconditionFailure("\(store.status)") }
-        let staleCache = dir.appendingPathComponent("old-directory.json")
-        let stale = [DirectoryApp(repo: "nskpaun/violet-app-store", owner: "nskpaun", package: "app-store", title: "Violet App Store", blurb: "", kind: .tools, updated: nil),
-                     DirectoryApp(repo: "wonderdawg/pixelstudio-dfff724b0692", owner: "wonderdawg", package: "pixelstudio", title: "Pixelstudio Dfff724b069", blurb: "", kind: .tools, updated: nil)]
-        try JSONEncoder().encode(stale).write(to: staleCache)
-        let migrated = AppDirectoryStore(cache: staleCache) { throw AppDirectory.Malformed() }
-        precondition(migrated.apps.isEmpty, "legacy topic-only entries must not be offered as installable")
-        let reopened = AppDirectoryStore(cache: cache, fetch: { throw AppDirectory.Malformed() }, fetchReleases: { releases($0) })
-        precondition(reopened.apps == store.apps, "the last list is read back from disk")
-        await store.refresh(force: true, now: t0.addingTimeInterval(602))
-        precondition(calls == 3 && store.apps.map(\.repo) == ["jo/tea-timer"] && store.status == .idle)
-        let empty = AppDirectoryStore(cache: nil) { throw AppDirectory.Malformed() }
-        await empty.refresh(now: t0)
-        guard case .failed(let first) = empty.status, first.hasPrefix("The directory could not be loaded") else { preconditionFailure("\(empty.status)") }
+        let preview = AppDirectoryStore(preview: data)
+        await preview.refresh()
+        precondition(preview.apps == shared)
 
         let target = shared[0]
         let compatible = try AppDirectory.releaseAsset(releases(target.repo), for: target)
@@ -497,44 +603,6 @@ enum AppDirectoryHost {
             precondition(try! AppDirectory.releaseAsset(releases(target.repo, name: name), for: target) == nil)
         }
         precondition(try! AppDirectory.releaseAsset(releases(target.repo, name: target.package + "-violet.py", size: 9 << 20), for: target) == nil)
-        let feed = ReleaseFeed()
-        let filteredCache = dir.appendingPathComponent("filtered.json")
-        let catalog = search([repo("maya/trailhead"), repo("jo/tea-timer")])
-        let filtered = AppDirectoryStore(cache: filteredCache, fetch: { catalog }, fetchReleases: { await feed.fetch($0) })
-        await filtered.refresh(now: t0)
-        precondition(filtered.apps.map(\.repo) == ["maya/trailhead"])
-        let firstCount = await feed.count()
-        precondition(firstCount == 2)
-        let restored = AppDirectoryStore(cache: filteredCache, fetch: { catalog }, fetchReleases: { await feed.fetch($0) })
-        precondition(restored.apps == filtered.apps)
-        await restored.refresh(now: t0.addingTimeInterval(100))
-        let cachedCount = await feed.count()
-        precondition(cachedCount == 2, "positive and negative release checks survive restart")
-        await restored.refresh(now: t0.addingTimeInterval(701))
-        let expiredCount = await feed.count()
-        precondition(expiredCount == 4, "both positive and negative entries expire")
-        await restored.refresh(force: true, now: t0.addingTimeInterval(702))
-        let forcedCount = await feed.count()
-        precondition(forcedCount == 6)
-
-        let boundedFeed = BoundedFeed()
-        let largeCatalog = search((0..<105).map { repo("dev/app\($0)") })
-        let bounded = AppDirectoryStore(cache: nil, fetch: { largeCatalog }, fetchReleases: { try await boundedFeed.fetch($0) })
-        await bounded.refresh(now: t0)
-        let (requests, concurrent) = await boundedFeed.stats()
-        precondition(requests == 100 && concurrent <= 4 && bounded.apps.count == 100, "release work stays bounded")
-        let partial = AppDirectoryStore(cache: nil, fetch: { catalog }, fetchReleases: { repo in
-            if repo == "jo/tea-timer" { throw AppDirectory.Malformed() }
-            return releases(repo)
-        })
-        await partial.refresh(now: t0)
-        precondition(partial.apps.map(\.repo) == ["maya/trailhead"])
-        guard case .failed = partial.status else { preconditionFailure("Partial lookup failure must surface") }
-        let failedRefresh = AppDirectoryStore(cache: filteredCache, fetch: { catalog }, fetchReleases: { _ in throw AppDirectory.Malformed() })
-        let previousApps = failedRefresh.apps
-        await failedRefresh.refresh(force: true, now: t0.addingTimeInterval(703))
-        precondition(!previousApps.isEmpty && failedRefresh.apps == previousApps)
-        guard case .failed = failedRefresh.status else { preconditionFailure("release lookup failure must surface") }
 
         print("App directory naming, parsing, listing and store tests passed")
     }

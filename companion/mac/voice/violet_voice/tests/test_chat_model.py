@@ -169,6 +169,14 @@ class ConductorCase(unittest.TestCase):
 
 
 class TurnRouteTests(ConductorCase):
+    def test_find_apps_uses_the_mac_catalog_and_surfaces_unavailability(self):
+        c = self.conductor()
+        for result in ({"ok": True, "topic": "violetos", "apps": [{"repo": "maker/radio"}]},
+                       {"ok": False, "error": "Catalog unavailable"}):
+            c.bridge.call = Mock(return_value=result)
+            self.assertEqual(c._conversation_tool("find_apps", {"query": "radio"})[0], result)
+            c.bridge.call.assert_called_once_with("find_apps", {"query": "radio"}, timeout=45)
+
     def test_typed_handset_dispatch_uses_phone_packages_and_shared_controls(self):
         c = self.conductor()
         apps = [{"name": "store", "title": "App Store", "builtIn": True},
@@ -182,6 +190,11 @@ class TurnRouteTests(ConductorCase):
                              ("build_app", "sample"), ("emulator_capability", "store")]:
             self.assertFalse(c.handset_action(action, {"name": name}, SOL)["ok"])
         c.bridge.call.assert_not_called()
+        for send in (lambda: c.handset_action("reinstall_app", {"name": "sample"}, SOL),
+                     lambda: c._conversation_tool("reinstall_app", {"name": "sample"})[0]):
+            c.bridge.call.reset_mock()
+            self.assertTrue(send()["ok"])
+            c.bridge.call.assert_called_once_with("reinstall_app", {"name": "sample"}, timeout=120)
         for action, name in [("open_app", "store"), ("remove_app", "sample")]:
             c.handset_action(action, {"name": name}, SOL)
             c.bridge.call.assert_called_with(action, {"name": name}, timeout=20)

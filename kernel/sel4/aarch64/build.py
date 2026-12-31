@@ -68,27 +68,7 @@ def source_errors(manifest, repo=ROOT, script=None):
     main = json.loads(SHARED.read_text())
     if manifest["upstream"] != main["upstream"]:
         errors.append("the AArch64 kernel does not pin the same upstream archive as kernel/sel4/delta.json")
-    for path, digest in manifest["sources"].items():
-        file = repo / path
-        if not file.is_file():
-            errors.append(f"kernel source missing: {path}")
-        elif hashlib.sha256(file.read_bytes()).hexdigest() != digest:
-            errors.append(f"kernel source changed since delta.json was reviewed: {path}")
-    for group in ("changed", "added"):
-        for path, entry in manifest[group].items():
-            origin = entry.get("from")
-            if origin and origin not in manifest["sources"]:
-                errors.append(f"{path}: its origin {origin} is not under sources")
-            if not origin and not entry.get("copy_of"):
-                errors.append(f"{path}: nothing says what it must contain")
-            if not entry.get("why"):
-                errors.append(f"{path}: no reason given")
-    for patch in [p for p in manifest["sources"] if p.endswith(".patch")]:
-        if (repo / patch).is_file():
-            listed = {p for p, e in manifest["changed"].items() if e.get("from") == patch}
-            actual = set(delta.patch_targets((repo / patch).read_text()))
-            if listed != actual:
-                errors.append(f"{patch} touches {sorted(actual)}, delta.json lists {sorted(listed)}")
+    errors += delta.entry_errors(manifest, repo)
     text = Path(script or __file__).read_text()
     try:
         options = delta.build_options(text)

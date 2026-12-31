@@ -89,6 +89,24 @@ impl Store {
         out
     }
 
+    /// Keep this separate from the capabilities report. At most 31 rows of
+    /// name + original artifact digest fit in one 4096-byte sys response.
+    pub fn artifacts(&self) -> String {
+        let mut out = String::new();
+        for e in &self.entries {
+            if e.package || !matches!(e.origin, Origin::Github { .. }) { continue; }
+            out.push_str(&e.name);
+            out.push('\t');
+            const HEX: &[u8] = b"0123456789abcdef";
+            for byte in e.artifact {
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 15) as usize] as char);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     pub(super) fn additions(&self, name: &str, manifest: &str) -> String {
         let mut text = String::new();
         let Some(old) = self.entries.iter().find(|e| e.name == name) else {

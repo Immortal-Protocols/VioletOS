@@ -1,5 +1,10 @@
-FROM python:3.13-slim
-WORKDIR /srv/relay
-COPY relay.py .
-USER 65532:65532
-ENTRYPOINT ["python3", "-B", "relay.py", "--host", "0.0.0.0"]
+# The Cloud Run service (README.md). relay.py needs no image.
+FROM rust:1.91.1-slim-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src src
+RUN cargo build --release --locked
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=build /src/target/release/chariot-relay /chariot-relay
+ENTRYPOINT ["/chariot-relay"]

@@ -16,6 +16,70 @@ private func check(_ value: @autoclosure () -> Bool, _ message: String) throws {
 }
 
 @main enum PairingRecoveryHost {
+    /// A session outlives the relay when the phone can resume, and only then.
+    private static func resume(_ link: PhoneLink, _ relay: RecoveryRelay, phone: Curve25519.Signing.PrivateKey, mac: Curve25519.Signing.PrivateKey,
+                               room: Data, online: () -> [Bool], records: () -> [String]) throws {
+        func json(_ o: [String: Any]) -> Data { Data([0x10]) + (try! JSONSerialization.data(withJSONObject: o)) }
+        func meet() -> Session {
+            let o = Offer(identity: phone, role: Wire.phone, mode: Wire.session, room: room, answering: Data(count: 32))
+            relay.outgoing = []
+            relay.receive(.message(o.message))
+            return Session(ours: o, theirs: Hello(relay.outgoing.removeFirst(), room: room)!, role: Wire.phone, room: room,
+                           phone: phone.publicKey.rawRepresentation, mac: mac.publicKey.rawRepresentation)!
+        }
+        func read(_ s: Session) -> [[String: Any]] {
+            defer { relay.outgoing = [] }
+            return relay.outgoing.compactMap { s.open($0) }.compactMap { try? JSONSerialization.jsonObject(with: $0.dropFirst()) as? [String: Any] }
+        }
+        let cuts: [[RelayLink.Event]] = [[.lost("cut"), .connected], [.peerDown], []]
+        for cut in cuts {
+            let s = meet()
+            relay.receive(.message(s.seal(json(["t": "hello", "resume": true]))))
+            link.send(["t": "hello", "name": "Mac"])
+            try check(read(s).last?["resume"] as? Bool == true, "The Mac's hello does not offer to resume")
+            let before = online().count, heard = records().count
+            link.send(["t": "lost on the way"])
+            relay.outgoing = []
+            let phoneLost = s.seal(json(["t": "phone lost"]))
+            for e in cut { relay.receive(e) }
+            relay.receive(.peerUp)
+            try check(link.online && online().count == before, "A short cut ended the session")
+            link.send(["t": "said meanwhile"])
+            link.send(["t": "a piece"], bulk: true)
+            try check(relay.outgoing.isEmpty, "Records went to a phone that is not back yet")
+            relay.receive(.message(s.seal(json(["t": "resume", "got": s.got]))))
+            let got = read(s)
+            try check(got.map { $0["t"] as! String } == ["resume", "lost on the way", "said meanwhile", "a piece"], "Resumed with \(got)")
+            try check(s.missed(got[0]["got"] as! UInt64)?.first == phoneLost, "The Mac did not say what it has")
+            relay.receive(.message(phoneLost))
+            relay.receive(.message(phoneLost))
+            try check(records().dropFirst(heard) == ["phone lost"], "A record sent again was lost or taken twice")
+        }
+        // Confirmations, so that neither side keeps a whole conversation.
+        let s = meet()
+        relay.receive(.message(s.seal(json(["t": "hello", "resume": true]))))
+        for _ in 0..<Session.tellRecords { relay.receive(.message(s.seal(json(["t": "x"])))) }
+        try check(read(s).last?["t"] as? String == "got", "The Mac did not confirm records")
+        // A phone that asks for what is gone gets no answer, and the session ends.
+        relay.receive(.peerDown)
+        relay.receive(.message(s.seal(json(["t": "resume", "got": 1 << 40]))))
+        try check(!link.online && relay.outgoing.isEmpty && online().last == false, "An impossible resume was accepted")
+        // One that does not come back.
+        let gone = meet()
+        relay.receive(.message(gone.seal(json(["t": "hello", "resume": true]))))
+        link.resumeWithin = 0.05
+        relay.receive(.peerDown)
+        try check(link.online, "The session did not wait")
+        RunLoop.main.run(until: Date() + 0.3)
+        try check(!link.online && online().last == false, "A phone that left stayed online")
+        // One from before resuming.
+        let old = meet()
+        relay.receive(.message(old.seal(json(["t": "hello"]))))
+        relay.receive(.peerDown)
+        try check(!link.online, "An older phone's session was kept")
+        relay.outgoing = []
+    }
+
     static func main() throws {
         let mac = Curve25519.Signing.PrivateKey()
         let phone = Curve25519.Signing.PrivateKey()
@@ -148,6 +212,7 @@ private func check(_ value: @autoclosure () -> Bool, _ message: String) throws {
         let sent = relay.outgoing.count
         relay.receive(.message(restarted.message))
         try check(online == [false, true] && resumed.online && relay.outgoing.count == sent, "A repeated offer replaced a working session")
+        try resume(resumed, relay, phone: phone, mac: mac, room: sessionRoom, online: { online }, records: { records })
         resumed.stop()
         var invalidRelayStates: [Bool] = []
         let invalid = PhoneLink(identity: mac, openRelay: { _, _, _ in nil }) {

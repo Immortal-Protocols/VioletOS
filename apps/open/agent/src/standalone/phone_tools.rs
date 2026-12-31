@@ -9,7 +9,11 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use violet::{http, sys};
+use violet::{
+    http,
+    store_index::{cache::Cache, INDEX_KEY, VERDICT_KEY},
+    sys,
+};
 
 const TOOLS: &[(&str,&str,&[&str])] = &[
  ("front_app","Identify the currently visible app by name without taking a screenshot.", &[]),
@@ -18,7 +22,7 @@ const TOOLS: &[(&str,&str,&[&str])] = &[
  ("list_tasks","Read status and results for recent Phone app tasks.",&[]),
  ("update_task","Continue or change an app task. Give the full revised goal.",&["task_id","goal"]),
  ("cancel_task","Stop an app task by id.",&["task_id"]),
- ("find_apps","Search GitHub for public VioletOS apps by topic and query.",&["query"]),
+ ("find_apps","Search the signed VioletOS catalog for public projects. Results include source-only projects.",&["query"]),
  ("remove_app","Remove an installed app only after the owner agreed to remove that exact app.",&["app"]),
 ];
 pub(super) fn known(name: &str) -> bool {
@@ -56,23 +60,50 @@ fn front(raw: &str, apps: &str) -> Value {
     json!({"status":"ok","package":name,"title":title})
 }
 fn find(query: &str) -> Result<Value> {
-    let query = format!("{} topic:violetos", query.trim());
-    let args = auth::form(&[("q", query.trim()), ("sort", "stars"), ("per_page", "10")]);
-    let r = http::request(
-        "GET",
-        &format!("https://api.github.com/search/repositories?{args}"),
-        &[
-            ("User-Agent", "violet-agent"),
-            ("Accept", "application/vnd.github+json"),
-        ],
-        &[],
-    )
-    .map_err(|_| "GitHub unavailable.")?;
-    if r.status != 200 {
-        return Err("GitHub search failed.");
-    }
-    let doc: Value = serde_json::from_slice(&r.body).map_err(|_| "Invalid GitHub results.")?;
-    let apps=doc["items"].as_array().ok_or("No results.")?.iter().map(|a|json!({"repo":a["full_name"],"description":a["description"],"stars":a["stargazers_count"],"language":a["language"]})).collect::<Vec<_>>();
+    // The Agent cannot read Store's private /data/store.index. Keep a separate
+    // verified pair and serialize refreshes across conversations.
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let cache = Cache {
+        path: std::path::Path::new("/data/agent.index"),
+        index: INDEX_KEY,
+        verdict: VERDICT_KEY,
+    };
+    let mut last = LAST.lock().map_err(|_| "Catalog busy.")?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    search_catalog(query, &cache, now, &mut last, Cache::get)
+}
+
+fn search_catalog(
+    query: &str,
+    cache: &Cache<'_>,
+    now: u64,
+    last: &mut Option<Instant>,
+    fetch: impl FnMut(&str, &str, usize) -> std::result::Result<http::Response, String>,
+) -> Result<Value> {
+    let refresh = if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        None
+    } else {
+        *last = Some(Instant::now());
+        // Only Store publishes verdicts to Runtime. Search cannot authorize an install.
+        cache.refresh(now, fetch, |_| Ok(())).ok()
+    };
+    let doc = refresh
+        .or_else(|| cache.read().ok().map(|(doc, _)| doc))
+        .filter(|doc| !doc.stale(now))
+        .ok_or("No current verified app catalog. Try again shortly.")?;
+    let apps = doc
+        .search(query)
+        .into_iter()
+        .map(|a| {
+            json!({
+                "repo": format!("{}/{}", a.owner, a.repo), "description": a.description,
+                "stars": a.stars, "language": a.language,
+            })
+        })
+        .collect::<Vec<_>>();
     Ok(json!({"ok":true,"topic":"violetos","apps":apps}))
 }
 pub(super) fn execute(name: &str, a: &Value, models: &ChatModels) -> Result<Value> {
@@ -423,6 +454,54 @@ fn inspect(models: &ChatModels, pkg: &str, goal: &str, job: Option<u64>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn search_reuses_verified_catalog_and_excludes_revocations() {
+        use violet::store_index::cache::URL;
+        let root = std::env::temp_dir().join(format!("agent-search-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("agent.index");
+        let cache = Cache {
+            path: &path,
+            index: include_str!("../../../../../store/tests/index.pub"),
+            verdict: include_str!("../../../../../store/tests/verdict.pub"),
+        };
+        let mut urls = vec![];
+        let mut last = None;
+        let result = search_catalog("TiNy pixel", &cache, 121, &mut last, |url, _, _| {
+            urls.push(url.to_owned());
+            let body = if url == URL {
+                include_bytes!("../../../../../store/tests/catalogue.json").to_vec()
+            } else {
+                let sig = include_str!("../../../../../store/tests/signature.hex").trim();
+                (0..128)
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&sig[i..i + 2], 16).unwrap())
+                    .collect()
+            };
+            Ok(http::Response {
+                status: 200,
+                headers: vec![],
+                body,
+            })
+        })
+        .unwrap();
+        assert_eq!(urls, [URL.to_owned(), format!("{URL}.sig")]);
+        assert_eq!(result["apps"].as_array().unwrap().len(), 1);
+        assert_eq!(result["apps"][0]["repo"], "alice/violetos-pixelstudio");
+        let again = search_catalog("ALICE/", &cache, 122, &mut last, |_, _, _| {
+            panic!("unexpected request")
+        });
+        assert_eq!(again.unwrap(), result);
+        let offline = |_: &str, _: &str, _: usize| Err("offline".to_owned());
+        assert_eq!(
+            search_catalog("", &cache, 123, &mut None, offline).unwrap(),
+            result
+        );
+        assert!(search_catalog("", &cache, 172920, &mut None, offline).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn mac_session_budget_allows_repeated_stepper_actions() {
         for i in 0..200 {

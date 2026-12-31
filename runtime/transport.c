@@ -6,6 +6,13 @@
 #include "mcs.h"
 #include "timekeeper.h"
 #include "watch.h"
+#ifdef __SSP_STRONG__
+#include "stack_guard.h"
+#define NO_GUARD __attribute__((no_stack_protector))
+#else
+#define stack_guard_init(identity) ((void)0)
+#define NO_GUARD
+#endif
 seL4_IPCBuffer *__sel4_ipc_buffer;
 char __sel4_print_error;
 enum { WORDS = 14 };
@@ -34,8 +41,9 @@ __attribute__((weak)) void watch_note(unsigned kind, unsigned arg, unsigned deta
 static unsigned watch_detail(const unsigned *words) {
   return words[0] << 24 | (words[1] & 0xffff) << 8 | (words[2] & 0xff);
 }
-__attribute__((section(".entry"), noreturn)) void
+__attribute__((section(".entry"), noreturn)) NO_GUARD void
 process_entry(unsigned identity, unsigned timekeeper, unsigned watch) {
+  stack_guard_init(identity);
   seL4_SetIPCBuffer((void *)IPC_BUFFER);
   if (timekeeper) tk_on = timekeeper;
   watch_identity = identity;

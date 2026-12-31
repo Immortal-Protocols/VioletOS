@@ -463,6 +463,13 @@ final class EmulatorShmRing {
     private var basePtr: UnsafeMutableRawPointer?
     private var doorbellFD: Int32 = -1
     private var sessionId: UInt32 = 0
+
+    /// Live VSHM owner session ID (`0` when detached). Used to scope Preview operations to one session.
+    var currentSessionId: UInt32 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return basePtr != nil ? sessionId : 0
+    }
     private var nextReqId: UInt32 = 1
     private var touchSeq: UInt32 = 0
     private var cmdHead: UInt32 = 0
@@ -479,6 +486,7 @@ final class EmulatorShmRing {
     private let readerDoneSem = DispatchSemaphore(value: 0)
     private let readerWakeCond = NSCondition()
     private var waiters: [UInt32: (waiter: CmdWaiter, sentAtNs: UInt64)] = [:]
+    private var lateHandlers: [UInt32: (session: UInt32?, handler: @Sendable (ShmCmdResult) -> Void)] = [:]
 
     private static let sessionLock = NSLock()
     // Exactly one cold preparation can be adopted; a subsequent attach
@@ -725,6 +733,7 @@ final class EmulatorShmRing {
         defer { waitersLock.unlock() }
         let now = DispatchTime.now().uptimeNanoseconds
         let errData = Data("{\"ok\":false,\"error\":\"\(message)\"}".utf8)
+        lateHandlers.removeAll()
         for (_, pair) in waiters {
             let rttUs = Double(now &- pair.sentAtNs) / 1000.0
             pair.waiter.result = ShmCmdResult(
@@ -874,7 +883,8 @@ final class EmulatorShmRing {
         arg2: UInt64 = 0,
         payload: Data = Data(),
         timeoutMs: Int = 3000,
-        expectedSession: UInt32? = nil
+        expectedSession: UInt32? = nil,
+        onLateResponse: (@Sendable (ShmCmdResult) -> Void)? = nil
     ) -> ShmCmdResult {
         guard let ptr = currentBasePtr(), isGuestReady else {
             return ShmCmdResult(
@@ -944,6 +954,12 @@ final class EmulatorShmRing {
         if waiter.sem.wait(timeout: timeout) == .timedOut {
             waitersLock.lock()
             let completed = waiters.removeValue(forKey: reqId)?.waiter.result
+            if completed == nil, let onLateResponse {
+                if lateHandlers.count >= 32 {
+                    lateHandlers.removeAll()
+                }
+                lateHandlers[reqId] = (session: expectedSession, handler: onLateResponse)
+            }
             waitersLock.unlock()
             if let completed { return completed }
             return ShmCmdResult(
@@ -1050,8 +1066,19 @@ final class EmulatorShmRing {
         sendCommand(op: Self.cmdSetSetting, payload: Data("\(key) \(value)".utf8), timeoutMs: timeoutMs)
     }
 
-    func shellQuery(_ query: String, timeoutMs: Int = 2000) -> ShmCmdResult {
-        sendCommand(op: Self.cmdShellSys, payload: Data(query.utf8), timeoutMs: timeoutMs)
+    func shellQuery(
+        _ query: String,
+        timeoutMs: Int = 2000,
+        expectedSession: UInt32? = nil,
+        onLateResponse: (@Sendable (ShmCmdResult) -> Void)? = nil
+    ) -> ShmCmdResult {
+        sendCommand(
+            op: Self.cmdShellSys,
+            payload: Data(query.utf8),
+            timeoutMs: timeoutMs,
+            expectedSession: expectedSession,
+            onLateResponse: onLateResponse
+        )
     }
 
     // MARK: - Pipelined 256 KiB Bulk Ring Streaming
@@ -1458,7 +1485,7 @@ final class EmulatorShmRing {
             }
 
             waitersLock.lock()
-            let hasWaiters = !waiters.isEmpty
+            let hasWaiters = !waiters.isEmpty || !lateHandlers.isEmpty
             waitersLock.unlock()
 
             if hasWaiters {
@@ -1535,6 +1562,7 @@ final class EmulatorShmRing {
                 let now = DispatchTime.now().uptimeNanoseconds
                 waitersLock.lock()
                 let entry = waiters.removeValue(forKey: reqId)
+                let late = entry == nil ? lateHandlers.removeValue(forKey: reqId) : nil
                 waitersLock.unlock()
                 cmdsDone &+= 1
                 if let entry {
@@ -1549,6 +1577,19 @@ final class EmulatorShmRing {
                         roundTripUs: rttUs
                     )
                     entry.waiter.sem.signal()
+                } else if let late, late.session == nil || late.session == expectedSession {
+                    let lateResult = ShmCmdResult(
+                        ok: status >= 0,
+                        status: status,
+                        arg0: arg0,
+                        arg1: arg1,
+                        guestTimestampNs: guestTs,
+                        data: payload,
+                        roundTripUs: 0
+                    )
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        late.handler(lateResult)
+                    }
                 }
             }
         }

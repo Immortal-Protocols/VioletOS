@@ -55,7 +55,8 @@ What it says (JEDEC JESD84-B51 field meanings):
 | erase the record | Yes, once the volume has had one: its state block's mark says so |
 | put back a block of a file in `/data` | No: file data is not covered |
 | put back the whole disk (or `/data`, the app store and the record together) | No: needs RPMB |
-| put back an older record from a saved image of the disk, with the newest journal record over metadata or an app store of their choosing; or erase the record and put back a state block from before this build first ran | No: needs RPMB |
+| put back an older record from a saved image of the disk, with the newest journal record over metadata of their choosing | Yes: refused (`DATA NEWER THAN RECORD`) |
+| erase the record and put back a state block from before this build first ran | No: needs RPMB |
 | put back the key block (an older passcode, the attempt count at zero) | No: needs RPMB |
 | read `/data` with no passcode set | No: needs a hardware-bound key |
 
@@ -65,5 +66,7 @@ What it says (JEDEC JESD84-B51 field meanings):
 - **A hardware-bound key.** A trusted application that derives a key from the hardware unique key and that boot state (Android's KeyMint does this; OP-TEE's derived keys too), and a way for VioletOS to reach it: a TEE client in its own component (Trustonic's MCI, or OP-TEE's SMC calling convention), with the secure-monitor calls it needs added to the kernel's fixed list (each one named, as the four today are). Storage would then ask for its root key at boot instead of reading it from `boot_b`, and a different or unverified image would get a different key or none.
 - **RPMB.** A TEE that keeps a monotonic counter (or a small secure store) in RPMB under the key it programmed, offered to VioletOS as a service. RPMB's protocol lets the normal world carry the frames without the key: Storage's eMMC driver would relay them (switch to the RPMB partition, CMD23 and CMD25 for a request, CMD18 for its answer, as Android's RPMB daemon or OP-TEE's supplicant do), and the TEE would make and check the MACs. Storage's integrity record would then carry that counter's value, raised at every commit, and a disk put back whole would hold an older value than the TEE's. The passcode's attempt counter would go there too.
 - **Without a TEE:** an eMMC whose RPMB key nobody has programmed, and a key only VioletOS's verified boot can reach (a fused or boot-ROM-derived secret), would let Storage program RPMB itself. Programming it is permanent; it is a step for a phone that will run nothing else.
+
+The Moto G Play 2024 is in the same place today: its root key is random and its own, and in the clear on its flash ([how it got one](encryption-at-rest.md#the-moto-g-play-2024-from-a-shared-key-to-its-own)). Its secure world is Qualcomm's, which this page has not examined.
 
 None of these is open to VioletOS on the XT2163DL: the boot chain, the TEE and the RPMB key belong to the manufacturer.

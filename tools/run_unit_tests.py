@@ -1618,6 +1618,18 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         priority=4,
     )
 
+    # The relay service, two instances on one Redis (tools/chariot-relay/README.md).
+    def chariot_relay() -> tuple[bool, str]:
+        built = REPO / "build/redis/src/src/redis-server"
+        if not (os.environ.get("REDIS_SERVER") or built.exists() or shutil.which("redis-server")):
+            print("chariot-relay: no redis-server, so its tests across instances are skipped", flush=True)
+        return run_cmd([
+            str(cargo_bin), "test", "--locked", "--manifest-path", "tools/chariot-relay/Cargo.toml",
+            "--target-dir", "build/tests/relay",
+        ], env=cargo_env)
+
+    dag.add("cargo:chariot_relay", chariot_relay, priority=4)
+
     # AArch64 service cross-compilation & size checks.
     dag.add(
         "py:check_aarch64",
@@ -1859,6 +1871,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("ModReleaseSourceHost", [va / "AppLanguagePolicy.swift", va / "BuildCardSource.swift", va / "ReleasedAppDownload.swift", va / "AppDirectory.swift", va / "ModSource.swift", va / "GitHubApps.swift", ts / "ModReleaseSourceHost.swift"], REPO / "build/tests/companion-store/mod-release-source", 8),
         ("AppBundleDeliveryHost", [va / "AppBundleDelivery.swift", ts / "AppBundleDeliveryHost.swift"], REPO / "build/tests/companion-store/app-bundle-delivery", 8),
         ("AppDirectoryHost", [va / "AppDirectory.swift", ts / "AppDirectoryHost.swift"], REPO / "build/tests/companion-store/app-directory", 10),
+        ("HostedDirectoryHost", [va / "AppDirectory.swift", ts / "HostedDirectoryHost.swift"], REPO / "build/tests/companion-store/hosted-directory", 10),
         ("MultiPhoneRoutingHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneLink.swift", va / "Direct.swift", va / "Relay.swift", ts / "MultiPhoneRoutingHost.swift"], REPO / "build/tests/companion-store/routing", 8),
         ("PairingCameraHost", [va / "Secure.swift", va / "PairingCamera.swift", ts / "PairingCameraHost.swift"], REPO / "build/tests/companion-pairing-camera/host", 8),
         ("RelayRetryHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "Relay.swift", ts / "RelayRetryHost.swift"], REPO / "build/tests/companion-store/relay-retry", 8),
@@ -1992,7 +2005,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
 # remains the local and release gate (including both memory configurations).
 MAC_CORE = "UnifiedChat ChatSendRouter MacVoiceRoute PairingRecovery PhoneAppsRequests ExplicitBuildEdit AppBundleDelivery PhoneTwinSync PreviewAppLaunch".split()
 HOST_CORE = "audio_host bt_fogona mic wifi_pmf pairing_test twin_host verify_test boot_verified_test policy_host appstore_reconcile paging4 paging64 sysui_host hci_host storage_host".split()
-PACKAGE_CORE = "boot_manifest ota_bundle package_format release_invariants daily_release".split()
+PACKAGE_CORE = "boot_manifest ota_bundle package_format release_invariants daily_release fogona_kernel stack_guard".split()
 
 
 def select_presubmit(dag: DAGRunner, swift: bool) -> None:

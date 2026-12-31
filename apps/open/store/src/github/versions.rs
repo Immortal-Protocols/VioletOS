@@ -23,7 +23,15 @@ pub struct Version {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Updates {
+    pub source: String,
+    pub latest: bool,
+    pub published: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receipt {
+    pub updates: Option<Updates>,
     pub repo: String,
     pub version: String,
     pub commit: Option<String>,
@@ -96,6 +104,10 @@ fn github_json(url: &str) -> Result<json::Val, String> {
 /// Look up the actual ref, and peel an annotated tag to its commit. The release
 /// API's target_commitish can be just a mutable branch and is not sufficient.
 pub(super) fn resolve_ref(repo: &str, namespace: &str, name: &str) -> Result<String, String> {
+    resolve_ref_with(repo, namespace, name, &mut github_json)
+}
+
+fn resolve_ref_with(repo: &str, namespace: &str, name: &str, get: &mut impl FnMut(&str) -> Result<json::Val, String>) -> Result<String, String> {
     if !safe_tag(name) || !matches!(namespace, "heads" | "tags") {
         return Err("Invalid source ref".into());
     }
@@ -103,7 +115,7 @@ pub(super) fn resolve_ref(repo: &str, namespace: &str, name: &str) -> Result<Str
         "https://api.github.com/repos/{repo}/git/ref/{namespace}/{}",
         escaped_ref(name)
     );
-    let mut response = github_json(&url)?;
+    let mut response = get(&url)?;
     for _ in 0..5 {
         let object = response
             .get("object")
@@ -117,7 +129,7 @@ pub(super) fn resolve_ref(repo: &str, namespace: &str, name: &str) -> Result<Str
         match object.get("type").and_then(json::Val::as_str) {
             Some("commit") => return Ok(sha),
             Some("tag") if namespace == "tags" => {
-                response = github_json(&format!(
+                response = get(&format!(
                     "https://api.github.com/repos/{repo}/git/tags/{sha}"
                 ))?;
             }
@@ -263,6 +275,42 @@ fn check_release(release: &json::Val, asset: &ReleaseAsset) -> Result<u64, Strin
         .ok_or_else(|| "Missing release identity".into())
 }
 
+pub(super) fn policy_digest(asset: &ReleaseAsset) -> Option<&str> {
+    asset.policy.as_ref().map(|p| p.digest.as_str())
+}
+
+fn indexed_asset(release: &json::Val, row: &violet::store_index::Release) -> Result<ReleaseAsset, String> {
+    let kind = match row.asset.to_ascii_lowercase().rsplit('.').next() {
+        Some("vbdl") => AssetKind::Vbdl,
+        Some("elf") => AssetKind::Elf,
+        _ => return Err("Unsupported release format".into()),
+    };
+    let asset = ReleaseAsset { name: row.asset.clone(), url: row.url.clone(), size: row.size,
+        tag: Some(row.tag.clone()), digest: Some(row.sha256.clone()), kind, policy: policy_asset(release)? };
+    if !valid_download_url(&asset.url) || policy_digest(&asset) != row.policy_sha256.as_deref() {
+        return Err("Release policy changed. Refresh Store.".into());
+    }
+    Ok(asset)
+}
+
+// Get resolves the exact signed tag, including a Reviewed offer outside
+// the recent releases window. verify_release checks the live asset again.
+pub(super) fn indexed_version(repo: &str, row: &violet::store_index::Release, id: u64) -> Result<Version, String> {
+    indexed_version_with(repo, row, id, &mut github_json)
+}
+
+fn indexed_version_with(
+    repo: &str, row: &violet::store_index::Release, id: u64,
+    get: &mut impl FnMut(&str) -> Result<json::Val, String>,
+) -> Result<Version, String> {
+    let tag = row.tag.as_str();
+    if !safe_tag(tag) { return Err("Invalid release tag".into()); }
+    let release = get(&format!("https://api.github.com/repositories/{id}/releases/tags/{}", escaped_ref(tag)))?;
+    let asset = indexed_asset(&release, row)?;
+    check_release(&release, &asset)?;
+    Ok(Version { repo: repo.into(), tag: tag.into(), commit: resolve_ref_with(repo, "tags", tag, get)?, asset })
+}
+
 pub(super) fn verify_release(repo: &str, origin: Publisher, asset: &ReleaseAsset) -> Result<u64, String> {
     let tag = asset.tag.as_deref().filter(|s| safe_tag(s)).ok_or("Missing release tag")?;
     let release = github_json(&format!("https://api.github.com/repositories/{}/releases/tags/{}", origin.repo, escaped_ref(tag)))?;
@@ -363,8 +411,24 @@ fn pin_versions(
     Ok(pinned)
 }
 
-pub fn fetch_versions(repo: &str, pkg_id: &str) -> Result<Vec<Version>, String> {
+pub(super) fn selected_version(
+    repo: &str, preview: &index::Preview, tag: &str,
+    get: &mut impl FnMut(&str) -> Result<json::Val, String>,
+) -> Result<Version, String> {
+    if !preview.permits(tag) { return Err("Release unavailable. Refresh Store.".into()); }
+    let row = preview.by_tag(tag).ok_or("No matching indexed release")?;
+    indexed_version_with(repo, row, preview.repository_id(), get)
+}
+
+/// Only unindexed repositories need a live list. Indexed callers pass the
+/// exact tag selected from the verified catalogue, including older reviews.
+pub(super) fn fetch_versions(
+    repo: &str, pkg_id: &str, selected: Option<(&index::Preview, &str)>,
+) -> Result<Vec<Version>, String> {
     let repo = normalize_repo(repo).ok_or("Invalid GitHub repository")?;
+    if let Some((preview, tag)) = selected {
+        return selected_version(&repo, preview, tag, &mut github_json).map(|v| vec![v]);
+    }
     let resp = http_get_follow(
         &format!("https://api.github.com/repos/{repo}/releases?per_page={VERSION_LIMIT}"),
         &[
@@ -375,7 +439,8 @@ pub fn fetch_versions(repo: &str, pkg_id: &str) -> Result<Vec<Version>, String> 
     if resp.status != 200 {
         return Err(format!("GitHub returned HTTP {}", resp.status));
     }
-    pin_versions(&repo, candidates(&resp.body, pkg_id, TargetArch::current())?, |tag| {
+    let assets = candidates(&resp.body, pkg_id, TargetArch::current())?;
+    pin_versions(&repo, assets, |tag| {
         resolve_ref(&repo, "tags", tag)
     })
 }
@@ -475,6 +540,11 @@ fn encode_receipt(r: &Receipt) -> String {
         out.push(':');
         json::push_escaped(&mut out, value);
     }
+    if let Some(u) = &r.updates {
+        out.push_str(",\"source\":");
+        json::push_escaped(&mut out, &u.source);
+        out.push_str(&format!(",\"latest\":{},\"published\":{}", u.latest, u.published));
+    }
     out.push_str(&format!(
         ",\"bytes\":{},\"verified\":{},\"fresh_only\":{}}}",
         r.bytes, r.verified, r.fresh_only
@@ -502,7 +572,16 @@ fn decode_receipt(bytes: &[u8]) -> Option<Receipt> {
     {
         return None;
     }
+    let updates = match root.get("latest") {
+        Some(json::Val::Bool(latest)) => Some(Updates {
+            source: field("source")?.into(),
+            latest: *latest,
+            published: root.get("published")?.as_u64()?.try_into().ok()?,
+        }),
+        _ => None,
+    };
     Some(Receipt {
+        updates,
         repo: repo.into(),
         version: version.into(),
         digest: digest.into(),
@@ -630,6 +709,15 @@ fn commit_receipt(path: &Path, pending: &Path, receipt: &Receipt) -> bool {
     let _ = write_synced(path, b"receipt unavailable\n");
     let _ = fs::remove_file(pending);
     false
+}
+
+pub fn change_updates(pkg: &str, digest: &str, updates: Updates) -> Option<()> {
+    let _guard = INSTALL_LOCK.try_lock().ok()?;
+    let mut receipt = load_receipt(pkg).filter(|r| r.verified && r.digest == digest)?;
+    receipt.updates = Some(updates);
+    let encoded = encode_receipt(&receipt);
+    if encoded.len() > RECEIPT_MAX_BYTES { return None; }
+    replace_receipt_bytes(&receipt_path(pkg, 'p')?, &receipt_path(pkg, 'q')?, encoded.as_bytes()).ok()
 }
 
 pub(super) fn save_receipt(pkg: &str, receipt: &Receipt) -> bool {
@@ -777,6 +865,7 @@ mod tests {
         let pending = root.join(receipt_name("checklist", 'q').unwrap());
         let guard = root.join(receipt_name("checklist", 'r').unwrap());
         let mut receipt = Receipt {
+            updates: None,
             repo: "example/checklist".into(), version: "v1".into(), commit: Some("a".repeat(40)),
             digest: "b".repeat(64), bytes: 50, verified: true, fresh_only: true,
         };
@@ -803,6 +892,7 @@ mod tests {
     #[test]
     fn receipt_round_trip_and_tamper_rejection() {
         let receipt = Receipt {
+            updates: Some(Updates { source: "31/42".into(), latest: true, published: 123 }),
             repo: "example/checklist".into(),
             version: "v0.2".into(),
             commit: Some("a".repeat(40)),

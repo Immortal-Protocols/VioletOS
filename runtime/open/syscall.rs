@@ -239,6 +239,9 @@ impl Runtime {
             // the call is made again once none is frozen (`signal_pass`).
             self.apps[i].as_mut().unwrap().threads[slot].sig.held_call = true;
             Block(Wait::Frozen, None)
+        } else if self.apps[i].as_ref().is_some_and(|a| a.confined && !super::confine::permits(number, &mrs[..6], a.pid)) {
+            // A helper that gave up its powers (confine.rs).
+            Done(EPERM)
         } else if self.quarantine_blocks(i, number, mrs[0] as i32) {
             // Violet Shield: a quarantined app cannot send, on old connections either.
             Done(EACCES)
@@ -1065,7 +1068,7 @@ impl Runtime {
                 if p == "/dev/violet/gpu" {
                     return Done(if super::gpu::present() { 0 } else { ENOENT });
                 }
-                Done(if self.fs.stat_as(&self.who(i, &p), &p).is_some() { 0 } else { ENOENT })
+                Done(self.fs.look(&self.who(i, &p), &p).err().unwrap_or(0))
             }
             217 | 141 => self.getdents(i, a[0] as i32, v[1], a[2]),
             183 => {
@@ -1086,13 +1089,13 @@ impl Runtime {
                     match &f.kind { Kind::Dir { path, .. } => path.clone(), _ => return Done(ENOTDIR) }
                 };
                 if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                match self.fs.stat_as(&self.who(i, &p), &p) {
-                    Some(s) if s.mode & S_IFMT == S_IFDIR => {
+                match self.fs.look(&self.who(i, &p), &p) {
+                    Ok(s) if s.mode & S_IFMT == S_IFDIR => {
                         self.apps[i].as_mut().unwrap().cwd = p;
                         Done(0)
                     }
-                    Some(_) => Done(ENOTDIR),
-                    None => Done(ENOENT),
+                    Ok(_) => Done(ENOTDIR),
+                    Err(e) => Done(e),
                 }
             }
             39 | 323 => {
@@ -1108,6 +1111,7 @@ impl Runtime {
                 // the file bridge would refuse as a write.
                 if seen { return Done(EEXIST); }
                 if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); }
+                if let Err(e) = self.tmp_grow(i, &p, 0) { return Done(e); }
                 let who = self.who(i, &p);
                 Done(match self.fs.mkdir_as(&who, &p) { Ok(()) => 0, Err(e) => e })
             }
@@ -1141,6 +1145,11 @@ impl Runtime {
                 if let Some(o) = self.gate_rename(i, &from, &to) { return o; }
                 if let Err(e) = self.path_allowed(i, &from, true).and(self.path_allowed(i, &to, true)) { return Done(e); } // policy
                 let who = self.who(i, if from.starts_with(super::data::DIR) { &from } else { &to });
+                // What comes into /tmp from elsewhere is written there; within it a file only changes its name.
+                if to.starts_with("/tmp/") && !from.starts_with("/tmp/") {
+                    let size = self.fs.stat_as(&who, &from).map_or(0, |s| s.size);
+                    if let Err(e) = self.tmp_grow(i, &to, size) { return Done(e); }
+                }
                 let kept = match self.keep_open(i, &to, from == to) {
                     Ok(k) => k,
                     Err(e) => return Done(e),
@@ -1149,6 +1158,7 @@ impl Runtime {
                     Ok(()) => {
                         if let Some(k) = kept { k.detach(); }
                         self.retarget(&from, &to);
+                        self.tmp.renamed(&from, &to);
                         0
                     }
                     Err(e) => e,
@@ -1164,7 +1174,7 @@ impl Runtime {
                     return Done(if self.wr(i, buf, bytes) { count } else { EFAULT });
                 }
                 if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                Done(if self.fs.stat_as(&self.who(i, &p), &p).is_some() { EINVAL } else { ENOENT })
+                Done(self.fs.look(&self.who(i, &p), &p).err().unwrap_or(EINVAL))
             }
             92 | 93 | 193 | 194 => {
                 let len = match n {
@@ -1219,6 +1229,7 @@ impl Runtime {
                         return Done(r.err().unwrap_or(0));
                     }
                 }
+                if let Err(e) = self.tmp_grow(i, &path, len) { return Done(e); }
                 let who = self.who(i, &path);
                 let r = self.fs.resize_as(&who, &path, len, now);
                 #[cfg(target_arch = "aarch64")]
@@ -1727,7 +1738,12 @@ impl Runtime {
             }
             _ => {
                 let now = (self.clock(0) / 1_000_000_000) as u32;
-                match self.fs.stat_as(&self.who(i, &path), &path) {
+                let existing = match self.fs.look(&self.who(i, &path), &path) {
+                    Ok(s) => Some(s),
+                    Err(ENOENT) => None,
+                    Err(e) => return Done(e), // it may well be there
+                };
+                match existing {
                     Some(s) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => {
                         let _ = s;
                         return Done(EEXIST);
@@ -1737,7 +1753,8 @@ impl Runtime {
                             return Done(EISDIR);
                         }
                         let who = self.who(i, &path);
-                        Kind::Dir { entries: self.visible(i, &path, self.fs.list_as(&who, &path)), path, pos: 0 }
+                        let names = match self.fs.names(&who, &path) { Ok(n) => n, Err(e) => return Done(e) };
+                        Kind::Dir { entries: self.visible(i, &path, names), path, pos: 0 }
                     }
                     Some(_) if flags & O_DIRECTORY != 0 => return Done(ENOTDIR),
                     Some(s) if s.mode & S_IFMT == S_IFCHR => Kind::Null,
@@ -1770,6 +1787,9 @@ impl Runtime {
                             }
                         }
                         if wants_write || existing.is_none() {
+                            if existing.is_none() && flags & O_CREAT != 0 {
+                                if let Err(e) = self.tmp_grow(i, &path, 0) { return Done(e); }
+                            }
                             let who = self.who(i, &path);
                             if !self.fs.create_as(&who, &path, flags & O_CREAT != 0, flags & O_TRUNC != 0, now) {
                                 return Done(ENOENT);
@@ -1971,6 +1991,10 @@ impl Runtime {
                 });
                 #[cfg(not(target_arch = "aarch64"))]
                 let stored: Option<Result<super::fileops::Written, i32>> = None;
+                if path.starts_with("/tmp/") {
+                    let start = if flags & O_APPEND != 0 { self.fs.stat(&path).map_or(0, |s| s.size) } else { at.unwrap_or(f.offset) };
+                    if let Err(e) = self.tmp_grow(i, &path, start.saturating_add(data.len() as u64)) { return e; }
+                }
                 // The offset is the app's: bounded and fallible (vma.rs
                 // `resize_file`), never a wrap or an abort.
                 let written = match stored.unwrap_or_else(|| self.fs.write_as(&who, &path, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now)) {
@@ -2627,9 +2651,9 @@ impl Runtime {
                 ENOENT
             };
         }
-        match self.fs.stat_as(&self.who(i, path), path) {
-            Some(st) => self.put_stat(i, st, buf),
-            None => ENOENT,
+        match self.fs.look(&self.who(i, path), path) {
+            Ok(st) => self.put_stat(i, st, buf),
+            Err(e) => e,
         }
     }
     fn fstat(&mut self, i: usize, fd: i32, buf: Va) -> i32 {
@@ -2637,7 +2661,7 @@ impl Runtime {
         let st = match &f.borrow().kind {
             #[cfg(target_arch = "aarch64")]
             Kind::File { .. } if f.borrow().handle().is_some() => super::data::hstat(f.borrow().handle().unwrap_or(0)),
-            Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path),
+            Kind::File { path } | Kind::Dir { path, .. } => match self.fs.look(&self.who(i, path), path) { Ok(st) => Some(st), Err(e) => return e },
             Kind::Detached { shm, stat } => Some(fs::Stat { size: shm.size(), ..*stat }),
             Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1 }),
             // Sockets and pipes say what they are, as on Linux: a helper that
@@ -2867,6 +2891,24 @@ impl Runtime {
         let stat = self.fs.stat_as(&who, path).ok_or(EIO)?;
         let shm = super::memory::Shm::preserve(stat.size, |at, len| self.fs.read_at_as(&who, path, at, len))?;
         Ok(Some(Kept { files, shm: Rc::new(shm), stat }))
+    }
+
+    /// App `i` is about to make `path`, or make it `end` bytes long: refused
+    /// (EDQUOT) past what one app may keep in /tmp (tmpquota.rs), and
+    /// (ENOSPC) when a large file would take the heap all apps are served from.
+    fn tmp_grow(&mut self, i: usize, path: &str, end: u64) -> Result<(), i32> {
+        if !path.starts_with("/tmp/") {
+            return Ok(());
+        }
+        let owner = self.apps[i].as_ref().map_or("", |a| a.owner.as_str());
+        self.tmp.grow(self.fs.local(), owner, path, end)?;
+        // (a large file grows by at least 1 MiB at a time: vma.rs `resize_file`)
+        let end = end.min(super::vma::FILE_MAX) as usize;
+        let held = self.fs.local().held(path);
+        if end > held && end > 65536 && super::heap::HEAP.stats().1 < (end - held).max(1 << 20) + super::heap::LOW_BYTES {
+            return Err(super::vma::ENOSPC);
+        }
+        Ok(())
     }
 
     /// The source's open files follow their name after a successful rename.
@@ -4153,6 +4195,7 @@ impl Runtime {
             warm: false,
             sig,
             multitouch: false,
+            confined: p.confined, // (it may not fork: never true here)
         }
     }
 

@@ -41,7 +41,7 @@ impl Front<'_> {
         for (i, app) in mine.iter().enumerate() {
             let n = self.no(app);
             let end = if app.own { p::pill_width(f, "Add") + 12.0 } else { 0.0 };
-            let got = self.kept.get(&app.repo).filter(|f| !f.releases.is_empty()).map_or(String::new(), |f| count(f.total()));
+            let got = self.figures(app).filter(|f| !f.releases.is_empty()).and_then(|f| f.total()).map_or(String::new(), count);
             let room = TW - p::BY_SIGN - st::IN - end - if got.is_empty() { 0.0 } else { f.width(p::body(), &got) + 32.0 };
             Self::row(page, i == 0, p::ROW_H, El::Own(Own::Mine(Mine { sign: self.marked(app), name: app.name.clone(), line: self.last_of(f, app, room), got, end })), Some(Hit::App(n)));
             if app.own {
@@ -57,7 +57,7 @@ impl Front<'_> {
         if app.own {
             return HERE_ALONE.into();
         }
-        match self.kept.get(&app.repo).map(|f| f.releases.first()) {
+        match self.figures(app).map(|f| f.releases.first()) {
             Some(Some(r)) => {
                 let (number, day) = (version(&r.tag), if r.at > 0 { made::date(self.clock.day(r.at)) } else { String::new() });
                 let ways = [format!("Version {number}, {day}"), format!("{number}, {day}"), format!("Version {number}")];
@@ -85,12 +85,16 @@ impl Front<'_> {
         app.own || self.mine(app) || app.here && app.removable
     }
     /// What GitHub said came out of it.
-    fn figures(&self, app: &App) -> Option<&made::Figures> {
+    pub(super) fn figures(&self, app: &App) -> Option<&made::Figures> {
+        if app.indexed { return self.signed_figures.get(&app.key); }
         self.about.get(&app.key).and_then(|a| a.figures.as_ref()).or_else(|| self.kept.get(&app.repo))
     }
     /// Which version the phone has: its number, or "1.2+" for a build that came after that. None: it has none, or nobody knows which.
     pub(super) fn is(&self, app: &App) -> Option<String> {
         let figures = self.figures(app);
+        if app.here && app.indexed {
+            return self.entry(app)?.preview?.installed_tag().map(version);
+        }
         let known = self.copies.get(&app.id).filter(|_| app.here && !app.own).and_then(|c| made::which(c, figures, app.pushed));
         // (one alone, and nobody knows of another build: that is it)
         let alone = || figures.filter(|f| app.here && f.releases.len() == 1).map(|f| version(&f.releases[0].tag));
@@ -101,13 +105,16 @@ impl Front<'_> {
         if !app.here || !app.removable || app.own || self.store.guarded.contains(&app.id) {
             return None;
         }
+        if app.indexed || crate::github::index::enabled() {
+            return self.entry(app)?.preview?.update().map(|r| version(&r.tag));
+        }
         let newest = self.figures(app)?.releases.first().filter(|r| r.fits)?;
         let (is, number) = (self.is(app)?, version(&newest.tag));
         (is != number && !is.ends_with('+')).then_some(number)
     }
     /// Whether the phone has a newer build of one's own than everybody else gets.
     fn newer(&self, app: &App) -> bool {
-        self.mine(app) && self.copies.get(&app.id).is_some_and(|c| made::newer(c, self.kept.get(&app.repo), app.pushed))
+        self.mine(app) && self.copies.get(&app.id).is_some_and(|c| made::newer(c, self.figures(app), app.pushed))
     }
 
     // ------------------------------------------------------------ its page
@@ -122,6 +129,7 @@ impl Front<'_> {
             Act::Back => Hit::Back,
             Act::Look => Hit::Full,
             Act::Key => does,
+            Act::ReleaseChoice => Hit::ReleaseChoice,
             Act::Star => Hit::Star,
             Act::Rest => Hit::Rest,
             Act::Versions(from) => Hit::Versions(from),
@@ -145,10 +153,9 @@ impl Front<'_> {
         if listed {
             known.push(one(self.stars.count(&app.repo, app.stars) as u64, "star", None));
         }
-        match figures {
-            Some(f) if !releases.is_empty() || !mine => known.push(one(f.total(), "download", past(From::Downloads))),
-            // (its place stands there until GitHub has said)
-            None if listed && !mine => known.push(("\u{2013}".into(), "downloads".into(), None)),
+        match figures.and_then(|f| f.total()) {
+            Some(n) if !releases.is_empty() || !mine => known.push(one(n, "download", past(From::Downloads))),
+            None if listed && !mine => known.push(("\u{2013}".into(), "downloads".into(), past(From::Downloads))),
             _ => {}
         }
         match mine {
@@ -156,7 +163,8 @@ impl Front<'_> {
             false if listed => known.push(one(app.forks as u64, "fork", Some(Act::Forks))),
             _ => {}
         }
-        let line = match (&app.line, app.own) {
+        let selected = self.entry(app).filter(|e| e.preview.is_some()).and_then(|e| e.status());
+        let line = match (selected.as_ref().unwrap_or(&app.line), app.own) {
             (line, _) if !line.is_empty() => line.clone(),
             (_, true) => HERE_ALONE.into(),
             _ if app.by.is_empty() => String::new(),
@@ -186,15 +194,31 @@ impl Front<'_> {
         if let Some(size) = app.size.or(self.figures(app).map(|f| f.size)).filter(|s| *s > 0) {
             facts.push(Fact::new("Size", crate::format_size(size)));
         }
-        let uses: Vec<String> = app.uses.iter().map(|u| use_word(u)).filter(|u| !u.is_empty()).collect();
+        let entry = self.entry(app);
+        let caps = entry.as_ref().filter(|e| e.preview.is_some()).map_or(&app.uses, |e| &e.uses);
+        let uses: Vec<String> = caps.iter().map(|u| use_word(u)).filter(|u| !u.is_empty()).collect();
         if !uses.is_empty() {
             facts.push(Fact::new("Uses", uses.join(", ")));
         }
-        if let Some(entry) = self.entry(app) {
+        if let Some(entry) = entry {
             if entry.revoked { facts.push(Fact::new("Installed", "Revoked")); }
             if let Some(p) = &entry.preview {
-                facts.push(Fact::new("Release", p.summary(None, entry.baseline.as_deref())));
-                if let Some(r) = p.release().filter(|r| !r.why.is_empty()) {
+                if app.here {
+                    if !entry.revoked {
+                        facts.push(Fact::new("Installed", p.installed_label().unwrap_or_else(|| "Unknown".into())));
+                    }
+                    if let Some(mode) = p.preference() {
+                        facts.push(Fact::new("Updates", mode).leads(Act::ReleaseChoice));
+                    }
+                    if let Some(dev) = p.alternative().filter(|r| Some(r.tag.as_str()) != p.installed_tag()) {
+                        facts.push(Fact::new("Developer", format!("{} · Not reviewed", dev.tag)));
+                    }
+                } else if let Some(label) = p.other_label() {
+                    facts.push(Fact::new("Version", label).leads(Act::ReleaseChoice));
+                }
+                let tag = p.offer().map_or("", |r| r.tag.as_str());
+                facts.push(Fact::new("Release", format!("{tag} · {}", p.summary(None, entry.baseline.as_deref()))));
+                if let Some(r) = p.offer().filter(|r| !r.why.is_empty()) {
                     facts.push(Fact::new("Reason", r.why.clone()));
                 }
             } else if crate::github::index::enabled() && !app.repo.is_empty() {
@@ -203,12 +227,15 @@ impl Front<'_> {
             }
         }
         let releases = self.figures(app).map_or(&[][..], |f| &f.releases);
-        let is = match self.is(app) {
-            Some(is) => Some(is.strip_suffix('+').map_or(is.clone(), |n| format!("Newer than {n}"))),
-            // (which one it is that is here nobody knows: how many there are is true all the same)
-            None if app.here && !releases.is_empty() => Some(counted(releases.len() as u64, "version")),
-            None if app.repo.is_empty() && !app.removable => Some("Part of Violet".into()),
-            None => releases.first().map(|r| version(&r.tag)),
+        let is = if app.indexed {
+            past.map(|_| "All versions".to_owned())
+        } else {
+            match self.is(app) {
+                Some(is) => Some(is.strip_suffix('+').map_or(is.clone(), |n| format!("Newer than {n}"))),
+                None if app.here && !releases.is_empty() => Some(counted(releases.len() as u64, "version")),
+                None if app.repo.is_empty() && !app.removable => Some("Part of Violet".into()),
+                None => releases.first().map(|r| version(&r.tag)),
+            }
         };
         if let Some(is) = is {
             facts.push(Fact { act: past, ..Fact::new("Version", is) });
@@ -250,7 +277,7 @@ impl Front<'_> {
         for (n, r) in releases.iter().enumerate() {
             let number = version(&r.tag);
             let key = match here {
-                _ if here == Some(n) || !free || !r.fits => "",
+                _ if here == Some(n) || !free || (!app.indexed && !r.fits) => "",
                 _ if !app.here => "Install",
                 Some(h) if n < h => "Update",
                 // (a build that is none of these came after the last of them, or before it: then that is newer. My Violet says the same: facts.rs `came_out`)
@@ -260,24 +287,30 @@ impl Front<'_> {
             let (key, news) = match self.entry(app).filter(|_| crate::github::index::enabled()) {
                 Some(e) => {
                     let summary = e.preview.as_ref().and_then(|p| p.for_tag(&r.tag, e.baseline.as_deref()));
-                    let key = if e.preview.is_some() && summary.is_none() { "" } else { key };
+                    let key = if e.preview.as_ref().is_none_or(|p| !p.permits(&r.tag)) { "" } else { key };
                     (key, format!("{}\n{}", summary.as_deref().unwrap_or("Not reviewed · Permissions unavailable"), r.news))
                 }
                 None => (key, r.news.clone()),
             };
-            rows.push(Version { name: format!("Version {number}"), day: self.clock.when(r.at, now), got: count(r.downloads), here: here == Some(n), news, key });
+            rows.push(Version { name: format!("Version {number}"), day: self.clock.when(r.at, now), got: r.downloads.map(count).unwrap_or_default(), here: here == Some(n), news, key });
             numbers.push(Some(number));
         }
-        let all = figures.filter(|f| f.total() > 0).map(|f| {
-            let (n, lately) = (f.total(), f.recent(self.clock.day(now)));
+        let all = figures.and_then(|f| f.total()).filter(|n| *n > 0).map(|n| {
+            let lately = figures.and_then(|f| f.recent(self.clock.day(now)));
             (count(n), format!("download{}{}", if n == 1 { "" } else { "s" }, lately.map_or(String::new(), |l| format!(", {l}"))))
         });
         // (nobody has counted one: then the rows say nothing of it either)
-        if all.is_none() {
+        if figures.and_then(|f| f.total()) == Some(0) {
             rows.iter_mut().for_each(|r| r.got.clear());
         }
         let why = self.gone.get(&app.repo.to_lowercase()).copied().or(self.why).filter(|_| self.follows(app));
-        let notes = made::note(self.kept.get(&app.repo).filter(|_| self.follows(app)).map_or(0, |f| f.at), why, now, &self.clock);
+        let mut notes = made::note(figures.filter(|_| app.indexed || self.follows(app)).map_or(0, |f| f.at),
+                                   why.filter(|_| !app.indexed), now, &self.clock);
+        match figures.map(|f| f.sample) {
+            Some(made::Sample::Truncated) => notes.push("Showing a partial download history".into()),
+            Some(made::Sample::Unknown) => notes.push("Download totals unavailable".into()),
+            _ => {}
+        }
         (Versions { app: app.name.clone(), all, rows, notes }, numbers)
     }
     /// A row of them was touched: it opens, or closes.
@@ -311,7 +344,7 @@ impl Front<'_> {
         self.store.message.clear();
         self.wrong = None;
         self.inspects(&app);
-        self.store.browse_versions(&entry);
+        self.store.request_number(&entry, &number);
         self.wants = Some((app.key.clone(), number.clone()));
         self.bringing = Some((app.key, number));
         Some(Ask::Close)

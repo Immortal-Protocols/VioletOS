@@ -48,7 +48,6 @@ pub enum SecurityKind {
     Internal,
     SecureHttps,
     InsecureHttp,
-    Downgraded,
     Error,
 }
 
@@ -58,6 +57,8 @@ pub struct ErrorInfo {
     pub url: String,
     pub reason: String,
     pub is_tls: bool,
+    /// Offer to open the same address over HTTP: Ladybird chose HTTPS, not the user or a link.
+    pub over_http: bool,
 }
 
 /// Extracted reader article kept per loaded page.
@@ -87,6 +88,8 @@ pub struct Tab {
     pub reader: Option<ReaderArticle>,
     pub reader_mode: bool,
     pub error: Option<ErrorInfo>,
+    /// The address was typed without `http://` or `https://`, so HTTPS was Ladybird's choice.
+    pub https_first: bool,
     /// Scroll offset in logical pixels (for start page, reader mode, or web page / SCALE).
     pub scroll: f32,
     pub back_stack: Vec<(Location, f32)>,
@@ -115,6 +118,7 @@ impl Tab {
             reader: None,
             reader_mode: false,
             error: None,
+            https_first: false,
             scroll: 0.0,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),

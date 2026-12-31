@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zlib
 
 HERE = Path(__file__).resolve().parent
@@ -97,6 +98,17 @@ class TestFwManifest(unittest.TestCase):
             self.assertEqual(len(merged), 3)
             blob = fw_manifest.build_manifest(wlan_tar, adsp_tar)
             self.assertEqual(len(blob), 16 + 3 * 184)
+
+            # A release starts pinned builds only, whatever TARs it was given.
+            with self.assertRaisesRegex(SystemExit, "not a build pinned"):
+                fw_manifest.build_manifest(wlan_tar, adsp_tar, pinned_only=True)
+            with self.assertRaisesRegex(SystemExit, "not a build pinned"):
+                fw_manifest.build_manifest(wlan_tar, None, pinned_only=True)
+            with mock.patch.object(fw_manifest, "PINNED_BUILDS", (*fw_manifest.PINNED_BUILDS, e)):
+                blob = fw_manifest.build_manifest(wlan_tar, adsp_tar, pinned_only=True)
+                self.assertEqual(struct.unpack_from("<4I", blob)[2:], (3, 0))
+                with self.assertRaisesRegex(SystemExit, "unpinned"):
+                    fw_manifest.build_manifest(wlan_tar, adsp_tar, allow_any_signed=True, pinned_only=True)
 
             # Corrupt modem.b00 relative to modem.mdt -> must reject.
             bad_tar = td / "bad.tar"

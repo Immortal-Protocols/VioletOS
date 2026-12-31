@@ -571,7 +571,7 @@ impl Rooms {
                 None
             }
             Act::AskUnpairAgent => {
-                self.ask("Unpair this Mac?", "Violet stops working until you pair one again.", "Unpair", Action::UnpairAgent);
+                self.ask("Unpair this Mac?", "This removes the Mac connection. You can pair again in Settings.", "Unpair", Action::UnpairAgent);
                 None
             }
             Act::VpnOpen => Some(Action::VpnOpen),

@@ -405,6 +405,12 @@ final class EmulatorProcessGuard {
 /// A checkout image needs the Mac's build tools. The signed app compiler's
 /// Python cannot load pip's lxml extension, and its linker uses a reduced SDK.
 enum CheckoutImageBuild {
+    // Pre-VSHM images can draw Home into RAM without ever connecting to the
+    // Mac display or command ring. Allow slow boots and compatible older builds.
+    static func needsUpdate(healthyForMs: Int, displayReady: Bool, guestReady: Bool) -> Bool {
+        healthyForMs >= 5000 && !displayReady && !guestReady
+    }
+
     static func run(repo: URL, log: URL) throws -> Int32 {
         let process = Process()
         process.currentDirectoryURL = repo
