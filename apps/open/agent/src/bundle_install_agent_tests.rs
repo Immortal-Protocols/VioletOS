@@ -9,9 +9,10 @@ struct Disk {
     max_piece: usize,
     pushes: usize,
     aborts: usize,
-    fail_write: bool,
-    review: Option<&'static str>,
+    withdrew_review: bool,
     finishes: usize,
+    finish_error: Option<&'static str>,
+    fail_write: bool,
 }
 fn bundle(size: usize) -> Vec<u8> {
     bundle_install::format::encode_with(
@@ -71,6 +72,7 @@ fn fake(a: &mut Agent, auto: bool) -> Arc<Mutex<Disk>> {
             return "ok\n".into();
         }
         if cmd.starts_with("install-app .bundle-end ") {
+            disk.finishes += 1;
             let words = cmd.split_whitespace().collect::<Vec<_>>();
             if disk.staged.len() != words[3].parse::<usize>().unwrap()
                 || secure::hex(&secure::sha256(&[&disk.staged])) != words[4]
@@ -78,14 +80,18 @@ fn fake(a: &mut Agent, auto: bool) -> Arc<Mutex<Disk>> {
             {
                 return "error download changed\n".into();
             }
-            disk.finishes += 1;
-            if let Some(answer) = disk.review {
-                return format!("error {answer}\n");
+            if let Some(reason) = disk.finish_error {
+                return format!("error {reason}\n");
             }
             disk.installed = disk.staged.clone();
             return "ok\n".into();
         }
-        if cmd.starts_with("install-app .bundle-abort ") {
+        if cmd.starts_with("install-app .bundle-abort ") || cmd.starts_with("install-app .bundle-withdraw ") {
+            if cmd.starts_with("install-app .bundle-withdraw ") {
+                let digest = secure::hex(&secure::sha256(&[&disk.staged]));
+                assert_eq!(cmd, format!("install-app .bundle-withdraw game {digest}"));
+                disk.withdrew_review = true;
+            }
             disk.staged.clear();
             disk.aborts += 1;
             return "ok\n".into();
@@ -93,6 +99,138 @@ fn fake(a: &mut Agent, auto: bool) -> Arc<Mutex<Disk>> {
         "ok\n".into()
     });
     disk
+}
+fn stage_game(a: &mut Agent, raw: &[u8]) {
+    a.on_json(begin(raw, "req"));
+    for (i, bytes) in raw.chunks(bundle_install::MAX_CHUNK).enumerate() {
+        a.on_record(&wire(i * bundle_install::MAX_CHUNK, bytes));
+    }
+}
+
+#[test]
+fn bundle_approval_retries_only_the_verified_finish_and_reports_success_once() {
+    let (mut a, rx, mut mac, _, _, _) = connected_agent();
+    let disk = fake(&mut a, false);
+    let raw = bundle(4096);
+    a.on_json(json!({"t":"staged_offer","offer_id":"req","kind":"app","target_name":"game","title":"Game"}));
+    a.handle_agent_cmd("offer_accept");
+    stage_game(&mut a, &raw);
+    drain_json(&rx, &mut mac);
+    disk.lock().unwrap().finish_error = Some("install approval pending");
+    a.on_json(end("req"));
+    let now = Instant::now();
+    // Delayed copies of the request, a chunk or the final control are inert.
+    a.on_json(begin(&raw, "req"));
+    a.on_record(&wire(0, &raw[..512]));
+    a.on_json(end("req"));
+    a.poll_bundle_install(now);
+    assert_eq!(disk.lock().unwrap().finishes, 1);
+    assert_eq!(a.staged_offer.as_ref().unwrap().state, "installing");
+    let msgs = drain_json(&rx, &mut mac);
+    assert_eq!(msgs, vec![json!({"t":"install_progress", "stream":true, "approval_pending":true,
+        "name":"game", "request":"req", "offset":raw.len()})]);
+    for (s, why) in [(1, "busy"), (4, "not allowed"), (61, "install approval pending")] {
+        disk.lock().unwrap().finish_error = Some(why);
+        a.poll_bundle_install(now + Duration::from_secs(s));
+    }
+    assert!(drain_json(&rx, &mut mac).is_empty());
+    assert_eq!(disk.lock().unwrap().installed, b"prior-installed");
+    disk.lock().unwrap().finish_error = None;
+    a.poll_bundle_install(now + Duration::from_secs(119));
+    a.on_json(end("req"));
+    assert!(a.bundle_install.is_none() && a.staged_offer.is_none());
+    let msgs = drain_json(&rx, &mut mac);
+    assert_eq!(msgs.iter().filter(|m| m["t"] == "installed").count(), 1);
+    assert!(msgs.iter().any(|m| m["t"] == "installed" && m["ok"] == true && m["request"] == "req"));
+    let d = disk.lock().unwrap();
+    assert_eq!((d.pushes, d.finishes, d.aborts), (raw.len().div_ceil(bundle_install::MAX_CHUNK), 5, 0));
+    assert_eq!(d.installed, raw);
+}
+
+#[test]
+fn bundle_approval_dismissal_or_disconnect_releases_the_upload() {
+    for event in ["dismiss", "clear", "disconnect", "cleared", "superseded", "reverted", "replace"] {
+        let (mut a, _, _, _, _, _) = connected_agent();
+        let disk = fake(&mut a, false);
+        a.on_json(json!({"t":"staged_offer","offer_id":"req","kind":"app","target_name":"game","title":"Game"}));
+        a.handle_agent_cmd("offer_accept");
+        stage_game(&mut a, &bundle(4096));
+        disk.lock().unwrap().finish_error = Some("install approval pending");
+        a.on_json(end("req"));
+        a.on_json(json!({"t":"clear_offer","offer_id":"stale"}));
+        a.on_json(json!({"t":"offer_status","offer_id":"stale","state":"cleared"}));
+        assert_eq!(a.staged_offer.as_ref().unwrap().offer_id, "req");
+        assert!(a.bundle_install.is_some());
+        match event {
+            "dismiss" => a.dismiss_staged_offer(),
+            "clear" => a.on_json(json!({"t":"clear_offer","offer_id":"req"})),
+            "disconnect" => a.on_net(link::Net::PeerDown),
+            "replace" => a.on_json(json!({"t":"staged_offer","offer_id":"next","kind":"app",
+                "supersedes":"req","target_name":"game","title":"Game"})),
+            state => a.on_json(json!({"t":"offer_status","offer_id":"req","state":state})),
+        }
+        assert!(a.bundle_install.is_none());
+        disk.lock().unwrap().finish_error = None;
+        a.on_json(end("req"));
+        a.poll_bundle_install(Instant::now() + Duration::from_secs(2));
+        if event == "replace" {
+            let next = a.staged_offer.as_ref().unwrap();
+            assert_eq!((next.offer_id.as_str(), next.state.as_str()), ("next", "ready"));
+            assert!(!next.accepted);
+        } else if event != "disconnect" {
+            assert!(a.staged_offer.is_none());
+        }
+        let d = disk.lock().unwrap();
+        assert_eq!((d.aborts, d.finishes), (1, 1));
+        assert!(d.withdrew_review);
+        assert!(d.staged.is_empty());
+        assert_eq!(d.installed, b"prior-installed");
+    }
+}
+
+#[test]
+fn bundle_approval_needs_an_explicit_pending_reply() {
+    for why in ["busy", "not allowed", "another install approval pending"] {
+        let (mut a, rx, mut mac, _, _, _) = connected_agent();
+        let disk = fake(&mut a, true);
+        stage_game(&mut a, &bundle(4096));
+        disk.lock().unwrap().finish_error = Some(why);
+        a.on_json(end("req"));
+        assert!(a.bundle_install.is_none());
+        assert_eq!(disk.lock().unwrap().aborts, 1);
+        assert!(!disk.lock().unwrap().withdrew_review);
+        assert!(drain_json(&rx, &mut mac).iter()
+            .any(|m| m["t"] == "installed" && m["ok"] == false && m["error"] == why));
+    }
+}
+
+#[test]
+fn bundle_approval_denial_expiry_and_cancel_never_commit() {
+    for why in ["install approval denied", "install approval expired", "cancelled"] {
+        let (mut a, rx, mut mac, _, _, _) = connected_agent();
+        let disk = fake(&mut a, true);
+        let raw = bundle(4096);
+        stage_game(&mut a, &raw);
+        disk.lock().unwrap().finish_error = Some("install approval pending");
+        a.on_json(end("req"));
+        let now = Instant::now();
+        a.poll_bundle_install(now + Duration::from_secs(119));
+        if why == "cancelled" {
+            a.on_json(json!({"t":"install_cancel","encoding":"vbdl1","name":"game","request":"req"}));
+        } else if why == "install approval denied" {
+            disk.lock().unwrap().finish_error = Some(why);
+            a.poll_bundle_install(now + Duration::from_millis(119_900));
+        }
+        disk.lock().unwrap().finish_error = None;
+        a.poll_bundle_install(now + Duration::from_secs(120));
+        assert!(a.bundle_install.is_none());
+        let msgs = drain_json(&rx, &mut mac);
+        assert!(msgs.iter().any(|m| m["t"] == "installed" && m["ok"] == false && m["error"] == why));
+        let d = disk.lock().unwrap();
+        assert_eq!(d.aborts, 1);
+        assert!(d.staged.is_empty());
+        assert_eq!(d.installed, b"prior-installed");
+    }
 }
 #[test]
 fn bundle_send_large_stop_and_wait_then_verified_success_only() {
@@ -247,7 +385,7 @@ fn pending_review_keeps_the_exact_upload_until_a_terminal_answer() {
         let (mut a, rx, mut mac, ..) = connected_agent();
         let disk = fake(&mut a, true);
         let raw = bundle(4096);
-        disk.lock().unwrap().review = Some("install approval pending");
+        disk.lock().unwrap().finish_error = Some("install approval pending");
         a.on_json(begin(&raw, "review"));
         for (i, part) in raw.chunks(14336).enumerate() {
             a.on_record(&wire(i * 14336, part));
@@ -269,8 +407,8 @@ fn pending_review_keeps_the_exact_upload_until_a_terminal_answer() {
             assert_eq!(d.staged, raw);
             assert_eq!(d.installed, b"prior-installed");
             match outcome {
-                "allow" => d.review = None,
-                "deny" => d.review = Some("install approval denied"),
+                "allow" => d.finish_error = None,
+                "deny" => d.finish_error = Some("install approval denied"),
                 _ => {}
             }
         }

@@ -288,11 +288,11 @@ class VioletEmuTests(unittest.TestCase):
                     stream.truncate(128 << 20)
                 args = ["ctl", "--socket", str(sock), "apps", "install", "notes", str(file)]
                 violet_emu.main(args)
-                self.assertEqual(seen_timeouts[-1], ("/v1/apps/install", 120.0))
+                self.assertEqual(seen_timeouts[-1], ("/v1/apps/install", 240.0))
                 with file.open("ab") as stream:
                     stream.write(b"x")
                 violet_emu.main(args)
-                self.assertEqual(seen_timeouts[-1], ("/v1/apps/install", 600.0))
+                self.assertEqual(seen_timeouts[-1], ("/v1/apps/install", 720.0))
                 violet_emu.main(["ctl", "--socket", str(sock), "os", "build-app", "home"])
                 violet_emu.main(["ctl", "--socket", str(sock), "apps", "build", "notes"])
                 violet_emu.main(["ctl", "--socket", str(sock), "os", "patch-initfs", "--remove", "apps/foo"])

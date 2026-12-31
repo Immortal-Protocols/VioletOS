@@ -104,6 +104,11 @@ mod imp {
         rw_w64(G2H_HDR_VA + G2H_OFF_LOG_HEAD, new_head);
     }
 
+    struct PendingApproval {
+        digest: [u8; 32],
+        until: u64,
+    }
+
     pub struct PendingInstall {
         began_ns: u64,
         name: String,
@@ -112,6 +117,7 @@ mod imp {
         written: u32,
         raw_elf: bool,
         replace: bool,
+        approval: Option<PendingApproval>,
     }
 
     pub struct Shm {
@@ -303,7 +309,12 @@ mod imp {
         pub fn shm_poll(&mut self) {
             let drained = self.shm_drain_cmds();
             self.shm.signalled = false;
-            self.shm_publish_telemetry(sys::now_ns(), drained > 0);
+            let now = sys::now_ns();
+            // A lost COMMIT reply leaves no host to release the staging slot.
+            if self.shm.pending_install.as_ref().and_then(|pi| pi.approval.as_ref()).is_some_and(|a| now >= a.until) {
+                self.shm_abort_install();
+            }
+            self.shm_publish_telemetry(now, drained > 0);
         }
 
         fn shm_sync_session(&mut self) -> bool {
@@ -311,6 +322,9 @@ mod imp {
             let ver = ro_u32(H2G_CMD_HDR_VA + H2G_OFF_VERSION);
             let sess = ro_u32(H2G_CMD_HDR_VA + H2G_OFF_SESSION);
             if magic != VSHM_MAGIC || ver != VSHM_VERSION || sess == 0 {
+                if self.shm.pending_install.as_ref().is_some_and(|pi| pi.approval.is_some()) {
+                    self.shm_abort_install();
+                }
                 self.app_api.retain_preview_session(None);
                 self.shm.large_response.reset_session();
                 return false;
@@ -682,6 +696,7 @@ mod imp {
                         written: 0,
                         raw_elf,
                         replace: cmd.flags & CMD_FLAG_REPLACE != 0,
+                        approval: None,
                     });
                     (0, cmd.arg0, 0, b"{\"ok\":true,\"stage\":\"begin\"}".to_vec())
                 }
@@ -700,6 +715,10 @@ mod imp {
                         self.shm.bulk_scratch = scratch;
                         return (-22, 0, 0, format_err_json("no active install"));
                     };
+                    if pi.approval.is_some() {
+                        self.shm.bulk_scratch = scratch;
+                        return (-16, 0, 0, format_err_json("install already in progress"));
+                    }
                     if !text.is_empty() && text != pi.name {
                         self.shm.bulk_scratch = scratch;
                         return (-22, 0, 0, format_err_json("chunk for another install"));
@@ -729,11 +748,17 @@ mod imp {
                     (0, (offset + len) as u32, 0, b"{\"ok\":true,\"stage\":\"chunk\"}".to_vec())
                 }
                 CMD_INSTALL_COMMIT => {
-                    // A late commit cannot consume a fresh BEGIN before its first chunk.
-                    if self.shm.pending_install.as_ref().is_some_and(|pi| pi.written == 0 && pi.total_len != 0) {
-                        return (-22, 0, 0, format_err_json("install has no data"));
+                    let wait = cmd.flags & CMD_FLAG_WAIT_APPROVAL != 0;
+                    if let Some(pi) = self.shm.pending_install.as_ref() {
+                        // A late commit cannot consume a fresh BEGIN before its first chunk.
+                        if pi.written == 0 && pi.total_len != 0 {
+                            return (-22, 0, 0, format_err_json("install has no data"));
+                        }
+                        if pi.approval.as_ref().is_some_and(|a| !wait || cmd.arg0 != pi.total_len || payload != a.digest) {
+                            return (-22, 0, 0, format_err_json("install commit changed"));
+                        }
                     }
-                    let Some(pi) = self.shm.pending_install.take() else {
+                    let Some(mut pi) = self.shm.pending_install.take() else {
                         return (-22, 0, 0, format_err_json("no active install"));
                     };
                     let total_len = if cmd.arg0 != 0 { cmd.arg0 } else { pi.written };
@@ -757,13 +782,29 @@ mod imp {
                             self.fs.local_mut(), &mut data::AppWindow, &pi.name, &pi.title,
                             total_len, &[], now, expected_sha, pi.total_len,
                         );
-                        if res.is_ok() {
-                            self.finish_app_change(&pi.name, false);
-                            (true, true)
-                        } else {
+                        if let Err(reason) = res {
+                            if !wait {
+                                // An older host can only send the whole update again.
+                                self.store.discard_preview_upload();
+                                return (-5, 0, 0, format_err_json("install commit failed"));
+                            }
+                            if reason == appstore::REVIEW_PENDING {
+                                if let (Some(digest), Some(review)) = (expected_sha, &self.store.review) {
+                                    pi.approval = Some(PendingApproval { digest, until: review.until });
+                                    self.shm.pending_install = Some(pi);
+                                    return (-115, 0, 0, format_err_json(reason));
+                                }
+                            }
                             self.store.abort_preview_upload();
-                            (false, false)
+                            let status = match reason {
+                                "install approval denied" => -13,
+                                "install approval expired" => -110,
+                                _ => -5,
+                            };
+                            return (status, 0, 0, format_err_json(reason));
                         }
+                        self.finish_app_change(&pi.name, false);
+                        (true, true)
                     };
                     if ok {
                         let resp = alloc::format!(

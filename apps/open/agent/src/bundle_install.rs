@@ -10,6 +10,8 @@ pub(crate) mod format;
 pub const MAX_CHUNK: usize = 64 << 10;
 pub const PROGRESS_RETRY: Duration = Duration::from_secs(2);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+const APPROVAL_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug)]
 pub struct Spec {
@@ -69,7 +71,7 @@ impl Spec {
 pub trait Backend {
     fn push(&mut self, spec: &Spec, offset: u32, data: &[u8]) -> Result<(), String>;
     fn finish(&mut self, spec: &Spec) -> Result<(), String>;
-    fn abort(&mut self, spec: &Spec);
+    fn abort(&mut self, spec: &Spec, reviewing: bool);
 }
 
 pub enum Finish { Committed, Pending }
@@ -82,6 +84,7 @@ pub struct Transfer {
     failed: bool,
     review_started: Option<Instant>,
 }
+
 impl Transfer {
     pub fn new(spec: Spec, now: Instant) -> Self {
         Self {
@@ -96,7 +99,7 @@ impl Transfer {
     pub fn expired(&self, now: Instant) -> bool {
         match self.review_started {
             // Match the trusted installer's review lifetime. Retries never extend it.
-            Some(start) => now.saturating_duration_since(start) >= Duration::from_secs(120),
+            Some(start) => now.saturating_duration_since(start) >= APPROVAL_TIMEOUT,
             None => now.saturating_duration_since(self.touched) >= IDLE_TIMEOUT,
         }
     }
@@ -104,7 +107,7 @@ impl Transfer {
         self.review_started.is_some()
     }
     pub fn review_due(&self, now: Instant) -> bool {
-        self.reviewing() && now.saturating_duration_since(self.reported) >= Duration::from_secs(1)
+        self.reviewing() && now.saturating_duration_since(self.reported) >= APPROVAL_POLL
     }
     /// Reannounce durable progress if the peer stopped sending. A progress
     /// retry never extends the deadline, acknowledges new bytes or commits.
@@ -178,7 +181,7 @@ impl Transfer {
             backend.finish(&self.spec)
         };
         if let Err(why) = result {
-            if why == "install approval pending" {
+            if why == "install approval pending" || (self.reviewing() && matches!(why.as_str(), "busy" | "not allowed")) {
                 // Runtime retained the verified upload. Only retry the same finish,
                 // never replay bytes or publish a receipt before Display approves.
                 self.review_started.get_or_insert(now);
@@ -192,7 +195,7 @@ impl Transfer {
     }
     pub fn abort(&mut self, backend: &mut dyn Backend) {
         if !self.failed {
-            backend.abort(&self.spec);
+            backend.abort(&self.spec, self.reviewing());
             self.failed = true;
         }
     }
@@ -228,7 +231,7 @@ mod tests {
             self.committed = self.bytes.clone();
             Ok(())
         }
-        fn abort(&mut self, _: &Spec) {
+        fn abort(&mut self, _: &Spec, _: bool) {
             self.bytes.clear();
             self.aborts += 1;
         }

@@ -75,7 +75,7 @@ enum AppBundleDelivery {
     /// only an actually issued chunk boundary may advance the acknowledged prefix.
     struct Stream {
         struct Chunk { let offset: Int; let bytes: Data }
-        enum Action { case chunks([Chunk]), finish }
+        enum Action { case chunks([Chunk]), finish, waitForApproval }
         static let window = 4
         let bytes: Data
         let piece: Int
@@ -119,13 +119,21 @@ enum AppBundleDelivery {
         let request: UUID
         let phone: String
         var stream: Stream
+        private(set) var waitingForApproval = false
+
         mutating func progress(_ packet: [String: Any], phone: String?) -> Stream.Action? {
             guard packet["name"] as? String == name, phone == self.phone, packet["stream"] as? Bool == true,
                   (packet["request"] as? String).flatMap(UUID.init(uuidString:)) == request,
-                  let offset = packet["offset"] as? Int else { return nil }
+                  let offset = packet["offset"] as? Int, !waitingForApproval, !stream.cancelled else { return nil }
+            if packet["approval_pending"] as? Bool == true {
+                // Only a verified finish can start the owner's one approval window.
+                guard stream.finished, offset == stream.bytes.count else { return nil }
+                waitingForApproval = true
+                return .waitForApproval
+            }
             // A retry of the final durable ACK recovers a lost finish control
             // packet. Only an installed receipt completes the pending request.
-            if packet["retry"] as? Bool == true, stream.finished, !stream.cancelled, offset == stream.bytes.count {
+            if packet["retry"] as? Bool == true, stream.finished, offset == stream.bytes.count {
                 return .finish
             }
             return stream.acknowledge(offset)

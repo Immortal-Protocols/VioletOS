@@ -243,16 +243,23 @@ Python, VGZ1, overlay or full-system install behavior or limits.
   the final progress acknowledgement. Only successful runtime whole-archive
   verification and commit produce `installed: { ok: true }`. Receipt `sha256`
   remains the complete VBDL1 archive digest, not the executable's digest.
+- Update approval: if the runtime asks the owner, the phone sends
+  `install_progress` with `approval_pending: true` at the final offset. The Mac
+  waits once for the same request's receipt. The phone retries only the verified
+  finish for up to 120 seconds. Denial, cancellation or expiry leaves the old app
+  installed. No app bytes are sent again.
 - Cancel: `install_cancel` with the same encoding and exact name/request. Stale
   finish/cancel messages do not affect a different transfer or a legacy install.
-  Disconnect, new session, replacement transfer, cancellation and 60 seconds
-  without a chunk abort staged data. No resume is implied.
+  Disconnect, new session, replacement transfer or cancellation abort staged
+  data. The 60-second idle limit applies while receiving chunks.
 
 The receiver reuses the runtime bundle parser, 512 MiB bundle bound, 4 MiB metadata
 bound, 64 KiB Storage window, `.bundle-chunk`, `.bundle-end` verified finish and
-`.bundle-abort`. It retains no whole-payload buffer. Existing protected-release
-checks remain authoritative: this ordinary install route cannot downgrade a
-protected release. Prior installed bytes and saves remain untouched until commit.
+`.bundle-abort`. While the approval prompt covers the screen, the image Agent
+can withdraw only its matching staged update with `.bundle-withdraw NAME SHA256`.
+This cannot authorize or commit an update. The receiver retains no whole-payload
+buffer. This ordinary install route cannot downgrade a protected release.
+Prior installed bytes and saves remain untouched until commit.
 
 This work is isolated from release integration. The Mac must still satisfy its
 existing artifact proof and simulator/physical-target rules; the phone capability

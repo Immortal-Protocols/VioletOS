@@ -357,6 +357,60 @@ fn preview_checks_capacity_before_reading_and_rechecks_after_an_intervening_inst
 }
 
 #[test]
+fn preview_keeps_one_verified_update_until_the_owner_answers() {
+    let (mut medium, mut fs, mut store) = plain(4096);
+    put(&mut store, &mut fs, &mut medium, "demo", b"old").unwrap();
+    let prior = store.entries[0].artifact;
+    let bytes = bundle::encode("main", "caps: camera", &[("main", 0o755, b"new")]).unwrap();
+    let size = bytes.len() as u32;
+    let mut send = |s: &mut appstore::Store, start: bool| {
+        if start {
+            s.push_preview_bundle(&mut fs, &mut medium, "demo", "New", 0, &bytes, 1, None, size)?;
+        }
+        s.push_preview_bundle(&mut fs, &mut medium, "demo", "New", size, &[], 1, Some(sha256(&bytes)), size)
+    };
+    assert_eq!(send(&mut store, true), Err(appstore::REVIEW_PENDING));
+    assert_eq!(send(&mut store, false), Err(appstore::REVIEW_PENDING));
+    store.review.as_mut().unwrap().answer = Some(false);
+    assert_eq!(send(&mut store, false), Err("install approval denied"));
+    assert_eq!(store.entries[0].artifact, prior);
+
+    assert_eq!(send(&mut store, true), Err(appstore::REVIEW_PENDING));
+    store.abort_preview_upload();
+    assert!(store.review_stale(0));
+    store.expire_review();
+    assert_eq!(send(&mut store, true), Err(appstore::REVIEW_PENDING));
+    // An old Preview discards its bytes, then sends the same update again.
+    store.discard_preview_upload();
+    store.review.as_mut().unwrap().answer = Some(true);
+    assert_eq!(send(&mut store, true), Ok(true));
+    assert_eq!(store.entries[0].title, "New");
+}
+
+#[test]
+fn only_the_matching_paired_update_can_withdraw_its_question() {
+    let (mut medium, mut fs, mut store) = plain(4096);
+    put(&mut store, &mut fs, &mut medium, "demo", b"old").unwrap();
+    let prior = store.entries[0].artifact;
+    let bytes = bundle::encode("main", "caps: camera", &[("main", 0o755, b"new")]).unwrap();
+    let size = bytes.len() as u32;
+    for cancel in [true, false] {
+        store.push_bundle_chunk(&mut fs, &mut medium, "demo", "Demo", 0, &bytes, 1).unwrap();
+        assert_eq!(store.push_bundle_finish_verified(&mut fs, &mut medium, "demo", size, sha256(&bytes), 1),
+                   Err(appstore::REVIEW_PENDING));
+        store.withdraw_bundle_review("other", sha256(&bytes));
+        store.withdraw_bundle_review("demo", [0; 32]);
+        assert!(!store.review_stale(0));
+        assert_eq!(store.preflight_bundle(&fs, "demo", size), Err(appstore::InstallError::Busy));
+        if cancel { store.withdraw_bundle_review("demo", sha256(&bytes)); }
+        assert!(store.review_stale(if cancel { 0 } else { 120_000_000_000 }));
+        store.expire_review();
+        assert_eq!(store.preflight_bundle(&fs, "demo", size), Ok(()));
+        assert_eq!(store.entries[0].artifact, prior);
+    }
+}
+
+#[test]
 fn preview_refuses_a_github_bound_app_before_upload() {
     let (mut medium, mut fs, mut store) = plain(4096);
     let body = b"VVT1\x01\0\0\0\0\0\0\0\0\0\0\0";

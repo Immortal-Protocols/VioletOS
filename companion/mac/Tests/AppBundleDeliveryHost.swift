@@ -36,6 +36,9 @@ import Foundation
         precondition(pending.progress(packet(0), phone: "phone-b") == nil)
         precondition(pending.progress(packet(0, id: UUID()), phone: "phone-a") == nil)
         precondition(pending.progress(packet(1), phone: "phone-a") == nil)
+        var approval = packet(data.count)
+        approval["approval_pending"] = true
+        precondition(pending.progress(approval, phone: "phone-a") == nil)
         var received = Data(), acknowledgements = 0, finished = false
         var maxOutstanding = 0
         var action = pending.progress(packet(0), phone: "phone-a")!
@@ -73,11 +76,26 @@ import Foundation
             case .finish:
                 precondition(received.count == data.count)
                 finished = true
+            case .waitForApproval: fatalError("ordinary ACK started approval")
             }
         }
         precondition(received == data && AppBundleDelivery.hash(received) == digest)
         precondition(maxOutstanding == min(4, acknowledgements))
         precondition(pending.stream.finished && pending.progress(packet(data.count), phone: "phone-a") == nil)
+        var stale = approval
+        stale["request"] = UUID().uuidString
+        precondition(pending.progress(stale, phone: "phone-a") == nil)
+        precondition(pending.progress(approval, phone: "phone-b") == nil)
+        var short = approval
+        short["offset"] = 0
+        precondition(pending.progress(short, phone: "phone-a") == nil)
+        precondition(!pending.waitingForApproval)
+        guard case .waitForApproval? = pending.progress(approval, phone: "phone-a") else { fatalError("approval ignored") }
+        precondition(pending.waitingForApproval)
+        precondition(pending.progress(approval, phone: "phone-a") == nil, "duplicate extended the deadline")
+        var late = packet(data.count)
+        late["retry"] = true
+        precondition(pending.progress(late, phone: "phone-a") == nil, "retry repeated finish during review")
         // Drop the ready and every burst-tail ACK once, as during a path
         // handoff. Periodic receiver progress must continue the same bytes.
         var recovering = AppBundleDelivery.Pending(name: "dead-west", request: request, phone: "phone-a", stream: stream)
@@ -94,6 +112,7 @@ import Foundation
                     recovered.append(chunk.bytes)
                 }
             case .finish: recoveredFinish = true
+            case .waitForApproval: fatalError("retry started approval")
             }
         }
         precondition(recovered == data)

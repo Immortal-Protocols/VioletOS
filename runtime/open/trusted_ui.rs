@@ -1044,7 +1044,7 @@ impl Runtime {
     fn install_prompt(&mut self, now: u64) {
         let gone = core::mem::take(&mut st().install_gone);
         if self.store.review_stale(now) {
-            if self.store.review.take().is_some_and(|r| r.shown && r.answer.is_none()) {
+            if self.store.expire_review().is_some_and(|r| r.shown && r.answer.is_none()) {
                 call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(INSTALL_PID));
             }
             return;

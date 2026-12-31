@@ -621,6 +621,9 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         // Home or in Settings, and not on a locked phone)
         ("uninstall", Some("undo")) if c.home || c.settings => NOT_LOCKED | HOME | SYSTEM,
         ("install-app", Some(".undo")) => return if c.locked { Err("error locked\n") } else { Ok(()) },
+        // The image Agent can withdraw a transfer while its question covers the
+        // screen. Chunks and commits still require an unobstructed display.
+        ("install-app", Some(".bundle-withdraw")) if c.opener && !c.home && !c.edge && !c.usb => SYSTEM,
         ("uninstall", _) if c.home => return if c.front && !c.locked && !c.covered { Ok(()) } else { Err("error not allowed\n") },
         ("screen-access", Some("on" | "off")) => return if c.settings && c.front && !c.locked { Ok(()) } else { Err("error not allowed\n") },
         ("screen-share", Some("stop")) => FRONT | SYSTEM | USB,
