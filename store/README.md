@@ -190,6 +190,17 @@ and [scheduled workflow inactivity](https://docs.github.com/en/actions/reference
 The installer still resolves and verifies the downloaded artifact and its
 actual manifest. Listing metadata cannot grant an update or a capability.
 
+### Selecting a phone release
+
+For indexed apps the phone lists versions locally. Selecting a version
+looks up the exact signed tag by numeric repository ID, checks the live
+asset and policy, then resolves that tag to a commit. This takes two GitHub
+API requests for a lightweight tag and one more for each annotated tag
+object. It works for retained Reviewed releases outside the latest eight.
+A missing or changed release fails the selection. The subsequent install
+still rechecks the tag, ownership, release and artifact. Repositories added
+by URL without a signed listing keep the live version list.
+
 ### Additive schema 1 fields
 
 The signed catalogue includes repository topics, primary language, push

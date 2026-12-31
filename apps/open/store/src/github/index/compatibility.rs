@@ -90,7 +90,7 @@ impl Preview {
         !self.blocked.contains_key(&r.url)
     }
 
-    pub(in crate::github) fn by_tag(&self, tag: &str) -> Option<&Release> {
+    pub fn by_tag(&self, tag: &str) -> Option<&Release> {
         self.choices
             .iter()
             .find(|(r, status)| r.tag == tag && *status != "Revoked" && self.available(r))

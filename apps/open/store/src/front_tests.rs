@@ -852,7 +852,7 @@ fn a_version_that_is_asked_for_comes_by_itself() {
     };
     app.leads(&f, "dead-west@1.0");
     assert_eq!((app.scr(), says(&mut app), app.store.fetching.len()), (Scr::App(no(&app, "Dead West")), "Installing".into(), 0), "its versions are asked for first");
-    let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), result: Ok(vec![of("v1.1"), of("v1.0")]) });
+    let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), tag: None, result: Ok(vec![of("v1.1"), of("v1.0")]) });
     app.poll(&f);
     assert!(app.store.fetching.contains_key(&key) && says(&mut app) == "Installing");
     // it is here
@@ -868,7 +868,7 @@ fn a_version_that_is_asked_for_comes_by_itself() {
     assert_eq!(says(&mut app), "Update");
     // the newer one is asked for, and does not come: it is still to be had
     app.leads(&f, "dead-west@1.1");
-    let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), result: Ok(vec![of("v1.1"), of("v1.0")]) });
+    let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), tag: None, result: Ok(vec![of("v1.1"), of("v1.0")]) });
     app.poll(&f);
     let _ = app.store.worker_tx.send(WorkerMsg::InstallDone(crate::github::InstallOutcome::Error { key: key.clone(), message: "Network error: timed out".into() }));
     app.poll(&f);
@@ -879,7 +879,7 @@ fn a_version_that_is_asked_for_comes_by_itself() {
     // one that is not there any more, and no answer: the key says why
     for (result, why) in [(Ok(vec![of("v1.1")]), "Not on GitHub any more"), (Err("Network error: timed out".to_string()), "No connection")] {
         app.leads(&f, "dead-west@0.9");
-        let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), result });
+        let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), tag: None, result });
         app.poll(&f);
         assert_eq!((says(&mut app), app.store.fetching.len()), (why.into(), 0));
         app.wrong_for_test("");
@@ -887,7 +887,7 @@ fn a_version_that_is_asked_for_comes_by_itself() {
     // a page that is left wants nothing any more; and without a number it is the page alone
     app.leads(&f, "dead-west@1.0");
     app.close(&f);
-    let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), result: Ok(vec![of("v1.0")]) });
+    let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), tag: None, result: Ok(vec![of("v1.0")]) });
     app.poll(&f);
     assert!(app.store.fetching.is_empty());
     app.leads(&f, "dead-west");

@@ -123,7 +123,7 @@ pub enum InstallOutcome {
 
 pub enum WorkerMsg {
     Catalog(Result<Vec<RemoteRepo>, String>),
-    Versions { key: String, result: Result<Vec<versions::Version>, String> },
+    Versions { key: String, tag: Option<String>, result: Result<Vec<versions::Version>, String> },
     InstallProgress { key: String, stage: InstallStage },
     InstallDone(InstallOutcome),
     /// What is on the phone, read on a thread of its own: the how manieth reading it is.
@@ -1851,14 +1851,14 @@ pub fn take_back(pkg_id: &str, receipt: Option<&versions::Receipt>) -> bool {
     true
 }
 
-pub fn spawn_versions(tx: Sender<WorkerMsg>, key: String, repo: String, pkg: String, preview: Option<index::Preview>) {
+pub fn spawn_versions(tx: Sender<WorkerMsg>, key: String, repo: String, pkg: String, selected: Option<(index::Preview, String)>) {
     // (a test asks nobody: it says itself what came)
     if cfg!(test) {
         return;
     }
     std::thread::spawn(move || {
-        let result = versions::fetch_versions(&repo, &pkg, preview.as_ref());
-        let _ = tx.send(WorkerMsg::Versions { key, result });
+        let result = versions::fetch_versions(&repo, &pkg, selected.as_ref().map(|(p, tag)| (p, tag.as_str())));
+        let _ = tx.send(WorkerMsg::Versions { key, tag: selected.map(|(_, tag)| tag), result });
     });
 }
 
