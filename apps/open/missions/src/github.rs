@@ -839,6 +839,16 @@ pub fn spawn_leaderboard_fetch(tx: Sender<FetchMsg>) {
 mod tests {
     use super::*;
 
+    /// Here `violet` is built as an app's release has it, not as its own tests
+    /// do: the environment must not be able to answer for a server.
+    #[test]
+    fn an_apps_https_ignores_fake_replies() {
+        std::env::set_var("VIOLET_FAKE_HTTP", "forged");
+        let r = violet::http::get("https://127.0.0.1:1/", &[]);
+        std::env::remove_var("VIOLET_FAKE_HTTP");
+        assert!(r.is_err(), "answered from VIOLET_FAKE_HTTP");
+    }
+
     #[test]
     fn parses_issues_skips_pull_requests_and_extracts_labels() {
         let sample = br###"[

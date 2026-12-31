@@ -38,8 +38,8 @@ enum Input {
     Hci(Vec<u8>),
     /// The controller is off (or went off).
     HciDown,
-    /// The difference between the network's clock and ours, in milliseconds.
-    Clock(i64),
+    /// The system set its clock from the network.
+    Clock,
 }
 
 struct Peer {
@@ -76,7 +76,7 @@ struct App {
     lines: Vec<Line>,
     seen: VecDeque<String>,
     assembler: proto::Assembler,
-    /// Milliseconds to add to the local clock; set from HTTPS or a peer.
+    /// Milliseconds to add to the system's clock: a peer's lead, until the system has the time.
     offset: i64,
     clock_known: bool,
     down: bool,
@@ -125,7 +125,7 @@ fn now_ms() -> u64 {
 impl App {
     fn new(studio: bool, city: usize) -> Self {
         Self {
-            host: ble::Host::new("VioletOS"),
+            host: ble::Host::new(),
             me: None,
             nickname: String::new(),
             peers: HashMap::new(),
@@ -158,6 +158,11 @@ impl App {
 
     fn clock(&self) -> u64 {
         (now_ms() as i64 + self.offset) as u64
+    }
+    /// The system has the time: it counts, not what a peer said before.
+    fn system_clock(&mut self) {
+        self.offset = 0;
+        self.clock_known = true;
     }
     fn seconds(&self) -> i64 {
         (self.clock() / 1000) as i64
@@ -281,7 +286,7 @@ impl App {
         if p.sender == me.id {
             return;
         }
-        // The first peer's clock sets ours if the network could not.
+        // The first peer's clock sets ours while the system does not have the time.
         if !self.clock_known && matches!(p.kind, proto::ANNOUNCE | proto::MESSAGE) {
             self.offset = p.timestamp as i64 - now_ms() as i64;
             self.clock_known = true;
@@ -760,31 +765,6 @@ fn store(s: &[u8; 32], n: &[u8; 32], nick: &str) {
     }
 }
 
-/// The network's time, from an HTTPS server's Date header ("Wed, 25 Nov 2026 18:04:05 GMT").
-fn network_clock() -> Option<i64> {
-    let before = now_ms();
-    let r = violet::http::get("https://www.google.com/generate_204", &[]).ok()?;
-    let date = r.header("date")?;
-    let p: Vec<&str> = date.split_whitespace().collect();
-    let (day, month, year, time) = (p.get(1)?.parse::<i64>().ok()?, *p.get(2)?, p.get(3)?.parse::<i64>().ok()?, p.get(4)?);
-    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].iter().position(|m| *m == month)? as i64 + 1;
-    let t: Vec<i64> = time.split(':').filter_map(|x| x.parse().ok()).collect();
-    if t.len() != 3 {
-        return None;
-    }
-    // Days from the civil date (Howard Hinnant's algorithm).
-    let (y, m) = if month <= 2 { (year - 1, month + 9) } else { (year, month - 3) };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * m + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    let secs = days * 86400 + t[0] * 3600 + t[1] * 60 + t[2];
-    // The server's second began somewhere in the request: take its middle.
-    let local = (before + now_ms()) / 2;
-    Some(secs * 1000 + 500 - local as i64)
-}
-
 /// (Mac host only) A conversation to draw instead of the radio's: `peer<TAB>name` and
 /// `said<TAB>who (me for yours)<TAB>seconds since 1970<TAB>words`, one a line
 /// (tools/faceplate_scenes_messages_owner.py draws the design's owner-messages with it).
@@ -829,13 +809,10 @@ fn main() {
     if fixed.is_none() {
         let t = tx.clone();
         std::thread::spawn(move || {
-            for _ in 0..20 {
-                if let Some(offset) = network_clock() {
-                    let _ = t.send(Input::Clock(offset));
-                    return;
-                }
+            while violet::time::network_time().is_none() {
                 std::thread::sleep(Duration::from_secs(15));
             }
+            let _ = t.send(Input::Clock);
         });
     }
 
@@ -952,10 +929,9 @@ fn main() {
                     app.down = true;
                     dirty = true;
                 }
-                Input::Clock(offset) => {
-                    println!("bitchat: clock set from the network (offset {offset} ms)");
-                    app.offset = offset;
-                    app.clock_known = true;
+                Input::Clock => {
+                    println!("bitchat: the system has the time");
+                    app.system_clock();
                     dirty = true;
                 }
             }
@@ -972,7 +948,7 @@ fn main() {
             // Start over now and then: Radio may have the chip running by now
             // (or it restarted the controller, which forgets everything).
             retried = Instant::now();
-            app.host = ble::Host::new("VioletOS");
+            app.host = ble::Host::new();
             app.me = None;
             app.entropy.clear();
             app.peers.clear();
@@ -990,6 +966,28 @@ mod tests {
     use super::*;
     use violet::device::{KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, TEXT};
     use violet::keyboard::{Key as SystemKey, Page};
+
+    #[test]
+    fn a_peers_clock_serves_only_until_the_system_has_the_time() {
+        let mut app = App::new(true, 0);
+        app.me = Some(proto::Identity::new(&[1; 32], &[2; 32]));
+        let peer = proto::Identity::new(&[3; 32], &[4; 32]);
+        let hour = 3_600_000;
+        app.packet(1, &peer.announce("ann", now_ms() + hour).encode());
+        assert!(app.clock_known && (app.offset - hour as i64).abs() < 5_000, "{}", app.offset);
+        app.system_clock();
+        assert!(app.clock().abs_diff(now_ms()) < 5_000);
+        // A later peer does not move it.
+        app.packet(1, &peer.announce("ann", now_ms() + hour).encode());
+        assert_eq!(app.offset, 0);
+    }
+
+    /// The program asks no server for anything, so it is not given the network.
+    #[test]
+    fn the_manifest_asks_for_bluetooth_alone() {
+        let caps: Vec<&str> = include_str!("../manifest.txt").lines().filter_map(|l| l.strip_prefix("caps:")).collect();
+        assert_eq!(caps, [" hci"]);
+    }
 
     #[test]
     fn hardware_emoji_search_cannot_edit_or_send_the_draft() {
