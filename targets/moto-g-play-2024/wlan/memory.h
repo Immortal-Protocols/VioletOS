@@ -138,9 +138,48 @@ struct FgIpaHandoff {
 #define FG_IPA_SMMU_L2_PA      0xc690d000u
 #define FG_IPA_SMMU_L3_IMEM_PA 0xc690e000u
 #define FG_IPA_SMMU_L3_DMA_PA  0xc690f000u
+/* One zeroed L1 table: the Stage-1 tables of the IPA's WLAN and uC streams
+ * (0x141, 0x142), which translate nothing. Clear of audio 0xc6900000..2fff
+ * and camera 0xc6904000..5fff (loader/speaker_dma.rs). */
+#define FG_IPA_SMMU_EMPTY_L1_PA 0xc6903000u
+/* qcom,additional-mapping of the stock ipa_smmu_ap node: IMEM, 1:1. */
+#define FG_IPA_IMEM_PA         0x0c123000u
+#define FG_IPA_IMEM_BYTES      0x00002000u
 #define FG_IPA_FW_PA           0x55600000u
 #define FG_IPA_FW_BYTES        0x00010000u
 #define FG_IPA_PAS_ID          15u
+
+/* The loader's record of how it confined the IPA's three SMMU streams
+ * (loader/ipa_smmu.h), right after FgIpaHandoff and before the GPU votes
+ * at 2172. Radio starts the IPA only with status FG_IPA_SMMU_CONFINED; the
+ * supervisor's USB status reports it and each bank's fault registers. */
+#define FG_IPA_SMMU_HANDOFF_MAGIC  0x554d5349u /* "ISMU" */
+#define FG_IPA_SMMU_HANDOFF_OFFSET 2152u
+enum FgIpaSmmuStatus {
+    FG_IPA_SMMU_NOT_RUN   = 0u, /* no record: the loader never got there */
+    FG_IPA_SMMU_CONFINED  = 1u, /* all three streams behind their own Stage-1 bank */
+    FG_IPA_SMMU_BAD_SMMU  = 2u, /* ID registers or sCR0 not the ones these banks assume */
+    FG_IPA_SMMU_CLAIMED   = 3u, /* a stream already has a match entry: not ours to change */
+    FG_IPA_SMMU_NO_SMR    = 4u, /* fewer than three free stream match entries */
+    FG_IPA_SMMU_NO_BANK   = 5u, /* fewer than three free context banks */
+    FG_IPA_SMMU_BANK_FAIL = 6u, /* a bank did not keep its translation settings */
+    FG_IPA_SMMU_SMR_FAIL  = 7u, /* a stream match entry did not keep its value */
+};
+struct FgIpaSmmuHandoff {
+    uint32_t magic;
+    uint32_t status;  /* enum FgIpaSmmuStatus */
+    uint32_t banks;   /* context bank of 0x140 | 0x141 << 8 | 0x142 << 16 */
+    uint32_t smrs;    /* stream match entry, packed the same way */
+};
+_Static_assert(FG_IPA_HANDOFF_OFFSET + sizeof(struct FgIpaHandoff) <= FG_IPA_SMMU_HANDOFF_OFFSET,
+               "IPA SMMU record overlaps FgIpaHandoff");
+_Static_assert(FG_IPA_SMMU_HANDOFF_OFFSET + sizeof(struct FgIpaSmmuHandoff) <= 2172u,
+               "IPA SMMU record overlaps the GPU votes (gpu_votes.h)");
+
+static inline int fg_ipa_smmu_confined(const volatile struct FgIpaSmmuHandoff *h)
+{
+    return h->magic == FG_IPA_SMMU_HANDOFF_MAGIC && h->status == FG_IPA_SMMU_CONFINED;
+}
 
 /* Strictly read-only loader snapshot staging area for MPSS `/readwrite/` files
  * (`persist` ext4 `/rfs/msm/mpss/...` + `/rfs/shared/...`, optional non-blank `hob`/`dhob`

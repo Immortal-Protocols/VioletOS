@@ -480,6 +480,26 @@ Measured on November 30, 2026 on ZY22N3S4JG (RAM trials with `fastboot boot`), a
 - **Window.** Open apps' sockets have 64 KiB receive rings here too (`wide_sockets` in [net.rs](../../runtime/open/net.rs), `VIOLET_WIDE_SOCKETS` for Radio's [sockets.c](../moto-g-pure/ip/sockets.c) and lwIP's window). The 0x24d000-byte region sits in clean DRAM at `0xc4000000` (`FG_PA_NET`, below the scratch region), mapped by the first rows of `fg_ram_devices`, and the [loader](loader/loader.c) zeroes it at every boot so no slot of an earlier boot survives. With it the round trip grows to 10-15 ms with no loss: frames now queue in Radio's own receive path rather than on the air.
 - **802.11n** (HT20 in the vdev's channel and the peer's WMI_PEER_ASSOC: QoS and HT flags, MCS 0-7, the short guard interval, values from Linux's ath10k) was tried at both windows: 21.7-23.8 Mbps at 16 KiB and 36.7-37.0 Mbps at 64 KiB, below legacy rates each time, so it is not in this build. The firmware handles block-ack sessions itself.
 
+### IPA SMMU confinement
+
+The cellular data engine (IPA) has three `apps_smmu` streams. The loader puts each one behind its own Stage-1 context bank ([ipa_smmu.h](loader/ipa_smmu.h)). No stream is left in bypass.
+
+| Stream | Stock DT node | Mapped | Evidence |
+| --- | --- | --- | --- |
+| `0x140` | `ipa_smmu_ap` | IMEM `0x0c123000`+8 KiB 1:1; IOVA `0x10000000`+512 KiB to `0xc6980000`; read/write, never executable | DT `qcom,additional-mapping`; every ring, buffer and table address in [ipa_gsi.c](wlan/ipa_gsi.c) is an IOVA in that window |
+| `0x141` | `ipa_smmu_wlan` | nothing | The DT node has no pool and no fixed mapping. Linux maps into it only for WLAN offload (WDI) pipes, which Violet does not use. Wi-Fi DMA uses streams `0x1a0`/`0x1a1`. |
+| `0x142` | `ipa_smmu_uc` | nothing | The DT node has only an IOVA pool (`0x40400000`+`0x1fc00000`), filled only for uC offloads Violet does not use. `QMI_IPA_INIT_DRIVER` carries IPA SRAM offsets only. `ipa_fws` loads into GSI IRAM (`0x05808000`) and sequencer RAM (`0x0585e000`), not DDR. |
+
+If the loader cannot confine all three streams, it undoes everything it wrote and leaves the streams unmatched (`sCR0.USFCFG` faults them). It does not start `ipa_fws`. Radio then refuses to start the IPA and logs `cellular: IPA off, SMMU not confined`. Cellular data stays off; Wi-Fi is unaffected.
+
+`fogona-host status` reports:
+
+- `ipa_smmu`: the banks (`0x140 | 0x141 << 8 | 0x142 << 16`) in the high word and the status in the low word. 1 means confined; 2 to 7 are the failure reasons in `FgIpaSmmuStatus`, [memory.h](wlan/memory.h).
+- `ipa_cb_14N`: one line per stream, holding the bank, the FSR and FSYNR0.
+- `ipa_far_14N`: the first faulting IOVA, present only when that FSR is nonzero.
+
+Any fault on `0x141` or `0x142`, or on `0x140` outside its two windows, names a missing range. The supervisor maps context banks 4 to 47 read-only for this.
+
 ### Kernel console freeze
 
 The kernel in every image is now built without a console
