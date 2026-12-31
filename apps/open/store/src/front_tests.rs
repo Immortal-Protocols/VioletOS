@@ -138,7 +138,7 @@ fn phones(page: &Page) -> Vec<(f32, f32, String)> {
     page.put.iter().filter_map(|p| if let El::Phone { first, .. } = &p.el { Some((p.x, p.y, first.clone())) } else { None }).collect()
 }
 fn figures(downloads: &[u64], days: &[(i64, u64)]) -> Figures {
-    let releases = downloads.iter().enumerate().map(|(i, n)| Release { tag: format!("v1.{}", downloads.len() - 1 - i), at: 1_797_753_600 - i as i64 * 86_400, downloads: *n, ..Release::default() }).collect();
+    let releases = downloads.iter().enumerate().map(|(i, n)| Release { tag: format!("v1.{}", downloads.len() - 1 - i), at: 1_797_753_600 - i as i64 * 86_400, downloads: Some(*n), ..Release::default() }).collect();
     Figures { releases, size: if downloads.is_empty() { 0 } else { 1_400_000 }, days: days.to_vec(), ..Figures::default() }
 }
 
@@ -852,7 +852,7 @@ fn a_version_that_is_asked_for_comes_by_itself() {
     };
     app.leads(&f, "dead-west@1.0");
     assert_eq!((app.scr(), says(&mut app), app.store.fetching.len()), (Scr::App(no(&app, "Dead West")), "Installing".into(), 0), "its versions are asked for first");
-    let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), result: Ok(vec![of("v1.1"), of("v1.0")]) });
+    let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), tag: None, result: Ok(vec![of("v1.1"), of("v1.0")]) });
     app.poll(&f);
     assert!(app.store.fetching.contains_key(&key) && says(&mut app) == "Installing");
     // it is here
@@ -868,7 +868,7 @@ fn a_version_that_is_asked_for_comes_by_itself() {
     assert_eq!(says(&mut app), "Update");
     // the newer one is asked for, and does not come: it is still to be had
     app.leads(&f, "dead-west@1.1");
-    let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), result: Ok(vec![of("v1.1"), of("v1.0")]) });
+    let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), tag: None, result: Ok(vec![of("v1.1"), of("v1.0")]) });
     app.poll(&f);
     let _ = app.store.worker_tx.send(WorkerMsg::InstallDone(crate::github::InstallOutcome::Error { key: key.clone(), message: "Network error: timed out".into() }));
     app.poll(&f);
@@ -879,7 +879,7 @@ fn a_version_that_is_asked_for_comes_by_itself() {
     // one that is not there any more, and no answer: the key says why
     for (result, why) in [(Ok(vec![of("v1.1")]), "Not on GitHub any more"), (Err("Network error: timed out".to_string()), "No connection")] {
         app.leads(&f, "dead-west@0.9");
-        let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), result });
+        let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), tag: None, result });
         app.poll(&f);
         assert_eq!((says(&mut app), app.store.fetching.len()), (why.into(), 0));
         app.wrong_for_test("");
@@ -887,7 +887,7 @@ fn a_version_that_is_asked_for_comes_by_itself() {
     // a page that is left wants nothing any more; and without a number it is the page alone
     app.leads(&f, "dead-west@1.0");
     app.close(&f);
-    let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), result: Ok(vec![of("v1.0")]) });
+    let _ = app.store.worker_tx.send(WorkerMsg::Versions { key: key.clone(), tag: None, result: Ok(vec![of("v1.0")]) });
     app.poll(&f);
     assert!(app.store.fetching.is_empty());
     app.leads(&f, "dead-west");
@@ -2216,11 +2216,11 @@ mod preview {
         let today = app.clock.day(now);
         let all: Vec<(String, u64)> = app.apps.iter().filter(|a| a.by == "Leanderlorenzo").map(|a| (a.repo.clone(), a.name.len() as u64)).collect();
         for (n, (repo, len)) in all.into_iter().enumerate() {
-            let releases = (0..(n % 5 + 1).min(4)).map(|v| Release { tag: format!("v1.{}", (n % 5).min(3) - v), at: NOW - 86_400 * (5 + 9 * v as i64), downloads: [412, 531, 188, 73][v] * len / 7, fits: true, news: ["The glider leans into its turns, and its shadow runs along under it.", "It begins slower, so that one has learned it after one flight.", "", "First release."][v].into() }).collect();
+            let releases = (0..(n % 5 + 1).min(4)).map(|v| Release { tag: format!("v1.{}", (n % 5).min(3) - v), at: NOW - 86_400 * (5 + 9 * v as i64), downloads: Some([412, 531, 188, 73][v] * len / 7), fits: true, news: ["The glider leans into its turns, and its shadow runs along under it.", "It begins slower, so that one has learned it after one flight.", "", "First release."][v].into() }).collect();
             let f = Figures { releases, size: 1_400_000, ..Figures::default() };
             for (ago, less) in [(9, 98), (3, 40), (1, 12), (0, 0)] {
                 let mut then = f.clone();
-                then.releases[0].downloads = then.releases[0].downloads.saturating_sub(less);
+                then.releases[0].downloads = then.releases[0].downloads.map(|n| n.saturating_sub(less));
                 app.kept.learn(&repo, then, now - 60, today - ago);
             }
         }
@@ -2512,7 +2512,7 @@ mod preview {
         });
         b.go("24-versions-many", &|a| {
             let repo = a.apps.iter().find(|x| x.key == "sunslip").unwrap().repo.clone();
-            let releases = (0..23).map(|v| Release { tag: format!("violetos-aarch64-v0.{}.0-beta", 23 - v), at: NOW - 86_400 * v, downloads: (v * v * 7) as u64, fits: true, ..Release::default() }).collect();
+            let releases = (0..23).map(|v| Release { tag: format!("violetos-aarch64-v0.{}.0-beta", 23 - v), at: NOW - 86_400 * v, downloads: Some((v * v * 7) as u64), fits: true, ..Release::default() }).collect();
             a.told(repo, Ok((Figures { releases, size: 1, ..Figures::default() }, None)));
             version(a, "sunslip", "violetos-aarch64-v0.23.0-beta");
             versions("sunslip", Some(4))(a);
@@ -3190,7 +3190,7 @@ fn the_phone_is_told_which_are_open_already() {
 #[test]
 fn what_github_says_fits_a_setting() {
     use crate::made::{Figures, Release};
-    let of = |all: &[(&str, u64)]| Figures { releases: all.iter().map(|(tag, n)| Release { tag: tag.to_string(), at: 1, downloads: *n, ..Release::default() }).collect(), ..Figures::default() };
+    let of = |all: &[(&str, u64)]| Figures { releases: all.iter().map(|(tag, n)| Release { tag: tag.to_string(), at: 1, downloads: Some(*n), ..Release::default() }).collect(), ..Figures::default() };
     assert_eq!(of(&[("v0.5", 803), ("v0.4", 221), ("v0.3", 180)]).told(12, 3), Some(["1204|12|3".to_string(), "0.3:180,0.4:221,0.5:803".into()]));
     assert_eq!(of(&[]).told(4, 1), None, "nothing to fetch");
     let long: Vec<(String, u64)> = (0..9).map(|n| (format!("violetos-aarch64-v0.{}.0-beta", 30 - n), 100_000 + n)).collect();
@@ -3532,4 +3532,16 @@ fn what_was_found_has_its_place_again_with_the_keyboard() {
         assert!((off - (to + (from - to) * up)).abs() < 0.2, "picture {n}: {off} of {from} to {to} at {up}");
     }
     assert!(!s.app.find.keyboard.moving() && s.app.list_ref().offset() == to);
+}
+
+#[test]
+fn indexed_apps_skip_background_release_count_requests() {
+    let (mut store, f) = (world(), Typography::load());
+    let mut app = front(&mut store, &f);
+    for a in &mut app.apps {
+        a.indexed = true;
+    }
+    app.ask_github();
+    app.go_behind(&f, true);
+    assert!(app.asking.is_none());
 }

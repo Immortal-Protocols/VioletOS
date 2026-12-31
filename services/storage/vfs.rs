@@ -41,6 +41,7 @@ use crate::blockdev::BlockDev;
 use super::vfsproto::*;
 use super::violetfs::{crc32, Error, Fs, Inode, Usage, NAME_MAX, ROOT, S_DIR, S_FILE, S_IFMT, UNLIMITED};
 use super::volume::{self, Stack};
+use super::reseal;
 
 /// The 32 slots of files.rs, as the move reads them (legacy.rs).
 pub trait Legacy {
@@ -95,7 +96,7 @@ impl Text {
 
 fn errno(e: Error) -> i32 {
     match e {
-        Error::Io | Error::Corrupt | Error::Full | Error::Failed | Error::Integrity => EIO,
+        Error::Io | Error::Corrupt | Error::Full | Error::Failed | Error::Integrity | Error::Newer => EIO,
         Error::NotFormatted => ENODEV,
         Error::NoSpace | Error::NoInodes => ENOSPC,
         Error::Quota => EDQUOT,
@@ -301,6 +302,20 @@ impl<D: BlockDev + Clone> Vfs<D> {
         self.why_len = why.len().min(self.why.len()) as u8;
         self.why[..self.why_len as usize].copy_from_slice(&why[..self.why_len as usize]);
         self.ready = why.is_empty();
+    }
+
+    /// Before anything is served: move a sealed system file to another key
+    /// (reseal.rs). `Err`: it is as it was.
+    pub fn reseal(&mut self, name: &[u8], label: &[u8], old: &[u8; 32], new: &[u8; 32]) -> Result<reseal::Found, Error> {
+        let r = reseal::file(&mut self.fs, self.sys, name, label, old, new, &mut self.buf);
+        self.buf.fill(0);
+        match r {
+            // Nothing was written: the volume as it is goes on.
+            Ok(reseal::Found::NoRoom) => return Err(Error::NoSpace),
+            Err(_) => drop(self.remount()),
+            _ => {}
+        }
+        r
     }
 
     fn ck<T>(&mut self, r: Result<T, Error>) -> R<T> {

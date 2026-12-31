@@ -72,6 +72,18 @@ impl Engine {
         Engine { sealer: None, grants: Grants::default(), generation: 0 }
     }
 
+    pub fn keyed(&self) -> bool {
+        self.sealer.is_some()
+    }
+    /// The sealing key, for an engine that started with none (process.rs:
+    /// the Moto G Play's comes from its disk, once /data is open). What was
+    /// answered until then stays. A key once held is never replaced.
+    pub fn key(&mut self, master: [u8; 32]) {
+        if self.sealer.is_none() {
+            self.sealer = Some(seal::Sealer::new(master));
+        }
+    }
+
     /// Answer the request `frame`, announced with `seq` and `crc`.
     pub fn serve(&mut self, seq: u32, crc: u32, frame: &[u8], out: &mut Vec<u8>, ext: &mut dyn Extension) -> [u32; 6] {
         out.clear();

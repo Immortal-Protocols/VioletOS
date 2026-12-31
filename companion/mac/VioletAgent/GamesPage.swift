@@ -65,7 +65,7 @@ struct GamesPage: View {
         .scrollIndicators(.never)
         .background(Violet.ground)
         .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
-        .task(id: installed) { await install.refreshInventory() }
+        .task(id: installed) { await install.followInventory() }
         .task { await directory.refreshWhileVisible() }
         // a game's box stands over the page; a click anywhere outside it, or Escape, puts it away
         .overlay {

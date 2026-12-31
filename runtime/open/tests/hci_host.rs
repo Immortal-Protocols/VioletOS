@@ -617,7 +617,7 @@ fn bitchat_works_through_the_multiplexer_beside_a_scanner() {
     let mut b = Bench::new(4);
     let chat = open(&mut b, 10, false);
     let other = open(&mut b, 11, false);
-    let mut h = ble::Host::new("VioletOS");
+    let mut h = ble::Host::new();
     h.start();
     serve(&mut b, chat, &mut h);
     assert_eq!(b.ctl.resets, 0, "bitchat's reset stayed virtual");
@@ -660,7 +660,7 @@ fn bitchat_works_through_the_multiplexer_beside_a_scanner() {
     assert_eq!(b.write(other, &acl(0x40, &[0, 0, 4, 0])), Err(Refusal::Denied));
     // A second bitchat cannot advertise while the first does, and says so.
     let second = b.mux.open(12, b"bitchat2", false).unwrap();
-    let mut h2 = ble::Host::new("Second");
+    let mut h2 = ble::Host::new();
     h2.start();
     serve(&mut b, second, &mut h2);
     h2.advertise([9, 9, 9, 9, 9, 9]);

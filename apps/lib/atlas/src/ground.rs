@@ -19,6 +19,12 @@ pub struct Feature {
     pub points: Vec<(f32, f32)>,
 }
 
+impl Feature {
+    fn intersects(&self, [west, south, east, north]: [f32; 4]) -> bool {
+        self.bounds[2] >= west && self.bounds[0] <= east && self.bounds[3] >= south && self.bounds[1] <= north
+    }
+}
+
 /// The classes of land that are drawn, in the order they are laid, and how far each is
 /// moved from the land's tone toward `level`.
 pub const LAND: [(&str, f32); 6] = [("farm", 0.07), ("grass", 0.16), ("orchard", 0.24), ("park", 0.30), ("wood", 0.50), ("pitch", 0.20)];
@@ -98,6 +104,12 @@ impl Ground {
         }
         ground
     }
+    /// Installed geometry only. Places and online tiles cannot establish local coverage.
+    pub fn has_local_geometry(&self, view: [f32; 4]) -> bool {
+        [&self.roads, &self.land, &self.water, &self.buildings, &self.streams, &self.rail]
+            .into_iter().any(|layer| layer.iter().any(|feature| feature.intersects(view)))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty() && self.land.is_empty() && self.water.is_empty() && self.roads.is_empty()
             && self.buildings.is_empty() && self.streams.is_empty() && self.rail.is_empty()
@@ -237,7 +249,7 @@ pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tone
     let (west, north) = cam.ground(area.x0 as f32 / fp::SCALE - pad, area.y0 as f32 / fp::SCALE - pad);
     let (east, south) = cam.ground(area.x1 as f32 / fp::SCALE + pad, area.y1 as f32 / fp::SCALE + pad);
     let view = [west as f32, south as f32, east as f32, north as f32];
-    let seen = |f: &Feature| f.bounds[2] >= view[0] && f.bounds[0] <= view[2] && f.bounds[3] >= view[1] && f.bounds[1] <= view[3];
+    let seen = |f: &Feature| f.intersects(view);
     let (cx, cy) = (cam.x as f32, cam.y as f32);
     let px = |p: &(f32, f32)| (camera::MIDDLE.0 + (p.0 - cx) * z, camera::MIDDLE.1 - (p.1 - cy) * z);
     let device = |p: &(f32, f32)| {

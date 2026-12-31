@@ -612,7 +612,7 @@ final class EmulatorControlServer: @unchecked Sendable {
             return (spec, try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]))
 
         case .inputTouch, .inputTap, .inputSwipe, .inputText, .inputKey, .inputMultitouch,
-             .uiTap, .uiRegionColor, .uiMacSendChat,
+             .uiTap, .uiRegionColor, .appApi, .uiMacSendChat,
              .appsLaunch, .appsUninstall, .appsRollback:
             _ = try requiredJSONDict(req.body)
             return (spec, req.body)

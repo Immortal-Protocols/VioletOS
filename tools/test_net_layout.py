@@ -315,7 +315,7 @@ def check_fogona_wide(count, hole, limit, stride_wide):
     assert lwip["LWIP_DISABLE_TCP_SANITY_CHECKS"] == "1" and 0 < int(lwip["TCP_OOSEQ_MAX_PBUFS"]) < int(lwip["PBUF_POOL_SIZE"])
     build = (ROOT / "image/packages/build.py").read_text()
     assert '"--cfg", "fogona_wide_sockets"] if target == "fogona" and name == "net" and arch == "aarch64"' in build
-    assert '[*common, "-DVIOLET_WIDE_SOCKETS", "-DVIOLET_FOGONA_WIDE_SOCKETS"]' in (ROOT / "targets/moto-g-play-2024/build.py").read_text()
+    assert '[*service, "-DVIOLET_WIDE_SOCKETS", "-DVIOLET_FOGONA_WIDE_SOCKETS"]' in (ROOT / "targets/moto-g-play-2024/build.py").read_text()
     check_fogona(net, stride, count, hole, end, radio["MAX_EXTENT"])
     return end
 

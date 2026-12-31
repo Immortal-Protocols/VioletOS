@@ -43,7 +43,6 @@ const MAX_HEADER_LINE: usize = 8 << 10;
 const MAX_HEADER_BYTES: usize = 32 << 10;
 
 pub const GLASS_APP_FILE: &str = "/data/ladybird.glass";
-pub const GLASS_URL_FILE: &str = "/data/glass.url";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -65,7 +64,9 @@ pub struct GlassConfig {
 impl GlassConfig {
     /// Discover a configured VioletGlass endpoint in priority order:
     /// 1. `VIOLET_GLASS_URL` (+ optional `VIOLET_GLASS_TOKEN`) env vars
-    /// 2. `/data/glass.url` file (line 1 = URL, optional line 2 = bearer token)
+    /// 2. `/data/ladybird.glass` file (line 1 = URL, optional line 2 = bearer token). It is
+    ///    named for this app: reading any other name in /data counts to Violet Shield as
+    ///    reading another app's data, and marks the browser until the phone restarts.
     /// 3. Optional persisted `glass_url` from `/data/ladybird.json`
     pub fn discover(store_url: Option<&str>) -> Option<Self> {
         if let Ok(raw) = std::env::var("VIOLET_GLASS_URL") {
@@ -85,12 +86,10 @@ impl GlassConfig {
                 return Some(cfg);
             }
         }
-        for path in [GLASS_APP_FILE, GLASS_URL_FILE] {
-            if let Ok(text) = fs::read_to_string(path)
-                && let Some(cfg) = parse_glass_config_text(&text)
-            {
-                return Some(cfg);
-            }
+        if let Ok(text) = fs::read_to_string(GLASS_APP_FILE)
+            && let Some(cfg) = parse_glass_config_text(&text)
+        {
+            return Some(cfg);
         }
         if let Some(raw) = store_url {
             if let Some(base_url) = sanitize_glass_base_url(raw) {

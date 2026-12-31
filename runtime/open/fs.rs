@@ -393,6 +393,19 @@ impl Fs {
         }
         self.image.get(path).map(|e| e.data)
     }
+    /// The bytes of memory a file written here takes: its whole buffer,
+    /// which may be larger than the file (tmpquota.rs).
+    pub fn held(&self, path: &str) -> usize {
+        self.layer.get(path).map_or(0, |l| l.data.capacity())
+    }
+    /// `path` is gone from the layer: an image file of that name stays
+    /// hidden. In /tmp, where the image has none, nothing is remembered, or
+    /// every name an app ever used there would be.
+    fn hide(&mut self, path: &str) {
+        if !path.starts_with("/tmp/") || self.image.contains_key(path) {
+            self.hidden.insert(String::from(path));
+        }
+    }
     /// A writable copy of a file, created empty (or copied up from the image).
     pub fn writable(&mut self, path: &str, create: bool, truncate: bool, now: u32) -> Option<&mut Vec<u8>> {
         if !self.layer.contains_key(path) {
@@ -417,7 +430,8 @@ impl Fs {
             return None;
         }
         if truncate {
-            l.data.clear();
+            // (its memory goes back too, or an emptied file would keep it)
+            l.data = Vec::new();
             l.remote_size = None;
         }
         l.mtime = now;
@@ -459,7 +473,7 @@ impl Fs {
         if dir {
             self.dirs.remove(path);
         }
-        self.hidden.insert(String::from(path));
+        self.hide(path);
         Ok(())
     }
     /// Where an open file named `path` is after `from` was renamed to `to`:
@@ -504,7 +518,7 @@ impl Fs {
                 None => return Err(super::syscall::ENOENT),
             },
         };
-        self.hidden.insert(String::from(from));
+        self.hide(from);
         self.hidden.remove(to);
         self.layer.insert(String::from(to), Layer { data, mode, mtime, remote_size });
         note(&mut self.changed, from);

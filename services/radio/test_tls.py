@@ -130,7 +130,7 @@ def client(d):
     (d / "harness.c").write_text(HARNESS)
     objects = d / "bearssl"
     objects.mkdir(exist_ok=True)
-    flags = ["cc", "-O1", "-w", "-I", BEARSSL / "inc", "-I", BEARSSL / "src"]
+    flags = ["cc", "-O1", "-w", "-I", BEARSSL / "inc", "-I", BEARSSL / "src", "-I", ROOT / "services/radio"]
 
     def compile(source):
         target = objects / (source.stem + ".o")

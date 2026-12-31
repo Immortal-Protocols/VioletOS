@@ -40,8 +40,12 @@ impl Fs {
         self.stat(path)
     }
     #[inline]
-    pub fn list_as(&self, _: &Who, path: &str) -> Vec<(String, bool)> {
-        self.list(path)
+    pub fn look(&self, _: &Who, path: &str) -> Result<Stat, i32> {
+        self.stat(path).ok_or(super::syscall::ENOENT)
+    }
+    #[inline]
+    pub fn names(&self, _: &Who, path: &str) -> Result<Vec<(String, bool)>, i32> {
+        Ok(self.list(path))
     }
     #[inline]
     pub fn mkdir_as(&mut self, _: &Who, path: &str) -> Result<(), i32> {
@@ -261,6 +265,14 @@ mod bridged {
         // ---- for an app (`Runtime::who`) ----
         pub fn stat_as(&self, who: &Who, path: &str) -> Option<Stat> {
             if bridged(path) { data::stat(who, path) } else { self.local.stat(path) }
+        }
+        /// `stat_as` for a call that says why it failed: ENOENT only if there is no such file.
+        pub fn look(&self, who: &Who, path: &str) -> Result<Stat, i32> {
+            if bridged(path) { data::look(who, path) } else { self.local.stat(path).ok_or(ENOENT) }
+        }
+        /// All the names in a folder; an error if they could not all be read.
+        pub fn names(&self, who: &Who, path: &str) -> Result<Vec<(String, bool)>, i32> {
+            if bridged(path) { data::list_checked(who, path).ok_or(data::proto::EIO) } else { Ok(self.local.list(path)) }
         }
         pub fn list_as(&self, who: &Who, path: &str) -> Vec<(String, bool)> {
             if bridged(path) { data::list(who, path) } else { self.local.list(path) }

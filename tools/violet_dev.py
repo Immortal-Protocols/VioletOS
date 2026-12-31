@@ -67,9 +67,9 @@ KNOWN_CAPS = (
     "llm",
 )
 IMAGE_ONLY_CAPS = frozenset({"hci", "wifi-admin", "system", "install-apps"})
-KNOWN_SERVE = ("apps", "lan")
+KNOWN_SERVE = ("apps", "lan", "ladybird")
 SHARE_NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,22}")
-WHY_MAX = 96
+WHY_MAX = 160  # system/compositor/trusted.rs, five 32-byte SCREEN_PROMPT_WHY chunks
 
 # VBDL1 bundle constants (matching tools/vbundle.py)
 VBDL_MAGIC = b"VBDL1\0\0\0"
@@ -287,7 +287,7 @@ def parse_manifest_text(text: str, where: str = "manifest.txt") -> ManifestInfo:
             )
             if not why_line or bad_chars or len(why_line) > WHY_MAX:
                 raise DevToolError(
-                    f"{where}:{lineno}: why: is one sentence of at most {WHY_MAX} characters "
+                    f"{where}:{lineno}: why: must contain 1 to {WHY_MAX} characters "
                     f"in ASCII, ’ and · (got {bad_chars or len(why_line)})"
                 )
             why = why_line

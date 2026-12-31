@@ -279,6 +279,10 @@ impl Event {
     pub fn focus_gained(&self) -> bool {
         self.kind == LIFECYCLE && self.value == FOCUS_GAINED
     }
+    /// Another application is in front now.
+    pub fn focus_lost(&self) -> bool {
+        self.kind == LIFECYCLE && self.value == FOCUS_LOST
+    }
     pub fn config_changed(&self) -> bool {
         self.kind == LIFECYCLE && self.value == CONFIG_CHANGED
     }

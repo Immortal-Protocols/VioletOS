@@ -741,8 +741,8 @@ def root_certificates():
 MANIFEST = "manifest.txt"
 CAPS = ("net", "audio-out", "mic", "bluetooth", "camera", "hci", "wifi-admin", "system", "install-apps", "biometrics", "location", "llm", "usb-serial", "phone-data")
 SHARE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,22}")
-SERVE = ("apps", "lan")
-WHY = 96
+SERVE = ("apps", "lan", "ladybird")
+WHY = 160  # system/compositor/trusted.rs, five 32-byte SCREEN_PROMPT_WHY chunks
 
 
 def read_manifest(text, where, others=()):
@@ -770,7 +770,7 @@ def read_manifest(text, where, others=()):
             why = " ".join(rest.split())
             bad = sorted({c for c in why if not (" " <= c <= "~" or c in "\u2019\u00b7")})
             if not why or bad or len(why) > WHY:
-                raise SystemExit(f"{where}:{n}: why: is one sentence of at most {WHY} characters in ASCII, ’ and · (got {bad or len(why)})")
+                raise SystemExit(f"{where}:{n}: why: must contain 1 to {WHY} characters in ASCII, ’ and · (got {bad or len(why)})")
             out.append(f"why: {why}")
             continue
         if key.strip() == "serve":
@@ -958,6 +958,14 @@ def stamp_source(files, pin):
         files["etc/violet-commit"] = (f"{base_commit}\n".encode(), 0o100444)
 
 
+def add_voice_extras(files):
+    # Keep the sealed Zoey package identical across OS upgrades and rollbacks.
+    for name in ("bryony.safetensors", "easton.safetensors", "spencer.safetensors", "NOTICE.txt"):
+        files[f"etc/voice-extras/{name}"] = ((ROOT / "image/voice-extras" / name).read_bytes(), 0o100444)
+    files["etc/voice-extras/LICENSE-APACHE.txt"] = (
+        (ROOT / "image/phone-voice-licenses/LICENSE-APACHE.txt").read_bytes(), 0o100444)
+
+
 def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=False, board=None):
     """compress=True writes a VLZ1 ramdisk on AArch64 Pure and VGZ1 elsewhere.
     `arch` is the programs' architecture: VIOLET_ARCH (aarch64) unless given.
@@ -984,6 +992,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     from agent_support import configure
     support = configure(os.environ, arch, board, skip)
     if support:
+        add_voice_extras(files)
         support_bytes = json.dumps(support, sort_keys=True).encode()
         files["etc/agent-support.json"] = (support_bytes, 0o100444)
         (out.parent / "agent-support.json").write_bytes(support_bytes)

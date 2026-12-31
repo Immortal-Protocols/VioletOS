@@ -15,7 +15,7 @@ The app is a small Bluetooth LE host of its own, over `/dev/violet/hci` (one H4 
 
 **[ble.rs](src/ble.rs): the Bluetooth side.**
 - Resets the controller, reads its buffer sizes and takes 16 random bytes (LE Rand). Those bytes, mixed with `/dev/urandom` and the time, seed a random static address and, on first start, the keys.
-- Advertises the bitchat service, `F47B5E2D-4A9E-4C5A-9B3F-8E1D2C3A4B5C` (the apps' release UUID), and is named "VioletOS" in the scan response.
+- Advertises the bitchat service, `F47B5E2D-4A9E-4C5A-9B3F-8E1D2C3A4B5C` (the apps' release UUID), and nothing else: like the bitchat apps it sends no name, and the GATT Device Name is empty.
 - Accepts connections.
 - Serves a GATT database with the single bitchat characteristic `A1B2C3D4-E5F6-4A5B-8C9D-0E1F2A3B4C5D`: read, write, write without response, notify.
 - Packets arrive as writes (long writes too) and leave as notifications. An L2CAP PDU larger than the controller's buffers is split, and sending follows the controller's buffer credits.
@@ -32,7 +32,7 @@ The app is a small Bluetooth LE host of its own, over `/dev/violet/hci` (one H4 
 **[main.rs](src/main.rs): announcing, the screen and the clock.**
 - Announces when a peer subscribes, when a new peer appears, and every 12 s.
 - Checks every announce (its ID against its key, and its signature) and every message (against the sender's announced key). It drops its own and repeated packets.
-- **The clock.** bitchat drops packets more than 2 minutes off its own clock. VioletOS has no real-time clock yet, so the app reads the time from an HTTPS server's `Date` header. Failing that, it takes the first peer's.
+- **The clock.** bitchat drops packets more than 2 minutes off its own clock. The phone has no real-time clock, so the app uses the system's, which the runtime sets from network time ([timesync.rs](../../../runtime/open/timesync.rs)). Until that is set (over Phone Internet it never is), it takes the first peer's. The app itself contacts no server and has no `net` capability.
 
 ## Limits
 

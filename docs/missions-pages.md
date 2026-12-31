@@ -1,10 +1,13 @@
 # Missions issue status on GitHub Pages
 
-[Publish Missions Index](../.github/workflows/missions-index.yml) builds
+[Publish Missions and Store](../.github/workflows/missions-index.yml) builds
 [missions.json](https://immortal-protocols.github.io/VioletOS/missions.json)
 on mission issue changes, daily and on manual dispatch from the default branch.
-A fresh directory contains just this file. The build reads the public repository
-and paginated `mission` issues. A separate job deploys the artifact to Pages.
+The build reads the public repository and paginated `mission` issues.
+On an issue event it carries forward the verified, unchanged Store pair.
+Hourly Store builds outside the daily reconciliation reuse validated public
+mission statuses. A separate job publishes the complete site. See the
+[publication matrix](../store/README.md#one-pages-deployment-independent-refreshes).
 Neither job needs a branch push, a pull request, a PAT or permission to approve PRs.
 
 ## Data boundary
@@ -38,7 +41,7 @@ limited to membership and state. Never generate the registry from this feed.
 
 ## Rollout and recovery
 
-1. Before enabling deployments, confirm VioletOS has no other Pages content,
+1. Before enabling deployments, confirm VioletOS has no unrelated Pages content,
    custom domain or publisher. Each deployment replaces the whole project site.
    If shared, add the file to that site's build instead and leave the switch off.
 2. After approval, select **Settings → Pages → Build and deployment → Source →
@@ -46,8 +49,10 @@ limited to membership and state. Never generate the registry from this feed.
    branch. With the repository variable `MISSIONS_OWNS_PAGES` unset, manual
    dispatch builds an inspectable artifact and skips deployment.
 3. Once deployment is approved, set **Settings → Secrets and variables → Actions
-   → Variables → MISSIONS_OWNS_PAGES** to `true`. Run **Publish Missions Index**
-   on `main`. Verify the URL returns HTTP 200 and the expected v2 count and
+   → Variables → MISSIONS_OWNS_PAGES** to `true`. Keep `STORE_INDEX_ENABLED=true` with the shipped pins.
+   Run **Publish Missions and Store**
+   on `main`, inspect its output, then clear `inspect_only` for an approved deployment.
+   Verify the URL returns HTTP 200 and the expected v2 count and
    issue states before releasing clients. Allow for CDN propagation.
 
 Unset the variable to stop future deployments. Rebuild from a reviewed default

@@ -1,5 +1,6 @@
 //! Wi-Fi through the "wifi" commands in /dev/violet/sys (runtime/open/wifi.rs).
-//! Anyone may scan and read the state; only /apps/wifi may join or leave.
+//! Any app reads the state. Scanning and listing networks needs `location` in
+//! its manifest, the person's yes and the app in front; only Settings joins or leaves.
 #[cfg(feature = "net")]
 use std::num::NonZeroU32;
 

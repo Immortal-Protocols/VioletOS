@@ -152,8 +152,10 @@ typedef struct {
     AVFrame *frame;
     int dst_w;
     int dst_h;
-    uint32_t *bgra_buf;
-    int bgra_cap;
+    // Where pictures go, and its size in pixels: the memory shared with the
+    // browser (decoder.rs), never this process's own.
+    uint32_t *out;
+    int out_cap;
     int16_t *pcm_buf;
     int pcm_cap;
     int flushes_sent;
@@ -341,14 +343,9 @@ int ff_next_ex(
                 oh = (oh & ~1); if (oh < 2) oh = 2;
 
                 int need = ow * oh;
-                if (need > s->bgra_cap) {
-                    free(s->bgra_buf);
-                    s->bgra_buf = (uint32_t *)malloc((size_t)need * 4);
-                    s->bgra_cap = s->bgra_buf ? need : 0;
-                }
-                if (s->bgra_buf) {
-                    yuv420_to_bgra_scaled(s->frame, s->bgra_buf, ow, oh);
-                    *out_ptr = (const uint8_t *)s->bgra_buf;
+                if (s->out && need <= s->out_cap) {
+                    yuv420_to_bgra_scaled(s->frame, s->out, ow, oh);
+                    *out_ptr = (const uint8_t *)s->out;
                     *out_len = need * 4;
                     *out_w = ow;
                     *out_h = oh;
@@ -428,19 +425,13 @@ int ff_next_ex(
     }
 }
 
-void ff_close(FfStream *s) {
+void ff_set_output(FfStream *s, uint8_t *out, int cap) {
     if (!s) return;
-    if (s->swr) swr_free(&s->swr);
-    if (s->frame) av_frame_free(&s->frame);
-    if (s->pkt) av_packet_free(&s->pkt);
-    if (s->v_ctx) avcodec_free_context(&s->v_ctx);
-    if (s->a_ctx) avcodec_free_context(&s->a_ctx);
-    if (s->fmt) avformat_close_input(&s->fmt);
-    if (s->avio) { av_freep(&s->avio->buffer); avio_context_free(&s->avio); }
-    free(s->bgra_buf);
-    free(s->pcm_buf);
-    free(s);
+    s->out = (uint32_t *)out;
+    s->out_cap = cap / 4;
 }
+
+// (Nothing closes a stream: the decoder's process ends with it.)
 
 // ---------------------------------------------------------------------------
 // Low-latency raw Annex-B H.264 stream decoder (VioletGlass Canvas mode)
@@ -452,8 +443,8 @@ typedef struct {
     AVCodecContext *ctx;
     AVPacket *pkt;
     AVFrame *frame;
-    uint32_t *bgra_buf;
-    int bgra_cap;
+    uint32_t *out; // as FfStream's
+    int out_cap;
     int max_w;
     int max_h;
 } FfH264Stream;
@@ -556,30 +547,21 @@ int ff_h264_stream_decode(
         av_frame_unref(s->frame);
         return -1;
     }
-    if ((int)need > s->bgra_cap) {
-        uint32_t *nb = (uint32_t *)malloc(need * sizeof(uint32_t));
-        if (!nb) {
-            av_frame_unref(s->frame);
-            return -1;
-        }
-        free(s->bgra_buf);
-        s->bgra_buf = nb;
-        s->bgra_cap = (int)need;
+    if (!s->out || (int)need > s->out_cap) {
+        av_frame_unref(s->frame);
+        return -1;
     }
 
-    yuv420_to_bgra_scaled(s->frame, s->bgra_buf, ow, oh);
+    yuv420_to_bgra_scaled(s->frame, s->out, ow, oh);
     av_frame_unref(s->frame);
-    *out_ptr = (const uint8_t *)s->bgra_buf;
+    *out_ptr = (const uint8_t *)s->out;
     *out_w = ow;
     *out_h = oh;
     return 1;
 }
 
-void ff_h264_stream_close(FfH264Stream *s) {
+void ff_h264_stream_set_output(FfH264Stream *s, uint8_t *out, int cap) {
     if (!s) return;
-    if (s->frame) av_frame_free(&s->frame);
-    if (s->pkt) av_packet_free(&s->pkt);
-    if (s->ctx) avcodec_free_context(&s->ctx);
-    free(s->bgra_buf);
-    free(s);
+    s->out = (uint32_t *)out;
+    s->out_cap = cap / 4;
 }

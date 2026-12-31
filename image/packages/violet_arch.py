@@ -57,6 +57,15 @@ def clang_flags(environ=None):
     return ["--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mgeneral-regs-only"]
 
 
+def service_c(flags):
+    """C compiler flags for code linked into a component's package: `flags` with
+    the stack protector on (runtime/stack_guard.h has its value and what happens
+    when it does not match). The 32-bit system keeps `flags` as they are."""
+    if "--target=aarch64-none-elf" not in map(str, flags):
+        return list(flags)
+    return [f for f in flags if not str(f).startswith(("-fno-stack-protector", "-fstack-protector"))] + ["-fstack-protector-strong"]
+
+
 def require_components(environ=None):
     """Stop a component build for an architecture whose components cannot run yet;
     name what runs but is not complete."""
@@ -86,3 +95,26 @@ def sections(data):
     else:
         raise ValueError("unknown ELF class")
     return rows, names
+
+
+def guarded_calls(data):
+    """How many places in a linked AArch64 component go to __stack_chk_fail:
+    each is a C function that checks its stack. 0 without the symbol."""
+    rows, names = sections(data)
+    title = lambda row, table: data[table[4] + row:].split(b"\0", 1)[0]
+    text = next(r for r in rows if title(r[0], rows[names]) == b".text")
+    symbols = next((r for r in rows if r[1] == 2), None)
+    if symbols is None:
+        return 0
+    strings = next(r for r in rows if title(r[0], rows[names]) == b".strtab")
+    fail = None
+    for at in range(symbols[4], symbols[4] + symbols[5], 24):
+        name, _, _, _, value = struct.unpack_from("<IBBHQ", data, at)
+        if title(name, strings) == b"__stack_chk_fail":
+            fail = value
+    count = 0
+    for n, (word,) in enumerate(struct.iter_unpack("<I", data[text[4]: text[4] + text[5] // 4 * 4])):
+        if fail is not None and word & 0x7C000000 == 0x14000000:  # b, bl
+            offset = (word & 0x3FFFFFF) - (word >> 25 & 1) * 0x4000000
+            count += text[3] + 4 * n + 4 * offset == fail
+    return count

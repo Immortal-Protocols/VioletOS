@@ -340,7 +340,11 @@ pub struct Status {
     pub fp_unlock: bool,
     /// An update is staged: the next start runs it (Settings › Updates).
     pub update_ready: bool,
-    /// The agent is paired with a Mac (it says so in "agent.ui": "1|…").
+    pub mac_name: String,
+    pub phone_available: bool,
+    pub phone_signed_in: bool,
+    pub phone_selected: bool,
+    /// Saved Mac pairing, independent of which voice service is ready.
     pub agent_paired: bool,
     pub screen_access: bool,
     /// This phone has a cable to keep (the emulator has none), and USB access is on.

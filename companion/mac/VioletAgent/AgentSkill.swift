@@ -78,7 +78,7 @@ struct AgentSkill {
     violet_ctl apps install "$NAME" "$ARTIFACT" --title "$TITLE" --launch
     ```
 
-    For quick iterations, try `violet_ctl apps hotswap "$NAME" "$ARTIFACT"`. To reopen an installed app, use `violet_ctl apps launch "$NAME"`. Check the screen with `violet_ctl screenshot "$SUPPORT/screenshots/preview.png"`. Use `violet_ctl wake` if asleep, `violet_ctl tap X Y` or `violet_ctl swipe X1 Y1 X2 Y2` to interact, and a second screenshot to check the result. If input appears ignored, check focus and screen state with `violet_ctl status`.
+    For quick iterations, try `violet_ctl apps hotswap "$NAME" "$ARTIFACT"`. To reopen an installed app, use `violet_ctl apps launch "$NAME"`. Check the screen with `violet_ctl screenshot "$SUPPORT/screenshots/preview.png"`. Use `violet_ctl wake` if asleep, `violet_ctl tap X Y` or `violet_ctl swipe X1 Y1 X2 Y2` to interact, and a second screenshot to check the result. For foreground apps that advertise structured operations through `violet::app_api` (see `docs/app-api.md`), use `violet_ctl app-api discover` and `violet_ctl app-api call PID METHOD`. If input appears ignored, check focus and screen state with `violet_ctl status`.
 
     ## Change VioletOS
 

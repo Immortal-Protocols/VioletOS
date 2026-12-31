@@ -113,7 +113,13 @@ fn catalog(remote: &[github::RemoteRepo]) -> Vec<Entry> {
     if github::index::enabled() {
         let report = violet::sys("store-status");
         let artifacts = violet::sys("store-artifacts");
-        for entry in &mut all { entry.installed_status(&report, &artifacts); }
+        let target = violet::sys("store-target");
+        for entry in &mut all {
+            if let Some(p) = &mut entry.preview {
+                p.assess(&entry.id, &target, violet::sys);
+            }
+            entry.installed_status(&report, &artifacts);
+        }
     }
     all
 }
@@ -349,6 +355,9 @@ struct Page {
     protected_update: bool,
     versions: Option<Result<Vec<github::versions::Version>, String>>,
     versions_loading: bool,
+    // Faceplate lists signed tags locally. Only a selected row needs a live pin.
+    signed_tags: Option<Vec<String>>,
+    checking_tag: Option<String>,
     confirm_version: Option<usize>,
     /// Where it is on GitHub, as the shelf has it: the Store did not install every application one finds there (front.rs `inspects`).
     repo: Option<String>,
@@ -373,6 +382,8 @@ impl Page {
             protected_update: false,
             versions: None,
             versions_loading: false,
+            signed_tags: None,
+            checking_tag: None,
             confirm_version: None,
             repo: None,
             action_bands: std::cell::RefCell::new(Vec::new()),
@@ -825,6 +836,9 @@ impl Store {
                         if let Some(p) = self.page.as_mut() {
                             p.confirm_version = None;
                             p.versions = None;
+                            p.signed_tags = None;
+                            p.checking_tag = None;
+                            p.versions_loading = false;
                         }
                     }
                     self.remote = repos;
@@ -839,17 +853,18 @@ impl Store {
                         } else { "Could not refresh Store" });
                     }
                 }
-                github::WorkerMsg::Versions { key, mut result } => {
+                github::WorkerMsg::Versions { key, tag, mut result } => {
                     if let Some(preview) = self.entries.iter().find(|e| e.key == key).and_then(|e| e.preview.as_ref()) {
                         if let Ok(versions) = &mut result {
-                            versions.retain(|v| preview.contains(&v.asset));
+                            versions.retain(|v| preview.contains(&v.asset) && tag.as_ref().is_none_or(|t| *t == v.tag && preview.permits(t)));
                             if versions.is_empty() { result = Err("No matching indexed release".into()); }
                         }
                     }
-                    if let Some(page) = self.page.as_mut().filter(|p| p.id == key && p.versions_loading) {
+                    if let Some(page) = self.page.as_mut().filter(|p| p.id == key && p.versions_loading && p.checking_tag == tag) {
                         page.versions_loading = false;
+                        page.checking_tag = None;
+                        if result.is_err() || page.signed_tags.is_none() { page.confirm_version = None; }
                         page.versions = Some(result);
-                        page.confirm_version = None;
                     }
                 }
                 github::WorkerMsg::InstallDone(outcome) => {
@@ -1509,6 +1524,10 @@ impl Store {
             return;
         }
         fp::feel::haptic("press");
+        if let Some(why) = entry.unavailable() {
+            self.tell(why);
+            return;
+        }
         if self.no_release.contains(&entry.key) {
             self.fetching.insert(entry.key.clone(), Instant::now());
             self.ask_agent_for(entry);
@@ -1554,6 +1573,7 @@ impl Store {
             return;
         }
         let Some(repo) = self.page_repo(entry) else { return };
+        if entry.preview.as_ref().map_or_else(github::index::enabled, |p| p.update().is_none()) { return; }
         if self.page.as_ref().is_some_and(|p| p.protected_update) {
             self.tell("This release supports fresh installs only");
             return;
@@ -1610,18 +1630,43 @@ impl Store {
     }
 
     fn browse_versions(&mut self, entry: &Entry) {
+        let Some(page) = self.page.as_mut().filter(|p| p.id == entry.key && !p.versions_loading) else { return };
+        page.confirm_version = None;
+        if page.signed_tags.take().is_some() || matches!(page.versions, Some(Ok(_))) {
+            page.versions = None;
+        } else if let Some(preview) = &entry.preview {
+            page.signed_tags = Some(preview.version_tags());
+            page.versions = None;
+        } else {
+            self.request_versions(entry, None);
+        }
+    }
+
+    /// Studio and My Violet identify the displayed version, which can group
+    /// multiple architecture tags. Pick the same eligible tag as the row.
+    fn request_number(&mut self, entry: &Entry, number: &str) {
+        let tag = entry.preview.as_ref().and_then(|p| p.figures().releases.into_iter()
+            .find(|r| r.fits && front::version(&r.tag) == number).map(|r| r.tag));
+        self.request_versions(entry, tag);
+    }
+
+    fn request_versions(&mut self, entry: &Entry, tag: Option<String>) {
         if entry.built_in || self.fetching.contains_key(&entry.key) { return; }
         let Some(repo) = self.page_repo(entry) else { return; };
-        let Some(page) = self.page.as_mut() else { return; };
-        if page.versions_loading { return; }
+        let Some(page) = self.page.as_mut().filter(|p| p.id == entry.key && !p.versions_loading) else { return };
         page.confirm_version = None;
-        if matches!(page.versions, Some(Ok(_))) {
-            page.versions = None;
-            return;
-        }
+        let selected = match (&entry.preview, tag) {
+            (Some(p), Some(tag)) if p.permits(&tag) => Some((p.clone(), tag)),
+            (None, None) => None,
+            _ => {
+                page.versions = Some(Err("No matching indexed release".into()));
+                return;
+            }
+        };
+        page.checking_tag = selected.as_ref().map(|(_, tag)| tag.clone());
         page.versions_loading = true;
         page.versions = None;
-        github::spawn_versions(self.worker_tx.clone(), entry.key.clone(), repo, entry.id.clone());
+        github::spawn_versions(self.worker_tx.clone(), entry.key.clone(), repo, entry.id.clone(), selected);
     }
 
     fn select_version(&mut self, entry: &Entry, at: usize) {
@@ -1631,8 +1676,23 @@ impl Store {
         if entry.installed && (!entry.removable || page.protected_update) {
             return;
         }
-        let Some(version) = page.versions.as_ref().and_then(|r| r.as_ref().ok()).and_then(|v| v.get(at)).cloned() else { return; };
-        if repo != version.repo || entry.preview.as_ref().is_some_and(|p| !p.permits(&version.tag)) { return; }
+        if page.versions_loading { return; }
+        let pinned = page.versions.as_ref().and_then(|r| r.as_ref().ok());
+        let version = if let Some(tags) = &page.signed_tags {
+            let Some(tag) = tags.get(at) else { return };
+            let Some(preview) = entry.preview.as_ref().filter(|p| p.permits(tag)) else { return };
+            let Some(v) = pinned.and_then(|all| all.first()).filter(|v| v.tag == *tag && preview.contains(&v.asset)) else {
+                let tag = tag.clone();
+                self.request_versions(entry, Some(tag));
+                if let Some(page) = self.page.as_mut() { page.confirm_version = Some(at); }
+                return;
+            };
+            v.clone()
+        } else {
+            let Some(v) = pinned.and_then(|all| all.get(at)) else { return };
+            v.clone()
+        };
+        if repo != version.repo || entry.preview.as_ref().map_or_else(github::index::enabled, |p| !p.permits(&version.tag)) { return; }
         if page.confirm_version != Some(at) {
             page.confirm_version = Some(at);
             fp::feel::haptic("tick");
@@ -2501,6 +2561,7 @@ impl Store {
                 _ => 1.0,
             };
             let spun = self.fetching.get(&entry.key).map_or(0.0, |began| since(*began));
+            if entry.unavailable().is_some() { continue; }
             self.row_key(cv, key_x, y + (h - SQUARE) / 2.0, state, drawn, self.pressed == Some(Target::RowKey(i)), spun);
         }
         cv.set_shift_y(shift);
@@ -2625,7 +2686,7 @@ impl Store {
             picture(cv, &entry.picture, 0, column + (studio::PIC_COL - studio::PIC) / 2.0, y + (h - studio::PIC) / 2.0, studio::PIC, ink);
             let state = self.state(entry);
             // (yours: Add puts it on Home, Open in black when it is there)
-            let (word, dark) = if entry.mine() { if entry.installed { ("Open", true) } else { ("Add", false) } } else { studio_word(state) };
+            let (word, dark) = if entry.unavailable().is_some() { ("Unavailable", false) } else if entry.mine() { if entry.installed { ("Open", true) } else { ("Add", false) } } else { studio_word(state) };
             let pill_y = y + (h - studio::PILL_H) / 2.0;
             let left = studio::pill(cv, f, x + w - studio::PILL_END, pill_y, word, dark, self.pressed == Some(Target::RowKey(i)));
             if state == KeyState::Busy {
@@ -2905,7 +2966,7 @@ impl Store {
             let removing = self.removing.contains(&entry.key);
             let armed = self.page.as_ref().is_some_and(|p| p.confirm_remove);
             if self.page_repo(entry).is_some() && !page.is_some_and(|p| p.protected_update)
-                && entry.preview.as_ref().is_none_or(|p| p.update().is_some()) {
+                && entry.preview.as_ref().map_or_else(|| !github::index::enabled(), |p| p.update().is_some()) {
                 let word = if busy && !removing { "Updating…" } else { "Update" };
                 action_targets.push(Target::PageUpdate);
                 action_rows.push(Row::new(word).icon("refresh"));
@@ -2930,19 +2991,43 @@ impl Store {
         }
         if !entry.built_in && self.page_repo(entry).is_some() {
             let word = if page.is_some_and(|p| p.versions_loading) { "Checking versions…" }
-                else if page.is_some_and(|p| matches!(p.versions, Some(Ok(_)))) { "Hide versions" }
+                else if page.is_some_and(|p| p.signed_tags.is_some() || matches!(p.versions, Some(Ok(_)))) { "Hide versions" }
                 else { "Browse versions" };
             action_targets.push(Target::PageVersions);
             action_rows.push(Row::new(word).icon("download"));
             if let Some(page) = page {
+                if let (Some(tags), Some(preview)) = (&page.signed_tags, &entry.preview) {
+                    if tags.is_empty() {
+                        action_targets.push(Target::PageBody);
+                        action_rows.push(Row::new(preview.unavailable().unwrap_or("No compatible release")));
+                    }
+                    for (at, tag) in tags.iter().enumerate() {
+                        let Some(row) = preview.by_tag(tag) else { continue };
+                        let pinned = page.versions.as_ref().and_then(|r| r.as_ref().ok()).and_then(|all| all.first())
+                            .filter(|v| v.tag == *tag && preview.contains(&v.asset));
+                        let locked = entry.installed && page.protected_update;
+                        let blocked = !preview.permits(tag);
+                        let action = if blocked { "Unavailable with current settings" } else if locked { "Fresh installs only" }
+                            else if page.checking_tag.as_ref() == Some(tag) { "Checking version…" }
+                            else if page.confirm_version == Some(at) && pinned.is_some() {
+                                if entry.installed { "Tap again to replace app" } else { "Tap again to install" }
+                            } else { "Install version" };
+                        let summary = preview.for_tag(tag, entry.baseline.as_deref()).unwrap_or_else(|| "Refresh Store".into());
+                        let commit = pinned.map_or(String::new(), |v| format!(" · {}", &v.commit[..12]));
+                        let caption = format!("{summary}\n{action}{commit} · {}", format_size(row.size));
+                        action_targets.push(if locked || blocked || page.versions_loading { Target::PageBody } else { Target::PageVersion(at) });
+                        action_rows.push(Row::new(format!("Release {tag}")).caption(caption));
+                    }
+                }
                 match &page.versions {
+                    Some(Ok(_)) if page.signed_tags.is_some() => {}
                     Some(Ok(versions)) if versions.is_empty() => {
                         action_targets.push(Target::PageBody);
                         action_rows.push(Row::new("No pinned releases yet").caption("A release needs a published SHA-256"));
                     }
                     Some(Ok(versions)) => {
                         for (at, version) in versions.iter().enumerate() {
-                            let blocked = entry.preview.as_ref().is_some_and(|p| !p.permits(&version.tag));
+                            let blocked = entry.preview.as_ref().map_or_else(github::index::enabled, |p| !p.permits(&version.tag));
                             let locked = entry.installed && page.protected_update;
                             let action = if blocked { "Unavailable with current settings" } else if locked { "Fresh installs only" }
                                 else if page.confirm_version == Some(at) {
@@ -2997,6 +3082,8 @@ impl Store {
         } else {
             let (word, glyph) = if entry.installed {
                 ("Open", "arrow-up-right")
+            } else if entry.unavailable().is_some() {
+                ("Unavailable", "info")
             } else if self.no_release.contains(&entry.key) {
                 ("Ask the agent", "mic")
             } else {
@@ -4013,13 +4100,13 @@ mod tests {
             },
         };
         let _ = s.worker_tx.send(github::WorkerMsg::Versions {
-            key: "another".into(), result: Ok(vec![version.clone()]),
+            tag: None, key: "another".into(), result: Ok(vec![version.clone()]),
         });
         assert!(s.poll_worker());
         assert!(s.page.as_ref().unwrap().versions.is_none());
         assert_eq!(s.wait(), Some(Duration::from_millis(60)), "an unrelated result cannot stop polling");
         let _ = s.worker_tx.send(github::WorkerMsg::Versions {
-            key: "skybreak".into(), result: Ok(vec![version]),
+            tag: None, key: "skybreak".into(), result: Ok(vec![version]),
         });
         assert!(s.poll_worker());
         assert!(!s.page.as_ref().unwrap().versions_loading);

@@ -495,6 +495,42 @@ pub fn set_pin<B: BlockDev>(dev: &mut B, root: &RootKey, old: Option<&PinSecret>
     Ok(())
 }
 
+/// Wrap the open volume's `key` under another device root key, first copy:
+/// the older copy of the key block becomes one under `new`, is flushed and is
+/// read back. The newest copy stays as it is, under `old`, so the volume
+/// opens with either root key until `move_root_last`. `pin` is the passcode
+/// secret in effect, if one is set: the caller unlocked with it just now, so
+/// it does not count as an attempt. The passcode, its parameters and USB
+/// access stay the same.
+pub fn move_root<B: BlockDev>(dev: &mut B, old: &RootKey, new: &RootKey, pin: Option<&PinSecret>, key: &VolumeKey) -> Result<(), Error> {
+    let (mut block, mut at, _) = load(dev, &seal_key(old))?;
+    if block.flags & FLAG_PIN != 0 && pin.is_none() {
+        return Err(Error::PinNeeded);
+    }
+    let opens = |b: &Block, root: &RootKey| b.unwrap(root, pin).is_some_and(|k| same(k.expose(), key.expose()));
+    if !opens(&block, old) {
+        return Err(Error::Damaged);
+    }
+    let (flags, salt, kek_salt) = (block.flags, block.pin_salt, block.kek_salt);
+    let same_pin = pin.filter(|_| flags & FLAG_PIN != 0).map(|secret| NewPin { secret, salt, iterations: block.pin_iterations, alnum: flags & FLAG_ALNUM != 0 });
+    block.wrap(new, key, same_pin.as_ref(), &kek_salt);
+    let (seal, written) = (seal_key(new), at);
+    store(dev, &seal, &mut block, &mut at)?;
+    let mut s = [0u8; SECTOR];
+    dev.read(written, &mut s).map_err(|_| Error::Io)?;
+    match Block::decode(&s, &seal) {
+        Some(b) if opens(&b, new) => Ok(()),
+        _ => Err(Error::Io),
+    }
+}
+/// The second copy, once `new` is kept where the next boot finds it: from
+/// here on the old root key opens nothing.
+pub fn move_root_last<B: BlockDev>(dev: &mut B, new: &RootKey) -> Result<(), Error> {
+    let seal = seal_key(new);
+    let (mut block, mut at, _) = load(dev, &seal)?;
+    store(dev, &seal, &mut block, &mut at)
+}
+
 /// Turn USB access on or off. Needs the root key and no passcode: who may ask
 /// is the caller's rule (mount.rs: Display, over an open volume).
 ///

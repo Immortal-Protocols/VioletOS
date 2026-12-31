@@ -1,4 +1,4 @@
-"""Generate the single public Pages file. Issue text is never part of the feed."""
+"""Generate public mission status for the combined Pages site. Issue text is never part of the feed."""
 
 import datetime
 import json
@@ -17,6 +17,23 @@ def read_api(url):
         request.add_unredirected_header("Authorization", f"Bearer {token}")
     with urlopen(request, timeout=30) as response:
         return json.load(response), 'rel="next"' in response.headers.get("Link", "")
+
+
+def validate_snapshot(doc):
+    """Keep the issue data boundary when carrying a Pages response into a new site."""
+    if (not isinstance(doc, dict) or set(doc) != {"schema_version", "repo", "generated_at", "count", "missions"}
+            or doc["schema_version"] != "2.0.0" or doc["repo"] != REPO
+            or not isinstance(doc["missions"], list) or type(doc["count"]) is not int
+            or doc["count"] != len(doc["missions"])):
+        raise ValueError("Invalid Missions envelope")
+    datetime.datetime.strptime(doc["generated_at"], "%Y-%m-%dT%H:%M:%SZ")
+    seen = set()
+    for row in doc["missions"]:
+        if (not isinstance(row, dict) or set(row) != {"number", "state"}
+                or type(row["number"]) is not int or row["number"] <= 0
+                or row["number"] in seen or row["state"] not in ("open", "closed")):
+            raise ValueError("Invalid Missions row")
+        seen.add(row["number"])
 
 
 def generate(directory, read=read_api):
