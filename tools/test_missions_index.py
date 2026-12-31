@@ -67,6 +67,26 @@ class IndexTests(unittest.TestCase):
         self.assertIn("github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'", guard("build"))
         self.assertIn("github.event_name != 'issues'", guard("sign"))
 
+    def test_release_checks_cannot_run_full_discovery_or_deploy_an_empty_site(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/missions-index.yml").read_text()
+        self.assertIn("queue: max", workflow)
+        self.assertIn("vars.STORE_RELEASE_CHECKS != 'false'", workflow)
+        schedule = "3,8,13,18,28,33,38,43,48,53,58 * * * *"
+        self.assertIn(f"cron: '{schedule}'", workflow)
+        self.assertIn("RELEASE_CHECK: " + "$" + "{{ github.event.schedule == '" + schedule + "'", workflow)
+        steps = workflow.split("      - ")
+        for command in ("tools/store_index.py build ", "tools/store_index.py reuse-missions ", "tools/missions_index.py "):
+            step, = [s for s in steps if command in s]
+            self.assertIn("env.RELEASE_CHECK != 'true'", step)
+        step, = [s for s in steps if "tools/store_updates.py " in s]
+        self.assertIn("env.RELEASE_CHECK == 'true'", step)
+        self.assertNotIn("secrets.", step)
+        for command in ("tools/store_index.py sign ", "actions/upload-pages-artifact@"):
+            step, = [s for s in steps if command in s]
+            self.assertIn("env.RELEASE_CHECK != 'true' || steps.updates.outputs.changed == 'true'", step)
+        self.assertIn("steps.upload.outcome == 'success'", workflow)
+        self.assertIn("needs.build.outputs.publish == 'true'", workflow)
+
     def test_incomplete_pagination_does_not_publish(self):
         def read(url):
             if url == API:

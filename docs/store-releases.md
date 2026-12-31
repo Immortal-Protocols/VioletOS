@@ -104,6 +104,19 @@ A match demonstrates that the trusted Docker environment reproduces the
 release. A manifest alone cannot prove which machine the author used or
 whether the program is safe.
 
+## Getting an app into the Store
+
+Use the `violetos` topic on a public, non-fork GitHub repository. Upload
+the complete release, including any install policy, before publishing it
+as a stable release marked Latest. Use a new tag for each update and
+keep published files unchanged. No separate submission is required.
+
+The [publisher](../store/README.md#recent-release-checks) checks for
+recent releases about every five minutes. GitHub scheduling, search
+indexing and Pages caching can delay visibility. Hourly discovery picks
+up missed releases. Refresh the Store to see the published catalog.
+Listing a release does not grant a Reviewed badge.
+
 ## Catalogue rollout
 
 A provisioned image uses the [signed Pages catalogue](../store/README.md)

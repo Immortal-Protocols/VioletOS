@@ -133,16 +133,56 @@ installed copy’s update offers independently of discovery order.
 
 ## One Pages deployment, independent refreshes
 
-Every deployment contains all three files. Only scheduled discovery and
-manual builds search repositories or list releases. While release
-notifications are being developed, discovery stays hourly.
+Every deployment contains all three files. Full discovery stays hourly.
+Between full scans, GitHub Actions checks for recent public releases in
+batches. Developers need only publish on GitHub. There is no public
+indexing endpoint, shared developer secret or per-app workflow.
 
 | Trigger | Missions | Store |
 | --- | --- | --- |
 | Qualifying issue event | Refresh all mission statuses | Copy verified JSON and signature byte for byte, without a signing key |
+| Five-minute checks between hourly scans | Reuse published statuses only when publishing | Verify changed repositories only and skip empty batches |
+| Successful delegated review | Validate and reuse published statuses | Full discovery with the new grant |
 | Hourly schedule except 04:23 UTC | Validate and reuse published statuses | Discover releases and sign |
 | Daily 04:23 UTC or manual dispatch | Refresh all mission statuses | Discover releases and sign |
 | Changes to verdicts.json or verdicts.sig on main | Validate and reuse published statuses | Verify offline decisions, advance the index sequence and sign without renewing the release snapshot |
+
+### Recent release checks
+
+The target is a check every five minutes. Minute 23 is the hourly full scan.
+[GitHub schedules](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+can be delayed or skipped. The [Pages queue](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency)
+keeps checks from replacing pending verdict or Missions work.
+
+- Each extra check runs one GraphQL search of the 100 most recently
+  updated public topic repositories. That adds 11 queries per hour on
+  schedule. It checks the first 16 assets of each latest stable release
+  published within the last 15 minutes. Empty results cost no Pages reads.
+- Candidates prompt a read of the signed pair. Previously listed release
+  IDs need no REST calls. Each remaining repository normally needs two
+  REST requests for current metadata and releases, plus asset range reads.
+  A batch attempts at most six repositories, two per numeric owner and
+  one per repository. It permits at most six REST requests and 32 range
+  reads per repository and starts no further requests after two minutes
+  of repository work. These bounds exclude redirects.
+- Numeric IDs are hints. Require current public visibility, topic, a
+  matching owner, and an eligible asset from the hinted release. Apply
+  the full publisher's policy and compatibility checks. Reuse unchanged
+  rows, daily samples, name reservations, verdicts and delegated reviews.
+  Advance the sequence and generation time once per changed batch while
+  keeping the original expiry. Without a change there is no signing,
+  artifact upload or deployment.
+- Hourly discovery handles missed checks, transfers, removals, releases
+  without the Latest designation, replaced uploads and overflow. Keep
+  release tags and assets stable and publish a new release for changes.
+
+For a manual check use **Publish Missions and Store** on main with
+**check_releases** and **inspect_only** selected. Inspect the log for
+candidate and update counts. An idle run produces no artifact. To return
+to hourly discovery alone, set the repository variable
+`STORE_RELEASE_CHECKS` to `false`. This leaves the other triggers intact.
+
+### Recovery
 
 Reuse reads the public Pages files without GitHub credentials. A mismatched
 signature, expired Store snapshot, stale verdict set on an issue event or
