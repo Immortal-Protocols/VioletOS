@@ -105,11 +105,12 @@ pub fn agent_model(_from: Party, _to: Party, to_is_image_agent: bool) -> Option<
     to_is_image_agent.then_some(Permit(()))
 }
 
-/// A signal from `from` to `to` (signal.rs `may_signal`). `chain` is `to`'s
-/// ancestry, parent first.
+/// A signal from process `from` to process `to` (signal.rs `may_signal`).
+/// `chain` is `to`'s ancestry, parent first. The rule is about descent
+/// alone, so it takes the two pids and no owner need be looked up.
 #[inline]
-pub fn signal(from: Party, to: Party, chain: &[u32]) -> Option<Permit> {
-    signal::may_signal(from.pid, to.pid, chain).then_some(Permit(()))
+pub fn signal(from: u32, to: u32, chain: &[u32]) -> Option<Permit> {
+    signal::may_signal(from, to, chain).then_some(Permit(()))
 }
 
 /// The child whose wait status `parent` may take for wait4's argument
@@ -221,10 +222,7 @@ mod tests {
         for sender in 0..5u32 {
             for target in 0..5u32 {
                 for chain in chains {
-                    // The owners are not part of today's rule.
-                    for (a, b) in [("notes", "notes"), ("home", "notes")] {
-                        assert_eq!(signal(party(a, sender), party(b, target), chain).is_some(), signal::may_signal(sender, target, chain), "{sender} {target} {chain:?}");
-                    }
+                    assert_eq!(signal(sender, target, chain).is_some(), signal::may_signal(sender, target, chain), "{sender} {target} {chain:?}");
                 }
             }
         }

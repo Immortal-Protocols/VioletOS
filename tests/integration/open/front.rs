@@ -440,8 +440,7 @@ impl Runtime {
                 }
                 chain.push(p);
             }
-            let party = |pid: u32| super::channels::Party { owner: rt.index_of(pid).and_then(|k| rt.apps[k].as_ref()).map_or("", |a| a.owner.as_str()), pid };
-            super::channels::signal(party(me), party(pid), &chain).is_some()
+            super::channels::signal(me, pid, &chain).is_some()
         };
         let targets: Vec<usize> = if pid > 0 {
             self.index_of(pid as u32).into_iter().collect()
