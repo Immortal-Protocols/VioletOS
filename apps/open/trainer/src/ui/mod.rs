@@ -114,8 +114,6 @@ pub(crate) struct Live {
     for_step: Option<usize>,
     /// The exercise whose effort is asked for now.
     rating: Option<String>,
-    /// The coach's last words, shown as the cue.
-    said: String,
     turn: u32,
 }
 
@@ -465,7 +463,7 @@ impl App {
         if self.profile.headset_controls {
             self.listen_to_headset(0);
         }
-        let mut live = Live { feed: Feed::Session(Box::new(s)), reps: 0, load: None, for_step: None, rating: None, said: String::new(), turn: 0 };
+        let mut live = Live { feed: Feed::Session(Box::new(s)), reps: 0, load: None, for_step: None, rating: None, turn: 0 };
         live.sync(now);
         self.live = Some(live);
         self.go(Screen::Live);
@@ -529,9 +527,6 @@ impl App {
                     if let Some(engine) = &self.engine {
                         engine.send(Cmd::Play { clip, tone: line.tone, urgent: line.urgent });
                     }
-                }
-                if !line.text.is_empty() {
-                    live.said = line.text;
                 }
             }
         }

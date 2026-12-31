@@ -140,16 +140,24 @@ pub struct Part {
     pub scrolls: bool,
 }
 
+/// The ground behind the keys at a page's foot reaches this far over the highest of them.
+pub const BAND_OVER: f32 = 12.0;
+/// What scrolls is seen from a little under the head (its name and line, its
+/// round keys), so nothing of it stands against the head's last line.
+pub const HEAD_CLEAR: f32 = st::HEAD_END + 8.0;
+/// Over the ground behind the foot, what scrolls fades into it over this many points.
+pub const FADE: f32 = 28.0;
+
 /// A whole screen: what stands fixed, what scrolls in `window`, and a sheet over it.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Page {
     pub parts: Vec<Part>,
-    /// The band what scrolls is seen in (top, bottom), points.
+    /// The band what scrolls is seen in (top, bottom), points. Below the bottom, on
+    /// a page with keys at its foot, lies solid ground: nothing that scrolls is seen
+    /// or touched there.
     pub window: (f32, f32),
     /// Where what scrolls ends, in content coordinates.
     pub height: f32,
-    /// The top of what stands at the foot, for the soft edge over it.
-    pub foot: f32,
     pub sheet: Vec<Part>,
 }
 
@@ -159,9 +167,16 @@ pub fn on([x, y, w, h]: [f32; 4], tx: f32, ty: f32) -> bool {
 }
 
 impl Page {
-    /// How far what scrolls can go.
+    /// Whether keys stand at the foot, over a band of ground.
+    pub fn footed(&self) -> bool {
+        self.window.1 < 800.0
+    }
+
+    /// How far what scrolls can go: far enough that its last part stands clear
+    /// over the foot (the band and the keys in it), a gap between.
     pub fn max_scroll(&self) -> f32 {
-        (self.height + st::APART - self.window.1).max(0.0)
+        let gap = if self.footed() { st::APART - BAND_OVER } else { st::APART };
+        (self.height + gap - self.window.1).max(0.0)
     }
 
     /// Where a part is seen now.
@@ -214,7 +229,12 @@ impl Lay {
     /// A page whose scrolling content starts at `top` and is seen from under the
     /// head down to `bottom`.
     pub fn new(top: f32, bottom: f32) -> Lay {
-        Lay { page: Page { window: (st::HEAD_END, bottom), foot: bottom, ..Page::default() }, y: top }
+        Lay { page: Page { window: (HEAD_CLEAR, bottom), ..Page::default() }, y: top }
+    }
+    /// A page with keys at its foot, the highest at `keys`: what scrolls is seen
+    /// down to the band of ground behind them.
+    pub fn footed(top: f32, keys: f32) -> Lay {
+        Lay::new(top, keys - BAND_OVER)
     }
     /// A fixed part.
     pub fn fixed(&mut self, at: [f32; 4], kind: Kind, hit: Option<Hit>) {

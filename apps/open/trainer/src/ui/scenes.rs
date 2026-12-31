@@ -8,9 +8,9 @@ use crate::model::{Ask, Block, BlockKind, Effort, Energy, Equipment, Focus, Goal
 use crate::session::{Phase, View};
 
 /// The scenes there are.
-pub const ALL: [&str; 15] = [
-    "setup", "setup-equipment", "setup-week", "setup-limits", "today", "settings", "planning", "plan", "swap", "live", "timed", "rest", "paused", "summary",
-    "summary-waiting",
+pub const ALL: [&str; 18] = [
+    "setup", "setup-equipment", "setup-week", "setup-limits", "today", "today-end", "settings", "planning", "plan", "plan-end", "swap", "live", "timed", "rest",
+    "paused", "summary", "summary-end", "summary-waiting",
 ];
 
 fn profile() -> Profile {
@@ -106,8 +106,8 @@ fn view(phase: Phase, secs: Option<(u32, u32)>) -> View {
     }
 }
 
-fn live(feed: View, rating: Option<&str>, said: &str) -> Live {
-    Live { feed: Feed::Still(Box::new(feed)), reps: 10, load: Some(40.0), for_step: Some(4), rating: rating.map(String::from), said: said.into(), turn: 0 }
+fn live(feed: View, rating: Option<&str>) -> Live {
+    Live { feed: Feed::Still(Box::new(feed)), reps: 10, load: Some(40.0), for_step: Some(4), rating: rating.map(String::from), turn: 0 }
 }
 
 /// An answer that never comes: the preview waits for ever.
@@ -121,8 +121,14 @@ fn waiting_for() -> std::sync::mpsc::Receiver<Option<String>> {
     waiting()
 }
 
-/// The app showing scene `name` (an unknown one shows Today).
+/// The app showing scene `name` (an unknown one shows Today). A name ending in
+/// `-end` is the same scene scrolled as far as it goes.
 pub fn app(name: &str, now: u64) -> App {
+    if let Some(base) = name.strip_suffix("-end") {
+        let mut a = app(base, now);
+        a.scroll.off = f32::MAX;
+        return a;
+    }
     let history = history(now);
     let mut a = App::new(Some(profile()), history, 2, now);
     a.still = Some(now);
@@ -160,7 +166,7 @@ pub fn app(name: &str, now: u64) -> App {
             }
         }
         "live" => {
-            a.live = Some(live(view(Phase::Work { until_ms: None }, None), None, "Set 2 of 4. Chest up, sit between your heels."));
+            a.live = Some(live(view(Phase::Work { until_ms: None }, None), None));
             a.screen = Screen::Live;
         }
         "timed" => {
@@ -169,19 +175,19 @@ pub fn app(name: &str, now: u64) -> App {
                 ("Plank".into(), "Finisher".into(), "45 s".into(), "Round 2 of 3".into(), "Squeeze everything".into());
             v.next_words = Some("Next: Reverse lunge \u{b7} 10 reps \u{b7} 20 lb".into());
             v.progress = 0.71;
-            a.live = Some(live(v, None, "Halfway. Squeeze everything."));
+            a.live = Some(live(v, None));
             a.screen = Screen::Live;
         }
         "rest" => {
             let mut v = view(Phase::Rest { until_ms: now + 64_000 }, Some((64, 90)));
             v.set_words = "Set 4 of 4 done".into();
-            v.next_words = Some("Up next: Romanian deadlift \u{b7} 10\u{2013}12 reps \u{b7} 30 lb".into());
+            v.next_words = Some("Next: Romanian deadlift \u{b7} 10\u{2013}12 reps \u{b7} 30 lb".into());
             v.progress = 0.48;
-            a.live = Some(live(v, Some("Goblet squat"), "Good work. Rest 90 seconds."));
+            a.live = Some(live(v, Some("Goblet squat")));
             a.screen = Screen::Live;
         }
         "paused" => {
-            a.live = Some(live(view(Phase::Paused, None), None, ""));
+            a.live = Some(live(view(Phase::Paused, None), None));
             a.screen = Screen::Live;
         }
         "summary" | "summary-waiting" => {

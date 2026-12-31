@@ -138,7 +138,7 @@ impl App {
     fn setup(&self, f: &Typography) -> Page {
         let d = &self.draft;
         let names = ["Your goal", "Your equipment", "Your week", "Go easy on"];
-        let mut lay = Lay::new(st::BELOW, UPPER.min(FOOT) - st::GAP);
+        let mut lay = Lay::footed(st::BELOW, FOOT);
         let page = self.setup_page.min(SETUP_PAGES - 1);
         name_line(&mut lay, names[page], &format!("{} of {SETUP_PAGES}", page + 1));
         if page > 0 || self.editing {
@@ -191,14 +191,13 @@ impl App {
             key(&mut lay, half(0), "Back", Tone::Light, Hit::Back);
             key(&mut lay, half(1), next, Tone::Dark, Hit::Next);
         }
-        lay.page.foot = FOOT;
         lay.done()
     }
 
     fn today(&self, f: &Typography) -> Page {
         let now = self.now();
         let hour = words::local(now, self.city).map_or(9, |l| l.hour);
-        let mut lay = Lay::new(st::BELOW, FOOT - st::GAP);
+        let mut lay = Lay::footed(st::BELOW, FOOT);
         name_line(&mut lay, "Trainer", words::greeting(hour));
         lay.fixed([kit::KEY_RIGHT, st::HEAD_TOP, st::HEAD_KEY, st::HEAD_KEY], Kind::Disc(Sign::More), Some(Hit::Settings));
         let days = self.profile.days_per_week.max(1);
@@ -279,7 +278,7 @@ impl App {
     }
 
     fn plan_page(&self, f: &Typography) -> Page {
-        let mut lay = Lay::new(st::BELOW, UPPER - st::GAP);
+        let mut lay = Lay::footed(st::BELOW, UPPER);
         head_back(&mut lay);
         let Some(plan) = &self.plan else {
             name(&mut lay, "Plan");
@@ -322,7 +321,6 @@ impl App {
             key(&mut lay, across(UPPER, i, 3), word, Tone::Light, hit);
         }
         key(&mut lay, foot_key(), "Start workout", Tone::Dark, Hit::Start);
-        lay.page.foot = UPPER;
         lay.done()
     }
 
@@ -343,7 +341,7 @@ impl App {
     }
 
     fn summary_page(&self, f: &Typography) -> Page {
-        let mut lay = Lay::new(st::BELOW, FOOT - st::GAP);
+        let mut lay = Lay::footed(st::BELOW, FOOT);
         let Some(sum) = &self.summary else { return lay.done() };
         summary_parts(&mut lay, f, sum, self.profile.units);
         key(&mut lay, foot_key(), "Done", Tone::Dark, Hit::Finish);
@@ -426,16 +424,19 @@ pub fn live_parts(lay: &mut Lay, f: &Typography, live: &Live, v: &View, units: U
         _ => {}
     }
 
-    // the cue, and what comes next while resting
+    // the exercise's form cue (the set is said over it already), or what comes
+    // next while resting: its name, then its target
     let cue_top = 492.0;
-    let cue = match resting {
-        true => v.next_words.clone().unwrap_or_default(),
-        _ if !live.said.is_empty() => live.said.clone(),
-        _ => v.cue.clone(),
+    let lines = match resting {
+        true => up_next(f, v.next_words.as_deref().unwrap_or_default()),
+        false => wrap(f, Type::Body, &v.cue, MEASURE, 2),
     };
-    let lines = wrap(f, Type::Body, &cue, MEASURE, 2);
-    let h = lines.len() as f32 * line_h(Type::Body);
-    lay.fixed([COLUMN, cue_top, MEASURE, h], text(lines, Type::Body, if resting { Ink::Ink } else { Ink::Soft }, true), None);
+    let lh = line_h(Type::Body);
+    for (i, line) in lines.into_iter().enumerate() {
+        // (resting, the name of what is next in ink and its target softer under it)
+        let ink = if resting && i == 0 { Ink::Ink } else { Ink::Soft };
+        lay.fixed([COLUMN, cue_top + i as f32 * lh, MEASURE, lh], text(vec![line], Type::Body, ink, true), None);
+    }
 
     // the quieter keys
     let row = 548.0;
@@ -460,6 +461,23 @@ pub fn live_parts(lay: &mut Lay, f: &Typography, live: &Live, v: &View, units: U
     let at = [st::FOOT_SIDE, top, 360.0 - 2.0 * st::FOOT_SIDE, 800.0 - st::FOOT_BOTTOM - top];
     let hit = if v.phase == Phase::Ready { Hit::Start } else { Hit::Done };
     lay.fixed(at, Kind::Key { word: word.into(), tone: Tone::Dark, ring: false, line }, Some(hit));
+}
+
+/// "Next: Romanian deadlift · 10–12 reps · 30 lb" as two lines: "Up next:" and
+/// the name (shortened to fit), then the target under it.
+pub fn up_next(f: &Typography, next: &str) -> Vec<String> {
+    let next = next.trim();
+    if next.is_empty() {
+        return Vec::new();
+    }
+    let rest = next.strip_prefix("Up next:").or_else(|| next.strip_prefix("Next:")).unwrap_or(next).trim();
+    let (name, target) = rest.split_once(" \u{b7} ").unwrap_or((rest, ""));
+    let s = style(Type::Body);
+    let mut lines = vec![f.fit(s, &format!("Up next: {}", name.trim()), MEASURE)];
+    if !target.trim().is_empty() {
+        lines.push(f.fit(s, target.trim(), MEASURE));
+    }
+    lines
 }
 
 /// Seconds as a countdown shows them: "45", "1:30".
@@ -490,7 +508,7 @@ fn pause_sheet(f: &Typography, v: &View) -> Vec<Part> {
     let (mut parts, top) = sheet(h);
     let mid = |l: &str, t: Type| text(vec![l.to_string()], t, if t == Type::Title { Ink::Ink } else { Ink::Soft }, true);
     sheet_part(&mut parts, [IN_SHEET, top + 28.0, SHEET_W, 22.0], mid("Paused", Type::Title), None);
-    let line = format!("{} in \u{b7} {}% done", words::clock(v.elapsed_secs), (v.progress * 100.0).round() as u32);
+    let line = format!("{} elapsed \u{b7} {}% done", words::clock(v.elapsed_secs), (v.progress * 100.0).round() as u32);
     sheet_part(&mut parts, [IN_SHEET, top + 58.0, SHEET_W, 20.0], mid(&f.fit(style(Type::Body), &line, SHEET_W), Type::Body), None);
     let keys = top + 102.0;
     let k = |word: &str, tone| Kind::Key { word: word.into(), tone, ring: false, line: String::new() };
@@ -593,6 +611,51 @@ mod tests {
             assert!(x >= 0.0 && x + w <= 360.0 && (p.scrolls || y + h <= 800.0), "{:?} stays on the glass", p.kind);
         }
         assert!(page.place(Hit::Start, 0.0).is_some_and(|at| at[1] + at[3] <= 800.0 - st::FOOT_BOTTOM));
+    }
+
+    #[test]
+    fn what_scrolls_clears_the_foot_and_is_never_touched_behind_it() {
+        use super::super::layout::SLOP;
+        let f = Typography::load();
+        for scene in ["plan", "today", "summary", "summary-waiting"] {
+            let app = super::super::scenes::app(scene, 0);
+            let page = app.page(&f);
+            assert!(page.footed(), "{scene}: keys stand at its foot");
+            let band = page.window.1;
+            let max = page.max_scroll();
+            assert!(max > 0.0, "{scene}: the preview is long enough to scroll");
+            // the keys at the foot stand inside the band of ground
+            for p in page.parts.iter().filter(|p| !p.scrolls && p.hit.is_some() && p.at[1] > 400.0) {
+                assert!(p.at[1] >= band, "{scene}: {:?} stands in the band", p.hit);
+            }
+            // at the end, every target and the last of all stand clear over the band
+            let last = page.parts.iter().filter(|p| p.scrolls).map(|p| page.seen(p, max)).fold(0.0f32, |a, at| a.max(at[1] + at[3]));
+            assert!(last <= band - st::GAP, "{scene}: the last part ends at {last}, over the band at {band}");
+            for p in page.parts.iter().filter(|p| p.scrolls && p.hit.is_some()) {
+                let at = page.seen(p, max);
+                assert!(at[1] + at[3] + SLOP <= band, "{scene}: {:?} reaches into the band at the end: {at:?}", p.hit);
+            }
+            // anywhere in the band, what scrolls under it is never what a finger finds
+            for off in [0.0, max / 2.0, max] {
+                for p in page.parts.iter().filter(|p| p.scrolls && p.hit.is_some()) {
+                    let at = page.seen(p, off);
+                    for y in [band + 1.0, at[1] + at[3] / 2.0, 799.0] {
+                        if y >= band && y >= at[1] && y <= at[1] + at[3] {
+                            assert_ne!(page.hit(at[0] + at[2] / 2.0, y, off), p.hit, "{scene}: {:?} touched behind the foot", p.hit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rest_says_what_is_next_on_two_lines() {
+        let f = Typography::load();
+        assert_eq!(up_next(&f, "Next: Romanian deadlift \u{b7} 10\u{2013}12 reps \u{b7} 30 lb"), ["Up next: Romanian deadlift", "10\u{2013}12 reps \u{b7} 30 lb"]);
+        let long = up_next(&f, "Next: Single-arm dumbbell Romanian deadlift to overhead press with a twist \u{b7} 8 reps");
+        assert!(long[0].ends_with('\u{2026}') && long[1] == "8 reps", "a long name is shortened: {long:?}");
+        assert!(up_next(&f, "").is_empty());
     }
 
     #[test]

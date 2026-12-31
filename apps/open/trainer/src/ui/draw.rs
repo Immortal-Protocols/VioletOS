@@ -1,7 +1,7 @@
 //! Drawing a laid-out screen in the phone's own look (Studio): a white page,
 //! grey tiles, one black key, Inter, thin figures. Every part is drawn from the
 //! same list the finger is tested against, inside the area asked for.
-use super::layout::{Hit, Ink, Kind, Page, Part, Sign, Tone};
+use super::layout::{Hit, Ink, Kind, Page, Part, Sign, Tone, FADE};
 use super::screens::style;
 use violet::faceplate::{self as fp, kit, look, ring, studio as st, touch::Pressed, touch::Touch, Style, Typography, SCALE};
 use violet::shop::parts::{self as p, Look, Says, There};
@@ -16,19 +16,27 @@ pub fn page(cv: &mut Canvas, f: &Typography, page: &Page, off: f32, touch: &Touc
     st::page(cv);
     let pressed = |part: &Part| part.hit.map_or_else(Pressed::default, |h| touch.of(&h));
     let max = page.max_scroll();
-    // what scrolls runs on under the foot, softly out of sight there and under the head
-    let window = fp::bounds(0.0, page.window.0, 360.0, (if max > 0.0 { 800.0 } else { page.window.1 }) - page.window.0);
+    // what scrolls is seen in its window: under the head, and over the solid
+    // ground behind the keys at the foot (it fades into that ground)
+    let window = fp::bounds(0.0, page.window.0, 360.0, page.window.1 - page.window.0);
     cv.set_clip(area.intersect(window));
+    // (each part is drawn where it is seen; the shift sets its words on the
+    // same whole device pixels as its box: `Canvas::shifted`)
     cv.shifted(-fp::px(off), |cv| {
         for part in page.parts.iter().filter(|x| x.scrolls) {
-            one(cv, f, part, pressed(part), t);
+            let seen = Part { at: page.seen(part, off), ..part.clone() };
+            one(cv, f, &seen, pressed(part), t);
         }
     });
     cv.set_clip(area);
     if max > 0.0 {
         let (head, foot) = st::edges(off, max);
         st::head_edge_at(cv, page.window.0, head);
-        st::foot_edge(cv, page.foot, foot);
+        if page.footed() {
+            st::foot_edge_between(cv, page.window.1 - FADE, page.window.1, foot);
+        } else {
+            st::foot_edge(cv, page.window.1, foot);
+        }
     }
     for part in page.parts.iter().filter(|x| !x.scrolls) {
         one(cv, f, part, pressed(part), t);
@@ -67,7 +75,7 @@ fn big_word() -> Style {
 fn one(cv: &mut Canvas, f: &Typography, part: &Part, pressed: Pressed, t: f64) {
     let [x, y, w, h] = part.at;
     // (nothing of it in what is drawn now: no work)
-    if !fp::bounds(x - 4.0, y - 4.0, w + 8.0, h + 8.0).offset(0, cv.shift_y()).touches(cv.clip()) && part.kind != Kind::Sheet {
+    if !fp::bounds(x - 4.0, y - 4.0, w + 8.0, h + 8.0).touches(cv.clip()) && part.kind != Kind::Sheet {
         return;
     }
     match &part.kind {
