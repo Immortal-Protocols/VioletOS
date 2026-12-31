@@ -36,6 +36,8 @@ mod standalone;
 mod twin;
 mod voice;
 mod said;
+mod voice_path;
+mod handoff;
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
@@ -78,6 +80,8 @@ const WAKELOCK_RENEW: Duration = Duration::from_secs(240);
 const WAKELOCK_RETRY: Duration = Duration::from_secs(5);
 /// Bound how long a tap-to-talk attempt waits for the Mac session before giving up.
 const PENDING_MIC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Shorter than the paired Mac's 20 s suspended-backend grace.
+const VOICE_RECOVERY: Duration = Duration::from_secs(18);
 /// Shield telemetry cadence over direct UDP vs Chariot HTTP relay.
 const SHIELD_POLL_DIRECT: Duration = Duration::from_millis(250);
 const SHIELD_POLL_RELAY: Duration = Duration::from_secs(1);
@@ -368,6 +372,8 @@ struct Agent {
     session: Option<Session>,
     /// The Mac can go on with a session on a new connection to the relay.
     resumes: bool,
+    /// A resume must never put expired mic samples back on the wire.
+    last_live_mic: u64,
     /// The Mac is in the relay's room.
     peer_up: bool,
     /// Since when the session has no way to the Mac.
@@ -429,6 +435,12 @@ struct Agent {
     home_session: bool,
     mac_hold: violet::voice_hold::Receiver,
     held_audio: Option<Vec<u8>>,
+    /// Deadline for a released turn to drain before dropping its pinned link.
+    held_send_until: Option<Instant>,
+    /// A previously established call is waiting for its authenticated relay.
+    /// Distinct from the initial Talk deadline and from a remote hangup.
+    recovering_voice: Option<Instant>,
+    voice_after: Option<Instant>,
     /// User tapped Talk before `session` finished connecting; send `mic` as soon as `on_hello` completes.
     pending_mic_wake: bool,
     /// When `pending_mic_wake` started waiting for `session` to connect.
@@ -509,6 +521,7 @@ pub(crate) fn test_agent() -> Agent {
         offer: None,
         session: None,
         resumes: false,
+        last_live_mic: 0,
         peer_up: false,
         apart: None,
         resuming: None,
@@ -557,6 +570,9 @@ pub(crate) fn test_agent() -> Agent {
         home_session: false,
         mac_hold: Default::default(),
         held_audio: None,
+        held_send_until: None,
+        recovering_voice: None,
+        voice_after: None,
         pending_mic_wake: false,
         pending_mic_since: None,
         voice_ack: false,
@@ -697,6 +713,10 @@ impl Agent {
         self.session.is_some() && self.resumes && (!self.peer_up || self.resuming.is_some())
     }
 
+    fn voice_connecting(&self) -> bool {
+        self.session.is_none() || self.awaiting_voice.is_some() || (self.held() && self.direct_up.is_none())
+    }
+
     fn relay_record(&self, m: Vec<u8>) {
         if !self.held() {
             self.relay_send(m);
@@ -709,9 +729,15 @@ impl Agent {
         }
     }
 
+    fn mobile_voice(&self) -> bool {
+        self.link.as_ref().is_some_and(link::Outbox::mobile)
+    }
+
     /// Look for a direct path: a new key, our candidates to the Mac, then probes.
     fn start_direct(&mut self) {
-        if self.using == LOCAL_RELAY {
+        // The default route may still point at stalled Wi-Fi. Keep both
+        // directions on the working relay while it is pinned to mobile.
+        if self.using == LOCAL_RELAY || self.mobile_voice() {
             return;
         }
         self.stop_direct();
@@ -776,23 +802,39 @@ impl Agent {
         self.dirty = true;
     }
 
-    fn send(&mut self, kind: u8, body: &[u8]) {
-        let Some(s) = self.session.as_mut() else { return };
+    fn seal_record(&mut self, kind: u8, body: &[u8]) -> Option<Vec<u8>> {
+        let s = self.session.as_mut()?;
         let mut plain = Vec::with_capacity(body.len() + 1);
         plain.push(kind);
         plain.extend_from_slice(body);
-        let m = s.seal(&plain);
-        self.send_raw(m);
+        Some(s.seal(&plain))
+    }
+
+    fn send(&mut self, kind: u8, body: &[u8]) {
+        if let Some(m) = self.seal_record(kind, body) {
+            self.send_raw(m);
+        }
+    }
+
+    // Only live audio expires on mute. A released push-to-talk recording
+    // must still reach the Mac before the mute that follows it.
+    fn send_live_audio(&mut self, kind: u8, body: &[u8]) {
+        if self.direct_up.is_none() && self.held() { return; }
+        let Some(m) = self.seal_record(kind, body) else { return };
+        if let Some(session) = &self.session {
+            self.last_live_mic = session.sent();
+        }
+        if self.direct_up.is_some() {
+            self.send_raw(m);
+        } else if let Some(link) = &self.link {
+            link.send_audio(m);
+        }
     }
 
     /// Low-priority send for background telemetry (Shield) so interactive
     /// requests (VioletGlass, voice, control) always go ahead over the relay.
     fn send_low(&mut self, kind: u8, body: &[u8]) {
-        let Some(s) = self.session.as_mut() else { return };
-        let mut plain = Vec::with_capacity(body.len() + 1);
-        plain.push(kind);
-        plain.extend_from_slice(body);
-        let m = s.seal(&plain);
+        let Some(m) = self.seal_record(kind, body) else { return };
         if let (Some(d), Some(_)) = (&self.direct, &self.direct_up) {
             let _ = d.send(direct::Cmd::Send(m));
         } else if let Some(l) = self.link.as_ref().filter(|_| !self.held()) {
@@ -809,16 +851,17 @@ impl Agent {
     /// and what went into it was lost. Sealed once, the Mac opens each counter once (Secure.swift
     /// `replay`), so the copy that arrives second is dropped there.
     fn send_json_sure(&mut self, v: Value) {
-        let Some(s) = self.session.as_mut() else { return };
-        let body = v.to_string();
-        let mut plain = Vec::with_capacity(body.len() + 1);
-        plain.push(0x10);
-        plain.extend_from_slice(body.as_bytes());
-        let m = s.seal(&plain);
+        let Some(m) = self.seal_record(0x10, v.to_string().as_bytes()) else { return };
         if let (Some(d), Some(_)) = (&self.direct, &self.direct_up) {
             let _ = d.send(direct::Cmd::Send(m.clone()));
         }
-        self.relay_record(m);
+        if self.mobile_voice() && (v["t"] == "unpair" || (v["t"] == "mic" && v["end"] == true)) {
+            if let Some(link) = &self.link {
+                link.finish_voice(m);
+            }
+        } else {
+            self.relay_record(m);
+        }
     }
 
     /// No session while the relay is up: offer again every 4 s (a message lost on the way). With one, and a newer
@@ -866,6 +909,17 @@ impl Agent {
                 self.peer_up = false;
                 self.lost_the_relay();
             }
+            link::Net::Interrupted { route_changed } => {
+                // A mobile route needs its own hello and voice readiness.
+                // Resuming would skip both and replay old audio.
+                self.relay_up = false;
+                self.peer_up = false;
+                if route_changed || !self.resumes || self.recovering_voice.is_some() {
+                    self.disconnect(true);
+                } else {
+                    self.lost_the_relay();
+                }
+            }
             link::Net::Message(m) if m.first() == Some(&secure::HELLO) => self.on_hello(&m),
             link::Net::Message(m) => {
                 let plain = self.session.as_mut().and_then(|s| s.open(&m));
@@ -896,6 +950,9 @@ impl Agent {
 
     /// Nothing reaches the Mac now. `check_resume` ends the session if it stays so.
     fn hold(&mut self) {
+        if self.held_audio.is_some() {
+            self.end_voice_session(true);
+        }
         self.apart.get_or_insert_with(Instant::now);
         self.status = "Reconnecting…".into();
     }
@@ -906,7 +963,11 @@ impl Agent {
     }
 
     fn end_session(&mut self) {
-        let had_session = self.session.is_some();
+        self.disconnect(false);
+    }
+
+    fn disconnect(&mut self, handoff: bool) {
+        let had_session = self.session.is_some() || self.recovering_voice.is_some();
         self.met_again();
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         let _ = violet::sys("app-api disconnect");
@@ -919,7 +980,19 @@ impl Agent {
         self.abort_overlay_install();
         self.abort_bundle_install("connection lost", false);
         self.overlay_enroll_poll = None;
-        if had_session && (self.home_session || !self.muted || self.speaking) {
+        // Never restart an interrupted push-to-talk recording as hands-free Talk.
+        if handoff && had_session && self.paired() && self.home_session
+            && self.held_audio.is_none() && self.held_send_until.is_none()
+        {
+            self.recovering_voice.get_or_insert_with(Instant::now);
+            self.awaiting_voice = None;
+            let _ = self.speech.send(voice::Speech::Handoff);
+            self.clear_speaking();
+            self.gate.reset_buffers();
+            self.silence = 0;
+            self.update_mic();
+            self.sync_wakelock();
+        } else if had_session && (self.home_session || !self.muted || self.speaking) {
             self.end_voice_session(false);
         } else {
             self.update_mic();
@@ -951,8 +1024,22 @@ impl Agent {
                 self.offer_hello();
                 return;
             };
+            // Resume replays every missing record in order. A live packet
+            // cleared on mute or aged out of the queue cannot go again.
+            if got < self.last_live_mic {
+                self.disconnect(true);
+                self.offer_hello();
+                return;
+            }
             if let Some(at) = self.apart {
                 println!("agent: resumed after {} ms; {} records go again", at.elapsed().as_millis(), missed.len());
+                if self.home_session {
+                    // Keep reliable records, but leave mic pre-roll and chunks
+                    // captured while both paths were down out of the next turn.
+                    self.gate.reset_buffers();
+                    self.silence = 0;
+                    self.voice_after = Some(Instant::now());
+                }
             }
             missed.into_iter().for_each(|m| self.relay_send(m));
         }
@@ -1030,9 +1117,11 @@ impl Agent {
         self.abort_bundle_install("connection changed", false);
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         let _ = violet::sys("app-api disconnect");
+        self.check_pending_mic_timeout(Instant::now());
         self.session = Some(session);
         self.met_again();
         self.resumes = false; // until its hello says so
+        self.last_live_mic = 0;
         self.voice_ack = true;
         self.awaiting_voice = None;
         self.invalidate_chat_models();
@@ -1086,6 +1175,8 @@ impl Agent {
             "name": device,
             "version": 1,
             "listening": listening,
+            "voice_handoff": self.home_session,
+            "voice_mobile": self.mobile_voice(),
             "python": has_python(),
             "python_https": std::path::Path::new("/lib/python3.12/violet-https-v1").is_file(),
             "python_arch": true,
@@ -1096,7 +1187,7 @@ impl Agent {
             "custom_os_ota": slot_sectors >= 2,
             "overlay_enrolled": overlay_enrolled,
             "overlay_base": overlay_base,
-            "twin": true,
+            "twin": !self.mobile_voice(),
             "base_commit": twin_commit,
             "state_generation": twin_gen,
             "speech_mulaw": true,
@@ -1110,6 +1201,9 @@ impl Agent {
     }
 
     fn ensure_python(&mut self) {
+        if self.mobile_voice() {
+            return;
+        }
         if self.session.is_none() || self.python_requested.is_some_and(|at| at.elapsed() < Duration::from_secs(660)) || has_python() {
             return;
         }
@@ -1284,10 +1378,7 @@ impl Agent {
                 if !self.voice_ack || self.muted || !self.home_session
                     || v["request"].as_u64() != Some(self.voice_request as u64) { return }
                 match v["ready"].as_bool() {
-                    Some(true) if self.awaiting_voice.take().is_some() => {
-                        self.update_mic();
-                        self.dirty = true;
-                    }
+                    Some(true) => self.voice_ready(),
                     Some(false) => self.voice_unavailable(&text("reason")),
                     _ => {}
                 }
@@ -1302,7 +1393,7 @@ impl Agent {
                 self.resumes = v["resume"] == true;
                 if let (false, Some(s)) = (self.resumes, self.session.as_mut()) { s.keep_nothing(); }
                 self.voice_ack = v["voice_ack"] == true;
-                if !self.voice_ack && self.awaiting_voice.take().is_some() { self.update_mic(); }
+                if !self.voice_ack { self.voice_ready(); }
                 if let Some(supported) = v["typed_status"].as_bool() { self.typed_status_supported = supported; }
                 self.typed_retry_at = None;
                 self.flush_pending_send();
@@ -1805,10 +1896,14 @@ impl Agent {
         if tell {
             self.send_json(json!({"t": "stop", "at": now_ms()}));
         }
+        self.clear_speaking();
+        self.sync_wakelock();
+    }
+
+    fn clear_speaking(&mut self) {
         self.speaking = false;
         self.out_level = 0.0;
         self.activity = Activity::Listening;
-        self.sync_wakelock();
     }
 
     fn unpair(&mut self, tell: bool) {
@@ -1844,6 +1939,7 @@ impl Agent {
     }
 
     fn request_voice(&mut self, barge: bool) {
+        self.held_send_until = None;
         if self.notice.as_ref().is_some_and(|n| n.heading == "Voice unavailable") {
             self.notice = None;
         }
@@ -1855,7 +1951,17 @@ impl Agent {
             request["request"] = json!(self.voice_request);
         }
         self.update_mic();
-        self.send_json(request);
+        self.send_json_sure(request);
+    }
+
+    fn voice_ready(&mut self) {
+        // A reply can be dequeued before the main loop's next timer tick.
+        self.check_pending_mic_timeout(Instant::now());
+        if self.awaiting_voice.take().is_some() {
+            self.update_mic();
+            self.sync_wakelock();
+            self.dirty = true;
+        }
     }
 
     fn voice_unavailable(&mut self, reason: &str) {
@@ -1871,21 +1977,27 @@ impl Agent {
         let call = !self.muted && self.awaiting_voice.is_none();
         let dictation = self.focused && self.composer.dictation.as_ref().is_some_and(|d| d.ready);
         let on = self.session.is_some() && (call || dictation);
+        if self.session.is_some() && self.awaiting_voice.is_none() && self.recovering_voice.take().is_some() {
+            // The authenticated Mac is ready (or the call is muted). Discard any
+            // queued chunk that overlaps the outage or the wait for voice_status.
+            self.voice_after = Some(Instant::now());
+        }
         self.listening.store(on, Ordering::Relaxed);
     }
 
     /// True while a live voice session needs CPU/network continuity (including while muted
     /// inside an active session or while awaiting initial handshake after tapping Talk).
     pub(crate) fn voice_session_active(&self) -> bool {
-        self.phone_voice_phase() != "idle" || (self.home_session || !self.muted || self.speaking)
-            && (self.session.is_some() || self.pending_mic_since.is_some())
+        self.phone_voice_phase() != "idle"
+            || (self.home_session || !self.muted || self.speaking)
+                && (self.session.is_some() || self.pending_mic_since.is_some() || self.recovering_voice.is_some())
     }
 
     /// Header corners describe a live conversation. Playback from a typed message or
     /// a delayed Audible event after End does not start that conversation.
     pub(crate) fn header_voice_active(&self) -> bool {
         (self.home_session || !self.muted)
-            && (self.session.is_some() || self.pending_mic_since.is_some())
+            && (self.session.is_some() || self.pending_mic_since.is_some() || self.recovering_voice.is_some())
     }
 
     /// Hold a CPU wake lock only while a live voice session is active, renewing before the
@@ -1895,6 +2007,12 @@ impl Agent {
     }
 
     pub(crate) fn sync_wakelock_at(&mut self, now: Instant) {
+        if let Some(link) = &self.link {
+            link.voice(
+                self.home_session && (self.session.is_some() || self.recovering_voice.is_some()),
+                self.muted || self.session.is_none() || self.awaiting_voice.is_some(),
+            );
+        }
         // (a system on its way needs the network and the slot with the screen off too)
         if self.voice_session_active() || self.os_install.is_some() {
             let need = if self.wakelock_held {
@@ -1937,27 +2055,52 @@ impl Agent {
     pub(crate) fn end_voice_session(&mut self, tell_mac: bool) {
         self.said.clear();
         self.held_audio = None;
+        self.held_send_until = None;
         self.mac_hold.clear();
-        self.home_session = false;
         self.awaiting_voice = None;
+        self.recovering_voice = None;
+        self.voice_after = None;
         self.pending_mic_wake = false;
         self.pending_mic_since = None;
         self.muted = true;
         self.level = 0.0;
-        self.stop_speaking(tell_mac);
+        // The pinned link sends only one final record. Put the playback
+        // interrupt in End itself so a local Mac reply cannot outlive it.
+        let pinned = self.mobile_voice();
+        self.stop_speaking(tell_mac && !pinned);
         self.update_mic();
         self.gate.reset_buffers();
         self.silence = 0;
         if tell_mac {
-            self.send_json(json!({"t": "mic", "listening": false, "end": true}));
+            let mut end = json!({"t": "mic", "listening": false, "end": true});
+            if pinned {
+                end["interrupt"] = true.into();
+            }
+            self.send_json_sure(end);
         }
+        self.home_session = false;
         self.sync_wakelock();
         self.dirty = true;
     }
 
-    /// Abort a pending tap-to-talk attempt if the Mac session does not come up in time,
-    /// so a failed start neither leaks a wake lock nor wakes capture unexpectedly later.
+    /// Bound the wake lock while setting up, recovering or finishing a voice turn.
     pub(crate) fn check_pending_mic_timeout(&mut self, now: Instant) {
+        if let Some(until) = self.held_send_until {
+            if now >= until || self.link.as_ref().is_none_or(|link| link.queued() == 0) {
+                self.held_send_until = None;
+                self.home_session = false;
+                self.sync_wakelock();
+            }
+            return;
+        }
+        if let Some(started) = self.recovering_voice {
+            if now.saturating_duration_since(started) >= VOICE_RECOVERY {
+                self.end_voice_session(true);
+                self.status = "Voice disconnected. Tap Talk to retry.".into();
+                return;
+            }
+            if self.session.is_none() { return; }
+        }
         if self.awaiting_voice.is_some_and(|at| now.saturating_duration_since(at) >= PENDING_MIC_TIMEOUT) {
             self.voice_unavailable("Mac did not respond. Tap the mic to retry.");
             return;
@@ -1990,7 +2133,7 @@ impl Agent {
     fn mac_hold_input(&mut self, value: &str) {
         use violet::voice_hold::Action;
         match self.mac_hold.read(value) {
-            Some(Action::Begin(_)) if self.session.is_some() && self.composer.dictation.is_none() => {
+            Some(Action::Begin(_)) if !self.voice_connecting() && self.composer.dictation.is_none() => {
                 self.held_audio = None;
                 self.handle_agent_cmd(if self.speaking { "barge" } else { "talk" });
                 self.held_audio = Some(Vec::new());
@@ -2005,13 +2148,41 @@ impl Agent {
                     self.send(0x22, packet);
                 }
                 self.send(0x23, &32000u32.to_le_bytes());
-                self.handle_agent_cmd("mute");
-                self.home_session = false;
-                self.sync_wakelock();
+                // Releasing a hold stops capture now. A pinned socket closes
+                // with Talk, so let it write the turn first, for at most 3 s.
+                self.held_send_until = self.mobile_voice().then(|| Instant::now() + handoff::STALL);
+                self.mute_voice(self.held_send_until.is_some());
             }
             Some(Action::Cancel) if self.held_audio.is_some() => self.end_voice_session(true),
             _ => {}
         }
+    }
+
+    fn mute_voice(&mut self, keep_session: bool) {
+        self.home_session = keep_session;
+        self.muted = true;
+        self.awaiting_voice = None;
+        self.pending_mic_wake = false;
+        // Muting a pending call keeps its connection deadline. The handshake
+        // will stay muted, and failure to connect still ends the session.
+        if self.session.is_some() {
+            self.pending_mic_since = None;
+        } else if self.pending_mic_since.is_none() {
+            self.pending_mic_since = Some(Instant::now());
+        }
+        self.update_mic();
+        self.gate.reset_buffers();
+        self.silence = 0;
+        let mute = json!({"t": "mic", "listening": false, "end": false});
+        if keep_session {
+            self.send_json_sure(mute);
+        } else {
+            // Keep this on the same path as the released recording. A relay
+            // copy could overtake its audio packets on a direct connection.
+            self.send_json(mute);
+        }
+        self.sync_wakelock();
+        self.dirty = true;
     }
 
     /// Handle a Home / top-band / power-key voice IPC verb (`talk`, `mute`, `barge`, `end`).
@@ -2041,23 +2212,7 @@ impl Agent {
                 false
             }
             "mute" => {
-                self.home_session = true;
-                self.muted = true;
-                self.awaiting_voice = None;
-                self.pending_mic_wake = false;
-                // Muting a pending call keeps its connection deadline. The handshake
-                // will stay muted, and failure to connect still ends the session.
-                if self.session.is_some() {
-                    self.pending_mic_since = None;
-                } else if self.pending_mic_since.is_none() {
-                    self.pending_mic_since = Some(Instant::now());
-                }
-                self.update_mic();
-                self.gate.reset_buffers();
-                self.silence = 0;
-                self.send_json(json!({"t": "mic", "listening": false, "end": false}));
-                self.sync_wakelock();
-                self.dirty = true;
+                self.mute_voice(true);
                 true
             }
             "barge" => {
@@ -2710,7 +2865,7 @@ impl Agent {
     }
 
     pub(crate) fn poll_twin(&mut self, force: bool) {
-        if self.session.is_none() {
+        if self.session.is_none() || self.mobile_voice() {
             return;
         }
         if let Some(ev) = self.twin.poll_change(&twin::SysTwinBackend, force, Instant::now()) {
@@ -3245,6 +3400,7 @@ fn main() {
         offer: None,
         session: None,
         resumes: false,
+        last_live_mic: 0,
         peer_up: false,
         apart: None,
         resuming: None,
@@ -3288,6 +3444,9 @@ fn main() {
         home_session: false,
         mac_hold: Default::default(),
         held_audio: None,
+        held_send_until: None,
+        recovering_voice: None,
+        voice_after: None,
         pending_mic_wake: false,
         pending_mic_since: None,
         voice_ack: false,
@@ -3477,8 +3636,9 @@ fn main() {
                 Msg::Net(gen, e) if gen == a.generation => a.on_net(e),
                 Msg::Net(..) => {}
                 Msg::Direct(gen, e) if gen == a.direct_gen => a.on_direct(e),
-                // An old path's leftovers still go through the relay.
-                Msg::Direct(_, direct::Event::Down(_, unsent)) => {
+                // A replaced path can fall back to the relay only while
+                // there is still a session to receive those records.
+                Msg::Direct(_, direct::Event::Down(_, unsent)) if a.session.is_some() => {
                     for m in unsent {
                         a.relay_record(m);
                     }
@@ -3535,7 +3695,9 @@ fn main() {
         while let Ok(mic_msg) = mic_rx.try_recv() {
             match mic_msg {
                 voice::Mic::Samples(pcm, peak, at, paired) => {
+                    if a.voice_after.is_some_and(|cutoff| !voice::captured_after(at, cutoff)) { continue; }
                     if let Some(audio) = a.held_audio.as_mut() {
+                        if a.awaiting_voice.is_some() { continue; }
                         if audio.len() + pcm.len()/2 > 20 * 16000 {
                             a.end_voice_session(true);
                         } else {
@@ -3578,12 +3740,12 @@ fn main() {
                                 mic_glow_level = (peak as f32 / 4800.0).clamp(0.0, 1.0);
                                 if a.silence > 0 {
                                     let n = std::mem::take(&mut a.silence);
-                                    a.send(0x23, &n.to_le_bytes());
+                                    a.send_live_audio(0x23, &n.to_le_bytes());
                                 }
                                 for c in chunks {
                                     let enc = voice::mulaw(&c);
                                     a.mic_bytes += enc.len() as u64;
-                                    a.send(0x22, &enc);
+                                    a.send_live_audio(0x22, &enc);
                                 }
                             }
                             voice::Gated::Silence(0) => {
@@ -3595,7 +3757,7 @@ fn main() {
                                 a.silence += n;
                                 if a.silence >= 3200 {
                                     let n = std::mem::take(&mut a.silence);
-                                    a.send(0x23, &n.to_le_bytes());
+                                    a.send_live_audio(0x23, &n.to_le_bytes());
                                 }
                             }
                         }
@@ -3792,7 +3954,7 @@ fn main() {
                 "unpaired"
             } else if !a.home_session && a.muted && !a.speaking {
                 "idle"
-            } else if a.session.is_none() || a.awaiting_voice.is_some() {
+            } else if a.voice_connecting() {
                 "connecting"
             } else if a.speaking || a.activity == Activity::Speaking {
                 "speaking"
@@ -3895,7 +4057,7 @@ fn main() {
             let voice_active = if on_phone { phone_phase != "idle" } else { a.header_voice_active() };
             let muted = !on_phone && a.muted;
             let interval = if voice_active { VOICE_LEVEL_EVERY } else { Duration::from_millis(500) };
-            let connecting = !on_phone && voice_active && (a.session.is_none() || a.awaiting_voice.is_some());
+            let connecting = !on_phone && voice_active && a.voice_connecting();
             if voice_active != last_voice_active || muted != last_voice_muted
                 || connecting != last_voice_connecting || voice_command_token != last_voice_command_token
                 || (voice_active && last_voice_pub.elapsed() >= interval) {
@@ -4454,6 +4616,108 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn voice_handoff_keeps_one_conversation_and_obeys_mute_end_and_revocation() {
+        for action in ["resume", "mute", "end", "denied", "peer", "timeout", "muted end"] {
+            let (mut a, rx, mut previous, mac, room, locks) = connected_agent();
+            a.stun.clear(); // No real network in this integration test.
+            a.on_json(json!({"t":"hello", "voice_ack":true}));
+            a.handle_agent_cmd("talk");
+            let original = a.voice_request;
+            a.on_json(json!({"t":"voice_status","request":original,"ready":true}));
+            assert!(a.listening.load(Ordering::Relaxed));
+            let conversation = a.chat.conversation.clone();
+            let _ = drain_json(&rx, &mut previous);
+            a.silence = 3200;
+            let (tx, speech) = mpsc::channel();
+            a.speech = tx;
+            a.speaking = true;
+            for _ in 0..2 {
+                a.on_net(link::Net::Interrupted { route_changed: true });
+                assert!(matches!(speech.try_recv(), Ok(super::voice::Speech::Handoff)));
+                assert!(!a.speaking);
+            }
+            assert!(a.home_session && a.recovering_voice.is_some() && a.header_voice_active());
+            // Opening the new Phone mode during a Mac handoff cannot start
+            // another voice conversation or move the pending conversation.
+            a.phone_menu("phone");
+            assert!(!a.change_route);
+            assert!(!a.listening.load(Ordering::Relaxed) && a.wakelock_held);
+            assert!(a.session.is_none() && a.silence == 0);
+            a.send_live_audio(0x22, b"discard during interruption");
+            assert!(rx.try_recv().is_err());
+            match action {
+                "mute" | "end" => {
+                    a.handle_agent_cmd(action);
+                }
+                "denied" => a.on_mic_permission_denied("permission denied".into()),
+                "peer" => a.on_net(link::Net::PeerDown),
+                "muted end" => {
+                    a.handle_agent_cmd("mute");
+                    a.handle_agent_cmd("end");
+                }
+                "timeout" => {
+                    let started = a.recovering_voice.unwrap();
+                    a.check_pending_mic_timeout(started + Duration::from_secs(17));
+                    a.on_net(link::Net::Interrupted { route_changed: true });
+                    assert_eq!(a.recovering_voice, Some(started));
+                    a.check_pending_mic_timeout(started + super::VOICE_RECOVERY);
+                    assert!(a.status.contains("disconnected"));
+                }
+                _ => {}
+            }
+            let resume = action == "resume";
+            let live = resume || action == "mute";
+            assert!(!a.listening.load(Ordering::Relaxed));
+            assert_eq!(a.header_voice_active(), live);
+            a.on_net(link::Net::Connected);
+            a.on_net(link::Net::PeerUp);
+            let hp = secure::parse_hello(&rx.try_recv().unwrap(), &room).unwrap();
+            let ans = secure::answer(&mac, secure::MAC, secure::SESSION, &room, None, &hp.x);
+            let reply = ans.message.clone();
+            let mut next = secure::complete(ans, &hp, secure::MAC, &room, &a.me.public(), &mac.public()).unwrap();
+            a.on_hello(&reply);
+            a.on_hello(&reply); // delayed duplicate cannot wake the call twice
+            let post = drain_json(&rx, &mut next);
+            let hello = post.iter().find(|v| v["t"] == "hello").unwrap();
+            assert_eq!(hello["chats"], 1);
+            assert_eq!(hello["voice_handoff"], live);
+            assert_eq!(post.iter().filter(|v| v["t"] == "mic" && v["listening"] == true).count(), resume as usize);
+            assert_eq!(a.chat.conversation, conversation);
+            assert_eq!(a.room, room);
+            a.on_json(json!({"t":"hello","voice_ack":true}));
+            a.on_json(json!({"t":"voice_status","request":original,"ready":true}));
+            assert!(!a.listening.load(Ordering::Relaxed));
+            if resume {
+                assert!(a.recovering_voice.is_some() && a.awaiting_voice.is_some());
+                assert_ne!(original, a.voice_request);
+                a.on_json(json!({"t":"voice_status","request":a.voice_request,"ready":true}));
+            }
+            assert!(a.recovering_voice.is_none());
+            assert_eq!(a.listening.load(Ordering::Relaxed), resume);
+            assert_eq!(a.wakelock_held, live);
+            assert_eq!(a.voice_after.is_some(), live);
+            assert_eq!(*locks.lock().unwrap(), if live { vec![true] } else { vec![true, false] });
+        }
+    }
+
+    #[test]
+    fn voice_handoff_late_worker_reply_cannot_undo_end_mute_or_expiry() {
+        for action in ["mute", "end", "expire"] {
+            let (mut a, ..) = connected_agent();
+            // The transport is back but the new worker request is outstanding.
+            a.voice_ack = true;
+            a.recovering_voice = Some(Instant::now() - super::VOICE_RECOVERY);
+            a.handle_agent_cmd("talk");
+            assert!(!a.listening.load(Ordering::Relaxed) && a.wakelock_held);
+            if action != "expire" { a.handle_agent_cmd(action); }
+            a.on_json(json!({"t":"voice_status","request":a.voice_request,"ready":true}));
+            assert!(!a.listening.load(Ordering::Relaxed) && a.muted);
+            assert!(a.recovering_voice.is_none() && a.awaiting_voice.is_none());
+            assert_eq!(a.wakelock_held, action == "mute");
+        }
+    }
+
+    #[test]
     fn transport_failure_ends_active_session_releases_wakelock_and_reconnect_does_not_restart() {
         for loss in [link::Net::PeerDown, link::Net::Lost("socket reset".into())] {
             let (mut a, rx, mut mac_s, mac, room, locks) = connected_agent();
@@ -4553,13 +4817,86 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn resume_never_replays_a_missing_live_packet_after_mute() {
+        for (direct, delivered) in [(false, false), (false, true), (true, false)] {
+            let (mut a, rx, mut mac_s, ..) = talking();
+            if direct {
+                let (tx, path) = mpsc::channel();
+                a.direct = Some(tx);
+                a.direct_up = Some("10.0.0.2:9".parse().unwrap());
+                a.on_net(link::Net::Interrupted { route_changed: false });
+                a.send_live_audio(0x22, b"before mute");
+                let super::direct::Cmd::Send(m) = path.try_recv().unwrap() else { panic!("expected audio") };
+                a.on_direct(super::direct::Event::Down("lost".into(), vec![m]));
+            } else {
+                a.send_live_audio(0x22, b"before mute");
+                let packet = rx.try_recv().unwrap();
+                if delivered {
+                    assert_eq!(mac_s.open(&packet).unwrap()[0], 0x22);
+                }
+                a.on_net(link::Net::Interrupted { route_changed: false });
+            }
+            a.mute_voice(true);
+            a.on_net(link::Net::Connected);
+            a.on_net(link::Net::PeerUp);
+            assert_eq!(drain_json(&rx, &mut mac_s)[0]["t"], "resume");
+            a.on_resume(mac_s.got());
+            if delivered {
+                assert_eq!(drain_json(&rx, &mut mac_s)[0]["t"], "mic");
+                assert!(a.session.is_some());
+            } else {
+                assert_eq!(rx.try_recv().unwrap()[0], secure::HELLO);
+                assert!(a.session.is_none() && a.recovering_voice.is_some());
+            }
+            assert!(rx.try_recv().is_err() && a.muted && !a.listening.load(Ordering::Relaxed));
+        }
+    }
+
+    #[test]
+    fn a_relay_cut_discards_an_unfinished_hold_without_breaking_resume() {
+        let (mut a, ..) = talking();
+        a.mac_hold_input("power-1:down");
+        a.held_audio.as_mut().unwrap().resize(16_000, 17);
+        a.on_net(link::Net::Interrupted { route_changed: false });
+        a.mac_hold_input("power-1:send");
+        a.mac_hold_input("power-2:down");
+        assert!(a.held_audio.is_none() && !a.header_voice_active() && !a.wakelock_held);
+        assert!(a.apart.is_some() && a.session.is_some());
+    }
+
+    #[test]
+    fn a_route_change_replaces_even_a_resumable_session() {
+        for ended in [false, true] {
+            let (mut a, rx, mut mac_s, ..) = talking();
+            if ended {
+                a.end_voice_session(true);
+                drain_json(&rx, &mut mac_s);
+            }
+            a.on_net(link::Net::Interrupted { route_changed: true });
+            assert!(a.session.is_none() && !a.peer_up && !a.listening.load(Ordering::Relaxed));
+            assert_eq!(a.recovering_voice.is_some(), !ended);
+            a.on_net(link::Net::Connected);
+            a.on_net(link::Net::PeerUp);
+            assert_eq!(rx.try_recv().unwrap()[0], secure::HELLO);
+            assert!(a.resuming.is_none() && a.apart.is_none());
+        }
+    }
+
+    #[test]
     fn a_conversation_goes_on_after_the_relay_was_away() {
-        for down in [vec![link::Net::Lost("cut".into()), link::Net::Connected], vec![link::Net::PeerDown], vec![]] {
+        for down in [
+            vec![link::Net::Lost("cut".into()), link::Net::Connected],
+            vec![link::Net::Interrupted { route_changed: false }, link::Net::Connected],
+            vec![link::Net::PeerDown],
+            vec![],
+        ] {
             let (mut a, rx, mut mac_s, ..) = talking();
             a.send_json(json!({"t": "lost on the way"}));
             rx.try_recv().unwrap();
             let gone = !down.is_empty();
             for e in down { a.on_net(e); }
+            assert_eq!(a.voice_connecting(), gone);
+            a.silence = 320;
             assert!(a.session.is_some() && a.home_session && !a.muted && a.listening.load(Ordering::Relaxed));
             a.send_json(json!({"t": "said meanwhile"}));
             if gone { assert!(rx.try_recv().is_err(), "the session holds it"); } else { rx.try_recv().unwrap(); }
@@ -4575,6 +4912,9 @@ pub(crate) mod tests {
             let got: Vec<_> = drain_json(&rx, &mut mac_s).iter().map(|v| v["t"].as_str().unwrap().to_string()).collect();
             assert_eq!(got, ["lost on the way", "said meanwhile", "too early"], "once each, in order");
             assert!(a.apart.is_none() && a.resuming.is_none() && a.offer.is_none());
+            assert!(!a.voice_connecting());
+            assert_eq!(a.voice_after.is_some(), gone);
+            assert_eq!(a.silence, if gone { 0 } else { 320 });
             a.send_json(json!({"t": "after"}));
             assert_eq!(drain_json(&rx, &mut mac_s)[0]["t"], "after");
             a.check_resume(Instant::now() + Duration::from_secs(60));
@@ -4618,11 +4958,13 @@ pub(crate) mod tests {
         a.on_net(link::Net::Lost("cut".into()));
         a.check_resume(Instant::now() + Duration::from_secs(600));
         assert!(a.session.is_some() && a.home_session && a.apart.is_none());
+        assert!(!a.voice_connecting());
         a.send_json(json!({"t": "x"}));
         let Ok(super::direct::Cmd::Send(m)) = direct.try_recv() else { panic!("not sent directly") };
         // It goes too, with that record in it: now the session waits for the relay, which brings it.
         a.on_direct(super::direct::Event::Down("lost".into(), vec![m]));
         assert!(a.apart.is_some() && a.session.is_some() && rx.try_recv().is_err());
+        assert!(a.voice_connecting());
         a.on_net(link::Net::Connected);
         a.on_net(link::Net::PeerUp);
         assert_eq!(drain_json(&rx, &mut mac_s)[0]["t"], "resume");

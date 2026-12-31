@@ -85,6 +85,7 @@ impl Server {
                 let (apps, ip, port) = (m.arg as usize, word(m, 0), word(m, 2) as u16);
                 let slot = match m.value {
                     net::CMD_CONNECT => self.net.connect_for(owner, apps, ip, port),
+                    net::CMD_VOICE_CELL => self.net.voice_cell_for(owner, apps, ip, port),
                     net::CMD_UDP => self.net.udp_bind_for(owner, apps, port),
                     net::CMD_LISTEN => self.net.listen_for(owner, apps, port, word(m, 1)),
                     net::CMD_ACCEPT => {

@@ -266,19 +266,59 @@ struct VoiceRecovery {
 final class VoiceSession {
     private enum State { case off, listening, muted }
     private var state: State = .off
+    private(set) var interruption: UUID?
     /// The phone talks, but its backend was not asked to listen: the model chosen could not be used then.
     private var unheard = false
 
     /// `allowed`: the model chosen can be used. When not, the phone's wish is kept for when it can.
     func setListening(_ listening: Bool, explicitToggle: Bool, endSession: Bool, allowed: Bool = true, on backend: VoiceBackend) {
         if explicitToggle {
+            interruption = nil
             state = listening ? .listening : (endSession ? .off : .muted)
             unheard = listening && !allowed
         }
         if !unheard { backend.setListening(listening, explicitToggle: explicitToggle, endSession: endSession) }
     }
 
-    func end() { state = .off }
+    func end(on backend: VoiceBackend) {
+        // A rejected resume must close the backend we kept alive for it.
+        if interruption != nil { hangUp(on: backend) }
+        state = .off
+    }
+
+    /// Suspend the existing backend for one short path change. Drop all
+    /// input until an authenticated, explicit mic command arrives.
+    func interruptLink(on backend: VoiceBackend) -> UUID? {
+        guard state != .off, !unheard else { return nil }
+        if let interruption { return interruption }
+        let id = UUID()
+        interruption = id
+        state = .muted
+        backend.setListening(false, explicitToggle: true, endSession: false)
+        return id
+    }
+
+    /// The local worker needs the disconnect to discard unfinished speech.
+    /// Only Bro would close the conversation when told the phone is offline.
+    func phone(online: Bool, on backend: VoiceBackend) {
+        if !online, interruption != nil, backend is BroAgent { return }
+        backend.phone(online: online)
+    }
+
+    /// A muted call needs no mic request. Otherwise keep the deadline
+    /// until the new request passes the Mac's voice readiness check.
+    func confirmLink(active: Bool, listening: Bool, on backend: VoiceBackend) {
+        guard interruption != nil else { return }
+        if !active { hangUp(on: backend) }
+        else if !listening { interruption = nil }
+    }
+
+    /// Local speech has no listening toggle. Interrupt its reply as well
+    /// as closing a cloud session, just like receiving Stop followed by End.
+    func hangUp(on backend: VoiceBackend) {
+        backend.interrupt()
+        setListening(false, explicitToggle: true, endSession: true, on: backend)
+    }
 
     /// Local speech consumes every PCM frame it receives, so mute/end must gate
     /// input here as well as stopping the handset's microphone. Called only while the model chosen can be used.

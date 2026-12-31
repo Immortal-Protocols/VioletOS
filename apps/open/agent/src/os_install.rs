@@ -847,6 +847,7 @@ impl crate::Agent {
     fn step_os_install(&mut self, now: Instant) {
         let Some(mut i) = self.os_install.take() else { return };
         let link = match (&self.session, &self.direct_up) {
+            _ if self.mobile_voice() => Link::Away,
             (None, _) => Link::Away,
             (_, Some(_)) => Link::Direct,
             _ => Link::Relay,
@@ -1021,6 +1022,10 @@ impl crate::Agent {
     /// A session with the Mac is up: ask anew for what was on its way, and tell it what it does
     /// not know yet.
     pub(crate) fn os_session(&mut self) {
+        // Wait for the next ordinary hello to resume a bulk download.
+        if self.mobile_voice() {
+            return;
+        }
         if let Some(i) = self.os_install.as_mut() {
             i.resume();
         }

@@ -29,6 +29,8 @@ pub const CMD_CLOSE: u32 = 2;
 pub const CMD_UDP: u32 = 3;
 pub const CMD_LISTEN: u32 = 4;
 pub const CMD_ACCEPT: u32 = 5;
+/// An ordinary policy-checked TCP connect bound to an existing mobile bearer.
+pub const CMD_VOICE_CELL: u32 = 6;
 pub const MAX_DATAGRAM: usize = 1472;
 pub const IDLE: u32 = 0;
 pub const CONNECTING: u32 = 1;
@@ -352,6 +354,9 @@ impl Net {
             return Err(EHOSTUNREACH);
         }
         self.open(slots::SYSTEM, 0, CMD_CONNECT, [ip, 0, u32::from(port)])
+    }
+    pub fn voice_cell_for(&mut self, owner: u32, apps: usize, ip: u32, port: u16) -> Result<usize, i32> {
+        self.open(owner, apps, CMD_VOICE_CELL, [ip, 0, u32::from(port)])
     }
     pub fn connect_for(&mut self, owner: u32, apps: usize, ip: u32, port: u16) -> Result<usize, i32> {
         self.open(owner, apps, CMD_CONNECT, [ip, 0, u32::from(port)])
