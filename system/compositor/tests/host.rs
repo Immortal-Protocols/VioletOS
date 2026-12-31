@@ -975,7 +975,7 @@ fn double_buffered_scanout_stays_pixel_exact_across_partial_band_and_pending_fli
                 iterations: 0,
                 wait: 0,
                 salt: [0; 16],
-                usb: false,
+                usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -1114,7 +1114,7 @@ fn multi_touch_routing_gating_and_security_isolation() {
                 iterations: 0,
                 wait: 0,
                 salt: [0; 16],
-                usb: false,
+                usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -1263,7 +1263,7 @@ fn fogona_irq_ring_primary_and_mt_delivery_without_polling_or_dup_down() {
             let info = server::vfsproto::KeyInfo {
                 state: server::vfsproto::OPEN,
                 pin_set: false, alnum: false, formatted: false, seal: 0,
-                failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false,
+                failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -1578,7 +1578,7 @@ fn fogona_zerocopy_dual_pipe_app_band_and_covered_transitions() {
             let info = server::vfsproto::KeyInfo {
                 state: server::vfsproto::OPEN,
                 pin_set: false, alnum: false, formatted: false, seal: 0,
-                failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false,
+                failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -2702,7 +2702,7 @@ impl server::Board for ZcAlphaBoard {
         };
         let info = server::vfsproto::KeyInfo {
             state, pin_set, alnum: false, formatted: false, seal: 0,
-            failures: self.pin_failures, iterations, wait: 0, salt, usb: false,
+            failures: self.pin_failures, iterations, wait: 0, salt, usb: false, screen: false, finger: false,
         };
         info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
         server::vfsproto::reply(&mut self.key_win, 0, 0, state, server::vfsproto::KEYINFO, false);
@@ -4473,7 +4473,7 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
             self.key_win[..len].fill(0);
             let info = server::vfsproto::KeyInfo {
                 state: server::vfsproto::OPEN, pin_set: false, alnum: false, formatted: false,
-                seal: 0, failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false,
+                seal: 0, failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -5025,7 +5025,7 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
             };
             let info = server::vfsproto::KeyInfo {
                 state, pin_set, alnum: false, formatted: false, seal: 0,
-                failures: self.pin_failures, iterations, wait: 0, salt, usb: false,
+                failures: self.pin_failures, iterations, wait: 0, salt, usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, state, server::vfsproto::KEYINFO, false);
