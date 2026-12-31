@@ -344,7 +344,7 @@ impl Front<'_> {
         self.store.message.clear();
         self.wrong = None;
         self.inspects(&app);
-        self.store.browse_versions(&entry);
+        self.store.request_number(&entry, &number);
         self.wants = Some((app.key.clone(), number.clone()));
         self.bringing = Some((app.key, number));
         Some(Ask::Close)

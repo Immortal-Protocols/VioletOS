@@ -1978,7 +1978,7 @@ impl<'a> Front<'a> {
         self.led(f, id);
         let Some((app, number)) = self.shown().filter(|a| a.id == id && !a.own).cloned().zip(number) else { return };
         if let Some(entry) = self.store.entries.iter().find(|e| e.key == app.key).cloned() {
-            self.store.browse_versions(&entry);
+            self.store.request_number(&entry, number);
             self.wants = Some((app.key.clone(), number.to_string()));
             self.bringing = Some((app.key, number.to_string()));
             self.stands(self.scr());

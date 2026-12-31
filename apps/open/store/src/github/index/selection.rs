@@ -247,6 +247,105 @@ mod tests {
         }
     }
 
+    fn pin_two(p: &Preview, annotated: bool) -> versions::Version {
+        use crate::github::json;
+        let release = format!(r#"{{"draft":false,"prerelease":false,"tag_name":"v2","id":22,
+            "assets":[{{"name":"demo.elf","size":345,"browser_download_url":"https://github.com/dev/demo/releases/download/v2/demo.elf",
+            "digest":"sha256:{}"}}]}}"#, "02".repeat(32));
+        let mut urls = Vec::new();
+        let version = versions::selected_version("dev/demo", p, "v2", &mut |url| {
+            urls.push(url.to_owned());
+            let body = match urls.len() {
+                1 => release.clone(),
+                2 if annotated => format!(r#"{{"object":{{"type":"tag","sha":"{}"}}}}"#, "b".repeat(40)),
+                _ => format!(r#"{{"object":{{"type":"commit","sha":"{}"}}}}"#, "a".repeat(40)),
+            };
+            json::parse(body.as_bytes())
+        }).unwrap();
+        let mut expected = vec![
+            "https://api.github.com/repositories/34/releases/tags/v2".to_string(),
+            "https://api.github.com/repos/dev/demo/git/ref/tags/v2".to_string(),
+        ];
+        if annotated { expected.push(format!("https://api.github.com/repos/dev/demo/git/tags/{}", "b".repeat(40))); }
+        assert_eq!(urls, expected);
+        assert_eq!(version.commit, "a".repeat(40));
+        version
+    }
+
+    #[test]
+    fn explicit_version_pins_only_the_selected_signed_release() {
+        let mut p = split();
+        for v in 4..=12 { p.choices.insert(0, row(v, "Not reviewed")); }
+        assert_eq!(p.version_tags().last().unwrap(), "v2");
+        assert_eq!(pin_two(&p, false), pin_two(&p, true));
+        let denied = |p: &Preview, tag| {
+            assert!(versions::selected_version("dev/demo", p, tag, &mut |_| panic!("no eligible release")).is_err());
+        };
+        denied(&p, "v99");
+        let two = receipt(2, false);
+        p.bind(&two.digest, Some(&two));
+        denied(&p, "v3");
+        let url = p.by_tag("v2").unwrap().url.clone();
+        p.blocked.insert(url, "Unavailable".into());
+        denied(&p, "v2");
+        p.blocked.clear();
+        p.choices.last_mut().unwrap().1 = "Revoked";
+        denied(&p, "v2");
+        p.choices.last_mut().unwrap().1 = "Reviewed";
+        p.end = 0;
+        denied(&p, "v2");
+    }
+
+    #[test]
+    fn a_changed_upload_stops_before_the_ref_lookup() {
+        let mut calls = 0;
+        let result = versions::selected_version("dev/demo", &split(), "v2", &mut |url| {
+            calls += 1;
+            assert_eq!(url, "https://api.github.com/repositories/34/releases/tags/v2");
+            crate::github::json::parse(format!(r#"{{"draft":false,"prerelease":false,"tag_name":"v2","id":22,
+                "assets":[{{"name":"demo.elf","size":345,"browser_download_url":"https://github.com/dev/demo/releases/download/v2/demo.elf",
+                "digest":"sha256:{}"}}]}}"#, "ff".repeat(32)).as_bytes())
+        });
+        assert!(result.unwrap_err().contains("artifact or policy changed"));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn browsing_is_local_and_confirmation_waits_for_the_requested_tag() {
+        let p = split();
+        let mut s = crate::Store::new();
+        let mut entry = crate::catalogue::build("", "").into_iter().find(|e| e.key == "skybreak").unwrap();
+        entry.from = Some("dev/demo".into());
+        entry.preview = Some(p.clone());
+        s.entries = vec![entry.clone()];
+        s.page = Some(crate::Page::new(&entry.key, 0.0));
+        s.browse_versions(&entry);
+        let page = s.page.as_ref().unwrap();
+        assert_eq!(page.signed_tags.as_ref().unwrap(), &["v3", "v2"]);
+        assert!(!page.versions_loading && page.versions.is_none());
+        s.select_version(&entry, 1);
+        assert_eq!(s.page.as_ref().unwrap().checking_tag.as_deref(), Some("v2"));
+        s.select_version(&entry, 1);
+        assert!(s.fetching.is_empty());
+        for tag in ["v3", "v2"] {
+            s.worker_tx.send(crate::github::WorkerMsg::Versions {
+                key: entry.key.clone(), tag: Some(tag.into()), result: Ok(vec![pin_two(&p, false)]),
+            }).unwrap();
+            s.poll_worker();
+            assert_eq!(s.page.as_ref().unwrap().versions_loading, tag != "v2");
+        }
+        assert!(s.fetching.is_empty());
+        s.select_version(&entry, 1);
+        assert!(s.fetching.contains_key(&entry.key));
+
+        s.fetching.clear();
+        s.page = Some(crate::Page::new(&entry.key, 0.0));
+        s.request_number(&entry, "99");
+        assert!(matches!(s.page.as_ref().unwrap().versions, Some(Err(_))));
+        s.request_number(&entry, "2");
+        assert_eq!(s.page.as_ref().unwrap().checking_tag.as_deref(), Some("v2"));
+    }
+
     #[test]
     fn compatibility_is_per_asset_and_recomputed_for_each_target() {
         let mut p = split();
