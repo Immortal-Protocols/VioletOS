@@ -1,10 +1,9 @@
 //! Wi-Fi for open apps: the "wifi" commands in /dev/violet/sys.
 //!
 //!   wifi                    state=idle|scanning|joining|leaving connected=ID
-//!                           ssid=HEX hosting=0|1 last=scan|join|leave|-
+//!                           ssid=HEX last=scan|join|leave|-
 //!                           result=ok|failed|- reason=N paused=0|1
-//!                           (hosting: Radio hosts Phone Internet, not a network;
-//!                           paused: after `leave` the phone stays away from the
+//!                           (paused: after `leave` the phone stays away from the
 //!                           networks it knows, which is what its switch shows)
 //!   wifi scan               start a scan (answers at once; poll "wifi")
 //!   wifi list               one line per network from the last scan:
@@ -82,8 +81,6 @@ enum Step {
     PrepareJoin,
     /// Background status refresh without changing the last user result.
     Snapshot,
-    /// Phone Internet (RELAY): turn it on or off, or ask how it is.
-    Relay,
     /// One piece of a network's credential (WIFI_SECRET), before its join.
     Secret,
     /// Drop the credential Radio holds (WIFI_SECRET, arg 0). Its failure
@@ -101,7 +98,6 @@ impl Step {
             Step::Join => "join",
             Step::Leave => "leave",
             Step::Check => "check",
-            Step::Relay => "relay",
             Step::Secret | Step::PrepareJoin => "join",
             Step::Forget => "forget",
         }
@@ -141,10 +137,6 @@ pub struct Wifi {
     /// Some for a controller with its own demand-based power policy.
     bluetooth_allowed: Option<bool>,
     auto: Auto,
-    /// Phone Internet: Radio's last answer (op, state, failure code), and
-    /// whether the saved choice was restored after boot.
-    relay: Option<(u32, u32, u32)>,
-    relay_restored: bool,
     /// How the joined network was joined (Radio's join answer): its key
     /// management and Transition Disable bits.
     keys: (u8, u8),
@@ -366,12 +358,6 @@ fn request_msg(m: Message) -> Message {
     }
 }
 
-/// The Phone Internet pairing Settings keeps: "on CODE" or "off CODE".
-pub const RELAY_SAVED: &str = "/data/relay";
-/// When after boot to turn a saved Phone Internet back on (before the
-/// auto-connector looks, so it wins over a saved network).
-const RELAY_RESTORE_NS: u64 = 3_000_000_000;
-
 /// Where the auto-connector is (see the module comment).
 #[derive(Default)]
 struct Auto {
@@ -404,8 +390,7 @@ const SCAN_ROWS: u32 = 64;
 //   eap CRED            802.1X: the credential, in hex
 
 const WIFI_POWER: &str = "/data/.wifi-power";
-/// How long after boot before the first look: Home turns Phone Internet back
-/// on in its first seconds, and that wins over a saved network.
+/// How long after boot before the first look.
 const FIRST_LOOK_NS: u64 = 8_000_000_000;
 /// While joined, how often to check the link is still there.
 const WATCH_NS: u64 = 30_000_000_000;
@@ -414,9 +399,6 @@ const WATCH_NS: u64 = 30_000_000_000;
 fn backoff_ns(tries: u32) -> u64 {
     (30_000_000_000u64 << tries.saturating_sub(1).min(5)).min(600_000_000_000)
 }
-
-/// The profile ID Radio reports while it hosts Phone Internet (targets/moto-g-pure/radio.rs).
-const HOSTING: u32 = 0x5245_4c59;
 
 fn submit(m: Message) -> Result<u32, u32> {
     let r = m.call(sys::SLOT_RUNTIME);
@@ -524,10 +506,9 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
 }
 
 impl Wifi {
-    pub(super) fn linked(&self) -> bool { self.connected != 0 && self.connected != HOSTING }
+    pub(super) fn linked(&self) -> bool { self.connected != 0 }
 
-    /// Wait for the unlocked volume before restoring a relay or joining
-    /// a network. A failed read stays in this state until it can be retried.
+    /// Wait for the unlocked volume before joining a network. A failed read stays in this state until it can be retried.
     pub fn boot() -> Self {
         Self { restoring_power: true, ..Self::default() }
     }
@@ -548,7 +529,6 @@ impl Wifi {
             self.saved_off = self.switched_off;
             if self.switched_off {
                 self.auto.paused = true;
-                self.relay_restored = true;
             }
         }
         if self.saved_off != self.switched_off {
@@ -601,7 +581,7 @@ impl Wifi {
             self.queue.push_back((Step::Snapshot, Message::new(GET, PROFILE, 0)));
             self.poll();
         }
-        let available = !self.diagnostic.is_some_and(|d| d[3] == 0) && self.connected != HOSTING;
+        let available = !self.diagnostic.is_some_and(|d| d[3] == 0);
         if let Some((which, on)) = set {
             self.observed_at?;
             // A cellular ticket can hold a queued command before Radio accepts it.
@@ -752,10 +732,6 @@ impl Wifi {
                     }
                     continue;
                 }
-                if step == Step::Relay {
-                    self.relay = Some((p.op, p.value, p.arg));
-                    continue;
-                }
                 let ok = p.op == OK;
                 if step == Step::Join && ok {
                     self.keys = (p.data[0], p.data[1]);
@@ -831,20 +807,6 @@ impl Wifi {
         if self.auto.next_ns == 0 {
             self.auto.next_ns = now + FIRST_LOOK_NS;
         }
-        if !self.relay_restored && !self.power_off_requested() && now >= RELAY_RESTORE_NS && self.job.is_none() {
-            self.relay_restored = true;
-            let saved = fs.with(RELAY_SAVED, |d| String::from(core::str::from_utf8(d).unwrap_or(""))).unwrap_or_default();
-            let mut w = saved.split_whitespace();
-            if let (Some("on"), Some(code)) = (w.next(), w.next()) {
-                if valid_relay_code(code.as_bytes()) {
-                    log!("phone internet: turning it back on");
-                    let mut m = Message::new(EXECUTE, RELAY, 1);
-                    m.put_text(code.as_bytes());
-                    self.queue.push_back((Step::Relay, m));
-                    self.poll();
-                }
-            }
-        }
         self.tick_cellular(fs, now);
         if self.job.is_some() || self.power_off_requested() || self.auto.paused || now < self.auto.next_ns {
             return;
@@ -918,7 +880,7 @@ impl Wifi {
                 // last scan found.
                 return self.auto_start(Step::Scan, Message::new(EXECUTE, RADIO, 1));
             }
-            // Joined (or hosting Phone Internet, or Radio is busy): look again later.
+            // Joined (or Radio is busy): look again later.
             self.auto.next_ns = now + WATCH_NS;
             return;
         }
@@ -974,13 +936,12 @@ impl Wifi {
                     Some(Step::Forget) if self.queue.iter().any(|q| q.0 == Step::Leave) => "leaving",
                     Some(Step::Forget) => "idle",
                     Some(Step::Leave) => "leaving",
-                    Some(Step::Relay) => "idle",
                 };
                 let (last, result, reason) = match self.last {
                     None => ("-", "-", 0),
                     Some((s, ok, r)) => (s.name(), if ok { "ok" } else { "failed" }, r),
                 };
-                if self.connected != 0 && self.connected != HOSTING && self.name.0 != self.connected {
+                if self.connected != 0 && self.name.0 != self.connected {
                     if let Some(n) = self.scan_rows.iter().find(|r| r.value == self.connected) {
                         let text = n.text();
                         let len = text.iter().position(|&b| b == 0).unwrap_or(text.len()).min(32);
@@ -1004,12 +965,12 @@ impl Wifi {
                 };
                 // The link's addresses name the phone and the place it is in: for Settings alone.
                 let addresses = match self.link {
-                    Some(l) if admin && self.connected != 0 && self.connected != HOSTING => link_words(&l),
+                    Some(l) if admin && self.connected != 0 => link_words(&l),
                     _ => String::new(),
                 };
                 format!(
-                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={} auto={} paused={} link={} channel={} rssi={} rekeys={} deauth={} target={}{}{}\n",
-                    state, self.connected, ssid, (self.connected == HOSTING) as u32, last, result, reason, keys, td, self.auto_job as u8, self.auto.paused as u8, link,
+                    "state={} connected={} ssid={} last={} result={} reason={} keys={} td={} auto={} paused={} link={} channel={} rssi={} rekeys={} deauth={} target={}{}{}\n",
+                    state, self.connected, ssid, last, result, reason, keys, td, self.auto_job as u8, self.auto.paused as u8, link,
                     d[0], d[1] as i8, u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap()), target, install, addresses
                 )
             }
@@ -1095,68 +1056,6 @@ impl Wifi {
                 String::from("ok\n")
             }
             Some(_) => String::from("error usage: wifi [state|info|scan|list|join ID [PMK|-] [CRED]|leave|resume|forget]\n"),
-        }
-    }
-
-    /// Phone Internet ("relay" in /dev/violet/sys): the iPhone running Violet
-    /// Relay joins a network this phone hosts and lends it cellular data.
-    ///
-    ///   relay              state=off|starting|waiting|joined|online|unavailable|busy failure=N
-    ///   relay on CODE      host the network for a 12-character pairing code
-    ///   relay off          stop hosting
-    ///
-    /// Only an app with wifi-admin (`admin`; Settings) may turn it on or off;
-    /// Settings saves the choice in /data/relay, and the runtime turns it
-    /// back on after a restart.
-    pub fn relay(&mut self, admin: bool, words: &mut core::str::SplitWhitespace) -> String {
-        let sub = words.next();
-        if sub.is_some() && !admin {
-            return String::from("error denied: only Settings changes Phone Internet\n");
-        }
-        self.poll();
-        match sub {
-            None => {
-                let busy = self.job.is_some_and(|j| j.0 == Step::Relay);
-                if self.job.is_none() {
-                    self.queue.push_back((Step::Relay, Message::new(GET, RELAY, 0)));
-                    self.poll();
-                }
-                let state = match self.relay {
-                    _ if busy => "busy",
-                    None => "busy",
-                    Some((op, _, _)) if op != OK => "unavailable",
-                    Some((_, RELAY_STARTING, _)) => "starting",
-                    Some((_, RELAY_WAITING, _)) => "waiting",
-                    Some((_, RELAY_JOINED, _)) => "joined",
-                    Some((_, RELAY_ONLINE, _)) => "online",
-                    Some(_) => "off",
-                };
-                format!("state={} failure={}\n", state, self.relay.map_or(0, |r| r.2))
-            }
-            Some("on") if self.power_off_requested() => String::from("error Wi-Fi is off\n"),
-            Some("on") => {
-                let Some(code) = words.next().filter(|c| valid_relay_code(c.as_bytes())) else {
-                    return String::from("error usage: relay on CODE (12 of 0-9 A-F)\n");
-                };
-                if self.job.is_some() {
-                    return String::from("error busy\n");
-                }
-                let mut m = Message::new(EXECUTE, RELAY, 1);
-                m.put_text(code.as_bytes());
-                self.relay = Some((OK, RELAY_STARTING, 0));
-                self.queue.push_back((Step::Relay, m));
-                self.poll();
-                String::from("ok\n")
-            }
-            Some("off") => {
-                if self.job.is_some() {
-                    return String::from("error busy\n");
-                }
-                self.queue.push_back((Step::Relay, Message::new(EXECUTE, RELAY, 0)));
-                self.poll();
-                String::from("ok\n")
-            }
-            Some(_) => String::from("error usage: relay [on CODE|off]\n"),
         }
     }
 

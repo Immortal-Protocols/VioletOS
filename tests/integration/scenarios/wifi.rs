@@ -726,9 +726,8 @@ fn control_center_wifi_off_survives_boot_and_automatic_settings_scans() {
     assert_eq!(wifi.switches(Some(("wifi", false)), None), Some(("0", "-")));
     wifi.sync_power(&mut fs, 1);
     let mut wifi = start_radio();
-    // The saved choice cannot be read yet. Do not join, restore a relay,
-    // accept a scan or overwrite the pending choice, even after a long boot.
-    *fs.writable(crate::open::wifi::RELAY_SAVED, true, true, 0).unwrap() = b"on 123456789ABC".to_vec();
+    // The saved choice cannot be read yet. Do not join, accept a scan or
+    // overwrite the pending choice, even after a long boot.
     run_for(&mut wifi, &fs, 15);
     assert_eq!(wifi.switches(None, None), Some(("pending", "-")));
     assert!(wifi.switches(Some(("wifi", true)), None).is_none());

@@ -231,7 +231,7 @@ fn the_systems_sys_commands_are_not_an_apps() {
     let (mut w, probe) = phone();
     let pid = w.app(probe).pid();
     let mut p = w.app(probe);
-    for line in ["open /apps/victim", "launch /apps/victim", "install probe Probe", "uninstall victim", "wifi join 0 00", "relay on 123456789abc",
+    for line in ["open /apps/victim", "launch /apps/victim", "install probe Probe", "uninstall victim", "wifi join 0 00",
                  "mic record", "sound chime", "shield-mode monitor", "shield-agent pull", "update info"] {
         let answer = p.sys(line);
         assert!(answer.starts_with("error not allowed (needs "), "'{line}' answered {answer:?}");

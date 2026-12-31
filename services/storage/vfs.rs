@@ -63,7 +63,9 @@ const SYS: &[u8] = b".vfs";
 const FINGERS: [&[u8]; 2] = [b".fp.db", b".fp.db.tmp"];
 /// Names the runtime keeps for Settings (wifi.rs; shared to it by its
 /// manifest), not an app's own: the system's, like the dot names, so that
-/// the reserve keeps saving them on a full volume.
+/// the reserve keeps saving them on a full volume. "relay" held Phone
+/// Internet's choice, which is gone; volumes that have the file keep its
+/// owner, so the name stays the system's.
 const SYSTEM: [&[u8]; 2] = [b"networks", b"relay"];
 const LEGACY_SLOTS: u32 = 32;
 

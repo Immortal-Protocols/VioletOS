@@ -62,15 +62,12 @@ pub enum Action {
     ScreenAccess(bool),
     /// USB access: on asks (the system's own question), off is at once.
     Usb(bool),
-    /// Phone internet, on or off.
-    Relay(bool),
     /// Cellular data, on or off.
     Cellular(bool),
     AutoInternet(bool),
     Meter(bool),
     CellularApnPreset(usize),
     CellularIpFamily(usize),
-    NewCode,
     City(usize),
     /// Delete these applications (by name): the dialog has been answered.
     Uninstall(Vec<String>),
@@ -227,15 +224,13 @@ enum Act {
     TryAgent,
     /// Hand the search that found nothing to the agent: "Add a setting: …".
     Ask,
-    /// A switch: Violet Shield, Phone internet.
+    /// A switch: Violet Shield.
     Shield(bool),
     ScreenAccess(bool),
     Usb(bool),
-    Relay(bool),
     Cellular(bool),
     AutoInternet(bool),
     Meter(bool),
-    NewCode,
     City(usize),
     Passcode(&'static str),
     /// Ask first (a dialog): delete one application, all of them, power off.
@@ -325,8 +320,6 @@ enum Part {
     History,
     /// A search that found nothing: the bar that hands it to the agent (os.offer).
     Offer,
-    /// The pairing code of Phone internet: three groups of four on a key (.hs-code4).
-    Code { label: &'static str, code: String },
     /// A large figure with its unit and the line under it, a bar or a tag under that
     /// (fp-readout, fp-progress, fp-tag).
     Readout { big: Big, value: String, muted: bool, unit: &'static str, caption: String, bar: Option<f32>, tag: Option<(Lamp, &'static str)> },
@@ -973,8 +966,8 @@ pub fn usb_line(phase: u32) -> String {
     .into()
 }
 
-/// Phone Link: what the phone shares. The Mac checks its applications (Violet Shield); an
-/// iPhone gives it its cellular internet (Violet Relay). handset.js `link`.
+/// Phone Link: what the phone shares. The Mac checks its applications (Violet Shield).
+/// handset.js `link`.
 fn link(st: &Status) -> Vec<Part> {
     let mut shield = vec![(
         disabled(
@@ -1007,30 +1000,6 @@ fn link(st: &Status) -> Vec<Part> {
     // the pairing itself is the agent's own screen
     shield.push((Row::new("Pair with your Mac").icon("qr").trail(Trail::Chevron), Act::OpenAgent, Lamp::None));
 
-    let usable = pages::relay_usable(st);
-    let on = usable && st.relay_on;
-    let mut net = vec![(
-        disabled(
-            Row::new("Phone internet")
-                .caption(if usable { "Cellular internet from your iPhone" } else { "Not available on this phone" })
-                .trail(Trail::Switch(if on { 1.0 } else { 0.0 })),
-            !usable,
-        ),
-        if usable { Act::Relay(!on) } else { Act::None },
-        Lamp::None,
-    )];
-    let state = match st.relay.as_str() {
-        "online" => Some(("Online through your phone", Lamp::On)),
-        "joined" => Some(("Your phone joined", Lamp::Link)),
-        "waiting" => Some(("Waiting for your phone", Lamp::Busy)),
-        "starting" => Some(("Starting\u{2026}", Lamp::Busy)),
-        "busy" => Some(("Checking\u{2026}", Lamp::Busy)),
-        _ if on && st.relay_failure != 0 => Some(("Could not start", Lamp::Fault)),
-        _ => None,
-    };
-    if let (true, Some((word, lamp))) = (usable && on, state) {
-        net.push((Row::new(word), Act::None, lamp));
-    }
     let mut out = vec![lit(Some("Violet Shield"), shield)];
     // (round 26: `shield-mode`) what the shield does, while it is on, and the line for the
     // one chosen
@@ -1042,14 +1011,6 @@ fn link(st: &Status) -> Vec<Part> {
             chosen,
             caption: pages::SHIELD_MODES[chosen].2,
         });
-    }
-    out.push(lit(Some("Phone internet"), net));
-    if usable {
-        out.push(Part::Code { label: "Pairing code", code: st.code.clone() });
-        out.push(Part::Note("Open Violet Relay on your iPhone, enter the code and tap Join to share its cellular internet."));
-        if !on {
-            out.push(rows(None, vec![(Row::new("New code").icon("refresh"), Act::NewCode)]));
-        }
     }
     out
 }
@@ -1238,7 +1199,7 @@ fn apn_page(st: &Status) -> Vec<Part> {
 }
 
 /// What carries the data now, as the connection test names it: mobile data while it is the
-/// default route, else Wi-Fi joined, else the iPhone's internet; None without any.
+/// default route, else Wi-Fi joined; None without any.
 fn network_name(st: &Status) -> Option<String> {
     if st.cell_available && st.cell_enabled && cell_online(st) && st.cell_default {
         return Some(format!("{}, LTE", if st.cell_carrier.is_empty() { "Mobile data" } else { &st.cell_carrier }));
@@ -1248,9 +1209,6 @@ fn network_name(st: &Status) -> Option<String> {
             "" | "Connected" => "Wi-Fi".into(),
             name => format!("Wi-Fi, {name}"),
         });
-    }
-    if st.relay == "online" {
-        return Some("Phone internet".into());
     }
     if st.cell_available && st.cell_enabled && cell_online(st) {
         return Some(format!("{}, LTE", if st.cell_carrier.is_empty() { "Mobile data" } else { &st.cell_carrier }));
@@ -1444,7 +1402,6 @@ fn names(st: &Status) -> Vec<(String, Page)> {
                 }
                 Part::Ramp { label, .. } | Part::Presets { label } | Part::Themes { label } => out.push((label.to_string(), at)),
                 Part::Slider { key, .. } => out.push((capital(key), at)),
-                Part::Code { label, .. } => out.push((label.to_string(), at)),
                 Part::Key { word, .. } => out.push((word.to_string(), at)),
                 Part::Quiet { label, .. } => out.push((label.to_string(), at)),
                 Part::Note(_) | Part::Offer | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } | Part::History => {}
@@ -1484,11 +1441,6 @@ fn fit_value(f: &Typography, row: Row) -> Row {
     }
     let cut = f.fit(style, &value, room.max(0.0));
     row.value(cut)
-}
-
-/// The pairing code's key: the title line with the pad above and below (.hs-code4).
-fn code_height() -> f32 {
-    2.0 * layout::PAD + fp::t().title.line
 }
 
 fn chip_size() -> (f32, f32) {
@@ -2392,7 +2344,6 @@ impl Menu {
                 let rows: Vec<Row> = rows.iter().map(|(r, _)| r.clone()).collect();
                 label.map_or(0.0, |_| fp::t().caption.line + LABEL_GAP) + parts::list_height(f, &rows, FULL)
             }
-            Part::Code { .. } => labelled(code_height()),
             Part::Readout { big, bar, tag, .. } => {
                 let style = if *big == Big::Xl { fp::t().readout_xl } else { fp::t().readout_lg };
                 style.line + space::S4 + parts::caption_style().line + bar.map_or(0.0, |_| layout::STACK_MD + BAR) + tag.map_or(0.0, |_| space::S12 + TAG)
@@ -2450,7 +2401,6 @@ impl Menu {
             Act::Switch { key, on, .. } => r.clone().trail(Trail::Switch(self.seg_at(key, s.is(key, on) as usize))),
             Act::ScreenAccess(to) => r.clone().trail(Trail::Switch(self.seg_at("screenAccess", !*to as usize))),
             Act::Usb(to) => r.clone().trail(Trail::Switch(self.seg_at("usbAccess", !*to as usize))),
-            Act::Relay(to) => r.clone().trail(Trail::Switch(self.seg_at("relay", !*to as usize))),
             Act::Cellular(to) => r.clone().trail(Trail::Switch(self.seg_at("cellular", !*to as usize))),
             Act::May(k, to) => r.clone().trail(Trail::Switch(self.seg_at(MAY_KEYS[*k], !*to as usize))),
             _ => r.clone(),
@@ -2526,19 +2476,6 @@ impl Menu {
                     for (i, lamp) in lamps.iter().enumerate() {
                         row_lamp(cv, x, FULL, row_tops[i], row_tops[i + 1] - row_tops[i], *lamp);
                         blinking |= *lamp == Lamp::Busy;
-                    }
-                }
-                Part::Code { label, code } => {
-                    let y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
-                    let bx = fp::b();
-                    fp::plate(cv, fp::bounds(x, y, FULL, code_height()), bx.key);
-                    let style = fp::t().title;
-                    let mut gx = x + layout::PAD_LG;
-                    let groups: Vec<String> = code.as_bytes().chunks(4).map(|g| String::from_utf8_lossy(g).into_owned()).collect();
-                    let groups = if groups.len() == 3 { groups } else { vec!["\u{2014}".to_string()] };
-                    for group in groups {
-                        f.label(cv, style, &group, gx, y + layout::PAD, bx.ink_1);
-                        gx += f.width(style, &group) + space::S16;
                     }
                 }
                 Part::Readout { big, value, muted, unit, caption, bar, tag } => {
@@ -2803,7 +2740,7 @@ impl Menu {
                 }
                 Part::Offer => Some((n, 0, Act::Ask)),
                 Part::Key { act, .. } => Some((n, 0, act.clone())),
-                Part::Slider { .. } | Part::Note(_) | Part::Code { .. } | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } | Part::History | Part::Quiet { .. } => None,
+                Part::Slider { .. } | Part::Note(_) | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } | Part::History | Part::Quiet { .. } => None,
             };
         }
         None
@@ -2923,7 +2860,7 @@ impl Menu {
                 if self.switch_row(st, n, i) {
                     return Some(Touch::Knob(n, i));
                 }
-                let choice = matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Relay(_) | Act::Cellular(_) | Act::Meter(_) | Act::May(..) | Act::Choose(..) | Act::Grant(..) | Act::Roaming);
+                let choice = matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Cellular(_) | Act::Meter(_) | Act::May(..) | Act::Choose(..) | Act::Grant(..) | Act::Roaming);
                 // a strong or accent key is felt as its press shows (fp-button)
                 let felt = matches!(self.parts(st).get(n), Some(Part::Key { tone: Tone::Strong | Tone::Accent, .. }));
                 (!choice).then_some(Touch::Row(n, i, felt))
@@ -3174,13 +3111,11 @@ impl Menu {
                 None
             }
             Act::Shield(on) => Some(Action::Shield(on)),
-            Act::Relay(on) => Some(Action::Relay(on)),
             Act::AutoInternet(on) => Some(Action::AutoInternet(on)),
             Act::Meter(on) => Some(Action::Meter(on)),
             Act::Cellular(on) => Some(Action::Cellular(on)),
             Act::ScreenAccess(on) => Some(Action::ScreenAccess(on)),
             Act::Usb(on) => Some(Action::Usb(on)),
-            Act::NewCode => Some(Action::NewCode),
             Act::City(i) => Some(Action::City(i)),
             Act::Passcode(kind) => Some(Action::Passcode(kind)),
             Act::RestoreHome(i) => st.installed.get(i).map(|a| Action::RestoreHome(a.name.clone())),
@@ -3254,10 +3189,9 @@ impl Menu {
     /// handing words to the agent presses.
     fn tap_feel(&self, st: &Status, n: usize, i: usize, act: &Act) -> Option<&'static str> {
         match act {
-            Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
+            Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Cellular(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
             Act::Retest => Some("tick"),
             Act::Grant(..) => Some("commit"),
-            Act::NewCode => Some("tick"),
             Act::Ask => Some("press"),
             Act::Set(..) | Act::Choose(..) => {
                 let s = &fp::look().settings;
@@ -4133,21 +4067,18 @@ mod tests {
         assert_eq!(top + d.plate_height(&f) + 2.0, 658.0);
     }
 
-    /// Phone Link: on and off at once is a switch, its state a lamp and a word.
+    /// Phone Link: on and off at once is a switch, its state a lamp and a word. It shares
+    /// no internet: Phone Internet is gone.
     #[test]
     fn phone_link_has_switches_and_lamps() {
         let _held = look::hold_worn();
         look::wear(Settings::default());
-        let st = Status { shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3, relay: "online".into(), relay_on: true, code: "3FA94C0B17DE".into(), ..Status::default() };
+        let st = Status { shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3, ..Status::default() };
         let parts = page(Page::Link, &st);
         let Part::Rows { rows, lamps, .. } = &parts[0] else { panic!() };
         assert_eq!(rows[0].1, Act::Shield(false));
         assert_eq!((rows[1].0.label.as_str(), lamps[1]), ("Linked to your Mac", Lamp::On));
-        let Part::Rows { rows, lamps, .. } = &parts[1] else { panic!() };
-        assert_eq!(rows[0].1, Act::Relay(false));
-        assert_eq!((rows[1].0.label.as_str(), lamps[1]), ("Online through your phone", Lamp::On));
-        assert!(matches!(&parts[2], Part::Code { code, .. } if code == "3FA94C0B17DE"));
-        assert!(!parts.iter().any(|p| matches!(p, Part::Rows { rows, .. } if rows.iter().any(|(_, a)| *a == Act::NewCode))), "no new code while it is on");
+        assert_eq!(parts.len(), 1, "the shield alone: no pairing code");
     }
 
     #[test]
@@ -4485,7 +4416,7 @@ mod tests {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
         let _held = look::hold_worn();
         look::wear(Settings::default());
-        let st = Status { shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3, shield_mode: Some(1), frozen: vec!["Maps".into(), "Chess".into()], relay: "off".into(), ..Status::default() };
+        let st = Status { shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3, shield_mode: Some(1), frozen: vec!["Maps".into(), "Chess".into()], ..Status::default() };
         let parts = page(Page::Link, &st);
         assert_eq!(row_labels(&parts[0]), ["Violet Shield", "Froze Maps, Chess", "Release Maps", "Release Chess", "Pair with your Mac"]);
         let Part::Rows { rows, .. } = &parts[0] else { panic!() };
@@ -4494,7 +4425,7 @@ mod tests {
         let Part::Choice { label, options, chosen, caption, .. } = &parts[1] else { panic!("what the shield does, under it") };
         assert_eq!((*label, options.as_slice(), *chosen), ("What the shield does", &["Monitor", "Enforce", "Strict"][..], 1));
         assert_eq!(*caption, "Enforce: an application that breaks a rule is frozen until you release it.");
-        assert_eq!(row_labels(&parts[2])[0], "Phone internet");
+        assert_eq!(parts.len(), 2, "nothing under it: no Phone internet");
         // Strict, touched
         let mut menu = Menu::new();
         menu.open("link");

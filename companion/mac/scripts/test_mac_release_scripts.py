@@ -508,15 +508,12 @@ class XcodegenStampTests(unittest.TestCase):
             root = Path(td)
             mac_dir = root / "companion" / "mac"
             src_dir = mac_dir / "VioletAgent"
-            ios_dir = root / "companion" / "ios" / "App"
             scripts_dir = mac_dir / "scripts"
             src_dir.mkdir(parents=True)
-            ios_dir.mkdir(parents=True)
             scripts_dir.mkdir(parents=True)
 
             (mac_dir / "project.yml").write_text("name: VioletAgent\n", encoding="utf-8")
             (src_dir / "App.swift").write_text("struct App {}\n", encoding="utf-8")
-            (ios_dir / "Socks5Server.swift").write_text("struct Socks5 {}\n", encoding="utf-8")
             (scripts_dir / "publishing_account.py").write_text("ACCOUNT = 'x'\n", encoding="utf-8")
             (mac_dir / "Package.resolved").write_text('{"version": 3, "pins": []}\n', encoding="utf-8")
 

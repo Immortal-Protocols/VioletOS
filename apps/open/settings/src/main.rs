@@ -47,25 +47,12 @@ use violet::faceplate::{ask, swipe::{Moved, Swipe}};
 use violet::shop::turn::{compose, Slide};
 use violet::{Canvas, Fonts, Screen, CITIES};
 
-/// Settings' saved Phone Internet choice, which the runtime restores after a
-/// restart (runtime/open/wifi.rs): "on CODE" or "off CODE".
-const RELAY_SAVED: &str = "/data/relay";
-
-fn new_code() -> String {
-    let mut bytes = [0u8; 6];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut bytes);
-    }
-    bytes.iter().map(|b| format!("{b:02X}")).collect()
-}
-
 /// Where another app wants Settings to open.
 #[derive(Clone, Debug, PartialEq)]
 enum Asked {
     /// A page of its own, and whether the update starts at once.
     Section(Section, bool),
-    /// What stands on such a page: "iphone", "vpn", "passcode", "usb" (places.rs `section_named`).
+    /// What stands on such a page: "vpn", "passcode", "usb" (places.rs `section_named`).
     At(Section, String),
     /// A page of the menu: "battery", "storage", "agent", "sound", "display" … (places.rs `by_name`).
     Page(String),
@@ -139,10 +126,6 @@ fn status(mut history: battery::History) -> Status {
         shield_linked: sh.get("linked").is_some_and(|v| v == "1"),
         shield_rules: sh.get("rules").and_then(|v| v.parse().ok()).unwrap_or(0),
         frozen: sh.get("frozen").filter(|v| *v != "-").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default(),
-        relay: String::new(),
-        relay_failure: 0,
-        relay_on: false,
-        code: String::new(),
         battery,
         readings: battery::Readings::parse(&st, &pw),
         history,
@@ -205,12 +188,6 @@ fn named(built_in: &mut [pages::Installed], installed: &mut [pages::Installed]) 
     }
 }
 
-fn relay_state(s: &mut Status) {
-    let r = violet::fields(&violet::sys("relay"));
-    s.relay = r.get("state").cloned().unwrap_or_else(|| "unavailable".into());
-    s.relay_failure = r.get("failure").and_then(|v| v.parse().ok()).unwrap_or(0);
-}
-
 struct App {
     menu: faceplate::Menu,
     section: Section,
@@ -219,8 +196,6 @@ struct App {
     bt: bluetooth::App,
     updates: updates::App,
     fp: fingerprint::App,
-    code: String,
-    relay_on: bool,
     /// The system's keypad was asked to set or remove the passcode: what it was before.
     passcode_asked: Option<(&'static str, bool)>,
     screen_access_asked: bool,
@@ -254,18 +229,6 @@ const OFFLINE: Duration = Duration::from_secs(12);
 const PIN_TAKES: Duration = Duration::from_secs(5);
 
 impl App {
-    /// Keep the choice and the code; false when /data could not take them.
-    fn keep_relay(&self) -> bool {
-        let text = format!("{} {}\n", if self.relay_on { "on" } else { "off" }, self.code);
-        std::fs::write(RELAY_SAVED, text).is_ok()
-    }
-
-    fn save_relay(&mut self) {
-        if !self.keep_relay() {
-            self.menu.tell("Could not save the code", "");
-        }
-    }
-
     fn go(&mut self, section: Section) {
         println!("settings: {:?}", section);
         self.section = section;
@@ -297,9 +260,6 @@ impl App {
         if self.status.screen_save_failed {
             self.menu.tell("Screen access stayed off", "The permission could not be saved");
         }
-        if self.section == Section::Menu || studio::on() {
-            relay_state(&mut self.status);
-        }
         // the application whose page is open: what it may use
         self.status.uses = self.menu.app().map(|name| {
             let answer = violet::sys(&pages::uses_command(&name));
@@ -320,8 +280,6 @@ impl App {
         }
         self.usb_unsaved &= !self.status.usb_on;
         self.status.usb_unsaved = self.usb_unsaved;
-        self.status.relay_on = self.relay_on;
-        self.status.code = self.code.clone();
         self.status.update_ready = self.updates.ready();
         self.status.net = self.test.outcome();
         // Memory open: pool usage, per-app memory, pressure and recent closings
@@ -356,7 +314,7 @@ impl App {
     /// By none of its ways, and not only for a moment.
     fn is_offline(&mut self) -> bool {
         let st = &self.status;
-        let on = st.wifi_up || st.cell_enabled && faceplate::cell_online(st) || st.relay == "online";
+        let on = st.wifi_up || st.cell_enabled && faceplate::cell_online(st);
         self.offline = if on { None } else { self.offline.or_else(|| Some(Instant::now())) };
         self.offline.is_some_and(|at| at.elapsed() > OFFLINE)
     }
@@ -373,7 +331,7 @@ impl App {
     /// The pages that hold a device of their own are told what the menu knows that stands on them too. Whether that is another than before.
     fn see(&mut self) -> bool {
         let st = &self.status;
-        let wifi = wifi::Sees { relay: st.relay.clone(), relay_on: self.relay_on, relay_failed: st.relay_failure != 0, code: self.code.clone(), vpn: st.vpn.clone(), net: self.test.outcome() };
+        let wifi = wifi::Sees { vpn: st.vpn.clone(), net: self.test.outcome() };
         let lock = fingerprint::Sees { usb_here: st.usb_here, usb_on: st.usb_on, usb_unsaved: self.usb_unsaved };
         self.fp.passcode_set = st.passcode;
         let same = self.wifi.sees == wifi && self.fp.sees == lock;
@@ -383,7 +341,6 @@ impl App {
     /// The same while such a page is in view: what of it changes there is asked for alone.
     fn look(&mut self) -> bool {
         if self.section == Section::Wifi {
-            relay_state(&mut self.status);
             self.status.vpn = violet::sys("vpn status").trim().into();
         } else if self.section == Section::Fingerprint {
             let usb = violet::fields(&violet::sys("usb"));
@@ -414,7 +371,6 @@ impl App {
             }
             Asked::At(section, name) => {
                 let name = match name.as_str() {
-                    "iphone" => wifi::RELAY,
                     "vpn" => "VPN",
                     "usb" => "A computer may use this phone",
                     _ => "Passcode",
@@ -639,17 +595,6 @@ impl App {
                 }
                 self.refresh();
             }
-            Action::Relay(on) => {
-                let answer = if on { violet::sys(&format!("relay on {}", self.code)) } else { violet::sys("relay off") };
-                if answer == "ok" {
-                    self.relay_on = on;
-                    self.save_relay();
-                    println!("settings: phone internet {}", if on { "on" } else { "off" });
-                } else {
-                    self.menu.tell("The radio is busy", "try again in a moment");
-                }
-                self.refresh();
-            }
             Action::AutoInternet(on) => {
                 if violet::sys(if on { "auto-internet on" } else { "auto-internet off" }).trim() != "ok" {
                     self.menu.tell("Could not save internet setting", "Try again in a moment");
@@ -695,11 +640,6 @@ impl App {
                 if violet::sys(&format!("cellular apn {apn} {fam}")) != "ok" {
                     self.menu.tell("Could not update IP version", "");
                 }
-                self.refresh();
-            }
-            Action::NewCode => {
-                self.code = new_code();
-                self.save_relay();
                 self.refresh();
             }
             Action::City(i) => {
@@ -1215,10 +1155,6 @@ fn main() {
     let events = violet::events().expect("no events");
     let fonts = Fonts::faceplate();
     let mut c = screen.canvas();
-    let saved = std::fs::read_to_string(RELAY_SAVED).unwrap_or_default();
-    let mut words = saved.split_whitespace();
-    let relay_on = words.next() == Some("on");
-    let code = words.next().filter(|c| c.len() == 12).map(String::from).unwrap_or_else(new_code);
     let mut app = App {
         menu: faceplate::Menu::new(),
         section: Section::Menu,
@@ -1227,8 +1163,6 @@ fn main() {
         bt: bluetooth::App::new(),
         updates: updates::App::new(),
         fp: fingerprint::App::new(),
-        code,
-        relay_on,
         passcode_asked: None,
         screen_access_asked: false,
             deleted: None,
@@ -1242,9 +1176,6 @@ fn main() {
         pin_given: None,
         model_asked: None,
     };
-    if saved.is_empty() {
-        app.keep_relay();
-    }
     app.refresh();
     if let Some(at) = requested() {
         app.open_at(at);
@@ -1528,8 +1459,6 @@ mod swipe_back {
             bt: bluetooth::App::new(),
             updates: updates::App::new(),
             fp: fingerprint::App::new(),
-            code: "3FA94C0B17DE".into(),
-            relay_on: false,
             passcode_asked: None,
             screen_access_asked: false,
             deleted: None,
@@ -2085,7 +2014,7 @@ mod preview {
         Status {
             shield_mode: Some(1), uses: None,
             wifi: "LouieDog".into(), bt_on: true, bt_open: false, bt_bonds: 1, shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3,
-            incident: None, repeats: 0, details: Vec::new(), usb_phase: None, frozen: vec![], relay: "off".into(), relay_failure: 0, relay_on: false, code: "3FA94C0B17DE".into(), battery: 82, charge: "charging".into(), volume: 8, brightness: 100, city: 1,
+            incident: None, repeats: 0, details: Vec::new(), usb_phase: None, frozen: vec![], battery: 82, charge: "charging".into(), volume: 8, brightness: 100, city: 1,
             clock_set: true, minute: 29_924_807, // 2026-11-24 02:47 UTC
             installed: pages::parse_installed("scorekeeper\t412345\tScorekeeper\ntips\t300000\tTip Calculator\n"),
             passcode: true,
@@ -2169,8 +2098,7 @@ mod preview {
         assert_eq!(a[1].title, "raw");
     }
 
-    /// handset.js `linkValue`: the Shield's word only while it is on, "Internet on" while the
-    /// phone shares or waits to.
+    /// handset.js `linkValue`: the Shield's word only while it is on.
     #[test]
     fn the_phone_link_row_says_what_is_shared() {
         let _look = violet::faceplate::look::hold_worn();
@@ -2181,15 +2109,12 @@ mod preview {
         assert_eq!(pages::link_value(&s), "Shield waiting");
         s.shield_on = false;
         assert_eq!(pages::link_value(&s), "Not linked");
-        s.relay = "waiting".into();
-        assert_eq!(pages::link_value(&s), "Internet on");
-        s.relay = "starting".into();
         s.shield_on = true;
         s.shield_linked = true;
-        assert_eq!(pages::link_value(&s), "Shield linked · Starting");
+        assert_eq!(pages::link_value(&s), "Shield linked");
         // froze: the design says waiting
         s.frozen = vec!["Maps".into()];
-        assert_eq!(pages::link_value(&s), "Shield waiting · Starting");
+        assert_eq!(pages::link_value(&s), "Shield waiting");
     }
 
     #[test]

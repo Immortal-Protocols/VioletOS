@@ -557,8 +557,7 @@ int cell_netif_apply_config(const struct cell_bearer_cfg *cfg) {
   return 1;
 }
 
-int cell_netif_sync_route(int wifi_online, int wifi_hosting) {
-  (void)wifi_hosting;
+int cell_netif_sync_route(int wifi_online) {
   radio_lwip_init();
 #ifdef VIOLET_NATIVE_VPN
   if (vpn_netif_protected()) return 0;
@@ -755,7 +754,7 @@ void cell_netif_restore_after_vpn(int wifi_ready) {
   // Restore the correct underlay even if its route changed while protected.
   active_route = ROUTE_NONE;
   saved_wifi_dns_valid = 0;
-  if (wifi_ready || cell_netif_is_online()) cell_netif_sync_route(wifi_ready, 0);
+  if (wifi_ready || cell_netif_is_online()) cell_netif_sync_route(wifi_ready);
   else {
     netif_set_default(NULL);
     cell_netif_vpn_changed();

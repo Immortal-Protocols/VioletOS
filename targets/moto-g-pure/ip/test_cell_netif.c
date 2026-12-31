@@ -585,7 +585,7 @@ static void test_cell_ipv6_dns64_clat_and_failover(void) {
   assert(cell_netif_is_online() == 1);
   /* Pure L3: NO ETHARP, NO BROADCAST */
   assert((cl->flags & (NETIF_FLAG_ETHARP | NETIF_FLAG_BROADCAST)) == 0);
-  assert(cell_netif_sync_route(0, 0) == 1);
+  assert(cell_netif_sync_route(0) == 1);
   assert(cell_netif_is_default() == 1);
   assert(cell_netif_dns_addrtype() == LWIP_DNS_ADDRTYPE_IPV6_IPV4);
 
@@ -669,7 +669,7 @@ static void test_cell_ipv6_dns64_clat_and_failover(void) {
   netif_set_addr(station_wifi_netif(), &w_ip, &w_mask, &w_gw);
   ip_addr_t w_dns;
   IP_ADDR4(&w_dns, 192, 168, 1, 1);
-  assert(cell_netif_sync_route(1, 0) == 1);
+  assert(cell_netif_sync_route(1) == 1);
   dns_setserver(0, &w_dns);
   assert(netif_default == station_wifi_netif());
   assert(cell_netif_dns_addrtype() == LWIP_DNS_ADDRTYPE_IPV4);
@@ -681,7 +681,7 @@ static void test_cell_ipv6_dns64_clat_and_failover(void) {
 
   /* Failover Wi-Fi -> Cellular again: must switch DNS back to fd00:976a::9 AND flush "v6.example"! */
   reset_cell_tx();
-  assert(cell_netif_sync_route(0, 0) == 1);
+  assert(cell_netif_sync_route(0) == 1);
   assert(netif_default == cl);
   const ip_addr_t *d0 = dns_getserver(0);
   assert(IP_IS_V6(d0) && ((const uint8_t *)ip_2_ip6(d0)->addr)[0] == 0xfd);
@@ -698,7 +698,7 @@ static void test_cell_ipv6_dns64_clat_and_failover(void) {
   assert(cell_tx_count == 1 && (cell_tx[0].data[0] >> 4) == 6 && cell_tx[0].data[6] == 17);
 
   /* Switch back Wi-Fi up: saved Wi-Fi DNS 192.168.1.1 must be restored! */
-  assert(cell_netif_sync_route(1, 0) == 1);
+  assert(cell_netif_sync_route(1) == 1);
   assert(IP_IS_V4(dns_getserver(0)));
   assert(ip4_addr_get_u32(ip_2_ip4(dns_getserver(0))) == ip4_addr_get_u32(&w_dns.u_addr.ip4));
   station_net_close();
@@ -722,7 +722,7 @@ static void test_cell_ipv4_wholesale_cgnat(void) {
   cfg.v4_gw_host = 0x0a4d0101u;
   cfg.v4_dns1_host = 0x0a000001u;
   cell_netif_apply_config(&cfg);
-  assert(cell_netif_sync_route(0, 0) == 1);
+  assert(cell_netif_sync_route(0) == 1);
   assert(cell_netif_clat_active() == 0);
   assert(cell_netif_dns_addrtype() == LWIP_DNS_ADDRTYPE_IPV4);
 
@@ -782,7 +782,7 @@ static void test_cell_pco_udp_and_shared_128_coexistence(void) {
 
   /* 1. Bearer with PCO NAT64 prefix activates CLAT immediately (no ipv4only.arpa query). */
   configure_tmo_ipv6_bearer(1);
-  assert(cell_netif_sync_route(0, 0) == 1);
+  assert(cell_netif_sync_route(0) == 1);
   assert(cell_netif_clat_active() == 1);
   assert(cell_tx_count == 0);
 
@@ -856,7 +856,7 @@ static void test_cell_pco_udp_and_shared_128_coexistence(void) {
   cfg.pco_nat64_prefix[2] = 0xff;
   cfg.pco_nat64_prefix[3] = 0x9b;
   cell_netif_apply_config(&cfg);
-  assert(cell_netif_sync_route(0, 0) == 1);
+  assert(cell_netif_sync_route(0) == 1);
 
   struct clat464_cfg clat_128;
   cell_netif_get_clat_cfg(&clat_128);
@@ -961,7 +961,7 @@ static void test_cell_rx_batch64_and_tx_frames(void) {
   cfg.v4_gw_host = 0x0a140001u;
   cfg.v4_dns1_host = 0x08080808u;
   assert(cell_netif_apply_config(&cfg) == 1);
-  assert(cell_netif_sync_route(0, 0) == 1);
+  assert(cell_netif_sync_route(0) == 1);
   (void)cell_netif_rx_frames();
   (void)cell_netif_tx_frames();
 
@@ -1043,7 +1043,7 @@ static void test_cell_ip6_frag_retransmit_preserves_chain(void) {
   init_net_region();
   cell_netif_set_io(mock_qmap_tx, NULL, mock_ipa_is_ready);
   configure_tmo_ipv6_bearer(1);
-  assert(cell_netif_sync_route(0, 0) == 1);
+  assert(cell_netif_sync_route(0) == 1);
   assert(cell_netif_ptr()->mtu6 == 1420u);
   reset_cell_tx();
 

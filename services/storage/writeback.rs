@@ -206,7 +206,7 @@ pub fn key(path: &str) -> Option<&str> {
 }
 
 /// Is the name at the top of /data the system's own (vfs.rs `owner_key`:
-/// the dot names, saved networks and the relay choice)? Those are few and
+/// the dot names, saved networks and the old Phone Internet choice)? Those are few and
 /// small, and the runtime reads them at every start; every other name is
 /// an app's and stays on the volume.
 /// So are the pieces of a full-system update (`kept`: never stored).
