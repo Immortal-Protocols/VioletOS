@@ -190,6 +190,9 @@ const DSI_INT_CTRL: usize = 0x110;
 /// since boot.
 const M4U_RECORD: usize = 0x0981_2000;
 const FP_STATE: usize = 0x0981_3000;
+/// What Display orders of the Fingerprint service, which reads it; nobody else has the page.
+/// Words: a count that goes up with each order, the order, its finger (supervisor.c FP_ORDER_VA).
+const FP_ORDER: usize = 0x0981_4000;
 /// Where scanout and the Open Runtime's surfaces are (supervisor.c): 8 MiB
 /// each, one after the other.
 const SCANOUT_PA: u32 = 0x7945_0000;
@@ -2035,6 +2038,20 @@ impl server::Board for Board {
                 core::arch::asm!("dsb sy");
             }
         }
+    }
+    fn fp_order(&mut self, op: u32, id: u32) {
+        if !cfg!(fp_service) {
+            return;
+        }
+        use core::sync::atomic::{fence, Ordering::SeqCst};
+        let page = FP_ORDER as *mut u32;
+        unsafe {
+            page.add(1).write_volatile(op);
+            page.add(2).write_volatile(id);
+            fence(SeqCst);
+            page.write_volatile(page.read_volatile().wrapping_add(1));
+        }
+        fence(SeqCst);
     }
     fn fp_state(&mut self) -> Option<server::FpState> {
         if !cfg!(fp_service) {

@@ -14,6 +14,8 @@ FINGERS = "Fingerprints are added and removed on the phone: Settings, Fingerprin
 SET_UP = "This phone is already set up or has a key. On the phone: Settings, USB access, then Allow. Then try again."
 STARTING = "The phone is still starting. Wait for Home, then try again."
 AGAIN = "The phone refused that just now. Try again."
+# The line after the reason when it was a restart into Fastboot that was refused.
+KEYS = "Or start Fastboot by the buttons: hold Power and Volume Down until the phone restarts into it."
 SENTENCES = (OFF, LOCKED, PRIVATE, FINGERS, SET_UP, STARTING, AGAIN)
 # A fogona-host from before USB access: all it knows is that the phone stalled.
 OLD_HOST = ("The phone refused this. Unlock it, and on the phone: Settings, USB access, then Allow. "

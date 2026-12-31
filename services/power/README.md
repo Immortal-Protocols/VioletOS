@@ -105,7 +105,7 @@ What is done when the screen goes off:
 
 ### Measured
 
-`fogona-host on-battery SECONDS` has Power stop drawing from the cable for that long (two hours at most, not below 20 %, and it ends by itself), so the gauge measures the phone's own draw with the cable in; `battery_ma`, `battery_mah` and `tk_kicks_NN` (each process's wake-ups) are in the status. The cable's own PHY is on in all of these. One phone, December 29, 2026, screen off:
+`fogona-host on-battery SECONDS` has Power stop drawing from the cable for that long (two hours at most, not below 20 %, and it ends by itself; to start it the phone is unlocked and has USB access on, and it goes on once the phone locks), so the gauge measures the phone's own draw with the cable in; `battery_ma`, `battery_mah` and `tk_kicks_NN` (each process's wake-ups) are in the status. The cable's own PHY is on in all of these. One phone, December 29, 2026, screen off:
 
 | Image | mean | median | timekeeper wake-ups a second |
 | --- | --- | --- | --- |

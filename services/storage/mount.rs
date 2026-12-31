@@ -290,6 +290,8 @@ fn answer(state: u64, p: Option<crypt::Params>, text: &[u8]) -> Answer {
         info.iterations = p.pin_iterations;
         info.salt = p.pin_salt;
         info.usb = p.usb && state == proto::OPEN;
+        info.screen = p.screen && state == proto::OPEN;
+        info.finger = p.finger && state == proto::OPEN;
     }
     Answer { info, why, why_len }
 }
@@ -319,7 +321,7 @@ pub fn may(who: Caller, r: &proto::Req, data: usize) -> bool {
     use credential::wire::*;
     if matches!(r.op, VAULT_WRAP | VAULT_UNWRAP | VAULT_EPOCH | VAULT_REWRAP | VAULT_VALIDATE) { return who == Caller::Runtime; }
     if r.op == VAULT_LOCK { return who == Caller::Display; }
-    let key = matches!(r.op, proto::UNLOCK | proto::SETPIN | proto::USB_ACCESS);
+    let key = matches!(r.op, proto::UNLOCK | proto::SETPIN | proto::SET_ACCESS);
     let apps = r.op == proto::APPS_SEAL || r.op == proto::APPS_CHECK || r.op == proto::DISK_INFO;
     match who {
         Caller::Display => key,
@@ -430,6 +432,7 @@ impl Mount {
     /// A file request is decoded again by vfs.rs, which serves no key request
     /// (one rewritten into one in between is refused there, EINVAL).
     pub fn serve(&mut self, d: &mut Disk, win: &mut [u8], len: usize, now: u64, who: Caller) -> bool {
+        self.vfs.fingers = who == Caller::Fingerprint;
         let Some((r, parts)) = proto::decode(win, len) else {
             if who != Caller::Runtime {
                 return false;
@@ -482,14 +485,16 @@ impl Mount {
             self.lend(d, |m, _| m.apps_tag(r.op, &data[..n], win));
             return true;
         }
-        if !matches!(r.op, proto::UNLOCK | proto::SETPIN | proto::USB_ACCESS) {
+        if !matches!(r.op, proto::UNLOCK | proto::SETPIN | proto::SET_ACCESS) {
             self.lend(d, |m, _| m.vfs.serve(win, len));
             return true;
         }
-        let a = if r.op == proto::USB_ACCESS {
-            let byte = if b - a == 1 { win[a] } else { 2 };
-            match byte {
-                0 | 1 => self.usb_access(d, byte == 1),
+        let a = if r.op == proto::SET_ACCESS {
+            let byte = if b - a == 1 { win[a] } else { u8::MAX };
+            match byte & !1 {
+                proto::GIVE_USB => self.set_access(d, crypt::ACCESS_USB, byte & 1 == 1),
+                proto::GIVE_FINGER => self.set_access(d, crypt::ACCESS_FINGER, byte & 1 == 1),
+                proto::GIVE_SCREEN => self.set_access(d, crypt::ACCESS_SCREEN, byte & 1 == 1),
                 _ => closed(b"DATA BAD REQUEST"),
             }
         } else if b - a < proto::ENTROPY {
@@ -810,8 +815,8 @@ impl Mount {
         })
     }
 
-    /// USB_ACCESS: kept in the key block, which needs the volume open.
-    fn usb_access(&mut self, d: &mut Disk, on: bool) -> Answer {
+    /// SET_ACCESS: kept in the key block, which needs the volume open.
+    fn set_access(&mut self, d: &mut Disk, which: u32, on: bool) -> Answer {
         let Root::Given(root) = &self.root else { return closed(b"DATA NOT OPEN") };
         if self.key.is_none() {
             return closed(b"DATA NOT OPEN");
@@ -819,7 +824,7 @@ impl Mount {
         let root = RootKey::new(root.expose());
         self.lend(d, |_, at| {
             let mut keyed = volume::keyed(Extent(at));
-            let kept = crypt::set_access(&mut keyed, &root, on);
+            let kept = crypt::set_access(&mut keyed, &root, which, on);
             let p = crypt::params(&mut keyed, &root).ok();
             match kept {
                 Ok(()) if p.is_some() => answer(proto::OPEN, p, b""),

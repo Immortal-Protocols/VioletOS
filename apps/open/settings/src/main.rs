@@ -1338,7 +1338,6 @@ fn main() {
                     // the design's notices at the end of a passcode flow (os/system.js)
                     match (kind, was, app.status.passcode) {
                         ("off", true, false) => {
-                            let _ = violet::sys("set fp.unlock 0");
                             app.refresh();
                             if app.section == Section::Fingerprint {
                                 app.fp.set_behind(false, false);
