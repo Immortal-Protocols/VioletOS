@@ -13,8 +13,11 @@
 //!   counts only if the finger came down after the overlay had been on
 //!   screen for ARM_NS and lifted on the same button (`Taps`).
 //! - The passcode: digits on the pad or a longer one on the keyboard,
-//!   stretched by PBKDF2-HMAC-SHA-256 (kdf.rs, about a second per guess on
-//!   the device) into the secret that opens Storage's key block. Storage
+//!   stretched by Argon2id (kdf.rs, about a second per guess on the device,
+//!   over memory only Display maps) into the secret that opens Storage's key
+//!   block. A passcode an earlier build stretched with PBKDF2 is checked
+//!   with PBKDF2 and moved to Argon2id by the unlock that proves it right
+//!   (`Upgrade`). Storage
 //!   counts each attempt on the disk before it checks it and refuses for a
 //!   delay that doubles after FREE_ATTEMPTS failures (`backoff_secs`); the
 //!   trusted UI keeps no record of its own (`Pass`, `Vault`). The digits and
@@ -290,17 +293,21 @@ pub fn snapshot_hit(x: i32, y: i32, studio: Option<u32>) -> Option<u8> {
 
 // ---- the passcode ----
 //
-// The passcode is not kept by the trusted UI. Its PBKDF2 value (kdf.rs, in
-// slices) is the key block's passcode secret: Storage counts the attempt on
+// The passcode is not kept by the trusted UI. Its Argon2id value (kdf.rs, in
+// slices; PBKDF2 for one an earlier build set) is the key block's passcode secret: Storage counts the attempt on
 // the disk, then unwraps the volume key with it (services/storage/mount.rs,
 // crypt/keys.rs). "Right" means "the key block opened". At boot that is what
 // opens /data; after a screen lock it is checked the same way.
 
-/// SHA-256, PBKDF2 and the wipes of Storage's crypt module, unchanged.
+/// SHA-256, PBKDF2, Argon2id and the wipes of Storage's crypt module, unchanged.
 #[path = "../../services/storage/crypt/sha.rs"]
 #[allow(dead_code)]
 mod sha;
+#[path = "../../services/storage/crypt/argon2.rs"]
+#[allow(dead_code)]
+pub mod argon2;
 #[path = "../../services/storage/crypt/kdf.rs"]
+#[allow(dead_code)]
 pub mod kdf;
 #[allow(unused_imports)]
 pub use sha::{sha256, wipe};
@@ -344,6 +351,7 @@ pub struct Info {
     pub pin_set: bool,
     pub alnum: bool,
     pub failures: u32,
+    /// The passcode's cost (kdf.rs `Cost::code`): PBKDF2 iterations or Argon2id.
     pub iterations: u32,
     pub wait: u64,
     pub salt: [u8; 16],
@@ -357,6 +365,7 @@ pub struct Info {
 pub struct NewSecret {
     pub secret: [u8; 32],
     pub salt: [u8; 16],
+    /// kdf.rs `Cost::code`.
     pub iterations: u32,
     pub alnum: bool,
 }
@@ -374,6 +383,9 @@ pub trait Vault {
     /// Set or change (`new`) or remove (None) the passcode; `old` is the
     /// current one's secret if one is set.
     fn set(&mut self, old: Option<&[u8; 32]>, new: Option<&NewSecret>) -> Info;
+    /// The same passcode, derived anew with Argon2id: `current` is the
+    /// secret that just opened the key block (Storage's `upgrade_pin`).
+    fn upgrade(&mut self, current: &[u8; 32], new: &NewSecret) -> Info;
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -446,6 +458,29 @@ enum Job {
     Derive,
 }
 
+/// Moving the passcode just typed at the lock screen to Argon2id: its
+/// derivation, prepared when the passcode was typed (Argon2id needs the
+/// passcode only to start), run once the key block has said it was right,
+/// in the background, while the phone is open. A lock, or another passcode
+/// typed, drops it (they would share the memory); the next unlock starts it
+/// again. Storage's writes keep the old block or the new one through a
+/// power cut (crypt/keys.rs `upgrade_pin`), and the lock screen reads which
+/// from the key block, so a cut anywhere leaves the passcode working.
+struct Upgrade {
+    job: kdf::Job,
+    salt: [u8; 16],
+    cost: u32,
+    /// The secret that opened the key block; set once it has.
+    old: Option<[u8; 32]>,
+}
+impl Drop for Upgrade {
+    fn drop(&mut self) {
+        if let Some(o) = self.old.as_mut() {
+            sha::wipe(o);
+        }
+    }
+}
+
 pub struct Pass {
     pub stored: Stored,
     pub locked: bool,
@@ -469,15 +504,21 @@ pub struct Pass {
     pub keyboard: bool,
     pub shift: bool,
     pub note: &'static str,
-    job: Option<(kdf::Pbkdf2, Job)>,
+    job: Option<(kdf::Job, Job)>,
+    upgrade: Option<Upgrade>,
+    /// Argon2id's memory: the region the supervisor maps into Display alone
+    /// (`lend`). None: no Argon2id passcode can be set or checked here.
+    memory: Option<&'static mut [argon2::Block]>,
     /// A salt for a new passcode, drawn when a change starts.
     pub salt: Option<[u8; 16]>,
     /// The current passcode's secret while it is being changed.
     old: Option<[u8; 32]>,
     /// The new passcode is not digits only.
     new_alnum: bool,
-    /// PBKDF2 iterations for a new passcode (kdf::iterations_for, timed on
-    /// this device when a change starts).
+    /// The cost a new passcode gets, and a moved one (kdf.rs `Cost::code`:
+    /// Argon2id with its passes timed on this device, server.rs `new_cost`,
+    /// at start and again when a change starts). A PBKDF2 cost here (the host
+    /// tests' boards) sets PBKDF2 and moves nothing.
     pub new_iterations: u32,
 }
 
@@ -498,11 +539,57 @@ impl Pass {
             shift: false,
             note: "",
             job: None,
+            upgrade: None,
+            memory: None,
             salt: None,
             old: None,
             new_alnum: false,
             new_iterations: kdf::MIN_ITERATIONS,
         }
+    }
+
+    /// Argon2id's memory, for good (the board's region; the host tests' own).
+    pub fn lend(&mut self, memory: &'static mut [argon2::Block]) {
+        self.memory = Some(memory);
+    }
+    /// The cost for a new passcode here: Argon2id over this build's memory
+    /// (kdf::BUILD_MIB, or all that was lent if that is less: the host
+    /// tests), the passes timed on `now_ns`'s clock over kdf::PROBE_BLOCKS
+    /// of it. None with no memory lent. Run only while no derivation runs.
+    pub fn calibrate(&mut self, now_ns: &mut dyn FnMut() -> u64) -> Option<u32> {
+        if self.working() {
+            return None;
+        }
+        let memory = self.memory.as_deref_mut()?;
+        let mib = kdf::BUILD_MIB.min((memory.len() / 1024) as u32);
+        if mib == 0 {
+            return None;
+        }
+        // Timed a slice at a time, the fastest slice taken: a slice the
+        // core spent partly on something else (another thread, an interrupt)
+        // would make each pass look dearer than it is, and a passcode get
+        // fewer passes than its second.
+        let probe = kdf::PROBE_BLOCKS.min(mib * 1024);
+        let slice = (probe / 8).max(1);
+        let mut job = argon2::Argon2::start(b"calibrate", &[0x5a; 16], &[], &[], argon2::Params { kib: probe, passes: 1, lanes: 1 })?;
+        let _ = job.step(memory, 2); // the first blocks (H0's), not timed
+        let mut fastest = u64::MAX;
+        loop {
+            let (left, t) = (job.left(), now_ns());
+            let done = job.step(memory, slice).is_some();
+            let filled = left - job.left();
+            if filled >= slice as u64 {
+                fastest = fastest.min(now_ns().saturating_sub(t) / filled);
+            }
+            if done {
+                break;
+            }
+        }
+        let ns = fastest.saturating_mul(kdf::PROBE_BLOCKS as u64);
+        Some(kdf::Cost::Argon2id { mib, passes: kdf::passes_for(ns, mib) }.code())
+    }
+    fn memory_blocks(&self) -> usize {
+        self.memory.as_ref().map_or(0, |m| m.len())
     }
 
     /// Follow what Storage said of the key block (any answer but Closed).
@@ -563,6 +650,7 @@ impl Pass {
         }
         if !self.locked {
             self.end();
+            self.upgrade = None;
             self.locked = true;
             self.step = Some(Step::Unlock);
             self.keyboard = matches!(self.stored, Stored::Set { alnum: true, .. });
@@ -597,6 +685,11 @@ impl Pass {
 
     pub fn busy(&self) -> bool {
         self.job.is_some()
+    }
+    /// A check, a new passcode or a move to Argon2id is running: `work` has
+    /// something to do.
+    pub fn working(&self) -> bool {
+        self.job.is_some() || self.upgrade.as_ref().is_some_and(|u| u.old.is_some())
     }
 
     /// Settings asked to set or change the passcode (`salt`: fresh random
@@ -670,7 +763,26 @@ impl Pass {
                     self.note = "STORAGE UNREADABLE - RESTART";
                     return REDRAW;
                 };
-                self.job = Some((kdf::Pbkdf2::start(self.digits.get(), &salt, iterations), Job::Verify));
+                // A move still running shares the memory: it waits for the next unlock.
+                self.upgrade = None;
+                let cost = kdf::Cost::decode(iterations);
+                let job = match kdf::Job::start(self.digits.get(), &salt, cost, self.memory_blocks()) {
+                    Ok(job) => job,
+                    Err(why) => {
+                        self.digits.clear();
+                        // More memory than this build has (a 32-bit build, a
+                        // passcode set on a 64-bit one): the 64-bit system opens it.
+                        self.note = if why == kdf::Refused::Memory { "NEEDS THE 64-BIT SYSTEM" } else { "STORAGE UNREADABLE - RESTART" };
+                        return REDRAW;
+                    }
+                };
+                let to = kdf::Cost::decode(self.new_iterations);
+                if step == Step::Unlock && kdf::should_upgrade(cost, to) {
+                    self.upgrade = kdf::Job::start(self.digits.get(), &salt, to, self.memory_blocks())
+                        .ok()
+                        .map(|job| Upgrade { job, salt, cost: self.new_iterations, old: None });
+                }
+                self.job = Some((job, Job::Verify));
                 self.digits.clear();
                 self.note = "CHECKING";
                 REDRAW
@@ -686,12 +798,19 @@ impl Pass {
                 let matched = self.first.get() == self.digits.get();
                 let salt = self.salt.take();
                 match salt.filter(|_| matched) {
-                    Some(s) => {
-                        self.new_alnum = !self.digits.get().iter().all(u8::is_ascii_digit);
-                        self.job = Some((kdf::Pbkdf2::start(self.digits.get(), &s, self.new_iterations), Job::Derive));
-                        self.salt = Some(s);
-                        self.note = "SAVING";
-                    }
+                    Some(s) => match kdf::Job::start(self.digits.get(), &s, kdf::Cost::decode(self.new_iterations), self.memory_blocks()) {
+                        Ok(job) => {
+                            self.new_alnum = !self.digits.get().iter().all(u8::is_ascii_digit);
+                            self.job = Some((job, Job::Derive));
+                            self.salt = Some(s);
+                            self.note = "SAVING";
+                        }
+                        Err(_) => {
+                            self.salt = Some(s);
+                            self.note = "CANNOT SAVE - TRY AGAIN";
+                            self.step = Some(Step::New);
+                        }
+                    },
                     None => {
                         self.salt = salt;
                         self.note = if matched { "NO RANDOM SALT" } else { "DID NOT MATCH" };
@@ -705,11 +824,30 @@ impl Pass {
         }
     }
 
-    /// Up to `n` PBKDF2 iterations of a running check; when it is done,
-    /// Storage's key block decides (`vault`).
+    /// About `n` PBKDF2 iterations' worth of a running check (kdf.rs
+    /// `Job::step`); when it is done, Storage's key block decides (`vault`).
+    /// With no check running, a slice of a move to Argon2id.
     pub fn work(&mut self, n: u32, now: u64, vault: &mut dyn Vault) -> u8 {
-        let Some((job, what)) = self.job.as_mut() else { return 0 };
-        let Some(mut secret) = job.step(n) else { return 0 };
+        let memory: &mut [argon2::Block] = match self.memory.as_deref_mut() {
+            Some(m) => m,
+            None => &mut [],
+        };
+        let Some((job, what)) = self.job.as_mut() else {
+            let Some(u) = self.upgrade.as_mut().filter(|u| u.old.is_some()) else { return 0 };
+            let Some(mut secret) = u.job.step(memory, n) else { return 0 };
+            let u = self.upgrade.take().unwrap();
+            let alnum = matches!(self.stored, Stored::Set { alnum: true, .. });
+            let new = NewSecret { secret, salt: u.salt, iterations: u.cost, alnum };
+            sha::wipe(&mut secret);
+            let info = vault.upgrade(u.old.as_ref().unwrap(), &new);
+            // Open: moved. Unsure: the old block or the new one, and the key
+            // block says which. Anything else: as it was, the next unlock tries again.
+            if matches!(info.state, State::Open | State::Unsure) {
+                self.learn(&info, now);
+            }
+            return 0;
+        };
+        let Some(mut secret) = job.step(memory, n) else { return 0 };
         let what = *what;
         self.job = None;
         let acts = if what == Job::Derive { self.derived(&secret, now, vault) } else { self.verified(&secret, now, vault) };
@@ -740,6 +878,13 @@ impl Pass {
     fn verified(&mut self, secret: &[u8; 32], now: u64, vault: &mut dyn Vault) -> u8 {
         let info = vault.unlock(secret);
         self.learn(&info, now);
+        if info.state == State::Open && self.step == Some(Step::Unlock) {
+            if let Some(u) = self.upgrade.as_mut() {
+                u.old = Some(*secret);
+            }
+        } else {
+            self.upgrade = None;
+        }
         match info.state {
             State::Open => {}
             State::Wrong => {

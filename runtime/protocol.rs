@@ -701,7 +701,7 @@ pub fn unpack_touch_times(n: usize, key: u32, arg: u32, tail4_8: &[u8], now_us: 
 pub const REPORT_CANCELLED: u8 = 0x40;
 /// Settings asked to set (value 1) or turn off (0) the passcode: data[0..16]
 /// a salt for it, data[16..32] the key block's wrapping salt (random bytes:
-/// Display has no generator). Reply arg: the PBKDF2 iterations a new one gets.
+/// Display has no generator). Reply arg: the cost a new one gets (kdf.rs `Cost::code`: Argon2id).
 pub const SCREEN_PASSCODE: u32 = 0x5c04;
 /// A prompt for the app in front: value the capability (one bit, 0 to
 /// withdraw), arg its pid, data[0..24] its title, tail[0] 1 if installed.

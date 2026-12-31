@@ -45,7 +45,7 @@ What it says (JEDEC JESD84-B51 field meanings):
 
 ## What VioletOS does without them
 
-[Encryption at rest](encryption-at-rest.md): XTS-AES-256 under a volume key wrapped by the root key and the passcode (PBKDF2 at about a second a guess on the phone). [Integrity](encryption-at-rest.md#integrity): `/data`'s metadata and the installed apps checked against a record kept in two sectors beside `/data`, under a key from the volume key. The record cannot be rolled back apart from what it covers, but it can be rolled back with it:
+[Encryption at rest](encryption-at-rest.md): XTS-AES-256 under a volume key wrapped by the root key and the passcode (Argon2id over 16 MiB at about a second a guess on the phone, which still lets a graphics card try a 6-digit PIN's every value in under an hour once it has the disk). [Integrity](encryption-at-rest.md#integrity): `/data`'s metadata and the installed apps checked against a record kept in two sectors beside `/data`, under a key from the volume key. The record cannot be rolled back apart from what it covers, but it can be rolled back with it:
 
 | Someone who can write the eMMC can | Stopped? |
 |---|---|

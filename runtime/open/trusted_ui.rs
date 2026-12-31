@@ -1638,7 +1638,7 @@ impl Runtime {
                 m.put_text(&salts);
                 let r = call(m);
                 if r.op == OK && what == "set" {
-                    crate::log!("trusted ui: passcode KDF {} iterations", r.arg);
+                    crate::log!("trusted ui: passcode KDF {:?}", sysui::kdf::Cost::decode(r.arg));
                 }
                 ok(r.op == OK)
             }
