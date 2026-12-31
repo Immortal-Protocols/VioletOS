@@ -11,6 +11,7 @@
 //! there) only when its app's says `serve: lan`, never while it is
 //! quarantined, and every connection taken from the network passes the
 //! Shield as a connect to its peer.
+use super::channels::{self, Party};
 use super::device::{Kind, OpenFile};
 use super::loopback::{self, Listener, Lo};
 use super::names;
@@ -129,6 +130,11 @@ impl Runtime {
     fn owner_of(&self, i: usize) -> &str {
         self.apps[i].as_ref().map_or("", |a| a.owner.as_str())
     }
+    /// App `i` as one side of a crossing between apps (channels.rs).
+    #[inline]
+    pub(super) fn party(&self, i: usize) -> Party<'_> {
+        Party { owner: self.owner_of(i), pid: self.apps[i].as_ref().map_or(0, |a| a.pid) }
+    }
     /// What app `i`'s manifest lets it serve (loopback::serve_words): the
     /// manifest it runs under (manifest.rs `profile`), none for a program
     /// that runs under none.
@@ -159,7 +165,7 @@ impl Runtime {
     /// May app `i` reach a socket that app `j` holds?
     fn reaches(&self, i: usize, j: usize) -> bool {
         let same = self.owner_of(i) == self.owner_of(j);
-        loopback::may_reach(same, if same { 0 } else { self.serves(j) })
+        channels::loopback_datagram(self.party(i), self.party(j), if same { 0 } else { self.serves(j) }).is_some()
     }
     /// May app `i` offer a socket on the wildcard to the network now?
     fn offers_lan(&mut self, i: usize) -> Result<bool, i32> {
@@ -679,7 +685,7 @@ impl Runtime {
         let Some((j, g)) = listener else { return (self.net.online() != 3).then_some(ECONNREFUSED) };
         // The private model listener accepts only agent_channel, which supplies
         // consent-checked caller identity. Other TCP listeners follow serve:.
-        if !loopback::may_reach_tcp(self.owner_of(i) == self.owner_of(j), self.serves(j), port, self.is_ladybird(i)) {
+        if channels::loopback_stream(self.party(i), self.party(j), self.serves(j), port, self.is_ladybird(i)).is_none() {
             return Some(ECONNREFUSED);
         }
         // The port it was bound to, if it was.
@@ -721,7 +727,7 @@ impl Runtime {
         });
         let Some((j, g)) = listener else { return Err(ECONNREFUSED) };
         // Only the Agent from the boot image can hold the port (bind), but say it again here.
-        if !self.apps[j].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER && !a.new_hash) {
+        if channels::agent_model(self.party(i), self.party(j), self.apps[j].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER && !a.new_hash)).is_none() {
             return Err(ECONNREFUSED);
         }
         let me = self.ephemeral(false).ok_or(EADDRNOTAVAIL)?;
