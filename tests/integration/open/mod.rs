@@ -209,12 +209,12 @@ pub fn request(op: u32, key: u32, value: u32) -> Message {
     request_with(op, key, value, 0)
 }
 pub fn request_with(op: u32, key: u32, value: u32, arg: u32) -> Message {
-    let r = Message::new(op, key, value).with_arg(arg).call(sys::SLOT_RUNTIME);
+    let r = services::call(services::Service::Runtime, Message::new(op, key, value).with_arg(arg));
     if r.op != OK {
         return Message::error(r.op);
     }
     loop {
-        let p = Message::new(POLL, 0, r.value).call(sys::SLOT_RUNTIME);
+        let p = services::call(services::Service::Runtime, Message::new(POLL, 0, r.value));
         if p.op != BUSY {
             return p;
         }

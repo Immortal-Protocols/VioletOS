@@ -11,7 +11,6 @@
 use super::policy::{Cap, Decision};
 use super::sysui::{self, Mode};
 use super::Runtime;
-use crate::display::SLOT_DISPLAY;
 use crate::kernel::clock;
 use crate::protocol::*;
 use crate::storage::{writeback, Port};
@@ -70,7 +69,7 @@ pub fn reset() {
 
 /// trusted_ui.rs `call`: a call to Display; its state word is kept.
 pub fn call(m: Message) -> Message {
-    let r = m.call(SLOT_DISPLAY);
+    let r = super::services::call(super::services::Service::Display, m);
     with(|s| s.word = r.value);
     if m.key == SCREEN_SYNC && r.op == OK && r.arg & EV_PROMPT_GONE != 0 {
         let gone = u32::from_le_bytes(r.data[16..20].try_into().unwrap());
