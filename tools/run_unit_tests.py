@@ -1561,7 +1561,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     deferred_agent_exes: list[tuple[str, str]] = []
 
     def cargo_apps_build() -> tuple[bool, str]:
-        ok, exes, err = cargo_build_tests(["--lib", "--bins", "-p", "violet", "-p", "home", "-p", "settings", "-p", "bitchat", "-p", "agent", "-p", "missions", "-p", "topedge", "-p", "atlas"])
+        ok, exes, err = cargo_build_tests(["--lib", "--bins", "-p", "violet", "-p", "home", "-p", "settings", "-p", "bitchat", "-p", "agent", "-p", "missions", "-p", "topedge", "-p", "atlas", "-p", "trainer"])
         for name, exe in exes:
             if name == "agent":
                 deferred_agent_exes.append((name, exe))
@@ -1890,6 +1890,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("ModReleaseSourceHost", [va / "AppLanguagePolicy.swift", va / "BuildCardSource.swift", va / "ReleasedAppDownload.swift", va / "AppDirectory.swift", va / "ModSource.swift", va / "GitHubApps.swift", ts / "ModReleaseSourceHost.swift"], REPO / "build/tests/companion-store/mod-release-source", 8),
         ("AppBundleDeliveryHost", [va / "AppBundleDelivery.swift", ts / "AppBundleDeliveryHost.swift"], REPO / "build/tests/companion-store/app-bundle-delivery", 8),
         ("AppDirectoryHost", [va / "AppDirectory.swift", ts / "AppDirectoryHost.swift"], REPO / "build/tests/companion-store/app-directory", 10),
+        ("AppSpeechHost", [va / "AppSpeech.swift", ts / "AppSpeechHost.swift"], REPO / "build/tests/companion-app-speech/host", 10),
         ("HostedDirectoryHost", [va / "AppDirectory.swift", ts / "HostedDirectoryHost.swift"], REPO / "build/tests/companion-store/hosted-directory", 10),
         ("MultiPhoneRoutingHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneLink.swift", va / "Direct.swift", va / "Relay.swift", ts / "MultiPhoneRoutingHost.swift"], REPO / "build/tests/companion-store/routing", 8),
         ("PairingCameraHost", [va / "Secure.swift", va / "PairingCamera.swift", ts / "PairingCameraHost.swift"], REPO / "build/tests/companion-pairing-camera/host", 8),

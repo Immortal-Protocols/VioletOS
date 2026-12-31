@@ -25,6 +25,8 @@
 
 #define LINUX_ARM_O_NONBLOCK 04000
 #define VIOLET_AUDIO_IOC_CONFIG 0x5610
+/* The Mac plays one app's sound alone: there is nobody to duck. */
+#define VIOLET_AUDIO_IOC_DUCK 0x5613
 
 static char g_data_root[PATH_MAX];
 static char g_session_root[PATH_MAX];
@@ -358,7 +360,7 @@ static int my_ioctl(int fd, unsigned long request, ...) {
     va_start(ap, request);
     void *arg = va_arg(ap, void *);
     va_end(ap);
-    if (is_audio_fd(fd) && request == VIOLET_AUDIO_IOC_CONFIG) {
+    if (is_audio_fd(fd) && (request == VIOLET_AUDIO_IOC_CONFIG || request == VIOLET_AUDIO_IOC_DUCK)) {
         return 0;
     }
     return ioctl(fd, request, arg);

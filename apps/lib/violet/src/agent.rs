@@ -13,10 +13,13 @@
 //! # Ok::<(), violet::agent::Error>(())
 //! ```
 //!
+//! `Speak` asks for the app's own lines in Violet's voice instead, with no
+//! model involved: the clips arrive one per line.
+//!
 //! /dev/violet/agent is a connection to the phone's Agent (the runtime tells
 //! it which app is asking). Frames both ways are a u32 LE length and bytes:
-//! the request's JSON, then each image; answers are JSON (`status`, `delta`,
-//! then `done` or `error`). docs/agent-protocol.md, "Apps and the model".
+//! the request's JSON, then each image; answers are JSON (`status`, `delta`
+//! or `clip`, then `done` or `error`). docs/agent-protocol.md, "Apps and the model".
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 
@@ -139,28 +142,38 @@ impl Ask {
     /// Ask; `status` hears progress ("Asking Codex…") while it waits.
     pub fn send_with(&self, mut status: impl FnMut(&str)) -> Result<Answer, Error> {
         let request = self.encode()?;
-        let mut f = OpenOptions::new().read(true).write(true).open("/dev/violet/agent").map_err(|e| match e.raw_os_error() {
-            Some(libc::EACCES) | Some(libc::EPERM) => err("denied", "This app may not use the Agent's model (manifest 'caps: llm', and the user's yes)."),
-            Some(libc::EAGAIN) => err("denied", "The user has not answered yet: ask with consent llm first."),
-            _ => err("unavailable", "The Agent is not running."),
-        })?;
+        let mut f = open_agent()?;
         f.write_all(&request).map_err(|_| err("offline", "The Agent closed the connection."))?;
         read_answers(&mut f, &mut status)
     }
 }
 
+/// The connection to the Agent, or why there is none.
+fn open_agent() -> Result<std::fs::File, Error> {
+    OpenOptions::new().read(true).write(true).open("/dev/violet/agent").map_err(|e| match e.raw_os_error() {
+        Some(libc::EACCES) | Some(libc::EPERM) => err("denied", "This app may not use the Agent's model (manifest 'caps: llm', and the user's yes)."),
+        Some(libc::EAGAIN) => err("denied", "The user has not answered yet: ask with consent llm first."),
+        _ => err("unavailable", "The Agent is not running."),
+    })
+}
+
+/// The next JSON frame from the Agent.
+fn next_message(r: &mut impl Read) -> Result<Json, Error> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len).map_err(|_| err("offline", "The Agent closed the connection."))?;
+    let n = u32::from_le_bytes(len) as usize;
+    if n > 1 << 20 {
+        return Err(err("failed", "The answer is too large."));
+    }
+    let mut body = vec![0; n];
+    r.read_exact(&mut body).map_err(|_| err("offline", "The Agent closed the connection."))?;
+    std::str::from_utf8(&body).ok().and_then(Json::parse).ok_or_else(|| err("failed", "The Agent's answer is not JSON."))
+}
+
 /// Read answer frames until `done` or `error`.
 pub fn read_answers(r: &mut impl Read, status: &mut impl FnMut(&str)) -> Result<Answer, Error> {
     loop {
-        let mut len = [0u8; 4];
-        r.read_exact(&mut len).map_err(|_| err("offline", "The Agent closed the connection."))?;
-        let n = u32::from_le_bytes(len) as usize;
-        if n > 1 << 20 {
-            return Err(err("failed", "The answer is too large."));
-        }
-        let mut body = vec![0; n];
-        r.read_exact(&mut body).map_err(|_| err("offline", "The Agent closed the connection."))?;
-        let msg = std::str::from_utf8(&body).ok().and_then(Json::parse).ok_or_else(|| err("failed", "The Agent's answer is not JSON."))?;
+        let msg = next_message(r)?;
         let field = |k: &str| msg.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         match msg.get("t").and_then(|v| v.as_str()) {
             Some("done") => return Ok(Answer { text: field("text"), json: msg.get("json").cloned(), model: field("model") }),
@@ -406,11 +419,19 @@ mod tests {
     }
 }
 
+
 /// Speech in Violet's voice for an app's own lines (docs/agent-protocol.md,
 /// "Apps and the model": `speak`). The Mac renders each line with the voice
 /// the user chose for Violet, without the model; the app gets 24 kHz µ-law
 /// clips, one per line, in order, and keeps or plays them as it likes.
 /// Needs `caps: llm`, like `Ask`.
+///
+/// ```no_run
+/// let lines = vec!["Ten seconds.".to_string(), "Last set. Make it count.".to_string()];
+/// let mut clips = Vec::new();
+/// violet::agent::Speak::new(lines).send_with(|c| clips.push(c), |_| {})?;
+/// # Ok::<(), violet::agent::Error>(())
+/// ```
 pub struct Speak {
     pub lines: Vec<String>,
 }
@@ -426,14 +447,170 @@ pub struct Clip {
     pub mulaw: Vec<u8>,
 }
 
+/// Lines in one `Speak`, at most.
+pub const SPEAK_LINES: usize = 48;
+/// Characters in one line, at most.
+pub const SPEAK_LINE_CHARS: usize = 240;
+/// Characters in all the lines of one `Speak`, at most.
+pub const SPEAK_CHARS: usize = 6000;
+
 impl Speak {
     /// At most 48 lines of at most 240 characters each.
     pub fn new(lines: Vec<String>) -> Speak {
         Speak { lines }
     }
+
+    /// The request as it goes on the connection: `{"speak":[lines]}`.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        if self.lines.is_empty() {
+            return Err(err("invalid", "There are no lines to speak."));
+        }
+        if self.lines.len() > SPEAK_LINES {
+            return Err(err("too_large", "At most 48 lines in one request."));
+        }
+        let mut total = 0;
+        for line in &self.lines {
+            let n = line.chars().count();
+            if line.trim().is_empty() {
+                return Err(err("invalid", "A line is empty."));
+            }
+            if n > SPEAK_LINE_CHARS {
+                return Err(err("too_large", "A line is longer than 240 characters."));
+            }
+            total += n;
+        }
+        if total > SPEAK_CHARS {
+            return Err(err("too_large", "The lines are longer than 6000 characters in all."));
+        }
+        let body = self.lines.iter().map(|l| quote(l)).collect::<Vec<_>>().join(",");
+        Ok(frame(format!("{{\"speak\":[{body}]}}").as_bytes()))
+    }
+
     /// Render the lines; `clip` is called as each one arrives. Returns how many arrived.
-    pub fn send_with(self, clip: impl FnMut(Clip), status: impl FnMut(&str)) -> Result<usize, Error> {
-        let _ = (clip, status, self.lines);
-        Err(err("unavailable", "Speech for apps is not built yet."))
+    pub fn send_with(self, mut clip: impl FnMut(Clip), mut status: impl FnMut(&str)) -> Result<usize, Error> {
+        let request = self.encode()?;
+        let mut f = open_agent()?;
+        f.write_all(&request).map_err(|_| err("offline", "The Agent closed the connection."))?;
+        read_clips(&mut f, self.lines.len(), &mut clip, &mut status)
+    }
+}
+
+/// Read clip frames until `done` or `error`; `lines` is how many were asked for.
+pub fn read_clips(r: &mut impl Read, lines: usize, clip: &mut impl FnMut(Clip), status: &mut impl FnMut(&str)) -> Result<usize, Error> {
+    let mut count = 0;
+    loop {
+        let msg = next_message(r)?;
+        let field = |k: &str| msg.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        match msg.get("t").and_then(|v| v.as_str()) {
+            Some("clip") => {
+                let index = msg.get("i").and_then(Json::as_f64).filter(|i| i.fract() == 0.0 && *i >= 0.0 && (*i as usize) < lines);
+                let rate = msg.get("rate").and_then(Json::as_f64).filter(|r| (8000.0..=48000.0).contains(r));
+                let mulaw = (field("format") == "mulaw").then(|| base64_decode(&field("data"))).flatten();
+                match (index, rate, mulaw) {
+                    (Some(i), Some(rate), Some(mulaw)) => {
+                        count += 1;
+                        clip(Clip { index: i as usize, rate: rate as u32, mulaw });
+                    }
+                    _ => return Err(err("failed", "The Agent sent a clip that cannot be read.")),
+                }
+            }
+            Some("done") => return Ok(count),
+            Some("error") => return Err(Error { code: field("code"), message: field("message") }),
+            Some("status") => status(&field("message")),
+            _ => {}
+        }
+    }
+}
+
+/// Standard base64 with padding; None if it is not.
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.len() % 4 != 0 {
+        return None;
+    }
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(b.len() / 4 * 3);
+    for (k, quad) in b.chunks(4).enumerate() {
+        let last = k + 1 == b.len() / 4;
+        let pad = quad.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &quad[..4 - pad] {
+            n = n << 6 | u32::from(value(c)?);
+        }
+        n <<= 6 * pad as u32;
+        out.extend_from_slice(&n.to_be_bytes()[1..4 - pad]);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod speak_tests {
+    use super::*;
+
+    fn wire(msgs: &[&str]) -> std::io::Cursor<Vec<u8>> {
+        std::io::Cursor::new(msgs.iter().flat_map(|m| frame(m.as_bytes())).collect())
+    }
+
+    #[test]
+    fn lines_are_checked_and_encoded() {
+        let bytes = Speak::new(vec!["Ten \"seconds\".".into(), "Go!".into()]).encode().unwrap();
+        let n = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        assert_eq!(n + 4, bytes.len());
+        let v = Json::parse(std::str::from_utf8(&bytes[4..]).unwrap()).unwrap();
+        let lines = v.get("speak").and_then(Json::as_array).unwrap();
+        assert_eq!(lines[0].as_str(), Some("Ten \"seconds\"."));
+        assert_eq!(Speak::new(vec![]).encode().unwrap_err().code, "invalid");
+        assert_eq!(Speak::new(vec![" ".into()]).encode().unwrap_err().code, "invalid");
+        assert_eq!(Speak::new(vec!["x".repeat(241)]).encode().unwrap_err().code, "too_large");
+        assert!(Speak::new(vec!["é".repeat(240)]).encode().is_ok(), "characters, not bytes");
+        assert_eq!(Speak::new(vec!["x".into(); 49]).encode().unwrap_err().code, "too_large");
+        assert_eq!(Speak::new(vec!["x".repeat(200); 31]).encode().unwrap_err().code, "too_large");
+    }
+
+    #[test]
+    fn clips_are_read_to_done_or_error() {
+        let mut got = Vec::new();
+        let mut heard = Vec::new();
+        let mut r = wire(&[
+            r#"{"t":"status","message":"Rendering"}"#,
+            r#"{"t":"clip","i":1,"rate":24000,"format":"mulaw","data":"/38A"}"#,
+            r#"{"t":"clip","i":0,"rate":24000,"format":"mulaw","data":""}"#,
+            r#"{"t":"done","count":2}"#,
+        ]);
+        let n = read_clips(&mut r, 2, &mut |c: Clip| got.push(c), &mut |s: &str| heard.push(s.to_string())).unwrap();
+        assert_eq!((n, heard.as_slice()), (2, ["Rendering".to_string()].as_slice()));
+        assert_eq!((got[0].index, got[0].rate, got[0].mulaw.as_slice()), (1, 24000, &[0xff, 0x7f, 0][..]));
+        assert!(got[1].mulaw.is_empty());
+        let mut r = wire(&[r#"{"t":"error","code":"unavailable","message":"no voice"}"#]);
+        assert_eq!(read_clips(&mut r, 1, &mut |_: Clip| {}, &mut |_: &str| {}).unwrap_err().code, "unavailable");
+        for bad in [
+            r#"{"t":"clip","i":2,"rate":24000,"format":"mulaw","data":""}"#,
+            r#"{"t":"clip","i":0,"rate":24000,"format":"pcm","data":""}"#,
+            r#"{"t":"clip","i":0,"rate":24000,"format":"mulaw","data":"abc"}"#,
+        ] {
+            assert_eq!(read_clips(&mut wire(&[bad]), 2, &mut |_: Clip| {}, &mut |_: &str| {}).unwrap_err().code, "failed", "{bad}");
+        }
+        assert_eq!(read_clips(&mut wire(&[]), 1, &mut |_: Clip| {}, &mut |_: &str| {}).unwrap_err().code, "offline");
+    }
+
+    #[test]
+    fn base64_decodes_the_standard_alphabet() {
+        assert_eq!(base64_decode("TWFu").unwrap(), b"Man");
+        assert_eq!(base64_decode("TWE=").unwrap(), b"Ma");
+        assert_eq!(base64_decode("TQ==").unwrap(), b"M");
+        assert_eq!(base64_decode("").unwrap(), b"");
+        for bad in ["TQ=", "T===", "TQ==TWFu", "TW-u"] {
+            assert!(base64_decode(bad).is_none(), "{bad}");
+        }
     }
 }

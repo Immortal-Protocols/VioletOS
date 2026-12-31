@@ -12,7 +12,7 @@
 /// from before API levels answers that line with an error, which is level 0.
 /// tools/abi_snapshot.py keeps what each level added (abi.levels) and
 /// `make test-unit` fails when this file and that record disagree.
-pub const API_LEVEL: u32 = 1;
+pub const API_LEVEL: u32 = 2;
 
 /// The commands of /dev/violet/sys that are part of the device ABI, by their
 /// first word: the ones an app from outside may count on. Every other
@@ -95,6 +95,15 @@ pub const AUDIO_IOC_CONFIG: u32 = 0x5610;
 pub const AUDIO_IOC_MEDIA: u32 = 0x5611;
 /// What this stream wrote and has not been heard is not to be heard: the sound ends now, not when the queue does. No argument.
 pub const AUDIO_IOC_DROP: u32 = 0x5612;
+/// Bring every other stream down while this one speaks (API level 2). The
+/// argument is their gain in Q15, 0 (silent) to 32766; 32767 or more lets
+/// them back up. They go down over 40 ms from where this stream's next frame
+/// goes and come back up over 250 ms; the lowest of several ducks wins, and
+/// this stream's own frames are never scaled. The duck ends by itself when
+/// the descriptor closes, when the route is lost, and after 30 s of sound
+/// without another call (runtime/open/pcmmix.rs `Ducks`). EBUSY when four
+/// streams already duck.
+pub const AUDIO_IOC_DUCK: u32 = 0x5613;
 pub const AUDIO_FMT_S16LE: u32 = 1;
 pub const AUDIO_FMT_F32LE: u32 = 2;
 

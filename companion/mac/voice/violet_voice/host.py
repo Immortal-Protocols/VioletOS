@@ -197,6 +197,7 @@ class VoiceServer:
         self.on_model_disconnect = on_model_disconnect
         self.models = None
         self.local_model_runtime = None
+        self.app_speech = None
         self._audio_lock = threading.Lock()
         self.speak_mac_replies = False
         self.ready = False
@@ -285,6 +286,7 @@ class VoiceServer:
             from violet_voice.speaker import Speaker
 
             from violet_voice.model_daemon import Engine, Session, SpeechModels, WorkerConnection
+            from violet_voice.app_speech import AppSpeech
 
             if self.model_socket:
                 self.models = WorkerConnection.connect(self.model_socket, on_disconnect=self.on_model_disconnect)
@@ -303,6 +305,7 @@ class VoiceServer:
                 self._speaker_loaded = True
                 if self._selected_voice:
                     self._apply_selection(self._selected_voice)
+            self.app_speech = AppSpeech(self._app_speech_models, lambda: self.speaker.voice, self._app_clip, self._app_speech_end)
 
             life = None
             if not self.local_only:
@@ -404,11 +407,37 @@ class VoiceServer:
             self.conductor.start()
             self._conductor_started = True
 
+    def _app_speech_models(self):
+        """A model connection of its own for apps' lines: its own stream in the shared daemon."""
+        from violet_voice.model_daemon import Session, WorkerConnection
+
+        if self.model_socket:
+            return WorkerConnection.connect(self.model_socket)
+        return Session(self.models.engine)
+
+    @staticmethod
+    def _app_clip(rid: int, index: int, pcm: bytes) -> None:
+        from violet_voice.app_speech import clip_frame
+
+        frames.put(frames.RENDER, clip_frame(rid, index, pcm))
+
+    @staticmethod
+    def _app_speech_end(rid: int, **result) -> None:
+        frames.event(ev="render_end", id=rid, **result)
+
+    def render(self, rid, lines) -> None:
+        """An app's lines in Violet's voice (app_speech.py)."""
+        if self.app_speech is None:
+            self._app_speech_end(rid, ok=False, count=0, code="unavailable", message="Violet's voice is still loading.")
+        else:
+            self.app_speech.render(rid, lines)
+
     def shutdown(self) -> None:
         if self._stopping.is_set():
             return
         self._stopping.set()
         for obj, method in (
+            (self.app_speech, "stop"),
             (self.listener, "stop"),
             (self.conductor, "stop"),
             (self.transport, "stop"),
@@ -626,6 +655,10 @@ def main() -> int:
                 conductor.announce_slow_build(c.get("task"), c.get("text", ""))
             elif cmd == "build_done" and conductor is not None:
                 conductor.build_done(c.get("task"), c.get("status", "failed"), c.get("result", ""))
+            elif cmd == "render":
+                server.render(c.get("id"), c.get("lines"))
+            elif cmd == "render_cancel" and server.app_speech is not None:
+                server.app_speech.cancel(c.get("id"))
         stop_event.set()
 
     pending = queue.Queue()

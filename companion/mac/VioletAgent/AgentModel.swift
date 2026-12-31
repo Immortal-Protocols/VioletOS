@@ -414,6 +414,7 @@ final class AgentModel: ObservableObject {
 
     /// A worker that stopped or was replaced takes the reply it was writing and its phone tasks with it.
     private func workerEnded() {
+        appSpeech.stop(code: "unavailable", message: "Violet's voice stopped on the Mac.")
         cancelVoiceAppAPITasks()
         modelPickerReplyInFlight = false
         answeringRoute = nil
@@ -480,7 +481,7 @@ final class AgentModel: ObservableObject {
     var canCompose: Bool { backendKind != .bro && voiceReady && voiceModelsDownloaded }
     @Published private(set) var workspacePreparing = true
     @Published private(set) var workspaceReady = false
-    @Published private(set) var voiceReady = false
+    @Published private(set) var voiceReady = false { didSet { if voiceReady != oldValue { appSpeechChanged() } } }
     var workspaceFailed: Bool { !workspaceReady && !workspacePreparing }
     var workspaceCanRetry: Bool { workspaceFailed }
     var voiceCanStart: Bool {
@@ -643,9 +644,41 @@ final class AgentModel: ObservableObject {
             updateProfile { $0.appModel = newValue }
             if !newValue, let key = phone?.key { appModel.drop(phone: key) }
             appModelChanged()
+            appSpeechChanged()
         }
     }
     private var appModelAvailable: Bool { appModelEnabled && appModel.available }
+    /// Phone apps' lines in Violet's voice (AppSpeech.swift), rendered by this phone's voice server.
+    private lazy var appSpeech: AppSpeechService = {
+        let s = AppSpeechService()
+        s.send = { [weak self] in self?.link.send($0, bulk: true) }
+        s.sendRecord = { [weak self] in self?.link.send(kind: 0x25, $0, bulk: true) }
+        s.dropRecords = { [weak self] id in
+            self?.link.dropBulk { kind, body in
+                kind == 0x25 && body.count >= 4 && body.prefix(4).withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) } == UInt32(truncatingIfNeeded: id)
+            }
+        }
+        s.render = { [weak self] token, lines in
+            guard let self, self.appSpeechAvailable, let voice = self.agent as? VoiceAgent else { return false }
+            voice.render(token, lines: lines)
+            return true
+        }
+        s.cancelRender = { [weak self] in (self?.agent as? VoiceAgent)?.cancelRender($0) }
+        s.mulaw = AgentModel.mulaw
+        s.piece = AgentModel.bulkPiece - 10
+        s.log = { [weak self] in self?.log($0) }
+        return s
+    }()
+    /// Apps may have their lines spoken: their access is on and Violet's own voice server is ready.
+    private var appSpeechAvailable: Bool { appModelEnabled && voiceReady && agent is VoiceAgent }
+    private var appSpeechTold: Bool?
+    private func appSpeechChanged() {
+        let available = appSpeechAvailable
+        if !available { appSpeech.stop(code: "unavailable", message: "Violet's voice stopped on the Mac.") }
+        guard online, appSpeechTold != available else { return }
+        appSpeechTold = available
+        link.send(["t": "tts_available", "enabled": available])
+    }
     @Published private(set) var appModelState = "Waiting for the builder's model…"
     private let codexHome: URL
     private var activeLogin: CodexLogin?
@@ -1739,6 +1772,8 @@ final class AgentModel: ObservableObject {
             self.refreshLocalModels()
         }
         if let voice = target as? VoiceAgent {
+            voice.onRenderClip = { token, index, pcm in current()?.appSpeech.clip(token: token, index: index, pcm: pcm) }
+            voice.onRenderEnd = { token, e in current()?.appSpeech.ended(token: token, e) }
             voice.onDiagnostic = { [weak self] detail in self?.log("\(label): \(detail)") }
             voice.onStateChange = { [weak self, weak voice] in
                 guard let self, let voice, self.agent === voice else { return }
@@ -4230,6 +4265,8 @@ final class AgentModel: ObservableObject {
                 phonePythonHTTPS = nil
                 phoneChecksPython = false
                 phoneMulaw = false
+                appSpeech.stop()
+                appSpeechTold = nil
                 if let key = phone?.key {
                     appModel.drop(phone: key)
                     if phone?.relay != PhoneLink.emulatorRelay {
@@ -4243,7 +4280,8 @@ final class AgentModel: ObservableObject {
                 let locomoActive = Self.locomoFeatureEnabled && self.phone?.relay != PhoneLink.emulatorRelay && locomoApp != nil
                 var hello: [String: Any] = ["t": "hello", "name": Host.current().localizedName ?? "Mac",
                                             "agent_name": agentName, "voice_ack": true, "shield": true, "locomo": locomoActive, "typed_status": true,
-                                            "llm": appModelAvailable, "chats": PhoneChats.version]
+                                            "llm": appModelAvailable, "tts": appSpeechAvailable, "chats": PhoneChats.version]
+                appSpeechTold = appSpeechAvailable
                 if locomoActive {
                     hello["locomo_lan"] = LocomoServer.shared.urls
                     hello["locomo_token"] = locomoToken
@@ -5130,6 +5168,14 @@ final class AgentModel: ObservableObject {
             }
         case "llm_cancel":
             if let id = o["id"] as? Int { appModel.cancel(id: id, phone: phone?.key ?? "") }
+        case "tts":
+            if appModelEnabled { appSpeech.receive(o) }
+            else if let id = o["id"] {
+                link.send(["t": "tts_result", "id": id, "ok": false, "code": "unavailable",
+                           "error": "Model access is turned off for this phone."], bulk: true)
+            }
+        case "tts_cancel":
+            if let id = o["id"] as? Int { appSpeech.cancel(id: id) }
         case "locomo_browse":
             receiveLocomoBrowse(o)
         case "locomo_make":

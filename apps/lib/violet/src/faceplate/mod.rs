@@ -1033,6 +1033,8 @@ pub fn picture_name(name: &str) -> String {
         "obskura" => "camera".to_string(),
         // (it is a planet with a ring that one turns)
         "violet3d" => "orbit".to_string(),
+        // (the lifter: there is no picture of Trainer's own yet)
+        "trainer" => "health".to_string(),
         _ => name.to_string(),
     }
 }

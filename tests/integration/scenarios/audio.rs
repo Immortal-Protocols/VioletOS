@@ -148,6 +148,85 @@ fn a_stream_that_fell_behind_rejoins_ahead_of_audio_and_loud_sums_saturate() {
     assert_eq!(pcmmix::room(a.at, ring.written, ring.played, 16384), 16384);
 }
 
+/// The Open Runtime's mix with AUDIO_IOC_DUCK (device.rs `audio_duck`, `audio_write`): the ring, the ducks, and Audio playing it.
+struct Mixer {
+    ring: Ring,
+    ducks: pcmmix::Ducks,
+}
+
+/// An open /dev/violet/audio descriptor: dropping it is its last close, which ends its duck (device.rs `AudioStream`).
+struct Descriptor<'a> {
+    mix: &'a std::cell::RefCell<Mixer>,
+    id: u32,
+    s: Stream,
+}
+
+impl Descriptor<'_> {
+    fn write(&mut self, samples: &[i16]) -> usize {
+        let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut m = self.mix.borrow_mut();
+        let Mixer { ring, ducks } = &mut *m;
+        ducks.settle(ring.played);
+        pcmmix::write_ducked(&mut ring.frames, &mut ring.written, ring.played, &mut self.s.at, self.s.channels, &mut self.s.pending, &bytes, ducks, self.id)
+    }
+    fn duck(&self, gain: u32) -> bool {
+        let mut m = self.mix.borrow_mut();
+        let Mixer { ring, ducks } = &mut *m;
+        ducks.duck(&mut ring.frames, ring.written, ring.played, self.id, self.s.at, gain)
+    }
+}
+
+impl Drop for Descriptor<'_> {
+    fn drop(&mut self) {
+        let mut m = self.mix.borrow_mut();
+        let written = m.ring.written;
+        m.ducks.release(self.id, written);
+    }
+}
+
+/// Music plays on while the trainer's coach speaks: the music under the voice
+/// is a quarter as loud from where the voice begins (also what was already
+/// queued), the voice is not touched, and when the coach's descriptor closes
+/// the music comes back to full level and the duck is forgotten.
+#[test]
+fn music_dips_under_a_ducking_voice_and_comes_back_when_its_descriptor_closes() {
+    let mix = std::cell::RefCell::new(Mixer { ring: Ring::new(16384), ducks: pcmmix::Ducks::new() });
+    let mut music = Descriptor { mix: &mix, id: 1, s: stream(2) };
+    let tune = vec![8000i16; 2 * 16384];
+    assert_eq!(music.write(&tune), tune.len() * 2, "music fills the ring");
+    let mut heard = mix.borrow_mut().ring.play(4800);
+    {
+        let mut coach = Descriptor { mix: &mix, id: 2, s: stream(1) };
+        assert!(coach.duck(8192), "the coach ducks the others to a quarter");
+        let words = vec![3000i16; 4800];
+        assert_eq!(coach.write(&words), words.len() * 2);
+        // Audio plays on, music keeps the ring full.
+        for _ in 0..8 {
+            heard.extend(mix.borrow_mut().ring.play(4800));
+            let room = { let m = mix.borrow(); pcmmix::room(music.s.at, m.ring.written, m.ring.played, 16384) };
+            music.write(&vec![8000i16; 2 * room as usize]);
+        }
+        assert!(coach.duck(32767) && coach.duck(8192), "it may let go and duck again");
+    }
+    // The coach closed; music writes on and plays.
+    for _ in 0..12 {
+        heard.extend(mix.borrow_mut().ring.play(4800));
+        let room = { let m = mix.borrow(); pcmmix::room(music.s.at, m.ring.written, m.ring.played, 16384) };
+        music.write(&vec![8000i16; 2 * room as usize]);
+    }
+    let level = |k: usize| heard[k][0];
+    let from = 4800 + pcmmix::LEAD as usize;
+    assert!(heard[..from].iter().all(|f| *f == [8000, 8000]), "music alone before the voice");
+    assert_eq!(level(from + pcmmix::DOWN as usize / 2), 5000 + 3000, "halfway down at the voice's middle");
+    assert!(heard[from + pcmmix::DOWN as usize..from + 4800].iter().all(|f| *f == [2000 + 3000; 2]), "a quarter of the music under the whole voice");
+    assert!(heard[from + 4800..from + 9000].iter().all(|f| *f == [2000, 2000]), "music stays down while the coach holds its duck");
+    let last = heard.len() - 1;
+    assert_eq!(level(last), 8000, "back at full level");
+    assert!((from + 4800..last).all(|k| level(k + 1) >= level(k)), "it only ever comes back up, never in a step down");
+    assert!(heard[from + 4800..].windows(2).all(|w| (w[1][0] - w[0][0]).abs() <= 2000), "no jumps once the voice ended: ramps all the way");
+    assert!(mix.borrow().ducks.is_empty(), "the closed descriptor's duck is forgotten");
+}
+
 use crate::btservice::btremote::{media::{Relay, wireless::{self, Link}}, proto as bt};
 
 fn wireless_phone() -> (Vec<u32>, Relay, Link) {

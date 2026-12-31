@@ -221,9 +221,9 @@ pub fn apps(listing: &str) -> Vec<App> {
     let mut out = Vec::with_capacity(found.len());
     // Clean-boot Studio order: Missions (full-width black), Apps (store), Arcade, Settings,
     // followed by any other installed apps.
-    const STUDIO_ORDER: [&str; 22] = ["missions", "store", "violet-repos", "arcade", "settings", "locomo", "music", "recorder", "compass", "calculator", "notes", "faceplate-notes", "health",
+    const STUDIO_ORDER: [&str; 23] = ["missions", "store", "violet-repos", "arcade", "settings", "locomo", "music", "recorder", "compass", "calculator", "notes", "faceplate-notes", "health", "trainer",
         "myviolet", "maps", "chess", "meld", "hypernova", "moonlander", "pixels", "community", "ladybird"];
-    const CLASSIC_ORDER: [&str; 18] = ["music", "locomo", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
+    const CLASSIC_ORDER: [&str; 19] = ["music", "locomo", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "trainer", "pixels",
         "violet-repos", "store", "settings", "community", "ladybird", "missions"];
     let order: &[&str] = if violet::faceplate::studio::on() { &STUDIO_ORDER } else { &CLASSIC_ORDER };
     for &name in order {

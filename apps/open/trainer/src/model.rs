@@ -378,15 +378,6 @@ impl Effort {
             Effort::Max => "All out",
         }
     }
-    /// Roughly the RPE it stands for.
-    pub fn rpe(self) -> f32 {
-        match self {
-            Effort::Easy => 6.0,
-            Effort::Good => 7.5,
-            Effort::Hard => 9.0,
-            Effort::Max => 10.0,
-        }
-    }
 }
 
 /// One set as done.

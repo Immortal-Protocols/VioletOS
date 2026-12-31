@@ -187,7 +187,7 @@ const STUDIO_ROOM: f32 = STUDIO_CLEAR.0 - 24.0 - STUDIO_WORDS_X;
 const STUDIO_CLEAR: (f32, f32) = (WIDTH - layout::MARGIN - fp::kit::SIGN_IN - fp::kit::SIGN / 2.0, fp::kit::SIGN / 2.0);
 /// The applications search offers before anything is typed, after the ones used last
 /// (os/shell.js `CORE`).
-const CORE: [&str; 15] = ["music", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels", "missions", "myviolet", "store", "settings"];
+const CORE: [&str; 16] = ["music", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "trainer", "pixels", "missions", "myviolet", "store", "settings"];
 
 /// Cached rasterized static tile sprite (frame == 0, unpressed, no live motion).
 struct CachedTile {

@@ -731,7 +731,7 @@ fn phone() -> bool {
 
 /// The applications other than games that Home shows on the phone: the design's own (os/shell.js
 /// CORE at 6c4c3f4: Music, Recorder, Calculator, Compass, Notes, Maps, the Arcade, Health,
-/// Pixels, the Store and Settings; Chess and Meld are games, on Home when their owner puts them
+/// Pixels, the Store and Settings, and Trainer, which came after it beside Health; Chess and Meld are games, on Home when their owner puts them
 /// there, games.rs). Community is not built (round 29): its tile is the Store's offer of it
 /// (`visible`), never the earlier application.
 pub fn on_home(name: &str) -> bool {
@@ -740,7 +740,7 @@ pub fn on_home(name: &str) -> bool {
         return matches!(
             name,
             "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "maps" | "arcade"
-                | "health" | "pixels" | "store" | "violet-repos" | "settings" | "missions"
+                | "health" | "trainer" | "pixels" | "store" | "violet-repos" | "settings" | "missions"
                 | "violet3d" | "abi64" | "sounds"
         );
     }
@@ -750,7 +750,7 @@ pub fn on_home(name: &str) -> bool {
         // then health, calculator, arcade, notes, store, settings"): Maps and Icons are off Home
         // (9 Dec) My Violet, your applications (faceplate os/shell.js CORE)
         "missions" | "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "arcade"
-            | "health" | "store" | "osstore" | "violet-repos" | "settings" | "myviolet"
+            | "health" | "trainer" | "store" | "osstore" | "violet-repos" | "settings" | "myviolet"
             // (9 Dec) Messages is built (bitchat in Studio): its real tile, not the page of one not built
             | "bitchat"
             | "violet3d" | "abi64" | "sounds"
