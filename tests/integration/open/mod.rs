@@ -131,6 +131,8 @@ shipped! {
     arch = "../../../runtime/arch/mod.rs";
     // Structured 3D GPU ABI (/dev/violet/gpu) over the narrow `gpu::Link` edge.
     gpu = "../../../runtime/open/gpu.rs";
+    // Calls to other services, and the table of what the runtime sends.
+    services = "../../../runtime/open/services.rs";
 }
 
 /// The files the shipped code names (runtime/open/vfs.rs): here the

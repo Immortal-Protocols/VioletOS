@@ -87,6 +87,7 @@ pub mod slots;
 pub mod small;
 pub mod scanout;
 pub mod sender;
+pub mod services;
 pub mod sockets;
 pub mod sort;
 pub mod touch;
