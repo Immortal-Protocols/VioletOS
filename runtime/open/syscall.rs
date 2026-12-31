@@ -4560,6 +4560,9 @@ impl Runtime {
         let owner = self.shield_owner(&path, &digest, Some(i));
         // Another app's program started by this one is not that app (manifest.rs `exec_identity`).
         let (owner, new_hash) = self.exec_identity(i, &path, owner, new_hash);
+        // Its descriptors go with it, to another app too when the owner changes (channels.rs).
+        let from = self.party(i);
+        let _ = super::channels::exec_inherit_unchecked(from, super::channels::Party { owner: &owner, pid: from.pid });
         let mut drawn = [0u8; 40];
         if !self.entropy.fill(&mut drawn) && !(super::sys::entropy_collect(&mut self.entropy) && self.entropy.fill(&mut drawn)) {
             return Done(EAGAIN);
