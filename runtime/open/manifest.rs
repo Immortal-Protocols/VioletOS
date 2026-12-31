@@ -207,8 +207,9 @@ impl Runtime {
     }
 
     /// May app `i` reach `path` (as the resolver returned it)? Err is the
-    /// errno to answer with.
-    pub fn path_allowed(&self, i: usize, path: &str, write: bool) -> Result<(), i32> {
+    /// errno to answer with. Asked through `see`, `change`, `see_open`,
+    /// `holds_path` and `visible` below, and by nothing outside this file.
+    fn path_allowed(&self, i: usize, path: &str, write: bool) -> Result<(), i32> {
         let Some(app) = self.apps[i].as_ref() else { return Err(policy::EACCES) };
         // Only /data's shared files, /tmp's reserved names and the staging file depend on the manifest.
         let needs = path.starts_with("/data/") || path.starts_with("/tmp/.") || path == policy::STAGED;
@@ -217,7 +218,7 @@ impl Runtime {
     }
 
     /// open(): the path by the namespace, a device node by its capability.
-    pub fn open_allowed(&mut self, i: usize, path: &str, write: bool) -> Result<(), i32> {
+    fn open_allowed(&mut self, i: usize, path: &str, write: bool) -> Result<(), i32> {
         self.path_allowed(i, path, write)?;
         match policy::device_cap(path) {
             Err(()) => Err(policy::ENOENT),
@@ -243,6 +244,13 @@ impl Runtime {
     #[inline]
     pub fn see_open<'a>(&mut self, i: usize, path: &'a str, write: bool) -> Result<(Seen<'a>, Option<Writ<'a>>), i32> {
         self.open_allowed(i, path, write).map(|()| (Seen::checked(path), write.then(|| Writ::checked(path))))
+    }
+
+    /// Does the policy give app `i` the name `path`? For a /dev/violet/sys
+    /// command that stands on one of /tmp's reserved names: a question
+    /// about the app, with no file of its own read or changed after it.
+    pub fn holds_path(&self, i: usize, path: &str, write: bool) -> bool {
+        self.path_allowed(i, path, write).is_ok()
     }
 
     /// A directory's entries as app `i` may see them (getdents).

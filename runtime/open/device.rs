@@ -2509,7 +2509,7 @@ impl Runtime {
     fn picture_of(&mut self, i: usize, name: &str) -> String {
         let path = super::appstore::app_path(name);
         let runs = (0..MAX_APPS).find(|&n| self.started_from(n, &path));
-        if self.path_allowed(i, PICTURE, false).is_err() || runs.is_some_and(|n| !self.put_here(n)) {
+        if !self.holds_path(i, PICTURE, false) || runs.is_some_and(|n| !self.put_here(n)) {
             return String::from("error not allowed\n");
         }
         let _ = self.fs.unlink(PICTURE, false);
@@ -2734,7 +2734,7 @@ impl Runtime {
                     return String::from("error usage: open-here NAME X Y W H CORNER EDGE\n");
                 };
                 let path = super::appstore::app_path(name);
-                if self.path_allowed(i, HOME_OPENS, true).is_err() || path != super::places::VIOLET && !self.titles().iter().any(|(n, _)| n == name) {
+                if !self.holds_path(i, HOME_OPENS, true) || path != super::places::VIOLET && !self.titles().iter().any(|(n, _)| n == name) {
                     return String::from("error not allowed\n");
                 }
                 let asks = super::places::Asks { pid: self.apps[i].as_ref().map_or(0, |a| a.pid), front: true, here: Some(here), ..Default::default() };

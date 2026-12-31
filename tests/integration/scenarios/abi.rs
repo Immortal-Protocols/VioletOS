@@ -151,7 +151,7 @@ fn limits_from_signal_rs_hold_where_the_runtime_applies_them() {
 #[test]
 fn a_hidden_interpreter_answers_like_a_missing_one() {
     // charden: a script whose "#!" names a file the app may not see is
-    // ENOENT, the same as one that does not exist (manifest.rs path_allowed
+    // ENOENT, the same as one that does not exist (manifest.rs `see`
     // on the interpreter, syscall.rs execve).
     let mut w = World::boot(Image::new().app("charden", "").app("victim", ""));
     let victim = w.open_app("victim");
@@ -160,7 +160,7 @@ fn a_hidden_interpreter_answers_like_a_missing_one() {
     for (script, interp) in [(&b"#!/data/victim\n"[..], "/data/victim"), (&b"#!/data/nothing\n"[..], "/data/nothing")] {
         let (interpreter, _) = signal::shebang(script).unwrap().unwrap();
         assert_eq!(interpreter, interp);
-        assert_eq!(w.rt.path_allowed(i, interpreter, false), Err(ENOENT), "{interp}");
+        assert_eq!(w.rt.see(i, interpreter).err(), Some(ENOENT), "{interp}");
     }
 }
 

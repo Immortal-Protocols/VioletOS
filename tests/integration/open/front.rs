@@ -945,7 +945,7 @@ impl Runtime {
                 let runs = (0..super::MAX_APPS).find(|&n| self.apps[n].as_ref().is_some_and(|a| a.path == path));
                 // (`put_here`; no system brings an application of the image anew here)
                 let put_here = |n: usize| self.apps[n].as_ref().is_some_and(|a| self.fs.from_layer(&a.path));
-                if self.path_allowed(i, "/tmp/.app-picture", false).is_err() || runs.is_some_and(|n| !put_here(n)) {
+                if !self.holds_path(i, "/tmp/.app-picture", false) || runs.is_some_and(|n| !put_here(n)) {
                     return String::from("error not allowed\n");
                 }
                 let _ = self.fs.unlink("/tmp/.app-picture", false);
@@ -963,7 +963,7 @@ impl Runtime {
                 let (name, here) = (words.next().unwrap_or(""), super::places::Spot::read(&mut words));
                 let (Some(_), Some(here), None) = (self.home.filter(|&h| h != i), here, words.next()) else { return String::from("error usage: open-here NAME X Y W H CORNER EDGE\n") };
                 let listed = String::from_utf8_lossy(self.fs.contents("/apps/.home").unwrap_or(&[])).lines().any(|l| l.split_once('\t').is_some_and(|(n, _)| n == name));
-                if self.path_allowed(i, "/tmp/.faceplate-open", true).is_err() || !listed && name != "agent" {
+                if !self.holds_path(i, "/tmp/.faceplate-open", true) || !listed && name != "agent" {
                     return String::from("error not allowed\n");
                 }
                 let (path, of) = (alloc::format!("/apps/{name}"), self.apps[i].as_ref().map_or(0, |a| a.pid));
