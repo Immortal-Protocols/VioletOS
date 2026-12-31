@@ -3543,9 +3543,13 @@ class FogonaExtractor:
                     elif "FINGERPRINT" in st.cond:
                         ctx = "fp_shared"
                     elif "STORAGE" in st.cond:
-                        # Distinguish STORAGE_READY vs STORAGE_BT_KEY by inspecting body
+                        # Distinguish STORAGE_READY from the key pages by inspecting body
                         btxt = str(st.then_branch)
-                        ctx = "storage_bt_key" if "STORAGE_BT_KEY" in btxt else "storage_ready"
+                        ctx = (
+                            "storage_sentinel_key" if "STORAGE_SENTINEL_KEY" in btxt
+                            else "storage_bt_key" if "STORAGE_BT_KEY" in btxt
+                            else "storage_ready"
+                        )
                 self._exec_stmt(st, li, lc, lt, lr, lrow, context_tag=ctx)
             # Supervisor calls procs[STORAGE].ep (storage_call) and procs[POWER].ep (fg_do_reset)
             if self.env["STORAGE"] in self.proc_ep:

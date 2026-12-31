@@ -67,4 +67,6 @@ What it says (JEDEC JESD84-B51 field meanings):
 - **RPMB.** A TEE that keeps a monotonic counter (or a small secure store) in RPMB under the key it programmed, offered to VioletOS as a service. RPMB's protocol lets the normal world carry the frames without the key: Storage's eMMC driver would relay them (switch to the RPMB partition, CMD23 and CMD25 for a request, CMD18 for its answer, as Android's RPMB daemon or OP-TEE's supplicant do), and the TEE would make and check the MACs. Storage's integrity record would then carry that counter's value, raised at every commit, and a disk put back whole would hold an older value than the TEE's. The passcode's attempt counter would go there too.
 - **Without a TEE:** an eMMC whose RPMB key nobody has programmed, and a key only VioletOS's verified boot can reach (a fused or boot-ROM-derived secret), would let Storage program RPMB itself. Programming it is permanent; it is a step for a phone that will run nothing else.
 
+The Moto G Play 2024 is in the same place today: its root key is random and its own, and in the clear on its flash ([how it got one](encryption-at-rest.md#the-moto-g-play-2024-from-a-shared-key-to-its-own)). Its secure world is Qualcomm's, which this page has not examined.
+
 None of these is open to VioletOS on the XT2163DL: the boot chain, the TEE and the RPMB key belong to the manufacturer.

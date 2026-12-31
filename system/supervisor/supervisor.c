@@ -80,7 +80,8 @@ enum { FIRST_WORKER = COUNT, USB_DIAG = COUNT + 6, AUDIO = COUNT + 7, OPEN_RT = 
 // there), 64 KiB of private heap, and two windows shared with the Open
 // Runtime: requests (the runtime writes, the Sentinel reads) and replies (the
 // Sentinel writes, the runtime reads). No device but, on QEMU, the root key
-// blob's page read-only (its sealing key), and no other endpoint. A catalog
+// blob's page read-only (its sealing key; on the Moto G Play a page Storage
+// writes, STORAGE_SENTINEL_KEY), and no other endpoint. A catalog
 // with an Open Runtime and no Sentinel is refused (parse).
 enum { SENTINEL = CAMERA + 1, OPEN_SLOT_SENTINEL = 9, SENTINEL_HEAP = 0x02800000,
        SENTINEL_HEAP_BYTES = 0x10000, SENTINEL_WINDOW_PAGES = 2,
@@ -168,7 +169,8 @@ enum { NET = PROCMGR + 1, OPEN_SLOT_NET = 17, NET_HEAP = 0x02800000, NET_HEAP_BY
 // Runtime keeps the host itself and its catalog has no such package.
 enum { BT = COUNT + 8, OPEN_SLOT_BT = 19, BT_SLOT_DISPLAY = 2, BT_SLOT_TCB = 12, BT_HEAP = 0x02800000, BT_HEAP_BYTES = 0xf0000,
        BT_WINDOW = 0x09300000, OPEN_BT_WINDOW = 0x091a0000, BT_WINDOW_PAGES = 16, BT_STACK_PAGES = 16,
-       BT_HCI = 0x09440000, BT_HCI_END = 0x09442000, BT_SEAL_KEY = 0x09320000, STORAGE_BT_KEY = 0x0d330000 };
+       BT_HCI = 0x09440000, BT_HCI_END = 0x09442000, BT_SEAL_KEY = 0x09320000, STORAGE_BT_KEY = 0x0d330000,
+       STORAGE_SENTINEL_KEY = 0x0d331000 };
 // The file bridge (29, services/files/), AArch64 only: open apps' /data and
 // its write-back to Storage. It maps Storage's 64 KiB window (the installed
 // apps' extent and /data's requests: at 0x0d300000 in Storage, here at
@@ -2540,6 +2542,17 @@ static void wire(void) {
     map_shared(frame, &procs[STORAGE].task, STORAGE_BT_KEY, seL4_AllRights);
     if (procs[BT].task.pd) map_shared(frame, &procs[BT].task, BT_SEAL_KEY, seL4_CanRead);
   }
+#ifdef VIOLET_FOGONA
+  // The Moto G Play: the root key the Sentinel seals under is this phone's
+  // own, on the disk, so Storage writes it here once /data is open
+  // (storage.rs publish_sentinel_key). The Sentinel only reads it, where
+  // QEMU maps it the device root key's page. Nobody else's.
+  if (procs[STORAGE].task.pd) {
+    unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(frame, &procs[STORAGE].task, STORAGE_SENTINEL_KEY, seL4_AllRights);
+    if (procs[SENTINEL].task.pd) map_shared(frame, &procs[SENTINEL].task, SENTINEL_ROOT_KEY, seL4_CanRead);
+  }
+#endif
 #endif
   if (procs[FILES].package && procs[OPEN_RT].package) {
     // Only the Open Runtime calls the file bridge, and the bridge calls only

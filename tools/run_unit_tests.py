@@ -2005,7 +2005,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
 # remains the local and release gate (including both memory configurations).
 MAC_CORE = "UnifiedChat ChatSendRouter MacVoiceRoute PairingRecovery PhoneAppsRequests ExplicitBuildEdit AppBundleDelivery PhoneTwinSync PreviewAppLaunch".split()
 HOST_CORE = "audio_host bt_fogona mic wifi_pmf pairing_test twin_host verify_test boot_verified_test policy_host appstore_reconcile paging4 paging64 sysui_host hci_host storage_host".split()
-PACKAGE_CORE = "boot_manifest ota_bundle package_format release_invariants daily_release".split()
+PACKAGE_CORE = "boot_manifest ota_bundle package_format release_invariants daily_release fogona_kernel stack_guard".split()
 
 
 def select_presubmit(dag: DAGRunner, swift: bool) -> None:

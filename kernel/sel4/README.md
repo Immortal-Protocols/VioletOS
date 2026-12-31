@@ -2,7 +2,7 @@
 
 seL4 schedules threads and enforces the memory mappings and communication rights that isolate VioletOS processes. The [build script](build.py) downloads seL4 17.0.0 by SHA-256, adds the [board configuration](../../platform/sel4/board/) and builds one kernel per target. Run `make test-isolation` to check that the UI cannot directly access the tested touch and storage regions.
 
-An AArch64 build of the same archive, for QEMU only, lives beside this one with its own configuration and delta manifest: [aarch64/README.md](aarch64/README.md). It does not change the kernels described here.
+An AArch64 build of the same archive, for QEMU only, lives beside this one with its own configuration and delta manifest: [aarch64/README.md](aarch64/README.md). It does not change the kernels described here. The Moto G Play's kernel has its own as well: [fogona/README.md](fogona/README.md).
 
 ## Assurance: what is and is not claimed
 

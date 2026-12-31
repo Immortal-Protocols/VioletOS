@@ -31,6 +31,8 @@ mod crypt;
 mod volume;
 #[path = "../legacy.rs"]
 mod legacy;
+#[path = "../reseal.rs"]
+mod reseal;
 #[path = "../vfs.rs"]
 mod vfs;
 mod vfs_tests;

@@ -1740,7 +1740,8 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
 
     if (!check_elf(kernel_elf)) die("bad kernel ELF");
 
-    /* 1. Zero virtual device + catalog scratch region and install the developer VRK1. */
+    /* 1. Zero virtual device + catalog scratch region and install the
+       root key every G Play shared (build.py make_vrk). */
     fast_zero(SCRATCH_PA, SCRATCH_SIZE);
     fast_zero(NET_PA, NET_SIZE);
 #ifdef FOGONA_DAILY_AUDIO

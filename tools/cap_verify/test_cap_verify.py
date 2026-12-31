@@ -118,12 +118,20 @@ class TestRealFogonaExtraction(unittest.TestCase):
         total_pool_bytes = sum(o.size_bytes or 0 for o in pools)
         self.assertEqual(total_pool_bytes, 2 * 1024 * 1024 * 1024)
 
-        # Verify FG_PA_ROOT_KEY is RO in STORAGE and SENTINEL only
+        # Verify FG_PA_ROOT_KEY (the key every G Play shared) is RO in STORAGE only
         rks = graph.objects_by_tag("root_key")
         self.assertEqual(len(rks), 1)
         self.assertEqual(rks[0].paddr, 0xC5013000)
         rk_holders = graph.holders_of_object(rks[0].obj_id)
-        self.assertEqual(rk_holders, {"STORAGE": Rights.READ, "SENTINEL": Rights.READ})
+        self.assertEqual(rk_holders, {"STORAGE": Rights.READ})
+
+        # This phone's: Storage writes it, the Sentinel reads it, nobody else has it
+        sks = graph.objects_by_tag("storage_sentinel_key")
+        self.assertEqual(len(sks), 1)
+        self.assertEqual(
+            graph.holders_of_object(sks[0].obj_id),
+            {"STORAGE": Rights.READ | Rights.WRITE, "SENTINEL": Rights.READ},
+        )
 
         # Verify Fingerprint 14 badged SMC caps + Power 2 badged SMC caps (power-off + PSCI SYSTEM_RESET)
         smc_edges = [e for e in graph.edges if e.obj_id == "smc_root" and e.subject != "SUPERVISOR"]
@@ -255,7 +263,9 @@ class TestLiveSourceMutationDetection(unittest.TestCase):
              "  check(\n      seL4_ARM_Page_Map(copy, t->pd, va, seL4_AllRights,\n                        seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));",
              None, "replace"),
         ]
-        fg_2a_anchor = "if (d.pa == FG_PA_ROOT_KEY && procs[SENTINEL].task.pd) {"
+        sup_2c = "if (procs[SENTINEL].task.pd) map_shared(frame, &procs[SENTINEL].task, SENTINEL_ROOT_KEY, seL4_CanRead);"
+        sup_tasks.append(("2c", "sup", sup_2c, sup_2c + "\n    map_shared(frame, &procs[OPEN_RT].task, 0x09810000, seL4_CanRead);", None, "replace"))
+        fg_2a_anchor = "if (d.pa == FG_PA_TOUCH_MBOX) {"
         fg_2a_leak = (
             "if (d.pa == FG_PA_ROOT_KEY && procs[OPEN_RT].task.pd) {\n"
             "      seL4_CPtr leak_copy = next_slot++;\n"
@@ -327,13 +337,21 @@ class TestLiveSourceMutationDetection(unittest.TestCase):
         self.assertFalse(report.theorem("C").passed)
 
     def test_mutation_1b_grant_on_sentinel_endpoint_caught(self) -> None:
-        """Giving OPEN_RT Grant on procs[SENTINEL].ep must fail D1, D, AND C (transitive root key leak!)."""
+        """Giving OPEN_RT Grant on procs[SENTINEL].ep must fail D1, D, AND C (transitive leak of the Sentinel's root key!)."""
         report = self._report("1b")
         self.assertFalse(report.theorem("D1").passed)
         self.assertTrue(any(v.obj_id == "ep_sentinel" for v in report.theorem("D1").violations))
         self.assertFalse(report.theorem("C").passed)
         self.assertTrue(
-            any("FG_PA_ROOT_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+            any("STORAGE_SENTINEL_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+        )
+
+    def test_mutation_2c_sentinel_root_key_mapped_into_open_rt_caught(self) -> None:
+        """Mapping the page Storage hands the Sentinel its root key in into OPEN_RT must fail Theorem C."""
+        report = self._report("2c")
+        self.assertFalse(report.theorem("C").passed)
+        self.assertTrue(
+            any("STORAGE_SENTINEL_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
         )
 
     def test_mutation_2a_root_key_mapped_into_open_rt_code_caught(self) -> None:

@@ -14,7 +14,7 @@ What is on the disk when the phone is off, who can read it, and what is still mi
 | Trusted UI passcode feeding the key block | Done. The trusted UI keeps no record of its own; the key block is the only one. PIN on the pad or a passcode of up to 32 characters on the trusted UI's keyboard. |
 | Unlock at boot before `/data` is used | Done: with a passcode set, `/data`, the installed apps and every app (Home included) wait for it. |
 | QEMU root key (provisioning blob) | Done and run: [tools/run.py](../tools/run.py) makes and loads it for every disk. A stand-in, see below. |
-| Handset root key | A random secret made once and kept in two sectors of Storage's first megabyte. **Not hardware-bound**: see "The handset". |
+| Handset root key | A random secret per phone, made once and kept in two sectors of Storage's first megabyte. **Not hardware-bound**: see "The handset". |
 | First boot over an earlier plaintext `/data` | Done: the plaintext volume is erased (as far as below) and a new encrypted one made, empty. It is never mounted. |
 | App store integrity | Done, host-tested ([Integrity](#integrity)); not exercised on the handset (it had no installed apps, and nothing installs one over USB): every program's SHA-256 is in a table the directory names, and Storage tags the directory (HMAC-SHA-256 under a key from the volume key) with its generation, which /data's integrity record keeps. A program that does not match, a directory whose tag does not verify, and a directory older than the record are refused before anything is put in `/apps`. |
 | `/data` metadata integrity | Done, host-tested, in `make test-system`, and run on the handset (November 28, 2026: the first boot of this build made the record over the phone's existing `/data`, `/data: integrity record made (none was there)`; the next two boots checked it, `/data: metadata checked against the integrity record`; later the same day the build that writes both copies of the record and the state block's mark first took what another branch's image had written, `/data: integrity record made again: a build without integrity wrote /data since`, and the two boots after it checked it again): one running tag (an XOR of per-block HMACs) over every VioletFS metadata block, kept in an integrity record beside the volume that is each transaction's commit point; `mount` checks it and refuses `/data` (`DATA INTEGRITY`) if any metadata block was changed or put back. **File data is not covered.** |
@@ -137,6 +137,28 @@ What a hardware-bound key would take (from the factory package and the stock ker
 - The secure world is Trustonic's TEE (`CONFIG_TRUSTONIC_TEE_SUPPORT=y`, `CONFIG_TRUSTONIC_TEE_VERSION="500"`, `CONFIG_MTK_TEE_GP_SUPPORT=y`), flashed as `tee.img` beside MediaTek's hypervisor, the preloader and `lk`; VioletOS replaces only `boot_b`, so these still run before it. `CONFIG_RPMB=y`; stock Android's encryption is configured with both software (`CONFIG_DM_CRYPT=y`) and the eMMC host's inline engine (`CONFIG_MMC_CRYPTO=y`, `CONFIG_BLK_INLINE_ENCRYPTION=y`, `CONFIG_FS_ENCRYPTION_INLINE_CRYPT=y`), with keys its TEE keymaster protects; which of them it uses was not examined. The firmware is customer signed with anti-rollback versions; the TEE and its trusted applications are signed by keys we do not have.
 - The hardware unique key is reachable only inside the TEE, so a device-bound key means asking a trusted application for a key derived from it, over the Trustonic normal-world protocol. That needs a Trustonic client in a VioletOS component (with the vendor's signed trusted application), a bounded allow-list of secure-monitor calls from user space (the kernel allows two fixed ones today, for Wi-Fi), and the TEE's normal-world services (its file storage and RPMB relay). RPMB, for an attempt counter and anti-rollback the disk cannot undo, is reachable only through the TEE too.
 - None of it means much while the bootloader is unlocked: anyone holding the phone can flash an image of their own that asks the TEE for the same key. A hardware-bound key protects data only together with a boot chain that lets the key out to the installed system alone.
+
+### The Moto G Play 2024: from a shared key to its own
+
+Until December 2026 every Moto G Play used one root key, in the source ([build.py](../targets/moto-g-play-2024/build.py) `make_vrk`) and in every image: for `/data` on phones set up with an early image, and on all of them for the permission answers and the Shield's mode, which the Sentinel seals. Now each phone uses 32 random bytes of its own, made and kept as on the Moto G Pure (sectors 1112 and 1113 of its storage volume). The image still carries the shared key, for Storage alone, to open what an earlier image left and move it.
+
+The move happens the first time `/data` opens, with the passcode if there is one, before anything is served ([mount.rs](../services/storage/mount.rs) `settle`). Each step is flushed before the next:
+
+1. The older copy of the key block is written again under the phone's own root key and read back. The volume key, the passcode's salt and count, and USB access stay as they are; no file is encrypted again.
+2. The root key goes into its two sectors.
+3. The other copy of the key block is replaced.
+4. `.shield-mode`, `.grants` and `.bluetooth-sealed` are sealed again under keys from the phone's own root key, each in one commit ([reseal.rs](../services/storage/reseal.rs)).
+5. A byte beside the root key records that everything has moved. From then on nothing the shared key sealed is taken.
+
+A cut before step 2 ends leaves the shared key opening the newest copy, and the next boot starts again; after it the phone's own key opens the first. The host tests cut the move at every write and open the result with this image and with an earlier one ([root_tests.rs](../services/storage/tests/root_tests.rs)). If a step fails (no random bytes yet, a full volume, a failed write), `/data` opens, each service keeps the key that opens its files, and the next boot tries again. The Moto G Play's USB status says how far a phone is, as `root_key`: 0 `/data` is not open, 1 it is under the shared key, 2 it is under the phone's own and something sealed is left, 3 all moved.
+
+An earlier image still opens `/data` afterwards. It cannot read the permission answers, Shield mode or Bluetooth pairings, so it asks and pairs again; the next boot of a current image moves what it sealed.
+
+What this does not do:
+
+- **It is not a hardware key.** The root key is in the clear on the phone's flash, so whoever reads the flash has it, and only the passcode protects `/data` then. Binding it to the phone needs a key only the secure world can derive ([hardware root of trust](hardware-root-of-trust.md)).
+- **The volume key is the same as before.** Someone who copied a phone's flash before the move can still open that copy's key block with the shared key (and the passcode, if one was set), and the volume key in it still opens the phone's `/data`. Only erasing `/data` makes a new one.
+- **The shared key has to stay in the image** until no phone's status says 1 or 2.
 
 ## Wiping `/data` on the handset for this image
 
