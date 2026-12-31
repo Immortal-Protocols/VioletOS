@@ -50,6 +50,8 @@ shipped! {
     // Sorting the short lists.
     sort = "../../../runtime/open/sort.rs";
     policy = "../../../runtime/open/policy.rs";
+    // What a process that gave up its powers may still do.
+    confine = "../../../runtime/open/confine.rs";
     manifest = "../../../runtime/open/manifest.rs";
     // What the phone was used for (scenarios/policy.rs), and the phone's own days.
     diary = "../../../runtime/open/diary.rs";
@@ -58,6 +60,8 @@ shipped! {
     fs = "../../../runtime/open/fs.rs";
     // What the system calls do to a file by path (the file bridge runs it too).
     fileops = "../../../runtime/open/fileops.rs";
+    // What each app may keep in /tmp.
+    tmpquota = "../../../runtime/open/tmpquota.rs";
     shield = "../../../runtime/open/shield.rs";
     scorer_model = "../../../runtime/open/scorer_model.rs";
     scorer = "../../../runtime/open/scorer.rs";
@@ -276,6 +280,8 @@ pub struct App {
     pub sp: u32,
     /// Last color this app presented into its own Surface (World::present).
     pub frame_color: Option<u32>,
+    /// confine.rs
+    pub confined: bool,
     /// True once the app has presented a 3D frame via `/dev/violet/gpu`.
     pub gpu_has_frame: bool,
 }
@@ -289,6 +295,7 @@ pub struct Runtime {
     pub diary: diary::Diary,
     pub apps: [Option<App>; MAX_APPS],
     pub book: manifest::Book,
+    pub tmp: tmpquota::Quota,
     pub focused: bool,
     pub foreground: Option<usize>,
     pub home: Option<usize>,

@@ -81,9 +81,9 @@ pub const FSYNC: u32 = 16;
 //
 // The volume is encrypted (crypt/), and nothing is served until Storage has
 // its key. These requests carry no path; `data` starts with ENTROPY bytes
-// from the runtime's random generator (Storage has none of its own: they
-// make a new volume key, the passcode wrap's salt and, on the handset, the
-// device root key). The answer's `value` is the volume's state (OPEN ...
+// from the runtime's random generator (Storage has none of its own; it mixes
+// its seed from the hardware source into them, crypt/stir.rs: they make a new
+// volume key, the passcode wrap's salt and, on the handset, the device root key). The answer's `value` is the volume's state (OPEN ...
 // UNSURE), its data a KeyInfo (KEYINFO bytes) and, for CLOSED, why.
 
 /// Open the volume, or (once it is open) check a passcode for the lock
@@ -170,7 +170,7 @@ pub struct KeyInfo {
     pub formatted: bool,
     /// What the metadata check found when this request opened the volume
     /// (violetfs `SealEvent`): 0 nothing, 1 checked, 2 a first integrity
-    /// record made, 3 made again after a build without integrity wrote /data.
+    /// record made. (A mismatch is CLOSED, with why.)
     pub seal: u8,
     /// USB access is on. Said with OPEN only: until then it is off.
     pub usb: bool,

@@ -12,7 +12,7 @@ phone-live = ["phone-voice", "dep:violet-live-turns"]
 
 [dependencies]
 regex = { version = "1", optional = true }
-violet.workspace = true
+violet = { workspace = true, features = ["store-index"] }
 ring = "0.17"
 httpdate = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

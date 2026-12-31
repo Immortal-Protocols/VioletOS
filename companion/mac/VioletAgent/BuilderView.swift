@@ -233,22 +233,41 @@ enum Phi {
     @Published var notice: String?
 
     @Published private var livePackages: Set<String>?
-    private var receipts = CatalogReceipts(
+    @Published private var receipts = CatalogReceipts(
         directory: Emulator.shared.supportDirectory,
         bundledPackages: Set(Emulator.shared.bundled?.manifest.builtinApps ?? [])
     )
     private var revision = 0
 
+    func release(_ app: DirectoryApp, installed: Bool) -> DirectoryApp {
+        installed ? receipts.candidate(app) : app
+    }
+
+    func toggle(_ app: DirectoryApp) {
+        do { try receipts.toggle(app) }
+        catch { notice = "Couldn’t save the update preference." }
+    }
+
+    func mode(_ app: DirectoryApp) -> String {
+        receipts.developer(app) ? "Latest developer releases" : "Reviewed releases only"
+    }
+
+    func installedRelease(_ app: DirectoryApp) -> String? {
+        guard let proof = receipts.previous(app) else { return nil }
+        return AppDirectoryStore.shared.rank?.installedLabel(proof) ?? proof.tag + " · Review status unavailable"
+    }
+
     func update(_ app: DirectoryApp, get: (DirectoryApp) -> Void) -> Bool {
         guard receipts.offersUpdate(app) else { return false }
+        let next = receipts.candidate(app)
         let alert = NSAlert()
         alert.messageText = "Update " + app.title + "?"
-        alert.informativeText = "Install the current release from " + app.repo + " in Preview. This replaces the installed app. Your separate Mods stay in place."
+        alert.informativeText = "Install " + (next.releaseLabel ?? "the current release") + " from " + app.repo + " in Preview. This replaces the installed app. Your separate Mods stay in place."
         alert.addButton(withTitle: "Update")
         alert.addButton(withTitle: "Open Installed Version")
         alert.addButton(withTitle: "Cancel")
         switch alert.runModal() {
-        case .alertFirstButtonReturn: get(app)
+        case .alertFirstButtonReturn: get(next)
         case .alertSecondButtonReturn: return false
         default: break
         }
@@ -256,19 +275,48 @@ enum Phi {
     }
 
     // Stale Home icons can outlive an uninstall. Read actual packages outside
-    // the UI thread, once on entry and whenever the inventory changes.
+    // the UI thread. Preview can start, restart or change images with the
+    // same set of Home icons while either gallery remains open.
+    func followInventory() async {
+        while !Task.isCancelled {
+            await refreshInventory()
+            let ready = livePackages != nil && AppDirectoryStore.shared.rank != nil
+            do { try await Task.sleep(nanoseconds: ready ? 15_000_000_000 : 2_000_000_000) }
+            catch { return }
+        }
+    }
+
     func refreshInventory() async {
         revision += 1
         let stamp = revision
         let ring = Emulator.shared.ramInspector.shmRing
-        let current = await Task.detached(priority: .userInitiated) { () -> Set<String>? in
+        let current = await Task.detached(priority: .userInitiated) { () -> (Set<String>, StoreTarget?)? in
             guard ring.isGuestReady else { return nil }
             let result = ring.listApps()
             guard result.ok, let rows = result.json?["apps"] as? [[String: Any]] else { return nil }
-            return Set(rows.compactMap { $0["name"] as? String })
+            let facts = ring.shellQuery("store-target")
+            let target = facts.ok ? StoreTarget(facts.text) : nil
+            return (Set(rows.compactMap { $0["name"] as? String }), target?.features.contains("preview") == true ? target : nil)
         }.value
         guard stamp == revision, !Task.isCancelled else { return }
-        livePackages = current
+        let directory = AppDirectoryStore.shared
+        var storage = [String: String]()
+        if let (packages, device) = current, let target = device, let rank = directory.rank {
+            let queries = rank.storageQueries(for: directory.apps, target: target, installed: packages)
+            storage = await Task.detached(priority: .utility) {
+                var results = [String: String]()
+                for query in queries {
+                    guard ring.isGuestReady else { break }
+                    let fit = ring.shellQuery(query)
+                    guard fit.ok else { break }
+                    results[query] = fit.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                return results
+            }.value
+        }
+        guard stamp == revision, !Task.isCancelled else { return }
+        if livePackages != current?.0 { livePackages = current?.0 }
+        directory.previewInventory(current?.0, target: current?.1, storage: storage)
     }
 
     func present(_ app: DirectoryApp, fallback: Set<String>) -> Bool {
@@ -277,6 +325,7 @@ enum Phi {
 
     func start(_ app: DirectoryApp) {
         guard active == nil else { return }
+        let replacing = livePackages?.contains(app.package) ?? (receipts.previous(app) != nil)
         active = app
         installing = false
         notice = nil
@@ -284,7 +333,7 @@ enum Phi {
             self?.installing = true
         }) { [weak self] ok, message in
             if ok {
-                do { try self?.receipts.record(app) }
+                do { try self?.receipts.record(app, replacing: replacing) }
                 catch {
                     self?.active = nil
                     self?.notice = "Installed, but Violet couldn’t save the update history."
@@ -292,6 +341,7 @@ enum Phi {
                 }
                 self?.revision += 1
                 self?.livePackages?.insert(app.package)
+                Task { await self?.refreshInventory() }
             }
             self?.active = nil
             self?.notice = message.isEmpty ? (ok ? "\(app.title) installed in Preview." : "Couldn’t install \(app.title).") : message
@@ -300,12 +350,13 @@ enum Phi {
 
     func label(_ app: DirectoryApp, installed: Bool, open: String) -> String {
         if active?.id == app.id { return installing ? "Installing…" : "Getting…" }
+        if !installed && app.unavailable != nil { return "Unavailable" }
         if installed && receipts.offersUpdate(app) { return "Update" }
         return installed ? open : "Get"
     }
 
     func busy(_ app: DirectoryApp, installed: Bool) -> Bool {
-        active != nil && (active?.id == app.id || !installed || receipts.offersUpdate(app))
+        (!installed && app.unavailable != nil) || (active != nil && (active?.id == app.id || !installed || receipts.offersUpdate(app)))
     }
 }
 
@@ -392,7 +443,7 @@ struct AppsPage: View {
         return selection.applyBuiltIns(system)
     }
     private var featured: DirectoryApp? {
-        AppDirectory.featured(shared: directory.apps, builtIn: Self.builtIn, rank: directory.rank, pictured: { !DirectoryArt.shots(for: $0).isEmpty })
+        AppDirectory.featured(shared: directory.gallery, builtIn: Self.builtIn, rank: directory.rank, pictured: { !DirectoryArt.shots(for: $0).isEmpty })
     }
 
     var body: some View {
@@ -431,7 +482,7 @@ struct AppsPage: View {
         .scrollIndicators(.never)
         .background(Violet.ground)
         .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
-        .task(id: installed) { await install.refreshInventory() }
+        .task(id: installed) { await install.followInventory() }
         .task { await directory.refreshWhileVisible() }
         .task(id: builders.map(\.id).joined(separator: "|") + (publishingAccount.name ?? "") + String(describing: directory.status)) {
             if publishingAccount.name == nil { publishingAccount.refresh() }
@@ -464,7 +515,7 @@ struct AppsPage: View {
                         .accessibilityAddTraits(.isButton)
                     Group {
                         if let app = shownApp {
-                            DirectoryAppSheet(app: app, action: actionLabel(app), busy: busy(app), act: { closeBox(); act(app) }, close: closeBox)
+                            DirectoryAppSheet(app: app, action: actionLabel(app), busy: busy(app), installed: install.present(app, fallback: installed), act: { choice in closeBox(); act(choice) }, close: closeBox)
                         } else if let b = shownMine {
                             YourAppSheet(builder: b,
                                          openLabel: b.build.installed && b.build.appName != nil ? "Open" : nil,
@@ -487,7 +538,7 @@ struct AppsPage: View {
         .onAppear {
             let args = CommandLine.arguments
             guard PreviewScreen.requested != nil, let i = args.firstIndex(of: "--preview-box"), i + 1 < args.count else { return }
-            shownApp = (directory.apps + Self.builtIn).first { $0.package == args[i + 1] }
+            shownApp = (directory.gallery + Self.builtIn).first { $0.package == args[i + 1] }
         }
     }
 
@@ -608,7 +659,7 @@ struct AppsPage: View {
     // MARK: from everyone
 
     @ViewBuilder private var everyone: some View {
-        let apps = AppDirectory.listing(shared: directory.apps, builtIn: Self.builtIn, featured: featured, rank: directory.rank)
+        let apps = AppDirectory.listing(shared: directory.gallery, builtIn: Self.builtIn, featured: featured, rank: directory.rank)
         VStack(alignment: .leading, spacing: 0) {
             Text("From everyone").font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
                 .accessibilityAddTraits(.isHeader)
@@ -742,7 +793,7 @@ struct DirectoryPosterGrid: View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 152), spacing: Phi.s8)],
                   alignment: .leading, spacing: Phi.s8) {
             ForEach(items) { app in
-                AppPoster(title: app.title, subtitle: app.builtIn ? "Built in" : app.maker, package: app.package,
+                AppPoster(title: app.title, subtitle: app.builtIn ? "Built in" : app.releaseLabel ?? app.maker, package: app.package,
                           screenshot: DirectoryArt.shots(for: app).first,
                           action: actionLabel(app), busy: busy(app), open: { open(app) }, act: { act(app) }, modRequest: app.isMacGame ? nil : ModRequest(app))
                     .accessibilityIdentifier("\(identifier).\(app.id)")
@@ -839,6 +890,7 @@ struct FeaturedApp: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.top, Phi.s13)
+                if let label = app.releaseLabel { Text(label).font(Violet.text(13)) }
                 Text(AppDirectory.line(for: app)).font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
                     .lineLimit(2)
                     .padding(.top, Phi.s13)
@@ -885,11 +937,19 @@ private struct CloseKey: View {
 
 /// An app from the directory, over the page: what it is, who made it, and the one key that gets or opens it.
 struct DirectoryAppSheet: View {
+    @ObservedObject private var install = DirectoryInstall.shared
+    @State private var developer = false
     let app: DirectoryApp
     let action: String
     var busy = false
-    let act: () -> Void
+    let installed: Bool
+    let act: (DirectoryApp) -> Void
     let close: () -> Void
+
+    private var selected: DirectoryApp {
+        if !installed, developer, let latest = app.alternative { return app.choosing(latest) }
+        return install.release(app, installed: installed)
+    }
 
     var body: some View {
         // the name and the keys stay put; in a short window the rest scrolls under them, so nothing is out of reach
@@ -904,9 +964,29 @@ struct DirectoryAppSheet: View {
                 Spacer(minLength: 0)
                 CloseKey(close: close)
             }
-            CatalogActions(action: action, busy: busy, request: app.isMacGame ? nil : ModRequest(app), height: Phi.s34, beforeMod: close, actionIdentifier: "apps.sheet.action", act: act)
+            CatalogActions(action: action, busy: busy, request: app.isMacGame ? nil : ModRequest(app), height: Phi.s34, beforeMod: close, actionIdentifier: "apps.sheet.action", act: { act(installed ? app : selected) })
                 .accessibilityIdentifier("apps.sheet.actions")
                 .padding(.top, Phi.s21)
+            if let label = selected.releaseLabel {
+                VStack(alignment: .leading, spacing: Phi.s8) {
+                    if installed, let current = install.installedRelease(app) {
+                        Text("Installed " + current)
+                        Button("Updates · " + install.mode(app)) { install.toggle(app) }
+                            .disabled(busy || app.unavailable != nil)
+                    }
+                    Text("Store offer · " + label)
+                    if let latest = app.alternative, let other = latest.store {
+                        if installed {
+                            if selected.release != latest { Text("Developer release · " + other.label) }
+                        } else {
+                            Button("Choose " + (developer ? app.releaseLabel ?? "" : other.label)) {
+                                developer.toggle()
+                            }.disabled(busy)
+                        }
+                    }
+                }
+                .font(Violet.text(13)).padding(.top, Phi.s13)
+            }
             ViewThatFits(in: .vertical) {
                 about
                 ScrollView { about }.scrollIndicators(.never)
@@ -1030,10 +1110,8 @@ private struct SheetLine: View {
 extension AppDirectoryStore {
     /// The one directory the window reads. A preview (`--preview`) shows a made-up one and reaches no network.
     static let shared: AppDirectoryStore = PreviewScreen.requested != nil
-        ? AppDirectoryStore(cache: nil, fetch: { previewAnswer })
-        : AppDirectoryStore(cache: Emulator.shared.supportDirectory.appendingPathComponent("app-directory.json"),
-                            hosted: { try await HostedDirectory.request() },
-                            fetchRank: { try await DirectoryRank.Snapshot.request() })
+        ? AppDirectoryStore(preview: previewAnswer)
+        : AppDirectoryStore(cache: Emulator.shared.supportDirectory.appendingPathComponent("app-directory.json"))
 
     private static var previewAnswer: Data {
         // a few of the apps that are really shared, so the preview shows their real icons and screens

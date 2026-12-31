@@ -135,7 +135,7 @@ def build(out):
         with ThreadPoolExecutor(len(shim_sources)) as pool:
             def _compile_shim(source):
                 obj = out / ("component-" + source.name + ".o")
-                run(common + incs + defines + ["-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-std=gnu11", "-c", source, "-o", obj])
+                run(violet_arch.service_c(common) + incs + defines + ["-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-std=gnu11", "-c", source, "-o", obj])
                 return obj
             shims = list(pool.map(_compile_shim, shim_sources))
         packages.components(REPO, out, cc, common, incs, rustc, shims, None, None, None, "qemu")

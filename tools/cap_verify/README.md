@@ -36,7 +36,7 @@ The extractor:
 | :--- | :--- | :--- |
 | **A** | **Exclusive hardware MMIO ownership:** every page in `fg_low_devices[]`, `fg_gpu_low_devices[]`, and Radio/Supervisor MMIO has at most one non-supervisor owner (with audited RO-only sharing of MDSS `INTF_1` `0x05e6b000`). | **PASS** (98 MMIO regions checked) |
 | **B** | **Scanout integrity (`FG_PA_FB` & `FG_PA_FB1`):** only `DISPLAY` and `SUPERVISOR` have `Write` authority to `0x5c000000..0x5c47ffff` and `0x5c600000..0x5ca7ffff`; `OPEN_RT`/`OPEN_APP` have zero direct or transitive access; `DISPLAY` maps `open_surface` RO. | **PASS** (3 FB objects, 2 surfaces) |
-| **C** | **Passcode, root-key & biometric confidentiality:** `OPEN_RT`, `OPEN_APP`, and `PROCMGR` have zero direct or transitive `Read`/`Write`/`Control` authority to `FG_PA_ROOT_KEY` (strictly RO in `STORAGE` + `SENTINEL`), Touch SPI/GPIO/mbox, Display↔Storage passcode page, UFSHCI + UFS DMA, Sentinel private heap, BT sealing key, SMC caps, and Fingerprint MMIO/TA/SHM/DB window. | **PASS** (24 sensitive objects across 14 categories) |
+| **C** | **Passcode, root-key & biometric confidentiality:** `OPEN_RT`, `OPEN_APP`, and `PROCMGR` have zero direct or transitive `Read`/`Write`/`Control` authority to `FG_PA_ROOT_KEY` (strictly RO in `STORAGE`), the Sentinel's root key page (`STORAGE` writes, `SENTINEL` reads), Touch SPI/GPIO/mbox, Display↔Storage passcode page, UFSHCI + UFS DMA, Sentinel private heap, BT sealing key, SMC caps, and Fingerprint MMIO/TA/SHM/DB window. | **PASS** (25 sensitive objects across 15 categories) |
 | **D1** | **No `Grant` on trusted-service IPC endpoints:** zero `grant()`-minted service endpoints (`RUNTIME`, `DISPLAY`, `SENTINEL`, `PROCMGR`, `NET`, `BT`, `FILES`, `GPU`, `life`) carry `seL4_CapRights_Grant`. | **PASS** |
 | **D** | **No capability smuggling across untrusted boundary (strict, all endpoints):** zero IPC endpoints shared between `OPEN_RT`/`OPEN_APP` and any trusted service carry `seL4_CapRights_Grant`. | **PASS** (56 cross-boundary edges checked) |
 | **E** | **Physical region disjointness:** all 222 extracted physical regions (MMIO, DRAM, FB/FB1, WLAN, Camera, GPU, FP, `/apps`, surfaces, 2 GiB `fg_pool[]`) are pairwise disjoint. | **PASS** |
@@ -85,10 +85,10 @@ python3 -m tools.cap_verify \
 
 The [seL4 proofs](https://github.com/seL4/l4v) use Isabelle/HOL to check kernel properties such as functional correctness for [specific configurations](https://docs.sel4.systems/projects/sel4/verified-configurations.html). `cap_verify` checks the VioletOS capability graph using seL4 access-control rules.
 
-The [Fogona build](../../targets/moto-g-play-2024/build.py) runs seL4 17.0.0 on eight AArch64 cores with SMC calls enabled and three local patches (`linux-svc`, `ellis-timer`, `fogona-reset`). The upstream proofs do not cover this configuration. The graph results depend on this kernel enforcing the modeled capability rules.
+The [Fogona build](../../targets/moto-g-play-2024/build.py) runs seL4 17.0.0 on eight AArch64 cores with SMC calls enabled and four local patches (`linux-svc`, `ellis-timer`, `fogona-reset`, `fogona-idle-tick`; [every difference](../../kernel/sel4/fogona/README.md)). The upstream proofs do not cover this configuration. The graph results depend on this kernel enforcing the modeled capability rules.
 
 ## Remaining Trust Assumptions
 
 1. **Supervisor root task (`bootstrap`):** Trusted to execute `wire()` accurately, hold initial untypeds/SMC/IRQControl, and not leak root capabilities at runtime.
 2. **Hardware DMA / SMMU confinement:** seL4 capabilities confine CPU MMU accesses. DMA isolation for Adreno 610 (`kgsl-smmu CB0`), Camera (`TFE0 RDI0`), UFSHCI, WLAN/ADSP, and DWC3 USB relies on bootloader/TZ SMMU programming.
-3. **Trusted service logic & declassifiers:** Multi-hop data flow from `FG_PA_ROOT_KEY` to `OPEN_RT` is mediated by trusted services `STORAGE` (via `FILES`) and `SENTINEL` (via `SENTINEL_REPLY`); trusted UI touch/band enforcement and `PROCMGR` frame/W^X invariants are verified separately in `tests/formal/`.
+3. **Trusted service logic & declassifiers:** Multi-hop data flow from the root keys to `OPEN_RT` is mediated by trusted services `STORAGE` (via `FILES`) and `SENTINEL` (via `SENTINEL_REPLY`); trusted UI touch/band enforcement and `PROCMGR` frame/W^X invariants are verified separately in `tests/formal/`.

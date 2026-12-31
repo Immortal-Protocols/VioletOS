@@ -2,11 +2,68 @@
 //! and `post`/`request` with a body (a full-stack app's backend on Chariot).
 //! Connections are kept alive per host and reopened when they fail.
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+// The fake replies would let whoever sets an app's environment answer for the
+// servers it trusts, so no program for the phone (musl) can be built with them.
+#[cfg(all(feature = "fake-http", target_env = "musl"))]
+compile_error!("the `fake-http` feature is for tests on the host, never for the phone");
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// One transfer only. Dropping an unfinished exchange closes its socket.
+#[derive(Clone, Default)]
+pub struct Transfer(Arc<Progress>);
+
+#[derive(Default)]
+struct Progress {
+    stopped: AtomicBool,
+    received: AtomicUsize,
+}
+
+impl Transfer {
+    pub fn cancel(&self) { self.0.stopped.store(true, Ordering::Release); }
+    pub fn cancelled(&self) -> bool { self.0.stopped.load(Ordering::Acquire) }
+    pub fn received(&self) -> usize { self.0.received.load(Ordering::Relaxed) }
+    fn check(&self) -> io::Result<()> {
+        // Interrupted is retried by read_exact and rustls.
+        if self.cancelled() { Err(io::Error::other("transfer cancelled")) } else { Ok(()) }
+    }
+}
+
+// Violet's shutdown only closes the send direction. For cancellable requests
+// check the token below TLS, including when a peer stalls mid-record.
+struct Socket(TcpStream, Option<Transfer>);
+impl Socket {
+    fn run(&mut self, timeout: Duration, mut op: impl FnMut(&mut TcpStream) -> io::Result<usize>) -> io::Result<usize> {
+        let Some(token) = &self.1 else { return op(&mut self.0) };
+        let start = Instant::now();
+        loop {
+            token.check()?;
+            match op(&mut self.0) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if start.elapsed() >= timeout { return Err(io::ErrorKind::TimedOut.into()); }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => return result,
+            }
+        }
+    }
+}
+impl Read for Socket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.run(READ_TIMEOUT, |s| s.read(buf))?;
+        if let Some(t) = &self.1 { t.0.received.fetch_add(n, Ordering::Relaxed); }
+        Ok(n)
+    }
+}
+impl Write for Socket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.run(WRITE_TIMEOUT, |s| s.write(buf)) }
+    fn flush(&mut self) -> io::Result<()> { self.0.flush() }
+}
+type Tls = rustls::StreamOwned<rustls::ClientConnection, Socket>;
 
 /// The largest response body read into memory by default.
 const MAX_BODY: usize = 32 << 20;
@@ -120,14 +177,20 @@ fn split_authority(authority: &str) -> io::Result<(&str, u16)> {
 pub trait RequestControl {
     fn remaining(&self) -> io::Result<Duration>;
     fn connected(&self, socket: &TcpStream) -> io::Result<()>;
+    /// Whether the server may be at this address. Asked before connecting to it.
+    fn allows(&self, _: IpAddr) -> bool { true }
 }
 struct Uncontrolled;
 impl RequestControl for Uncontrolled {
     fn remaining(&self) -> io::Result<Duration> { Ok(Duration::MAX) }
     fn connected(&self, _: &TcpStream) -> io::Result<()> { Ok(()) }
 }
-fn connect(authority: &str) -> io::Result<BufReader<Tls>> {
-    connect_controlled(authority, &Uncontrolled)
+/// Only servers at addresses the caller accepts (`request_vetted`).
+struct Vetted<'a>(&'a dyn Fn(IpAddr) -> bool);
+impl RequestControl for Vetted<'_> {
+    fn remaining(&self) -> io::Result<Duration> { Ok(Duration::MAX) }
+    fn connected(&self, _: &TcpStream) -> io::Result<()> { Ok(()) }
+    fn allows(&self, ip: IpAddr) -> bool { (self.0)(ip) }
 }
 fn connect_controlled(authority: &str, control: &dyn RequestControl) -> io::Result<BufReader<Tls>> {
     control.remaining()?;
@@ -136,6 +199,9 @@ fn connect_controlled(authority: &str, control: &dyn RequestControl) -> io::Resu
     let mut last_err = None;
     let mut sock = None;
     for addr in addrs.by_ref() {
+        if !control.allows(addr.ip()) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{host} is at {}, an address this request may not use", addr.ip())));
+        }
         match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT.min(control.remaining()?)) {
             Ok(s) => {
                 sock = Some(s);
@@ -156,7 +222,7 @@ fn connect_controlled(authority: &str, control: &dyn RequestControl) -> io::Resu
     let _ = sock.set_nodelay(true);
     let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let conn = rustls::ClientConnection::new(config(), name).map_err(io::Error::other)?;
-    Ok(BufReader::with_capacity(32 << 10, rustls::StreamOwned::new(conn, sock)))
+    Ok(BufReader::with_capacity(32 << 10, rustls::StreamOwned::new(conn, Socket(sock, None))))
 }
 
 fn split(url: &str) -> io::Result<(&str, &str)> {
@@ -248,7 +314,7 @@ fn open_stream_controlled(url: &str, headers: &[(&str, &str)], body: Option<&[u8
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     if let Some(body) = body {
-        let _ = conn.get_mut().sock.set_read_timeout(Some(Duration::from_secs(90).min(control.remaining()?)));
+        let _ = conn.get_mut().sock.0.set_read_timeout(Some(Duration::from_secs(90).min(control.remaining()?)));
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     req.push_str("\r\n");
@@ -360,43 +426,80 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
 /// Any method with an optional body and a caller-specified response body byte limit
 /// (enforced on both compressed transfer and gzip-decompressed output).
 pub fn request_with_limit(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<Response> {
-    request_inner(method, url, headers, body, max_body, matches!(method, "GET" | "HEAD"))
+    request_inner(method, url, headers, body, max_body, matches!(method, "GET" | "HEAD"), None, None)
+}
+
+/// Same as `request_with_limit`, for a request that may only go to some addresses:
+/// `allow` is asked about each address `url`'s name leads to before anything connects
+/// to it, and about the far end of a kept connection before it is used again.
+/// A refusal is a `PermissionDenied` error.
+pub fn request_vetted(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize, allow: &dyn Fn(IpAddr) -> bool) -> io::Result<Response> {
+    request_inner(method, url, headers, body, max_body, matches!(method, "GET" | "HEAD"), None, Some(allow))
 }
 
 /// Same as `request_with_limit`, allowing keep-alive socket reuse & one retry for
 /// idempotent POST RPCs (e.g. VioletGlass `/v1/scroll-frame` over HTTPS Tailscale Funnel).
 pub fn request_idempotent_with_limit(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<Response> {
-    request_inner(method, url, headers, body, max_body, true)
+    request_inner(method, url, headers, body, max_body, true, None, None)
 }
 
-fn request_inner(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize, allow_pool_reuse: bool) -> io::Result<Response> {
+/// The reply `VIOLET_FAKE_HTTP` asks for ("ERR": no network). Only this crate's
+/// own tests and host builds with the `fake-http` feature hold it.
+#[cfg(any(test, feature = "fake-http"))]
+fn fake_reply(fixture: String, max_body: usize) -> io::Result<Response> {
+    if fixture == "ERR" {
+        return Err(io::Error::new(io::ErrorKind::NotConnected, "offline"));
+    }
+    let body = fixture.into_bytes();
+    if body.len() > max_body {
+        return Err(io::Error::other("response is too large"));
+    }
+    Ok(Response { status: 200, headers: Vec::new(), body })
+}
+
+pub fn get_cancellable(url: &str, headers: &[(&str, &str)], limit: usize, token: &Transfer) -> io::Result<Response> {
+    token.check()?;
+    request_inner("GET", url, headers, &[], limit, true, Some(token), None)
+}
+
+fn request_inner(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize, allow_pool_reuse: bool, token: Option<&Transfer>, allow: Option<&dyn Fn(IpAddr) -> bool>) -> io::Result<Response> {
     if has_ctrl(method) || has_ctrl(url) || headers.iter().any(|(k, v)| has_ctrl(k) || has_ctrl(v)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "control character in request"));
     }
+    #[cfg(any(test, feature = "fake-http"))]
     if let Ok(fixture) = std::env::var("VIOLET_FAKE_HTTP") {
-        if fixture == "ERR" {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "offline"));
-        }
-        let bytes = fixture.into_bytes();
-        if bytes.len() > max_body {
-            return Err(io::Error::other("response is too large"));
-        }
-        return Ok(Response { status: 200, headers: Vec::new(), body: bytes });
+        return fake_reply(fixture, max_body);
     }
     let (host, path) = split(url)?;
     // A kept connection may have been closed by the server: retry once fresh.
     for attempt in 0..2 {
+        if let Some(t) = token { t.check()?; }
         let kept = if attempt == 0 && allow_pool_reuse {
-            take_pooled(host)
+            // One whose far end is refused or unknown is dropped: the fresh connection decides.
+            take_pooled(host).filter(|c| allow.is_none_or(|ok| c.get_ref().sock.0.peer_addr().is_ok_and(|a| ok(a.ip()))))
         } else {
             None
         };
         let fresh = kept.is_none();
         let mut conn = match kept {
             Some(c) => c,
-            None => connect(host)?,
+            None => match allow {
+                Some(ok) => connect_controlled(host, &Vetted(ok))?,
+                None => connect_controlled(host, &Uncontrolled)?,
+            },
         };
-        match exchange(&mut conn, method, host, path, headers, body, max_body) {
+        if let Some(t) = token {
+            t.check()?;
+            conn.get_mut().sock.0.set_nonblocking(true)?;
+            conn.get_mut().sock.1 = Some(t.clone());
+        }
+        let result = exchange(&mut conn, method, host, path, headers, body, max_body);
+        if let Some(t) = token {
+            t.check()?;
+            conn.get_mut().sock.1 = None;
+            if result.is_ok() { conn.get_mut().sock.0.set_nonblocking(false)?; }
+        }
+        match result {
             Ok((response, reusable)) => {
                 if reusable {
                     put_pooled(host.to_string(), conn);
@@ -439,7 +542,7 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, out: &mut String, limit: usize)
     Ok(n)
 }
 
-fn exchange(conn: &mut BufReader<Tls>, method: &str, host: &str, path: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<(Response, bool)> {
+fn exchange<S: Read + Write>(conn: &mut BufReader<S>, method: &str, host: &str, path: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<(Response, bool)> {
     let req = request_head(method, host, path, headers, body.len());
     // One write: the runtime's writev on a full send ring is the slow path.
     let mut out = req.into_bytes();
@@ -518,12 +621,13 @@ fn exchange(conn: &mut BufReader<Tls>, method: &str, host: &str, path: &str, hea
         conn.read_exact(&mut body)?;
         reusable = !close;
     } else {
-        // Until the server closes the connection; TLS close_notify may be missing.
-        match conn.take(max_body as u64 + 1).read_to_end(&mut body) {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !body.is_empty() => {}
-            Err(e) => return Err(e),
-        }
+        // Until the server closes the connection. Only TLS's own close
+        // (close_notify) says the body is whole: anyone on the way can end the
+        // TCP connection. Servers that skip it do state a length or use chunks.
+        conn.take(max_body as u64 + 1).read_to_end(&mut body).map_err(|e| match e.kind() {
+            io::ErrorKind::UnexpectedEof => io::Error::new(e.kind(), "the reply was cut off: the connection ended without a TLS close"),
+            _ => e,
+        })?;
         if body.len() > max_body {
             return Err(io::Error::other("response is too large"));
         }
@@ -703,6 +807,30 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_closes_a_stalled_tls_exchange() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/tile", listener.local_addr().unwrap());
+        let token = Transfer::default();
+        let request = token.clone();
+        let task = std::thread::spawn(move || get_cancellable(&url, &[], 1024, &request));
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0; 4096];
+        assert!(peer.read(&mut buf).unwrap() > 0);
+        token.cancel();
+        while peer.read(&mut buf).unwrap() > 0 {}
+        assert_eq!(task.join().unwrap().err().unwrap().to_string(), "transfer cancelled");
+    }
+
+    #[test]
+    fn fake_replies_answer_tests_within_the_limit() {
+        let r = fake_reply("{\"ok\":true}".into(), 64).unwrap();
+        assert_eq!((r.status, r.text().as_str()), (200, "{\"ok\":true}"));
+        assert_eq!(fake_reply("ERR".into(), 64).err().unwrap().kind(), io::ErrorKind::NotConnected);
+        assert!(fake_reply("too long".into(), 4).is_err());
+    }
+
+    #[test]
     fn post_carries_its_length() {
         let h = request_head("POST", "x.apps.chariots.sh", "/posts", &[("Content-Type", "application/json")], 11);
         assert!(h.starts_with("POST /posts HTTP/1.1\r\nHost: x.apps.chariots.sh\r\n"));
@@ -824,6 +952,73 @@ mod tests {
         assert!(req.contains("User-Agent: Ladybird\r\n"));
         assert!(req.contains("Accept: text/html\r\n"));
         assert!(req.contains("Accept-Encoding: gzip\r\n"));
+    }
+
+    /// A connection that answers `reply`, then ends as rustls reports it: a
+    /// proper TLS close reads as the end, a bare TCP close as `UnexpectedEof`.
+    struct Server {
+        reply: io::Cursor<Vec<u8>>,
+        closes: bool,
+    }
+    impl Read for Server {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            match self.reply.read(out)? {
+                0 if !self.closes && !out.is_empty() => Err(io::ErrorKind::UnexpectedEof.into()),
+                n => Ok(n),
+            }
+        }
+    }
+    impl Write for Server {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    fn answer(reply: &[u8], closes: bool, limit: usize) -> io::Result<Vec<u8>> {
+        let mut conn = BufReader::new(Server { reply: io::Cursor::new(reply.to_vec()), closes });
+        exchange(&mut conn, "GET", "h", "/", &[], &[], limit).map(|(r, _)| r.body)
+    }
+
+    #[test]
+    fn a_reply_without_a_length_needs_a_proper_tls_close() {
+        let page = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>Pay 100";
+        assert_eq!(answer(page, true, 64).unwrap(), b"<p>Pay 100");
+        let cut = answer(page, false, 64).unwrap_err();
+        assert_eq!(cut.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(cut.to_string().contains("cut off"), "{cut}");
+        assert!(answer(page, true, 4).is_err(), "still held to the limit");
+        // Nor does the end of the headers alone pass for an empty page.
+        assert!(answer(b"HTTP/1.1 200 OK\r\n\r\n", false, 64).is_err());
+        assert_eq!(answer(b"HTTP/1.1 200 OK\r\n\r\n", true, 64).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_reply_that_says_where_it_ends_needs_no_tls_close() {
+        // Google, YouTube, Instagram, sqlite.org and others close this way.
+        for closes in [true, false] {
+            assert_eq!(answer(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", closes, 64).unwrap(), b"hello");
+            assert_eq!(answer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", closes, 64).unwrap(), b"hello");
+            assert!(answer(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello", closes, 64).is_err());
+            assert!(answer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", closes, 64).is_err());
+        }
+    }
+
+    #[test]
+    fn a_vetted_request_never_connects_to_a_refused_address() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let url = format!("https://localhost:{}/", server.local_addr().unwrap().port());
+        let asked = std::cell::Cell::new(0);
+        let refuse = |ip: IpAddr| {
+            asked.set(asked.get() + 1);
+            !ip.is_loopback()
+        };
+        let err = request_vetted("GET", &url, &[], &[], 64, &refuse).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(asked.get(), 1);
+        assert_eq!(server.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock, "nothing connected");
     }
 
     #[test]

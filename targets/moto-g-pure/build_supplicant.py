@@ -23,7 +23,7 @@ OWN_CRYPTO = ["crypto/aes-internal", "crypto/aes-internal-dec", "crypto/aes-inte
 
 def objects(repo, out, common, own_crypto=False):
     src = repo / "build/sel4/wpa_supplicant-2.11/src"
-    target = out / ("wpa2-lto" if "-flto" in common else "wpa2")
+    target = out / (("wpa2-lto" if "-flto" in common else "wpa2") + ("-guard" if "-fstack-protector-strong" in common else ""))
     target.mkdir(exist_ok=True)
     flags = [*common, android_target(common), "-I", src,
              "-I", src / "utils", "-I", repo / "build/sel4/bearssl-0.6/inc", "-Dos_snprintf=station_format_disabled", "-include", Path(__file__).with_name("supplicant_port.h"), "-DCONFIG_NO_STDOUT_DEBUG", "-DCONFIG_NO_RANDOM_POOL",

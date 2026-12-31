@@ -17,7 +17,7 @@ struct GamesPage: View {
 
     private func pictured(_ app: DirectoryApp) -> Bool { !DirectoryArt.shots(for: app).isEmpty }
     private var available: [DirectoryApp] {
-        let titles = directory.apps
+        let titles = directory.gallery
         return titles + MacGame.bundled.filter { game in
             !titles.contains { $0.owner == game.owner && $0.package == game.package }
         }
@@ -43,7 +43,7 @@ struct GamesPage: View {
                     }
                     .padding(.top, Phi.s21)
                 }
-                if directory.status == .loading && directory.apps.isEmpty {
+                if directory.status == .loading && directory.gallery.isEmpty {
                     HStack {
                         ProgressView().controlSize(.small)
                         Text("Checking game releases…").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
@@ -65,7 +65,7 @@ struct GamesPage: View {
         .scrollIndicators(.never)
         .background(Violet.ground)
         .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
-        .task(id: installed) { await install.refreshInventory() }
+        .task(id: installed) { await install.followInventory() }
         .task { await directory.refreshWhileVisible() }
         // a game's box stands over the page; a click anywhere outside it, or Escape, puts it away
         .overlay {
@@ -76,7 +76,7 @@ struct GamesPage: View {
                         .onTapGesture { shown = nil }
                         .accessibilityLabel("Close")
                         .accessibilityAddTraits(.isButton)
-                    DirectoryAppSheet(app: game, action: actionLabel(game), busy: busy(game), act: { shown = nil; act(game) }, close: { shown = nil })
+                    DirectoryAppSheet(app: game, action: actionLabel(game), busy: busy(game), installed: onPhone(game), act: { choice in shown = nil; act(choice) }, close: { shown = nil })
                         .clipShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
                         .padding(Phi.s34)
                 }

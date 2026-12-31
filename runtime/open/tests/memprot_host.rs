@@ -1273,6 +1273,64 @@ fn seed_needs_enough_credited_jitter() {
     assert!(drbg.seeded() && !drbg.hardware);
 }
 
+#[path = "../../../services/hwseed.rs"]
+mod hwseed;
+
+#[test]
+fn a_hardware_seed_is_mixed_with_the_jitter_and_never_replaces_it() {
+    let boot = |hardware: Option<[u8; 32]>, step: &dyn Fn(u32) -> u32| {
+        let mut drbg = entropy::Drbg::new(sha256);
+        if let Some(seed) = hardware {
+            drbg.mix_hardware(&seed);
+            // In, but nothing is given out before the jitter has been gathered too.
+            assert!(!drbg.seeded() && !drbg.fill(&mut [0; 8]));
+        }
+        let (mut t, mut i) = (0u32, 0u32);
+        let (samples, _) = entropy::gather(&mut drbg, &mut || {
+            t = t.wrapping_add(step(i));
+            i += 1;
+            t
+        });
+        let mut out = [0u8; 32];
+        let seeded = drbg.fill(&mut out);
+        (seeded, drbg.hardware, samples, out)
+    };
+    let (a, b) = ([0x5a; 32], [0x5b; 32]);
+    let good = |i: u32| 100 + noise(i) % 64;
+    let (_, _, samples, alone) = boot(None, &good);
+    let with = boot(Some(a), &good);
+    // The same samples are taken; both the seed and the samples decide what comes out.
+    assert_eq!((with.0, with.1, with.2), (true, true, samples));
+    assert_ne!(with.3, alone);
+    assert_ne!(with.3, boot(Some(b), &good).3);
+    assert_ne!(with.3, boot(Some(a), &|i| 100 + noise(i + 1) % 64).3);
+    // A timer with no jitter: the hardware's 256 bits are enough, after the
+    // whole gather; without them it is refused, as before.
+    assert_eq!(boot(None, &|_| 13), (false, false, entropy::MAX_SAMPLES, [0; 32]));
+    let (ok, _, samples, out) = boot(Some(a), &|_| 13);
+    assert!(ok && samples == entropy::MAX_SAMPLES && out != boot(Some(b), &|_| 13).3);
+    // A hash that is not SHA-256 seeds nothing, hardware or not.
+    let mut drbg = entropy::Drbg::new(|_| [0; 32]);
+    drbg.mix_hardware(&a);
+    assert_eq!(entropy::gather(&mut drbg, &mut || 5), (0, 0));
+    assert!(!drbg.seeded());
+}
+
+#[test]
+fn a_seed_page_is_taken_once_and_only_whole() {
+    let page = |magic: u32, f: fn(u32) -> u32| -> [u32; 9] { core::array::from_fn(|i| if i == 0 { magic } else { f(i as u32) }) };
+    let mut p = page(hwseed::MAGIC, |i| i * 0x0101_0204);
+    let seed = unsafe { hwseed::take(p.as_mut_ptr()) }.unwrap();
+    assert_eq!(seed[..8], [4, 2, 1, 1, 8, 4, 2, 2]);
+    assert_eq!(p, [0; 9], "wiped");
+    assert_eq!(unsafe { hwseed::take(p.as_mut_ptr()) }, None, "not twice");
+    // No source (a zero page), something else, and a seed that is none.
+    for mut p in [[0; 9], page(1, |i| i), page(hwseed::MAGIC, |_| 0), page(hwseed::MAGIC, |_| 0xffff_ffff)] {
+        assert_eq!(unsafe { hwseed::take(p.as_mut_ptr()) }, None);
+        assert_eq!(p, [0; 9]);
+    }
+}
+
 // ---- the Linux ABI cluster: PT_INTERP, fork, the signal gate (procmgr.rs) ----
 
 /// `elf` with PT_PHDR and a PT_INTERP naming `interp` placed after the headers.

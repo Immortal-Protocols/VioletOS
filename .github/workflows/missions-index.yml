@@ -1,8 +1,13 @@
 name: Publish Missions and Store
 
 on:
+  push:
+    branches: [main]
+    paths: [store/verdicts.json, store/verdicts.sig]
   issues:
     types: [opened, edited, closed, reopened, labeled, unlabeled, deleted, transferred]
+  issue_comment:
+    types: [created]
   # Reconcile missed events, including repository-wide label changes.
   schedule:
     - cron: '23 4 * * *'
@@ -21,12 +26,73 @@ on:
 permissions: {}
 
 concurrency:
-  group: github-pages
+  # Ordinary comments must never displace a waiting Pages publication.
+  group: ${{ (github.event_name != 'issue_comment' || (github.event.sender.id == 375799698 && vars.STORE_DELEGATION_ENABLED == 'true' && startsWith(github.event.comment.body, '/violet-reviewed '))) && 'github-pages' || github.run_id }}
   cancel-in-progress: false
 
 jobs:
-  build:
+  reproduce:
     if: >-
+      github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+      github.repository == 'Immortal-Protocols/VioletOS' && github.ref == 'refs/heads/main' &&
+      github.event.sender.id == 375799698 && github.event.comment.user.id == 375799698 &&
+      startsWith(github.event.comment.body, '/violet-reviewed ') &&
+      vars.STORE_DELEGATION_ENABLED == 'true' && vars.STORE_INDEX_ENABLED == 'true' &&
+      vars.MISSIONS_OWNS_PAGES == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      # Only the default branch and a fixed builder revision. Never check out the PR.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0cd699c44a58c5103eedddcee420a3dea326e9f5
+          path: trusted-builder
+          persist-credentials: false
+      - run: python3 tools/test_store_review.py
+      - run: python3 tools/store_review.py rebuild
+
+  approve:
+    needs: reproduce
+    if: github.event_name == 'issue_comment' && needs.reproduce.result == 'success' && vars.STORE_DELEGATION_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: store-review
+      deployment: false
+    permissions:
+      contents: read
+    outputs:
+      grant: ${{ steps.issue.outputs.grant }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            tools/store_build.py
+            tools/store_review.py
+            tools/store_index.py
+            tools/missions_index.py
+            system/sentinel/common.rs
+            store/
+          sparse-checkout-cone-mode: false
+      - id: issue
+        env:
+          STORE_REVIEW_KEY: ${{ secrets.STORE_REVIEW_KEY }}
+        run: python3 tools/store_review.py issue
+
+  build:
+    needs: approve
+    if: >-
+      !cancelled() &&
+      (github.event_name != 'issue_comment' ||
+       (needs.approve.result == 'success' && needs.approve.outputs.grant != '' && vars.STORE_DELEGATION_ENABLED == 'true')) &&
       github.repository == 'Immortal-Protocols/VioletOS' &&
       github.event.repository.private == false &&
       github.ref == 'refs/heads/main' &&
@@ -60,26 +126,39 @@ jobs:
           sparse-checkout-cone-mode: false
       - run: python3 tools/test_missions_index.py
       - name: Build public issue status index
+        if: github.event_name == 'issues' || github.event_name == 'workflow_dispatch' || github.event.schedule == '23 4 * * *'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/missions_index.py "$RUNNER_TEMP/site"
+      - name: Carry forward the public issue status index
+        if: github.event_name == 'issue_comment' || github.event_name == 'push' || (github.event_name == 'schedule' && github.event.schedule != '23 4 * * *')
+        run: python3 tools/store_index.py reuse-missions "$RUNNER_TEMP/site"
       # Never replace a combined site with a Missions-only artifact on
       # accidental opt-out. Both public keys ship before the first deployment.
       - name: Check site ownership
         if: vars.STORE_INDEX_ENABLED != 'true'
         run: test ! -s store/index.pub
-      - name: Build Store metadata alongside Missions
-        if: vars.STORE_INDEX_ENABLED == 'true'
+      - name: Preserve the signed Store on issue events
+        if: vars.STORE_INDEX_ENABLED == 'true' && github.event_name == 'issues'
+        run: python3 tools/store_index.py reuse-store "$RUNNER_TEMP/site"
+      - name: Apply offline verdict changes without enumerating releases
+        if: vars.STORE_INDEX_ENABLED == 'true' && github.event_name == 'push'
+        run: python3 tools/store_index.py update-verdicts "$RUNNER_TEMP/site"
+      - name: Test the Store publisher
+        if: vars.STORE_INDEX_ENABLED == 'true' && github.event_name != 'issues'
+        run: python3 tools/test_store_index.py
+      - name: Discover Store releases
+        if: vars.STORE_INDEX_ENABLED == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'issue_comment')
         env:
           GH_TOKEN: ${{ github.token }}
+          STORE_GRANT: ${{ needs.approve.outputs.grant }}
           BOOTSTRAP: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap }}
         run: |
-          python3 tools/test_store_index.py
           args=()
           if [[ "$BOOTSTRAP" == true ]]; then args+=(--bootstrap); fi
           python3 tools/store_index.py build "$RUNNER_TEMP/site" "${args[@]}"
       - name: Sign the combined site's catalogue
-        if: vars.STORE_INDEX_ENABLED == 'true'
+        if: vars.STORE_INDEX_ENABLED == 'true' && github.event_name != 'issues'
         env:
           STORE_INDEX_KEY: ${{ secrets.STORE_INDEX_KEY }}
         run: python3 tools/store_index.py sign "$RUNNER_TEMP/site"
@@ -90,7 +169,7 @@ jobs:
   deploy:
     needs: build
     # A Pages deployment replaces the entire site. Require explicit site ownership.
-    if: vars.MISSIONS_OWNS_PAGES == 'true' && github.ref == 'refs/heads/main' && !inputs.inspect_only
+    if: "!cancelled() && needs.build.result == 'success' && vars.MISSIONS_OWNS_PAGES == 'true' && github.ref == 'refs/heads/main' && !inputs.inspect_only"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

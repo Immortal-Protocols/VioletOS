@@ -4,7 +4,8 @@
 //! - Bounded header count/size & line length, CRLF/control-char rejection
 //! - Socket connect/read/write timeouts and bounded plain-HTTP keep-alive pool
 //! - Gzip compression with bomb-safe decompressed output caps on both HTTP and HTTPS
-//! - Redirect security: scheme allowlist, HTTPS->HTTP downgrade tracking, SSRF block
+//! - HTTPS stays HTTPS: no quiet retry over HTTP, and no redirect from HTTPS to HTTP
+//! - Redirect security: scheme allowlist, private/local address block on HTTP and HTTPS
 //! - Privacy shield (ad/tracker subresource blocker, no cross-origin Referer, tracking param strip)
 //! - Bounded 6 MiB LRU cache, cancellation tokens, and parallel subresource fetching
 #[path = "cache.rs"]
@@ -15,9 +16,10 @@ pub mod privacy;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::pace::Pace;
 use crate::url::{self, Url};
 
 pub const MAX_HTML_BYTES: usize = 4 << 20; // 4 MiB
@@ -40,6 +42,11 @@ const HTTP_POOL_MAX: usize = 2;
 const HTTP_POOL_IDLE_TTL: Duration = Duration::from_secs(15);
 const MAX_PARALLEL_SUBRESOURCES: usize = 3;
 
+/// How the errors for refused redirects begin; what was refused follows. The error
+/// page explains them (`main.rs`, `explain_failure`).
+pub const UNSAFE_REDIRECT: &str = "blocked redirect from HTTPS to";
+pub const PRIVATE_ADDRESS: &str = "blocked redirect to private address";
+
 const USER_AGENT: &str = "Mozilla/5.0 (VioletOS; Mobile) Ladybird/1.0 Mobile";
 const ACCEPT_HTML: &str = "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5";
 const ACCEPT_CSS: &str = "text/css,*/*;q=0.1";
@@ -49,7 +56,6 @@ const ACCEPT_IMAGE: &str = "image/png,image/jpeg,image/gif,image/bmp,*/*;q=0.5";
 pub enum SecurityState {
     SecureHttps,
     InsecureHttp,
-    DowngradedToHttp,
     Internal,
     Error,
 }
@@ -97,7 +103,6 @@ pub struct LoadedPage {
     pub page: Page,
     pub security: SecurityState,
     pub from_cache: bool,
-    pub downgraded: bool,
     pub stripped_params: usize,
 }
 
@@ -193,6 +198,26 @@ pub fn cache_bytes() -> usize {
     cache::bytes()
 }
 
+static PACE: Mutex<Pace> = Mutex::new(Pace::new());
+static IN_FRONT: Condvar = Condvar::new();
+
+/// Another app is in front (or no longer is): `pace.rs`.
+pub fn set_behind(behind: bool) {
+    PACE.lock().unwrap_or_else(|e| e.into_inner()).set_behind(behind);
+    IN_FRONT.notify_all();
+}
+
+/// Before a connection that may be new: waits while Ladybird is behind
+/// another app and has opened its share.
+fn pace() {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    let mut pace = PACE.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(ms) = pace.take(start.elapsed().as_millis() as u64) {
+        pace = IN_FRONT.wait_timeout(pace, Duration::from_millis(ms)).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
 fn is_cancelled(cancel: Option<&Arc<AtomicU64>>, generation: u64) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Relaxed) != generation)
 }
@@ -207,7 +232,8 @@ pub fn load(start: &Url) -> io::Result<Page> {
 }
 
 /// Load a resource (HTML, stylesheet, or image) with size caps, caching, tracker
-/// stripping, redirect SSRF/downgrade protection, and cancellation support.
+/// stripping, redirect protection, and cancellation support. A failed `https://` load
+/// is an error: only the user may choose to open the page over `http://` instead.
 pub fn load_with_cancel(
     start: &Url,
     kind: ResourceKind,
@@ -225,31 +251,6 @@ pub fn load_uncached(
     generation: u64,
 ) -> io::Result<LoadedPage> {
     load_inner(start, kind, false, None, cancel, generation)
-}
-
-/// HTTPS-first navigation helper: if `upgraded_from_bare` is true and the initial
-/// `https://` load fails with a connection/TLS error, retry once over `http://`
-/// so HTTP-only sites still open cleanly (and are marked `SecurityState::InsecureHttp`).
-pub fn load_with_fallback(
-    start: &Url,
-    upgraded_from_bare: bool,
-    cancel: Option<&Arc<AtomicU64>>,
-    generation: u64,
-) -> io::Result<LoadedPage> {
-    match load_with_cancel(start, ResourceKind::Html, cancel, generation) {
-        Ok(loaded) => Ok(loaded),
-        Err(e) if upgraded_from_bare && start.https && !is_cancelled(cancel, generation) => {
-            if e.kind() == io::ErrorKind::PermissionDenied {
-                return Err(e);
-            }
-            let fallback = Url {
-                https: false,
-                ..start.clone()
-            };
-            load_with_cancel(&fallback, ResourceKind::Html, cancel, generation)
-        }
-        Err(e) => Err(e),
-    }
 }
 
 /// Submit an `application/x-www-form-urlencoded` POST form safely.
@@ -339,7 +340,7 @@ fn exchange_with_redirects(
             if final_url.fragment.is_none() {
                 final_url.fragment = url.fragment.clone();
             }
-            let security = classify_security(start.https, final_url.https, hit.downgraded);
+            let security = classify_security(final_url.https);
             return Ok(LoadedPage {
                 page: Page {
                     url: final_url,
@@ -349,19 +350,16 @@ fn exchange_with_redirects(
                 },
                 security,
                 from_cache: true,
-                downgraded: hit.downgraded,
                 stripped_params,
             });
         }
     }
 
-    let started_https = start.https;
     let started_private = start.is_private_or_local_host();
     let max_body = kind.max_bytes();
     let mut method = initial_method;
     let mut req_body = initial_body.unwrap_or(&[]);
     let mut req_ct = content_type_header;
-    let mut saw_downgrade = false;
     let mut cross_origin_redirect_from_public = false;
 
     for _ in 0..=MAX_REDIRECTS {
@@ -382,6 +380,7 @@ fn exchange_with_redirects(
                 kind.accept(),
                 referer.as_deref(),
                 max_body,
+                cross_origin_redirect_from_public,
             )?
         } else {
             http_request(
@@ -399,12 +398,9 @@ fn exchange_with_redirects(
         if matches!(reply.status, 301 | 302 | 303 | 307 | 308)
             && let Some(location) = reply.header("location")
         {
-            let (next, stripped, downgraded_hop) =
+            let (next, stripped) =
                 validate_redirect(&url, location, started_private, kind)?;
             stripped_params += stripped;
-            if downgraded_hop {
-                saw_downgrade = true;
-            }
             if !started_private && !url.same_origin(&next) {
                 cross_origin_redirect_from_public = true;
             }
@@ -436,7 +432,7 @@ fn exchange_with_redirects(
             .header("content-type")
             .unwrap_or("text/html")
             .to_ascii_lowercase();
-        let security = classify_security(started_https, url.https, saw_downgrade);
+        let security = classify_security(url.https);
 
         if initial_method == "GET"
             && let Some(ttl) = cache::cache_ttl(reply.status, &reply.headers, kind.is_subresource())
@@ -446,7 +442,6 @@ fn exchange_with_redirects(
                 status: reply.status,
                 content_type: content_type.clone(),
                 body: reply.body.clone(),
-                downgraded: saw_downgrade,
             };
             cache::put(cache_key, entry.clone(), ttl);
             let final_key = url.document();
@@ -464,7 +459,6 @@ fn exchange_with_redirects(
             },
             security,
             from_cache: false,
-            downgraded: saw_downgrade,
             stripped_params,
         });
     }
@@ -476,7 +470,7 @@ fn validate_redirect(
     location: &str,
     started_private: bool,
     kind: ResourceKind,
-) -> io::Result<(Url, usize, bool)> {
+) -> io::Result<(Url, usize)> {
     if url::has_control_or_nul(location) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -499,7 +493,7 @@ fn validate_redirect(
     if !started_private && next.is_private_or_local_host() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("blocked SSRF redirect to private/local host {}", next.host()),
+            format!("{PRIVATE_ADDRESS} {}", next.host()),
         ));
     }
     if kind.is_subresource() && privacy::is_blocked_subresource(&next) {
@@ -509,17 +503,20 @@ fn validate_redirect(
             format!("blocked tracker redirect to {}", next.host()),
         ));
     }
-    let downgraded_hop = current.https && !next.https;
+    if current.https && !next.https {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{UNSAFE_REDIRECT} {}", next.document()),
+        ));
+    }
     if next.fragment.is_none() {
         next.fragment = fragment;
     }
-    Ok((next, stripped, downgraded_hop))
+    Ok((next, stripped))
 }
 
-fn classify_security(started_https: bool, final_https: bool, saw_downgrade: bool) -> SecurityState {
-    if saw_downgrade || (started_https && !final_https) {
-        SecurityState::DowngradedToHttp
-    } else if final_https {
+fn classify_security(https: bool) -> SecurityState {
+    if https {
         SecurityState::SecureHttps
     } else {
         SecurityState::InsecureHttp
@@ -793,18 +790,14 @@ pub fn fetch_range(
                 ("Accept-Encoding", "identity"),
                 ("Range", range_hdr.as_str()),
             ];
-            let r = violet::http::request_with_limit(
+            https_send(
+                &url,
                 "GET",
-                &url.document(),
                 &headers,
                 &[],
                 MAX_RANGE_CHUNK_BYTES,
-            )?;
-            Reply {
-                status: r.status,
-                headers: r.headers,
-                body: r.body,
-            }
+                cross_origin_from_public,
+            )?
         } else {
             http_request_with_headers(
                 &url,
@@ -824,7 +817,7 @@ pub fn fetch_range(
         if matches!(reply.status, 301 | 302 | 303 | 307 | 308)
             && let Some(location) = reply.header("location")
         {
-            let (next, _, _) =
+            let (next, _) =
                 validate_redirect(&url, location, started_private, ResourceKind::Image)?;
             if !started_private && !url.same_origin(&next) {
                 cross_origin_from_public = true;
@@ -1282,6 +1275,7 @@ fn https_request(
     accept: &str,
     referer: Option<&str>,
     max_body: usize,
+    enforce_resolved_ip_ssrf: bool,
 ) -> io::Result<Reply> {
     let mut headers: Vec<(&str, &str)> = vec![
         ("User-Agent", USER_AGENT),
@@ -1295,7 +1289,38 @@ fn https_request(
     if let Some(r) = referer {
         headers.push(("Referer", r));
     }
-    let r = violet::http::request_with_limit(method, &url.document(), &headers, body, max_body)?;
+    https_send(url, method, &headers, body, max_body, enforce_resolved_ip_ssrf)
+}
+
+/// One HTTPS request, under the same address rule as `http_connect`.
+fn https_send(
+    url: &Url,
+    method: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    max_body: usize,
+    enforce_resolved_ip_ssrf: bool,
+) -> io::Result<Reply> {
+    pace();
+    let doc = url.document();
+    let r = if enforce_resolved_ip_ssrf && !is_net_hosts_override(url.host()) {
+        let refused = std::cell::Cell::new(None);
+        let public = |ip: IpAddr| {
+            let ok = !url::is_private_or_local_ip(ip);
+            if !ok {
+                refused.set(Some(ip));
+            }
+            ok
+        };
+        violet::http::request_vetted(method, &doc, headers, body, max_body, &public).map_err(|e| {
+            match refused.get() {
+                Some(ip) if e.kind() == io::ErrorKind::PermissionDenied => private_address(url.host(), ip),
+                _ => e,
+            }
+        })?
+    } else {
+        violet::http::request_with_limit(method, &doc, headers, body, max_body)?
+    };
     Ok(Reply {
         status: r.status,
         headers: r.headers,
@@ -1361,9 +1386,13 @@ fn http_request_with_headers(
     }
 
     // Retry once on a fresh socket if a pooled keep-alive connection was closed by the peer.
+    let check_kept = enforce_resolved_ip_ssrf && !is_net_hosts_override(url.host());
     for attempt in 0..2 {
         let kept = if attempt == 0 && matches!(method, "GET" | "HEAD") {
-            take_pooled_http(&url.authority)
+            take_pooled_http(&url.authority).filter(|c| {
+                !check_kept
+                    || c.get_ref().peer_addr().is_ok_and(|a| !url::is_private_or_local_ip(a.ip()))
+            })
         } else {
             None
         };
@@ -1398,6 +1427,10 @@ fn http_request_with_headers(
     Err(io::Error::other("unreachable"))
 }
 
+fn private_address(host: &str, ip: IpAddr) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, format!("{PRIVATE_ADDRESS} {host} ({ip})"))
+}
+
 fn is_net_hosts_override(host: &str) -> bool {
     let Ok(val) = std::env::var("VIOLET_NET_HOSTS") else {
         return false;
@@ -1408,6 +1441,7 @@ fn is_net_hosts_override(host: &str) -> bool {
 }
 
 fn http_connect(url: &Url, enforce_resolved_ip_ssrf: bool) -> io::Result<BufReader<TcpStream>> {
+    pace();
     let host = url.host();
     let port = url.port();
     let addrs = (host, port).to_socket_addrs()?;
@@ -1415,10 +1449,7 @@ fn http_connect(url: &Url, enforce_resolved_ip_ssrf: bool) -> io::Result<BufRead
     let mut last_err = None;
     for addr in addrs {
         if check_ip && url::is_private_or_local_ip(addr.ip()) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("blocked SSRF connection to private address {}", addr.ip()),
-            ));
+            return Err(private_address(host, addr.ip()));
         }
         match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
             Ok(sock) => {
@@ -1905,11 +1936,9 @@ mod tests {
     }
 
     #[test]
-    fn classifies_https_downgrade_and_blocks_trackers_and_cancels() {
-        assert_eq!(classify_security(true, true, false), SecurityState::SecureHttps);
-        assert_eq!(classify_security(false, false, false), SecurityState::InsecureHttp);
-        assert_eq!(classify_security(true, false, true), SecurityState::DowngradedToHttp);
-        assert_eq!(classify_security(true, true, true), SecurityState::DowngradedToHttp);
+    fn classifies_security_and_blocks_trackers_and_cancels() {
+        assert_eq!(classify_security(true), SecurityState::SecureHttps);
+        assert_eq!(classify_security(false), SecurityState::InsecureHttp);
 
         let before = blocked_count();
         let tracker = Url::parse("https://pagead2.googlesyndication.com/ad.css").unwrap();
@@ -2028,27 +2057,101 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "must block SSRF to {ssrf_target}");
         }
 
-        // HTTPS -> HTTP downgrade is allowed for public host but explicitly flagged!
-        let (next, stripped, downgraded) =
-            validate_redirect(&public, "http://example.com/plain?utm_source=x&q=ok", false, ResourceKind::Html)
+        // HTTPS -> HTTP is refused for pages, their parts and media, from any start.
+        for kind in [ResourceKind::Html, ResourceKind::Stylesheet, ResourceKind::Image] {
+            for started_private in [false, true] {
+                let err = validate_redirect(&public, "http://example.com/plain", started_private, kind).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(err.to_string(), format!("{UNSAFE_REDIRECT} http://example.com/plain"));
+            }
+        }
+
+        // HTTPS -> HTTPS and HTTP -> HTTPS go on.
+        let (next, stripped) =
+            validate_redirect(&public, "https://www.example.com/plain?utm_source=x&q=ok", false, ResourceKind::Html)
                 .unwrap();
-        assert!(downgraded);
         assert_eq!(stripped, 1);
-        assert_eq!(next.document(), "http://example.com/plain?q=ok");
+        assert_eq!(next.document(), "https://www.example.com/plain?q=ok");
         assert_eq!(next.fragment.as_deref(), Some("sec"));
+
+        let plain = Url::parse("http://example.com/").unwrap();
+        let (up, _) = validate_redirect(&plain, "https://example.com/", false, ResourceKind::Html).unwrap();
+        assert!(up.https);
 
         // Local -> local redirect works cleanly for local dev/test servers.
         let local = Url::parse("http://127.0.0.1:8080/a").unwrap();
-        let (next_local, _, downgraded_local) =
+        let (next_local, _) =
             validate_redirect(&local, "http://127.0.0.1:8080/b", true, ResourceKind::Html).unwrap();
-        assert!(!downgraded_local);
         assert_eq!(next_local.document(), "http://127.0.0.1:8080/b");
 
         // Same-host public redirect (e.g. info.cern.ch under VIOLET_NET_HOSTS) works cleanly.
         let cern = Url::parse("http://info.cern.ch/hypertext/WWW/TheProject.html").unwrap();
-        let (next_cern, _, _) =
+        let (next_cern, _) =
             validate_redirect(&cern, "second.html?from=first", false, ResourceKind::Html).unwrap();
         assert_eq!(next_cern.document(), "http://info.cern.ch/hypertext/WWW/second.html?from=first");
+    }
+
+    #[test]
+    fn connections_wait_only_behind_another_app() {
+        use crate::pace::{BURST, PER_MIN};
+        let mut p = Pace::new();
+        assert!((0..500).all(|_| p.take(0).is_none()), "in front");
+        p.set_behind(true);
+        assert_eq!((0..100).filter(|_| p.take(1_000).is_none()).count() as u64, BURST);
+        let wait = p.take(1_000).expect("the rest waits");
+        assert_eq!(wait, 60_000 / PER_MIN);
+        assert!(p.take(1_000 + wait).is_none() && p.take(1_000 + wait).is_some());
+        p.set_behind(false);
+        assert!((0..500).all(|_| p.take(1_000).is_none()), "back in front at once");
+    }
+
+    #[test]
+    fn a_failed_https_load_is_not_retried_over_http() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let seen = std::thread::spawn(move || {
+            let (mut s, _) = server.accept().unwrap();
+            let mut first = [0u8; 1];
+            s.read_exact(&mut first).unwrap();
+            let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+            drop(s);
+            server.set_nonblocking(true).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            (first[0], server.accept().is_ok())
+        });
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        assert!(load_with_cancel(&url, ResourceKind::Html, None, 0).is_err());
+        // 22: a TLS handshake record. Then nothing else.
+        assert_eq!(seen.join().unwrap(), (22, false));
+    }
+
+    #[test]
+    fn a_redirected_request_reaches_no_private_address_over_http_or_https() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let port = server.local_addr().unwrap().port();
+        for scheme in ["http", "https"] {
+            let url = Url::parse(&format!("{scheme}://127.0.0.1:{port}/")).unwrap();
+            let err = if url.https {
+                https_request(&url, "GET", &[], None, "*/*", None, 64, true)
+            } else {
+                http_request(&url, "GET", &[], None, "*/*", None, 64, true)
+            }
+            .err()
+            .unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{scheme}");
+            assert!(err.to_string().starts_with(PRIVATE_ADDRESS), "{err}");
+        }
+        assert!(server.accept().is_err(), "nothing connected");
+
+        // Nor over a connection kept from an address the user opened themselves.
+        let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = peer.local_addr().unwrap();
+        let authority = format!("127.0.0.1:{}", addr.port());
+        return_pooled_http(authority.clone(), BufReader::new(TcpStream::connect(addr).unwrap()));
+        let url = Url::parse(&format!("http://{authority}/")).unwrap();
+        let err = http_request(&url, "GET", &[], None, "*/*", None, 64, true).err().unwrap();
+        assert!(err.to_string().starts_with(PRIVATE_ADDRESS), "{err}");
     }
 
     #[test]

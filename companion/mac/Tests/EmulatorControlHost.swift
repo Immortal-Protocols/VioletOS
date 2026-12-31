@@ -402,6 +402,13 @@ enum EmulatorControlHost {
     // MARK: - 2. EmulatorOSStore Precedence, VBM1 & Boot Watchdog
 
     private static func testCheckoutImageBuild() throws {
+        for (ms, display, guest, expected) in [
+            (4999, false, false, false), (5000, false, false, true),
+            (6000, true, false, false), (6000, false, true, false), (6000, true, true, false)
+        ] {
+            try check(CheckoutImageBuild.needsUpdate(healthyForMs: ms, displayReady: display,
+                                                    guestReady: guest) == expected, "checkout handshake")
+        }
         let repo = try makeTempDir(tag: "checkout with spaces")
         defer { try? FileManager.default.removeItem(at: repo) }
         let makefile = repo.appendingPathComponent("Makefile")
@@ -1219,6 +1226,15 @@ enum EmulatorControlHost {
                         if digest == Data(SHA256.hash(data: collectedBulk)) {
                             evArg0 = UInt32(collectedBulk.count)
                         }
+                    } else if op == EmulatorShmRing.cmdShellSys {
+                        let plen = Int(gLoad16(cBase + 0x18))
+                        let cmdText = String(decoding: Data(bytes: ringPtr + cBase + 0x1c, count: min(plen, EmulatorShmRing.cmdPayloadMax)), as: UTF8.self)
+                        if cmdText.hasPrefix("app-api call ") {
+                            usleep(60_000)
+                            body = Data("ok 919\n".utf8)
+                        } else {
+                            body = Data("ok\n".utf8)
+                        }
                     }
 
                     let eSlot = Int(evHead & UInt32(EmulatorShmRing.eventRingCap - 1))
@@ -1268,6 +1284,32 @@ enum EmulatorControlHost {
                   "both large replies must survive with distinct contents")
         try check(gLoad32(EmulatorShmRing.offH2GCmdHdr + EmulatorShmRing.h2gLargeAckOffset) == 2,
                   "copying the second reply must release the response window")
+
+        // Session-bound shellQuery rejects stale expectedSession atomically and delivers late replies after timeout.
+        let wrongSessRes = shm.shellQuery("app-api discover", timeoutMs: 200, expectedSession: sess &+ 1)
+        try check(wrongSessRes.status == ShmCmdResult.sessionChanged.status,
+                  "shellQuery with stale expectedSession must return sessionChanged, got \(wrongSessRes.status)")
+
+        let lateSem = DispatchSemaphore(value: 0)
+        let lateLock = NSLock()
+        var lateReplyText = ""
+        let timedOutCall = shm.shellQuery(
+            "app-api call 7 value -",
+            timeoutMs: 20,
+            expectedSession: sess,
+            onLateResponse: { res in
+                lateLock.lock()
+                lateReplyText = res.text
+                lateLock.unlock()
+                lateSem.signal()
+            }
+        )
+        try check(timedOutCall.status == -110, "slow app-api call shellQuery must time out at 20ms, got \(timedOutCall.status)")
+        try check(lateSem.wait(timeout: .now() + .seconds(2)) == .success, "late response callback must fire after timeout")
+        lateLock.lock()
+        let capturedLate = lateReplyText
+        lateLock.unlock()
+        try check(capturedLate == "ok 919\n", "late response must carry the guest's late request ID, got '\(capturedLate)'")
 
         // Bulk stream 320 KiB (exceeds 256 KiB H2G_BULK_RING capacity to force ring wraparound!)
         let bigPayload = Data((0..<(320 * 1024)).map { UInt8($0 & 0xff) })

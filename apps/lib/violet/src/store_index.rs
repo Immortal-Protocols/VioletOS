@@ -4,6 +4,9 @@ use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ED25519};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "net")]
+pub mod cache;
+
 #[path = "../../../../store/verdict.rs"]
 mod verdict;
 use verdict::Verdicts;
@@ -21,12 +24,70 @@ pub struct Catalogue {
     pub apps: Vec<App>,
     pub names: BTreeMap<String, String>,
     verdicts: Signed,
+    delegated: Option<Delegation>,
+    #[serde(skip)]
+    approvals: BTreeSet<[u8; 40]>,
     #[serde(skip)]
     pub decisions: Vec<u8>,
     #[serde(skip)]
     pub signature: Vec<u8>,
     #[serde(skip)]
     digest: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Delegation {
+    key: String,
+    certificate: String,
+    reviews: Vec<Approval>,
+    signature: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Approval {
+    repo_id: u64,
+    sha256: String,
+}
+
+impl Delegation {
+    fn verify(&self, decisions: &[u8], owner: &[u8], index: &[u8]) -> Result<BTreeSet<[u8; 40]>, &'static str> {
+        let invalid = "Invalid delegated reviews";
+        let key = hex(&self.key)?;
+        if key == index || key.len() != 32 || !(1..=512).contains(&self.reviews.len()) {
+            return Err(invalid);
+        }
+        let parent = ring::digest::digest(&ring::digest::SHA256, decisions);
+        let mut cert = b"VDA1".to_vec();
+        cert.extend_from_slice(parent.as_ref());
+        cert.extend_from_slice(&key);
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, owner)
+            .verify(&cert, &hex(&self.certificate)?)
+            .map_err(|_| invalid)?;
+        let mut records = BTreeSet::new();
+        for r in &self.reviews {
+            let hash: [u8; 32] = hex(&r.sha256)?.try_into().map_err(|_| invalid)?;
+            if !(1..(1u64 << 53)).contains(&r.repo_id) || hash == [0; 32]
+                || !records.insert(review_record(r.repo_id, &hash)) {
+                return Err(invalid);
+            }
+        }
+        let mut payload = b"VRA1".to_vec();
+        payload.extend_from_slice(parent.as_ref());
+        for record in &records {
+            payload.extend_from_slice(record);
+        }
+        UnparsedPublicKey::new(&ED25519, key)
+            .verify(&payload, &hex(&self.signature)?)
+            .map_err(|_| invalid)?;
+        Ok(records)
+    }
+}
+
+fn review_record(repo: u64, hash: &[u8; 32]) -> [u8; 40] {
+    let mut row = [0; 40];
+    row[..8].copy_from_slice(&repo.to_le_bytes());
+    row[8..].copy_from_slice(hash);
+    row
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,12 +106,58 @@ pub struct App {
     pub title: String,
     pub description: String,
     pub stars: u32,
+    #[serde(default)]
+    pub statistics: Option<Statistics>,
+    #[serde(default)]
+    pub topics: Vec<String>,
+    #[serde(default)]
+    pub language: String,
+    // Search also excludes projects with only revoked Mac assets. Keep these
+    // out of the phone's release selection and installation paths.
+    #[serde(default)]
+    mac_releases: Vec<MacDigest>,
     pub releases: Vec<Release>,
+}
+
+/// Sampled once per UTC day. The history is descriptive only, never an offer.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Statistics {
+    pub sampled_at: u64,
+    pub downloads: BTreeMap<String, u64>,
+    pub truncated: bool,
+    #[serde(default)]
+    pub history: Vec<History>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct History {
+    pub tag: String,
+    pub published_at: String,
+    pub notes: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MacDigest {
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Compatibility {
+    pub program: String,
+    pub min_api: u32,
+    pub requires: Vec<String>,
+    pub staged_bytes: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Release {
+    pub compatibility: Option<Compatibility>,
+    pub policy_api: Option<u32>,
+    pub policy_sha256: Option<String>,
+    pub update_policy: Option<String>,
     pub tag: String,
+    #[serde(default)]
+    pub published_at: String,
     pub asset: String,
     pub url: String,
     pub size: u64,
@@ -100,6 +207,9 @@ impl Catalogue {
             .verify(&doc.decisions, &doc.signature)
             .map_err(|_| "Invalid verdict signature")?;
         Verdicts::parse(&doc.decisions).ok_or("Invalid verdicts")?;
+        if let Some(d) = doc.delegated.take() {
+            doc.approvals = d.verify(&doc.decisions, &hex(verdict_key.trim())?, &hex(index_key.trim())?)?;
+        }
         doc.digest = ring::digest::digest(&ring::digest::SHA256, body)
             .as_ref()
             .to_vec();
@@ -167,6 +277,7 @@ impl Catalogue {
             if self.sequence < old.sequence
                 || (self.sequence == old.sequence && self.digest != old.digest)
                 || !self.verdicts().follows(old.verdicts())
+                || (self.decisions == old.decisions && !self.approvals.is_superset(&old.approvals))
                 || old
                     .names
                     .iter()
@@ -182,6 +293,52 @@ impl Catalogue {
         Verdicts::parse(&self.decisions).unwrap()
     }
 
+    /// Search project metadata, including source-only projects. A match never
+    /// grants an install, a review badge or a choice of release.
+    pub fn search(&self, query: &str) -> Vec<&App> {
+        let query = query.to_lowercase();
+        let verdicts = self.verdicts();
+        let mut hits: Vec<_> = self
+            .apps
+            .iter()
+            .filter(|a| {
+                if verdicts.blocks(Some(a.repo_id), &[0; 32]) {
+                    return false;
+                }
+                if !(a.releases.is_empty() && a.mac_releases.is_empty())
+                    && !a
+                        .releases
+                        .iter()
+                        .map(|r| &r.sha256)
+                        .chain(a.mac_releases.iter().map(|r| &r.sha256))
+                        .any(|digest| {
+                            hex(digest)
+                                .ok()
+                                .and_then(|d| d.try_into().ok())
+                                .is_some_and(|d| !verdicts.blocks(Some(a.repo_id), &d))
+                        })
+                {
+                    return false;
+                }
+                let fields = format!(
+                    "{}/{} {} {} {} {} {}",
+                    a.owner,
+                    a.repo,
+                    a.name,
+                    a.title,
+                    a.description,
+                    a.language,
+                    a.topics.join(" ")
+                )
+                .to_lowercase();
+                query.split_whitespace().all(|word| fields.contains(word))
+            })
+            .collect();
+        hits.sort_by_key(|a| std::cmp::Reverse(a.stars));
+        hits.truncate(10);
+        hits
+    }
+
     pub fn status(&self, repo: u64, release: &Release) -> &'static str {
         let Ok(hash) =
             hex(&release.sha256).and_then(|x| x.try_into().map_err(|_| "Invalid digest"))
@@ -191,7 +348,9 @@ impl Catalogue {
         let verdicts = self.verdicts();
         if verdicts.blocks(Some(repo), &hash) {
             "Revoked"
-        } else if verdicts.reviewed(repo, &hash) {
+        } else if verdicts.reviewed(repo, &hash)
+            || self.approvals.contains(&review_record(repo, &hash))
+        {
             "Reviewed"
         } else {
             "Not reviewed"
@@ -221,6 +380,31 @@ mod tests {
         assert_eq!(release.caps, ["mic", "net"]);
         assert_eq!(doc.status(100, release), "Not reviewed");
         assert_eq!(doc.status(200, release), "Revoked");
+    }
+
+    #[test]
+    fn project_search_includes_source_only_matches_in_star_order() {
+        let mut doc = Catalogue::verify(
+            include_bytes!("../../../../store/tests/catalogue.json"),
+            &hex(include_str!("../../../../store/tests/signature.hex").trim()).unwrap(),
+            include_str!("../../../../store/tests/index.pub"),
+            include_str!("../../../../store/tests/verdict.pub"),
+        )
+        .unwrap();
+        doc.apps = (1..=12)
+            .map(|n| {
+                serde_json::from_value(json!({
+            "repo_id": n + 100, "owner_id": 42, "owner": "source", "repo": format!("meter-{n}"),
+            "name": format!("meter-{n}"), "title": "Sound meter", "description": "Decibel display",
+            "topics": ["audio"], "stars": n, "language": "Rust", "releases": []
+        })).unwrap()
+            })
+            .collect();
+        let hits = doc.search("SOUND  rust AUDIO decibel");
+        assert_eq!(hits.len(), 10);
+        assert_eq!(hits[0].repo, "meter-12");
+        assert_eq!(doc.search("source/meter-7").len(), 1);
+        assert!(doc.search("no-match").is_empty());
     }
 
     fn encode(data: &[u8]) -> String {
@@ -259,6 +443,20 @@ mod tests {
                 &vkey,
             )
         };
+        let delegate = Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap();
+        let grant = |mut doc: serde_json::Value| {
+            let body = hex(doc["verdicts"]["body"].as_str().unwrap()).unwrap();
+            let parent = ring::digest::digest(&ring::digest::SHA256, &body);
+            let cert = [b"VDA1".as_slice(), parent.as_ref(), delegate.public_key().as_ref()].concat();
+            let payload = [b"VRA1".as_slice(), parent.as_ref(), &review_record(9, &[22; 32])].concat();
+            doc["delegated"] = json!({
+                "key": encode(delegate.public_key().as_ref()),
+                "certificate": encode(offline.sign(&rng, &cert).unwrap().as_ref()),
+                "reviews": [{"repo_id":9, "sha256":"16".repeat(32), "tag":"v1"}],
+                "signature": encode(delegate.sign(&payload).as_ref())
+            });
+            doc
+        };
         let old = check(make(2, 2, true)).unwrap();
         assert!(old.accept(None, 1999).is_ok());
         assert!(old.stale(2000));
@@ -283,7 +481,9 @@ mod tests {
         assert!(check(bad).is_err());
         assert!(Catalogue::verify(b"{}", &[0; 64], &key, &vkey).is_err());
         let release = Release {
+            compatibility: None, policy_api: None, policy_sha256: None, update_policy: None,
             tag: "v1".into(),
+            published_at: String::new(),
             asset: "demo.elf".into(),
             url: String::new(),
             size: 3,
@@ -291,6 +491,20 @@ mod tests {
             caps: vec![],
             why: String::new(),
         };
+        let newer = Release { sha256: "16".repeat(32), ..release.clone() };
+        let doc = grant(make(1, 1, false));
+        let granted = check(doc.clone()).unwrap();
+        assert_eq!(granted.status(9, &newer), "Reviewed");
+        assert_eq!(granted.status(8, &newer), "Not reviewed");
+        assert_eq!(granted.status(9, &release), "Reviewed");
+        assert_eq!(check(grant(make(2, 2, true))).unwrap().status(9, &newer), "Revoked");
+        assert!(check(make(2, 1, false)).unwrap().accept(Some(&granted), 1500).is_err());
+        let mut replay = make(2, 2, false);
+        replay["delegated"] = doc["delegated"].clone();
+        assert!(check(replay).is_err());
+        let mut bad = doc;
+        bad["delegated"]["reviews"][0]["repo_id"] = json!(10);
+        assert!(check(bad).is_err());
         let clean = check(make(1, 1, false)).unwrap();
         assert_eq!(clean.status(9, &release), "Reviewed");
         assert_eq!(clean.status(8, &release), "Not reviewed");

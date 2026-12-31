@@ -47,6 +47,7 @@ enum CapabilityID: String, CaseIterable, Codable, Sendable {
     case uiTree = "ui.tree"
     case uiTap = "ui.tap"
     case uiRegionColor = "ui.region_color"
+    case appApi = "app.api"
     case uiMacSendChat = "ui.mac.send_chat"
     case uiMacWindowScreenshot = "ui.mac.window_screenshot"
     case twinStatus = "twin.status"
@@ -392,6 +393,33 @@ struct CapabilitySpec: Sendable {
     let summary: String
     let inputSchema: JSONSchemaValue
     let mutating: Bool
+    let allowsPhysicalTarget: Bool
+
+    init(
+        id: CapabilityID,
+        aiToolName: String,
+        httpMethod: String,
+        httpPath: String,
+        actionDiscriminator: String?,
+        lane: CapabilityLane,
+        audiences: Set<CapabilityAudience>,
+        summary: String,
+        inputSchema: JSONSchemaValue,
+        mutating: Bool,
+        allowsPhysicalTarget: Bool = false
+    ) {
+        self.id = id
+        self.aiToolName = aiToolName
+        self.httpMethod = httpMethod
+        self.httpPath = httpPath
+        self.actionDiscriminator = actionDiscriminator
+        self.lane = lane
+        self.audiences = audiences
+        self.summary = summary
+        self.inputSchema = inputSchema
+        self.mutating = mutating
+        self.allowsPhysicalTarget = allowsPhysicalTarget
+    }
 
     var httpRoute: (method: String, path: String, actionDiscriminator: String?) {
         (httpMethod, httpPath, actionDiscriminator)
@@ -680,6 +708,524 @@ struct InitfsListInput: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.base = ((try c.decodeIfPresent(String.self, forKey: .base)) ?? "active").lowercased()
+    }
+}
+
+struct AppAPIInput: Codable, Equatable, Sendable {
+    var action: String
+    var pid: UInt32?
+    var method: String?
+    var payloadText: String?
+    var payloadHex: String?
+
+    init(
+        action: String,
+        pid: UInt32? = nil,
+        method: String? = nil,
+        payloadText: String? = nil,
+        payloadHex: String? = nil
+    ) {
+        self.action = action
+        self.pid = pid
+        self.method = method
+        self.payloadText = payloadText
+        self.payloadHex = payloadHex
+    }
+}
+
+enum AppAPISessionBinding: Equatable, Sendable {
+    case preview(sessionID: UInt32)
+    case physical(phoneKey: String, linkEpoch: UInt64)
+    /// Recorded at call entry when the originally selected device had no live session.
+    /// Prevents a queued call from later binding to a fresh session that starts afterwards.
+    case unavailable(errorCode: String)
+}
+
+enum AppAPIDiscoverReply: Equatable, Sendable {
+    case ok(pid: UInt32, app: String, methods: [String])
+    case failed(errorCode: String)
+}
+
+enum AppAPICallStartReply: Equatable, Sendable {
+    case started(id: UInt64)
+    case failed(errorCode: String)
+}
+
+enum AppAPIResultReply: Equatable, Sendable {
+    case ok(payloadWire: String)
+    case pending
+    case failed(errorCode: String)
+}
+
+/// Transport-independent bridge for `violet::app_api` (`docs/app-api.md`, #315).
+/// Implemented for both Preview VSHM (208-byte request limit) and the paired
+/// physical phone channel (1,024-byte request limit).
+protocol AppAPITransport: Sendable {
+    var maxRequestBytes: Int { get }
+    func isOwnerValid() async -> Bool
+    func discover() async throws -> AppAPIDiscoverReply
+    func startCall(pid: UInt32, method: String, payloadWire: String) async throws -> AppAPICallStartReply
+    func pollResult(id: UInt64) async throws -> AppAPIResultReply
+    func cancel(id: UInt64) async
+}
+
+/// Wire validation, payload encoding/decoding, and response parsing shared across
+/// Preview VSHM text replies and paired physical-phone JSON replies.
+enum AppAPIWire {
+    static let maxPhonePayloadBytes = 1024
+    static let maxPreviewPayloadBytes = 208
+    static let defaultTimeoutNs: UInt64 = 10_000_000_000
+    static let defaultPollIntervalNs: UInt64 = 25_000_000
+
+    static func isValidMethod(_ method: String) -> Bool {
+        guard !method.isEmpty, method.utf8.count <= 32 else { return false }
+        return method.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39)
+                || (b >= 0x41 && b <= 0x5A)
+                || (b >= 0x61 && b <= 0x7A)
+                || b == 0x2E || b == 0x5F || b == 0x2D
+        }
+    }
+
+    static func encodeRequestPayload(
+        payloadText: String?,
+        payloadHex: String?,
+        maxBytes: Int
+    ) throws -> String {
+        if payloadText != nil && payloadHex != nil {
+            throw CapabilityError.invalidArgument("Provide either 'payloadText' or 'payloadHex', not both.")
+        }
+        if let text = payloadText {
+            let bytes = Data(text.utf8)
+            guard bytes.count <= maxBytes else {
+                throw CapabilityError.payloadTooLarge("Payload exceeds the \(maxBytes)-byte app_api request limit.")
+            }
+            if bytes.isEmpty { return "-" }
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        if let rawHex = payloadHex {
+            if rawHex == "-" || rawHex.isEmpty { return "-" }
+            let maxHex = maxBytes * 2
+            guard rawHex.utf8.count <= maxHex else {
+                throw CapabilityError.payloadTooLarge("Hex payload exceeds the \(maxBytes)-byte app_api request limit.")
+            }
+            guard rawHex.utf8.count % 2 == 0,
+                  rawHex.utf8.allSatisfy({ b in
+                      (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+                  }) else {
+                throw CapabilityError.invalidArgument("Invalid 'payloadHex': expected even-length ASCII hex or '-'.")
+            }
+            return rawHex.lowercased()
+        }
+        return "-"
+    }
+
+    static func decodeReplyPayload(_ raw: String) -> (hex: String, bytes: Data, text: String?)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "-" || trimmed.isEmpty {
+            return ("", Data(), "")
+        }
+        let utf8 = Array(trimmed.utf8)
+        guard utf8.count % 2 == 0 else { return nil }
+        var bytes = Data(capacity: utf8.count / 2)
+        func nibble(_ b: UInt8) -> UInt8? {
+            if b >= 0x30 && b <= 0x39 { return b - 0x30 }
+            if b >= 0x41 && b <= 0x46 { return b - 0x41 + 10 }
+            if b >= 0x61 && b <= 0x66 { return b - 0x61 + 10 }
+            return nil
+        }
+        var i = 0
+        while i < utf8.count {
+            guard let hi = nibble(utf8[i]), let lo = nibble(utf8[i + 1]) else { return nil }
+            bytes.append((hi << 4) | lo)
+            i += 2
+        }
+        return (trimmed.lowercased(), bytes, String(data: bytes, encoding: .utf8))
+    }
+
+    // MARK: VSHM line parsers (Preview)
+
+    static func parseShmDiscover(_ raw: String) -> AppAPIDiscoverReply {
+        let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isWhitespace).map(String.init)
+        guard let head = parts.first else { return .failed(errorCode: "invalid_response") }
+        if head == "ok", parts.count >= 3, let pid = UInt32(parts[1]), pid > 0 {
+            return .ok(pid: pid, app: parts[2], methods: Array(parts.dropFirst(3)))
+        }
+        if head == "error" {
+            let code = parts.dropFirst().joined(separator: " ")
+            return .failed(errorCode: code.isEmpty ? "unavailable" : code)
+        }
+        return .failed(errorCode: "invalid_response")
+    }
+
+    static func parseShmCall(_ raw: String) -> AppAPICallStartReply {
+        let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isWhitespace).map(String.init)
+        guard let head = parts.first else { return .failed(errorCode: "invalid_response") }
+        if head == "ok", parts.count == 2, let id = UInt64(parts[1]), id > 0 {
+            return .started(id: id)
+        }
+        if head == "error" {
+            let code = parts.dropFirst().joined(separator: " ")
+            return .failed(errorCode: code.isEmpty ? "unavailable" : code)
+        }
+        return .failed(errorCode: "invalid_response")
+    }
+
+    static func parseShmResult(_ raw: String) -> AppAPIResultReply {
+        let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(maxSplits: 1, whereSeparator: \.isWhitespace).map(String.init)
+        guard let head = parts.first else { return .failed(errorCode: "invalid_response") }
+        if head == "pending" { return .pending }
+        if head == "ok" {
+            let token = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : "-"
+            return .ok(payloadWire: token.isEmpty ? "-" : token)
+        }
+        if head == "error" {
+            let code = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : "unavailable"
+            return .failed(errorCode: code.isEmpty ? "unavailable" : code)
+        }
+        return .failed(errorCode: "invalid_response")
+    }
+
+    // MARK: Paired physical phone JSON parsers (`apps/open/agent/src/control.rs`)
+
+    private static func phoneErrorCode(_ obj: [String: Any]) -> String {
+        let status = (obj["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if status == "offline" || status == "timeout" || status == "cancelled" { return status }
+        if let code = (obj["errorCode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
+            return code
+        }
+        return status.isEmpty ? "unavailable" : status
+    }
+
+    static func parsePhoneDiscover(_ obj: [String: Any]) -> AppAPIDiscoverReply {
+        guard (obj["status"] as? String) == "ok" else {
+            return .failed(errorCode: phoneErrorCode(obj))
+        }
+        guard let pidNum = (obj["pid"] as? NSNumber)?.uint64Value,
+              let pid = UInt32(exactly: pidNum), pid > 0,
+              let app = obj["app"] as? String, !app.isEmpty,
+              let methods = obj["methods"] as? [String] else {
+            return .failed(errorCode: "invalid_response")
+        }
+        return .ok(pid: pid, app: app, methods: methods)
+    }
+
+    static func parsePhoneCall(_ obj: [String: Any]) -> AppAPICallStartReply {
+        guard (obj["status"] as? String) == "ok" else {
+            return .failed(errorCode: phoneErrorCode(obj))
+        }
+        guard let id = (obj["id"] as? NSNumber)?.uint64Value, id > 0 else {
+            return .failed(errorCode: "invalid_response")
+        }
+        return .started(id: id)
+    }
+
+    static func parsePhoneResult(_ obj: [String: Any]) -> AppAPIResultReply {
+        let status = obj["status"] as? String ?? ""
+        if status == "pending" { return .pending }
+        if status == "ok" {
+            let token = (obj["payload"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "-"
+            return .ok(payloadWire: token.isEmpty ? "-" : token)
+        }
+        return .failed(errorCode: phoneErrorCode(obj))
+    }
+}
+
+/// Target-agnostic executor for the single `app_api` tool (`discover` and `call`).
+/// Keeps async waiting, full-lifetime device-session binding, and internal cancellation out of the agent contract.
+enum AppAPIExecutor {
+    private enum BoundedOutcome<T: Sendable>: Sendable {
+        case completed(T)
+        case failed(Error)
+        case cancelled
+        case timedOut
+    }
+
+    private final class BoundedGate<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resolved = false
+        private var continuation: CheckedContinuation<BoundedOutcome<T>, Never>?
+        private var pending: BoundedOutcome<T>?
+        private var timerTask: Task<Void, Never>?
+
+        func attach(
+            continuation: CheckedContinuation<BoundedOutcome<T>, Never>,
+            timer: Task<Void, Never>?
+        ) {
+            lock.lock()
+            if let pending {
+                self.pending = nil
+                lock.unlock()
+                timer?.cancel()
+                continuation.resume(returning: pending)
+                return
+            }
+            self.continuation = continuation
+            self.timerTask = timer
+            lock.unlock()
+        }
+
+        @discardableResult
+        func resolve(_ outcome: BoundedOutcome<T>) -> Bool {
+            lock.lock()
+            if resolved {
+                lock.unlock()
+                return false
+            }
+            resolved = true
+            let cont = continuation
+            let timer = timerTask
+            continuation = nil
+            timerTask = nil
+            if cont == nil {
+                pending = outcome
+            }
+            lock.unlock()
+            timer?.cancel()
+            cont?.resume(returning: outcome)
+            return true
+        }
+    }
+
+    private static func remainingNs(until deadline: UInt64) -> UInt64 {
+        let now = DispatchTime.now().uptimeNanoseconds
+        return now >= deadline ? 0 : (deadline &- now)
+    }
+
+    /// Runs `operation` bounded by Swift `Task` cancellation and `deadline`.
+    /// If the caller exits early on cancellation or expiry while `operation` is still in flight,
+    /// `onLateSuccess` runs when `operation` finishes so any late-created pending request is cancelled immediately.
+    private static func awaitBounded<T: Sendable>(
+        deadline: UInt64,
+        operation: @escaping @Sendable () async throws -> T,
+        onLateSuccess: (@Sendable (T) async -> Void)? = nil
+    ) async -> BoundedOutcome<T> {
+        if Task.isCancelled { return .cancelled }
+        let rem = remainingNs(until: deadline)
+        if rem == 0 { return .timedOut }
+
+        let gate = BoundedGate<T>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<BoundedOutcome<T>, Never>) in
+                if Task.isCancelled {
+                    gate.resolve(.cancelled)
+                }
+                let nowRem = remainingNs(until: deadline)
+                if nowRem == 0 {
+                    gate.resolve(.timedOut)
+                }
+                let timer = Task.detached(priority: .userInitiated) {
+                    try? await Task.sleep(nanoseconds: max(1, nowRem))
+                    gate.resolve(.timedOut)
+                }
+                gate.attach(continuation: cont, timer: timer)
+                Task.detached(priority: .userInitiated) {
+                    do {
+                        let value = try await operation()
+                        if !gate.resolve(.completed(value)), let onLateSuccess {
+                            await onLateSuccess(value)
+                        }
+                    } catch is CancellationError {
+                        gate.resolve(.cancelled)
+                    } catch {
+                        gate.resolve(.failed(error))
+                    }
+                }
+            }
+        } onCancel: {
+            gate.resolve(.cancelled)
+        }
+    }
+
+    static func execute(
+        input: AppAPIInput,
+        transport: any AppAPITransport,
+        timeoutNs: UInt64 = AppAPIWire.defaultTimeoutNs,
+        pollIntervalNs: UInt64 = AppAPIWire.defaultPollIntervalNs,
+        deadlineUptimeNs: UInt64? = nil
+    ) async throws -> [String: Any] {
+        let deadline = deadlineUptimeNs ?? (DispatchTime.now().uptimeNanoseconds &+ timeoutNs)
+        let action = input.action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch action {
+        case "discover":
+            guard input.pid == nil, input.method == nil, input.payloadText == nil, input.payloadHex == nil else {
+                throw CapabilityError.invalidArgument("action='discover' does not accept pid, method, or payload parameters.")
+            }
+            if Task.isCancelled {
+                return ["ok": false, "status": "failed", "errorCode": "cancelled"]
+            }
+            if remainingNs(until: deadline) == 0 {
+                return ["ok": false, "status": "failed", "errorCode": "timeout"]
+            }
+            guard await transport.isOwnerValid() else {
+                return ["ok": false, "status": "failed", "errorCode": "disconnected"]
+            }
+            let discoverOutcome = await awaitBounded(deadline: deadline) {
+                try await transport.discover()
+            }
+            switch discoverOutcome {
+            case .cancelled:
+                return ["ok": false, "status": "failed", "errorCode": "cancelled"]
+            case .timedOut:
+                return ["ok": false, "status": "failed", "errorCode": "timeout"]
+            case let .failed(err):
+                throw err
+            case let .completed(reply):
+                if Task.isCancelled {
+                    return ["ok": false, "status": "failed", "errorCode": "cancelled"]
+                }
+                guard await transport.isOwnerValid() else {
+                    return ["ok": false, "status": "failed", "errorCode": "disconnected"]
+                }
+                switch reply {
+                case let .ok(pid, app, methods):
+                    return [
+                        "ok": true,
+                        "status": "ok",
+                        "pid": Int(pid),
+                        "app": app,
+                        "methods": methods,
+                    ]
+                case let .failed(errorCode):
+                    return ["ok": false, "status": "failed", "errorCode": errorCode]
+                }
+            }
+
+        case "call":
+            guard let pid = input.pid, pid > 0 else {
+                throw CapabilityError.invalidArgument("action='call' requires a positive integer 'pid'.")
+            }
+            guard let method = input.method, AppAPIWire.isValidMethod(method) else {
+                throw CapabilityError.invalidArgument("action='call' requires a valid 'method' (1..32 ASCII [A-Za-z0-9._-]).")
+            }
+            let wirePayload = try AppAPIWire.encodeRequestPayload(
+                payloadText: input.payloadText,
+                payloadHex: input.payloadHex,
+                maxBytes: transport.maxRequestBytes
+            )
+            if Task.isCancelled {
+                return ["ok": false, "status": "failed", "errorCode": "cancelled"]
+            }
+            if remainingNs(until: deadline) == 0 {
+                return ["ok": false, "status": "failed", "errorCode": "timeout"]
+            }
+            guard await transport.isOwnerValid() else {
+                return ["ok": false, "status": "failed", "errorCode": "disconnected"]
+            }
+
+            let startOutcome = await awaitBounded(
+                deadline: deadline,
+                operation: {
+                    try await transport.startCall(pid: pid, method: method, payloadWire: wirePayload)
+                },
+                onLateSuccess: { lateReply in
+                    if case let .started(lateID) = lateReply {
+                        await transport.cancel(id: lateID)
+                    }
+                }
+            )
+            let reqID: UInt64
+            switch startOutcome {
+            case .cancelled:
+                return ["ok": false, "status": "failed", "errorCode": "cancelled"]
+            case .timedOut:
+                return ["ok": false, "status": "failed", "errorCode": "timeout"]
+            case let .failed(err):
+                throw err
+            case let .completed(.failed(errorCode)):
+                return ["ok": false, "status": "failed", "errorCode": errorCode]
+            case let .completed(.started(id)):
+                reqID = id
+            }
+
+            func cancelInFlight() async {
+                await Task.detached(priority: .userInitiated) {
+                    await transport.cancel(id: reqID)
+                }.value
+            }
+
+            while true {
+                if Task.isCancelled {
+                    await cancelInFlight()
+                    return ["ok": false, "status": "failed", "errorCode": "cancelled"]
+                }
+                if remainingNs(until: deadline) == 0 {
+                    await cancelInFlight()
+                    return ["ok": false, "status": "failed", "errorCode": "timeout"]
+                }
+                guard await transport.isOwnerValid() else {
+                    await cancelInFlight()
+                    return ["ok": false, "status": "failed", "errorCode": "disconnected"]
+                }
+
+                let pollOutcome = await awaitBounded(deadline: deadline) {
+                    try await transport.pollResult(id: reqID)
+                }
+                let reply: AppAPIResultReply
+                switch pollOutcome {
+                case .cancelled:
+                    await cancelInFlight()
+                    return ["ok": false, "status": "failed", "errorCode": "cancelled"]
+                case .timedOut:
+                    await cancelInFlight()
+                    return ["ok": false, "status": "failed", "errorCode": "timeout"]
+                case let .failed(err):
+                    await cancelInFlight()
+                    throw err
+                case let .completed(r):
+                    reply = r
+                }
+
+                switch reply {
+                case let .ok(payloadWire):
+                    if Task.isCancelled {
+                        return ["ok": false, "status": "failed", "errorCode": "cancelled"]
+                    }
+                    guard await transport.isOwnerValid() else {
+                        return ["ok": false, "status": "failed", "errorCode": "disconnected"]
+                    }
+                    guard let decoded = AppAPIWire.decodeReplyPayload(payloadWire) else {
+                        return ["ok": false, "status": "failed", "errorCode": "invalid_response"]
+                    }
+                    var out: [String: Any] = [
+                        "ok": true,
+                        "status": "ok",
+                        "pid": Int(pid),
+                        "method": method,
+                        "payload": payloadWire,
+                        "payloadHex": decoded.hex,
+                        "bytes": decoded.bytes.count,
+                    ]
+                    if let text = decoded.text {
+                        out["payloadText"] = text
+                    }
+                    return out
+                case let .failed(errorCode):
+                    if errorCode == "timeout" || errorCode == "cancelled" {
+                        await cancelInFlight()
+                    }
+                    return ["ok": false, "status": "failed", "errorCode": errorCode]
+                case .pending:
+                    let rem = remainingNs(until: deadline)
+                    if rem == 0 {
+                        await cancelInFlight()
+                        return ["ok": false, "status": "failed", "errorCode": "timeout"]
+                    }
+                    do {
+                        try await Task.sleep(nanoseconds: min(pollIntervalNs, rem))
+                    } catch {
+                        await cancelInFlight()
+                        return ["ok": false, "status": "failed", "errorCode": "cancelled"]
+                    }
+                }
+            }
+
+        default:
+            throw CapabilityError.invalidArgument("Unsupported app_api action '\(input.action)'. Expected 'discover' or 'call'.")
+        }
     }
 }
 
@@ -1554,6 +2100,28 @@ enum CapabilityCatalog {
                 ]
             ),
             mutating: false
+        ),
+        CapabilitySpec(
+            id: .appApi,
+            aiToolName: "app_api",
+            httpMethod: "POST",
+            httpPath: "/v1/app-api",
+            actionDiscriminator: nil,
+            lane: .inputPower,
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
+            summary: "Discover or invoke an app-owned violet::app_api operation on the live foreground app of the selected device.",
+            inputSchema: .object(
+                properties: [
+                    "action": .string(description: "'discover' to inspect foreground app methods, or 'call' to invoke one and return its result.", enumValues: ["discover", "call"]),
+                    "pid": .integer(description: "Live foreground process ID from action='discover' (required for action='call')", minimum: 1),
+                    "method": .string(description: "Advertised method name ([A-Za-z0-9._-], 1..32 chars; required for action='call')"),
+                    "payloadText": .string(description: "Optional UTF-8 text payload for action='call' (mutually exclusive with payloadHex)"),
+                    "payloadHex": .string(description: "Optional hex-encoded payload bytes or '-' for empty for action='call' (mutually exclusive with payloadText)"),
+                ],
+                required: ["action"]
+            ),
+            mutating: true,
+            allowsPhysicalTarget: true
         ),
         CapabilitySpec(
             id: .uiMacSendChat,

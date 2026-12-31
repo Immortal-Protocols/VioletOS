@@ -121,7 +121,6 @@ fn key_call(op: u32, data: &[u8]) -> Option<super::super::sysui::Info> {
             match k.seal {
                 1 => log!("/data: metadata checked against the integrity record"),
                 2 => log!("/data: integrity record made (none was there)"),
-                3 => log!("/data: integrity record made again: a build without integrity wrote /data since"),
                 _ => {}
             }
             Some(info(&k))

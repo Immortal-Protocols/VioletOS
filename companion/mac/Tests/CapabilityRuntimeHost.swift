@@ -18,6 +18,7 @@ enum CapabilityRuntimeHost {
 
     static func main() async throws {
         try testCatalogAndAudiences()
+        try await testTargetAgnosticAppAPIExecutor()
         try testPathValidator()
         try testPreviewBundleInstall()
         try await testLiveControlServerAndConcurrencyStress()
@@ -81,6 +82,7 @@ enum CapabilityRuntimeHost {
             "emulator_ui_tree",
             "emulator_ui_tap",
             "emulator_ui_region_color",
+            "app_api",
             "emulator_logs",
             "emulator_apps_list",
             "emulator_apps_launch",
@@ -118,6 +120,18 @@ enum CapabilityRuntimeHost {
             try check(schema?["type"] as? String == "object", "Tool schema must be JSON object")
         }
 
+        // Verify single target-agnostic `app_api` tool schema (no separate result/cancel tools or Preview naming).
+        let appAPITools = macTools.filter { ($0["name"] as? String)?.contains("app_api") == true }
+        try check(appAPITools.count == 1 && appAPITools[0]["name"] as? String == "app_api",
+                  "Expected exactly one target-agnostic 'app_api' tool, got \(appAPITools.compactMap { $0["name"] as? String })")
+        let appAPISchema = appAPITools[0]["inputSchema"] as? [String: Any]
+        let appAPIProps = appAPISchema?["properties"] as? [String: Any]
+        let actionProp = appAPIProps?["action"] as? [String: Any]
+        try check((actionProp?["enum"] as? [String]) == ["discover", "call"], "app_api action enum must be [discover, call]")
+        try check(appAPIProps?["id"] == nil && appAPIProps?["waitMs"] == nil, "app_api must not expose pending request IDs or polling knobs")
+        try check(CapabilityCatalog.spec(for: .appApi).allowsPhysicalTarget, "app.api must allow physical phone targets")
+        try check(!CapabilityCatalog.spec(for: .status).allowsPhysicalTarget, "emulator status must remain emulator-only")
+
         // Verify error rendering parity.
         let err = CapabilityError.forbidden("denied")
         try check(err.httpStatus == 403, "forbidden must map to 403")
@@ -126,6 +140,323 @@ enum CapabilityRuntimeHost {
         try check(broken.httpStatus == 422 && broken.code == "build_failed", "an app that does not build is not an internal error")
         let ai = err.aiToolPayload()
         try check(ai["success"] as? Bool == false, "aiToolPayload success must be false")
+    }
+
+    private final class FakePreviewAppAPITransport: AppAPITransport, @unchecked Sendable {
+        let maxRequestBytes = AppAPIWire.maxPreviewPayloadBytes
+        private let lock = NSLock()
+        var ownerValid = true
+        var discoverRaw = "ok 7 calculator value clear\n"
+        var startRaw = "ok 11\n"
+        var pollReplies: [String] = ["pending\n", "pending\n", "ok 3432\n"]
+        var cancelledIDs: [UInt64] = []
+        var startedCalls: [(UInt32, String, String)] = []
+        var startDelayNs: UInt64 = 0
+        var pollDelayNs: UInt64 = 0
+        var onPoll: ((Int) -> Void)?
+        private var pollIndex = 0
+
+        func isOwnerValid() async -> Bool {
+            lock.withLock { ownerValid }
+        }
+
+        func discover() async throws -> AppAPIDiscoverReply {
+            let raw = lock.withLock { discoverRaw }
+            return AppAPIWire.parseShmDiscover(raw)
+        }
+
+        func startCall(pid: UInt32, method: String, payloadWire: String) async throws -> AppAPICallStartReply {
+            let (raw, delay) = lock.withLock { () -> (String, UInt64) in
+                startedCalls.append((pid, method, payloadWire))
+                return (startRaw, startDelayNs)
+            }
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            return AppAPIWire.parseShmCall(raw)
+        }
+
+        func pollResult(id: UInt64) async throws -> AppAPIResultReply {
+            let (idx, raw, hook, delay) = lock.withLock { () -> (Int, String, ((Int) -> Void)?, UInt64) in
+                let i = pollIndex
+                pollIndex += 1
+                let r = i < pollReplies.count ? pollReplies[i] : (pollReplies.last ?? "pending\n")
+                return (i, r, onPoll, pollDelayNs)
+            }
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            hook?(idx)
+            return AppAPIWire.parseShmResult(raw)
+        }
+
+        func cancel(id: UInt64) async {
+            lock.withLock { cancelledIDs.append(id) }
+        }
+
+        func snapshotCancelled() -> [UInt64] {
+            lock.withLock { cancelledIDs }
+        }
+
+        func snapshotStartedCount() -> Int {
+            lock.withLock { startedCalls.count }
+        }
+    }
+
+    private final class FakePhysicalPhoneAppAPITransport: AppAPITransport, @unchecked Sendable {
+        let maxRequestBytes = AppAPIWire.maxPhonePayloadBytes
+        private let lock = NSLock()
+        var ownerValid = true
+        var discoverJSON: [String: Any] = ["status": "ok", "pid": 9, "app": "chess", "methods": ["state", "move"]]
+        var startJSON: [String: Any] = ["status": "ok", "id": 5]
+        var pollJSONs: [[String: Any]] = [["status": "pending"], ["status": "ok", "payload": "6f6b"]]
+        var cancelledIDs: [UInt64] = []
+        var startedPayloads: [String] = []
+        var startDelayNs: UInt64 = 0
+        private var pollIndex = 0
+
+        func isOwnerValid() async -> Bool {
+            lock.withLock { ownerValid }
+        }
+
+        func discover() async throws -> AppAPIDiscoverReply {
+            let obj = lock.withLock { discoverJSON }
+            return AppAPIWire.parsePhoneDiscover(obj)
+        }
+
+        func startCall(pid: UInt32, method: String, payloadWire: String) async throws -> AppAPICallStartReply {
+            let (obj, delay) = lock.withLock { () -> ([String: Any], UInt64) in
+                startedPayloads.append(payloadWire)
+                return (startJSON, startDelayNs)
+            }
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            return AppAPIWire.parsePhoneCall(obj)
+        }
+
+        func pollResult(id: UInt64) async throws -> AppAPIResultReply {
+            let obj = lock.withLock { () -> [String: Any] in
+                let idx = pollIndex
+                pollIndex += 1
+                return idx < pollJSONs.count ? pollJSONs[idx] : (pollJSONs.last ?? ["status": "pending"])
+            }
+            return AppAPIWire.parsePhoneResult(obj)
+        }
+
+        func cancel(id: UInt64) async {
+            lock.withLock { cancelledIDs.append(id) }
+        }
+
+        func snapshotCancelled() -> [UInt64] {
+            lock.withLock { cancelledIDs }
+        }
+    }
+
+    private static func testTargetAgnosticAppAPIExecutor() async throws {
+        // 1. Preview VSHM path: discover + async call polling hides request IDs and pending states.
+        let preview = FakePreviewAppAPITransport()
+        let disc = try await AppAPIExecutor.execute(input: AppAPIInput(action: "discover"), transport: preview)
+        try check(disc["ok"] as? Bool == true && disc["pid"] as? Int == 7 && disc["app"] as? String == "calculator"
+                  && (disc["methods"] as? [String]) == ["value", "clear"], "Preview discover mismatch")
+        try check(disc["transport"] == nil, "Preview transport details must stay invisible to the agent")
+
+        let callRes = try await AppAPIExecutor.execute(
+            input: AppAPIInput(action: "call", pid: 7, method: "value"),
+            transport: preview,
+            timeoutNs: 1_000_000_000,
+            pollIntervalNs: 5_000_000
+        )
+        try check(callRes["ok"] as? Bool == true && callRes["status"] as? String == "ok"
+                  && callRes["payloadHex"] as? String == "3432" && callRes["payloadText"] as? String == "42",
+                  "Preview async call should resolve final decoded payload directly")
+        try check(callRes["id"] == nil && callRes["transport"] == nil, "Agent must not see internal request IDs or transport")
+
+        // Preview enforces 208-byte request bound (208 succeeds, 209 fails with 413).
+        let previewMax = FakePreviewAppAPITransport()
+        previewMax.pollReplies = ["ok -\n"]
+        let ok208 = try await AppAPIExecutor.execute(
+            input: AppAPIInput(action: "call", pid: 7, method: "echo", payloadText: String(repeating: "a", count: 208)),
+            transport: previewMax
+        )
+        try check(ok208["ok"] as? Bool == true && ok208["bytes"] as? Int == 0, "208-byte Preview payload must succeed")
+        var previewTooBig = false
+        do {
+            _ = try await AppAPIExecutor.execute(
+                input: AppAPIInput(action: "call", pid: 7, method: "echo", payloadText: String(repeating: "a", count: 209)),
+                transport: previewMax
+            )
+        } catch let err as CapabilityError {
+            previewTooBig = (err.httpStatus == 413)
+        }
+        try check(previewTooBig, "209-byte Preview payload must fail with 413")
+
+        // 2. Physical phone paired-Agent path: same schema, 1024-byte bound, binary + UTF-8 replies.
+        let phone = FakePhysicalPhoneAppAPITransport()
+        let phoneDisc = try await AppAPIExecutor.execute(input: AppAPIInput(action: "discover"), transport: phone)
+        try check(phoneDisc["ok"] as? Bool == true && phoneDisc["pid"] as? Int == 9 && phoneDisc["app"] as? String == "chess"
+                  && (phoneDisc["methods"] as? [String]) == ["state", "move"], "Physical phone discover mismatch")
+        let phoneCall = try await AppAPIExecutor.execute(
+            input: AppAPIInput(action: "call", pid: 9, method: "move", payloadText: String(repeating: "e", count: 1024)),
+            transport: phone,
+            timeoutNs: 1_000_000_000,
+            pollIntervalNs: 5_000_000
+        )
+        try check(phoneCall["ok"] as? Bool == true && phoneCall["payloadText"] as? String == "ok" && phoneCall["id"] == nil,
+                  "Physical phone 1024-byte call must resolve directly without exposing request ID")
+
+        var phoneTooBig = false
+        do {
+            _ = try await AppAPIExecutor.execute(
+                input: AppAPIInput(action: "call", pid: 9, method: "move", payloadText: String(repeating: "e", count: 1025)),
+                transport: phone
+            )
+        } catch let err as CapabilityError {
+            phoneTooBig = (err.httpStatus == 413)
+        }
+        try check(phoneTooBig, "1025-byte physical phone payload must fail with 413")
+
+        // Non-UTF-8 binary reply omits payloadText while preserving payloadHex and byte length.
+        let phoneBin = FakePhysicalPhoneAppAPITransport()
+        phoneBin.pollJSONs = [["status": "ok", "payload": "fffe"]]
+        let binRes = try await AppAPIExecutor.execute(
+            input: AppAPIInput(action: "call", pid: 9, method: "state", payloadHex: "0A1B"),
+            transport: phoneBin
+        )
+        try check(binRes["ok"] as? Bool == true && binRes["payloadHex"] as? String == "fffe"
+                  && binRes["payloadText"] == nil && binRes["bytes"] as? Int == 2, "Binary reply decoding mismatch")
+
+        // 3. Internal timeout automatically cancels the in-flight request ID.
+        let slow = FakePreviewAppAPITransport()
+        slow.startRaw = "ok 77\n"
+        slow.pollReplies = ["pending\n"]
+        let timedOut = try await AppAPIExecutor.execute(
+            input: AppAPIInput(action: "call", pid: 7, method: "value"),
+            transport: slow,
+            timeoutNs: 40_000_000,
+            pollIntervalNs: 10_000_000
+        )
+        try check(timedOut["ok"] as? Bool == false && timedOut["errorCode"] as? String == "timeout", "Timeout should return failed/timeout")
+        try check(slow.cancelledIDs == [77], "Timed-out call must internally cancel request 77, got \(slow.cancelledIDs)")
+
+        // 4. Request ownership loss (session rotation / disconnect) cancels and stops polling.
+        let rotated = FakePreviewAppAPITransport()
+        rotated.startRaw = "ok 88\n"
+        rotated.pollReplies = ["pending\n"]
+        rotated.onPoll = { idx in if idx == 0 { rotated.ownerValid = false } }
+        let lostOwner = try await AppAPIExecutor.execute(
+            input: AppAPIInput(action: "call", pid: 7, method: "value"),
+            transport: rotated,
+            timeoutNs: 1_000_000_000,
+            pollIntervalNs: 5_000_000
+        )
+        try check(lostOwner["ok"] as? Bool == false && lostOwner["errorCode"] as? String == "disconnected", "Lost owner must return disconnected")
+        try check(rotated.cancelledIDs == [88], "Lost owner must attempt internal cancel of request 88")
+
+        // 5. Swift Task cancellation cancels the in-flight request internally.
+        let cancelTransport = FakePhysicalPhoneAppAPITransport()
+        cancelTransport.startJSON = ["status": "ok", "id": 99]
+        cancelTransport.pollJSONs = [["status": "pending"]]
+        let inFlight = Task { () -> [String: Any] in
+            (try? await AppAPIExecutor.execute(
+                input: AppAPIInput(action: "call", pid: 9, method: "state"),
+                transport: cancelTransport,
+                timeoutNs: 5_000_000_000,
+                pollIntervalNs: 20_000_000
+            )) ?? [:]
+        }
+        try? await Task.sleep(nanoseconds: 45_000_000)
+        inFlight.cancel()
+        let cancelledOut = await inFlight.value
+        try check(cancelledOut["ok"] as? Bool == false && cancelledOut["errorCode"] as? String == "cancelled", "Cancelled task must return cancelled")
+        try check(cancelTransport.cancelledIDs == [99], "Cancelled task must internally cancel request 99")
+
+        // 6. Late startCall completion after expiry or cancellation must auto-cancel the late request ID.
+        let lateExpiry = FakePreviewAppAPITransport()
+        lateExpiry.startRaw = "ok 555\n"
+        lateExpiry.startDelayNs = 110_000_000
+        let tStartExp = DispatchTime.now().uptimeNanoseconds
+        let lateExpRes = try await AppAPIExecutor.execute(
+            input: AppAPIInput(action: "call", pid: 7, method: "value"),
+            transport: lateExpiry,
+            timeoutNs: 30_000_000,
+            pollIntervalNs: 10_000_000
+        )
+        let expElapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- tStartExp) / 1_000_000.0
+        try check(lateExpRes["ok"] as? Bool == false && lateExpRes["errorCode"] as? String == "timeout",
+                  "Slow startCall past deadline must return timeout")
+        try check(expElapsedMs < 95.0, "Expired startCall must not block until slow reply returns, elapsed=\(expElapsedMs)ms")
+        try? await Task.sleep(nanoseconds: 140_000_000)
+        try check(lateExpiry.snapshotCancelled() == [555],
+                  "Late startCall reply after expiry must automatically cancel request 555, got \(lateExpiry.snapshotCancelled())")
+
+        let lateCancel = FakePhysicalPhoneAppAPITransport()
+        lateCancel.startJSON = ["status": "ok", "id": 556]
+        lateCancel.startDelayNs = 110_000_000
+        let cancelStartTask = Task { () -> [String: Any] in
+            (try? await AppAPIExecutor.execute(
+                input: AppAPIInput(action: "call", pid: 9, method: "state"),
+                transport: lateCancel,
+                timeoutNs: 5_000_000_000,
+                pollIntervalNs: 10_000_000
+            )) ?? [:]
+        }
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        cancelStartTask.cancel()
+        let lateCancelRes = await cancelStartTask.value
+        try check(lateCancelRes["ok"] as? Bool == false && lateCancelRes["errorCode"] as? String == "cancelled",
+                  "Cancelled startCall must return cancelled immediately")
+        try? await Task.sleep(nanoseconds: 140_000_000)
+        try check(lateCancel.snapshotCancelled() == [556],
+                  "Late startCall reply after cancellation must automatically cancel request 556, got \(lateCancel.snapshotCancelled())")
+
+        // 7. Slow pollResult past deadline must exit promptly and cancel the pending request ID.
+        let slowPoll = FakePreviewAppAPITransport()
+        slowPoll.startRaw = "ok 557\n"
+        slowPoll.pollReplies = ["pending\n"]
+        slowPoll.pollDelayNs = 400_000_000
+        let tPoll0 = DispatchTime.now().uptimeNanoseconds
+        let slowPollRes = try await AppAPIExecutor.execute(
+            input: AppAPIInput(action: "call", pid: 7, method: "value"),
+            transport: slowPoll,
+            timeoutNs: 35_000_000,
+            pollIntervalNs: 10_000_000
+        )
+        let slowPollMs = Double(DispatchTime.now().uptimeNanoseconds &- tPoll0) / 1_000_000.0
+        try check(slowPollRes["ok"] as? Bool == false && slowPollRes["errorCode"] as? String == "timeout",
+                  "Slow pollResult past deadline must return timeout")
+        try check(slowPollMs < 200.0, "Slow pollResult must not overshoot deadline, elapsed=\(slowPollMs)ms")
+        try check(slowPoll.snapshotCancelled() == [557], "Timed-out slow pollResult must cancel request 557")
+
+        // 8. Already-expired deadline before startCall must never start a request.
+        let preExpired = FakePreviewAppAPITransport()
+        let pastDeadline = DispatchTime.now().uptimeNanoseconds &- 1_000_000
+        let preExpRes = try await AppAPIExecutor.execute(
+            input: AppAPIInput(action: "call", pid: 7, method: "value"),
+            transport: preExpired,
+            deadlineUptimeNs: pastDeadline
+        )
+        try check(preExpRes["ok"] as? Bool == false && preExpRes["errorCode"] as? String == "timeout",
+                  "Pre-expired call must return timeout")
+        try check(preExpired.snapshotStartedCount() == 0, "Pre-expired call must never start a device request")
+
+        // 9. Invalid action, invalid method, mutually exclusive payloads, and extra discover args fail closed.
+        for bad in [
+            AppAPIInput(action: "result"),
+            AppAPIInput(action: "cancel"),
+            AppAPIInput(action: "discover", pid: 7),
+            AppAPIInput(action: "call", pid: 0, method: "value"),
+            AppAPIInput(action: "call", pid: 7, method: "bad method"),
+            AppAPIInput(action: "call", pid: 7, method: "value", payloadText: "a", payloadHex: "61"),
+            AppAPIInput(action: "call", pid: 7, method: "value", payloadHex: "abc"),
+            AppAPIInput(action: "call", pid: 7, method: "value", payloadHex: "zz"),
+        ] {
+            var threw = false
+            do {
+                _ = try await AppAPIExecutor.execute(input: bad, transport: phone)
+            } catch { threw = true }
+            try check(threw, "Invalid app_api input must throw: \(bad)")
+        }
     }
 
     // MARK: - 2. Path Validator
@@ -381,6 +712,13 @@ enum CapabilityRuntimeHost {
         var maxConcurrentInput = 0
         var overlapBuildAndLifecycle = false
         var patchedAppsFromBuild: [String] = []
+        var lastAppAPITargetIsEmulator: Bool?
+        var lastAppAPIPhoneKey: String?
+        var lastAppAPISession: AppAPISessionBinding?
+        var appAPIExecuteCount = 0
+        var livePreviewSessionID: UInt32 = 101
+        var livePhysicalSession: (phoneKey: String, epoch: UInt64)? = ("phys-key-1", 1)
+        var slowInputDelayNs: UInt64 = 5_000_000
         var slowBuildDelayNs: UInt64 = 40_000_000
         var slowLifecycleDelayNs: UInt64 = 40_000_000
 
@@ -505,17 +843,56 @@ enum CapabilityRuntimeHost {
                 return .json(Data("{\"ok\":true,\"rebooted\":false}".utf8))
 
             case .inputTap, .powerKey, .powerWake, .inputHome:
-                lock.lock()
-                inInputCount += 1
-                maxConcurrentInput = max(maxConcurrentInput, inInputCount)
-                lock.unlock()
+                let delay: UInt64 = lock.withLock {
+                    inInputCount += 1
+                    maxConcurrentInput = max(maxConcurrentInput, inInputCount)
+                    return slowInputDelayNs
+                }
 
-                try? await Task.sleep(nanoseconds: 5_000_000)
+                try? await Task.sleep(nanoseconds: delay)
 
-                lock.lock()
-                inInputCount -= 1
-                lock.unlock()
+                lock.withLock {
+                    inInputCount -= 1
+                }
                 return .json(Data("{\"ok\":true}".utf8))
+
+            case .appApi:
+                let input = try JSONDecoder().decode(AppAPIInput.self, from: argumentsData)
+                let (livePrev, livePhys) = lock.withLock { () -> (UInt32, (String, UInt64)?) in
+                    appAPIExecuteCount += 1
+                    lastAppAPITargetIsEmulator = context.isEmulatorTarget
+                    lastAppAPIPhoneKey = context.activePhoneKey
+                    lastAppAPISession = context.appAPISession
+                    return (livePreviewSessionID, livePhysicalSession)
+                }
+                if let binding = context.appAPISession {
+                    switch binding {
+                    case let .unavailable(code):
+                        return .json(try JSONSerialization.data(
+                            withJSONObject: ["ok": false, "status": "failed", "errorCode": code],
+                            options: [.sortedKeys]
+                        ))
+                    case let .preview(sessionID):
+                        if sessionID != livePrev {
+                            return .json(Data("{\"errorCode\":\"disconnected\",\"ok\":false,\"status\":\"failed\"}".utf8))
+                        }
+                    case let .physical(phoneKey, epoch):
+                        if livePhys?.0 != phoneKey || livePhys?.1 != epoch {
+                            return .json(Data("{\"errorCode\":\"disconnected\",\"ok\":false,\"status\":\"failed\"}".utf8))
+                        }
+                    }
+                }
+                let transport: any AppAPITransport = context.isEmulatorTarget
+                    ? FakePreviewAppAPITransport()
+                    : FakePhysicalPhoneAppAPITransport()
+                let out = try await AppAPIExecutor.execute(
+                    input: input,
+                    transport: transport,
+                    timeoutNs: 1_000_000_000,
+                    pollIntervalNs: 2_000_000,
+                    deadlineUptimeNs: context.appAPIDeadlineUptimeNs
+                )
+                return .json(try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys]))
 
             default:
                 return .json(Data("{\"ok\":true}".utf8))
@@ -749,7 +1126,8 @@ enum CapabilityRuntimeHost {
         }
         try check(unifiedDiskResetBlocked, "unifiedBuilder must still be forbidden from disk.reset")
 
-        // Physical target check via coordinator.
+        // Physical target check via coordinator: emulator-only tools reject physical handsets,
+        // while target-agnostic `app_api` works for BOTH selected physical phone and Preview.
         var physicalBlocked = false
         do {
             _ = try await coordinator.execute(
@@ -760,6 +1138,193 @@ enum CapabilityRuntimeHost {
             physicalBlocked = (err.httpStatus == 403)
         }
         try check(physicalBlocked, "Emulator capability must reject isEmulatorTarget == false")
+
+        let physToolResult = await coordinator.executeCodexTool(
+            name: "app_api",
+            arguments: ["action": "discover"],
+            context: CapabilityExecutionContext(caller: .macChat, supportDirectory: support, activePhoneKey: "phys-key-1", isEmulatorTarget: false)
+        )
+        try check(physToolResult["success"] as? Bool == true, "app_api must succeed for physical phone target")
+        try check(backend.lastAppAPITargetIsEmulator == false && backend.lastAppAPIPhoneKey == "phys-key-1",
+                  "Physical app_api call must route with physical phone key")
+
+        let prevToolResult = await coordinator.executeCodexTool(
+            name: "app_api",
+            arguments: ["action": "call", "pid": 7, "method": "value"],
+            context: CapabilityExecutionContext(caller: .emulatorBuilder, supportDirectory: support, activePhoneKey: "emu-key-1", isEmulatorTarget: true)
+        )
+        try check(prevToolResult["success"] as? Bool == true, "app_api must succeed for Preview target")
+        try check(backend.lastAppAPITargetIsEmulator == true && backend.lastAppAPIPhoneKey == "emu-key-1",
+                  "Preview app_api call must route with Preview target")
+
+        // Queued app_api lifecycle guarantees:
+        // (a) Cancelled while queued in inputPowerLane exits promptly and NEVER executes later.
+        // (b) Expired while queued in inputPowerLane exits promptly and NEVER executes later.
+        // (c) Session rotation / device switch while queued fails closed against original bound session.
+        backend.slowInputDelayNs = 160_000_000
+        let countBeforeQueueTests = backend.appAPIExecuteCount
+        let blocker1 = Task {
+            try? await coordinator.execute(
+                capability: .inputTap,
+                argumentsData: Data("{\"x\":10,\"y\":10}".utf8),
+                context: CapabilityExecutionContext(caller: .macChat, supportDirectory: support, isEmulatorTarget: true)
+            )
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        let queuedCancelTask = Task { () -> [String: Any] in
+            var ctx = CapabilityExecutionContext(caller: .macChat, supportDirectory: support, activePhoneKey: "phys-key-1", isEmulatorTarget: false)
+            ctx.appAPISession = .physical(phoneKey: "phys-key-1", linkEpoch: 1)
+            let payload = try? await coordinator.execute(
+                capability: .appApi,
+                argumentsData: Data("{\"action\":\"call\",\"pid\":9,\"method\":\"state\"}".utf8),
+                context: ctx
+            )
+            if case .json(let data) = payload,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                return obj
+            }
+            return [:]
+        }
+        let queuedExpireTask = Task { () -> [String: Any] in
+            var ctx = CapabilityExecutionContext(caller: .macChat, supportDirectory: support, activePhoneKey: "emu-key-1", isEmulatorTarget: true)
+            ctx.appAPISession = .preview(sessionID: 101)
+            ctx.appAPIDeadlineUptimeNs = DispatchTime.now().uptimeNanoseconds &+ 35_000_000
+            let payload = try? await coordinator.execute(
+                capability: .appApi,
+                argumentsData: Data("{\"action\":\"call\",\"pid\":7,\"method\":\"value\"}".utf8),
+                context: ctx
+            )
+            if case .json(let data) = payload,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                return obj
+            }
+            return [:]
+        }
+
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        queuedCancelTask.cancel()
+        let qCancelObj = await queuedCancelTask.value
+        try check(qCancelObj["ok"] as? Bool == false && qCancelObj["errorCode"] as? String == "cancelled",
+                  "Queued cancelled app_api call must fail immediately with cancelled, got \(qCancelObj)")
+        let qExpireObj = await queuedExpireTask.value
+        try check(qExpireObj["ok"] as? Bool == false && qExpireObj["errorCode"] as? String == "timeout",
+                  "Queued expired app_api call must fail immediately with timeout, got \(qExpireObj)")
+        _ = await blocker1.value
+        try check(backend.appAPIExecuteCount == countBeforeQueueTests,
+                  "Cancelled/expired queued app_api calls must NEVER execute after lane release (ran \(backend.appAPIExecuteCount - countBeforeQueueTests) times)")
+
+        // Session rotation while queued: physical epoch change + preview session change + offline capture.
+        let blocker2 = Task {
+            try? await coordinator.execute(
+                capability: .inputTap,
+                argumentsData: Data("{\"x\":10,\"y\":10}".utf8),
+                context: CapabilityExecutionContext(caller: .macChat, supportDirectory: support, isEmulatorTarget: true)
+            )
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        let boundPhysTask = Task { () -> [String: Any] in
+            var ctx = CapabilityExecutionContext(caller: .macChat, supportDirectory: support, activePhoneKey: "phys-key-1", isEmulatorTarget: false)
+            ctx.appAPISession = .physical(phoneKey: "phys-key-1", linkEpoch: 1)
+            let payload = try? await coordinator.execute(
+                capability: .appApi,
+                argumentsData: Data("{\"action\":\"call\",\"pid\":9,\"method\":\"state\"}".utf8),
+                context: ctx
+            )
+            if case .json(let data) = payload,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                return obj
+            }
+            return [:]
+        }
+        let boundPrevTask = Task { () -> [String: Any] in
+            var ctx = CapabilityExecutionContext(caller: .macChat, supportDirectory: support, activePhoneKey: "emu-key-1", isEmulatorTarget: true)
+            ctx.appAPISession = .preview(sessionID: 101)
+            let payload = try? await coordinator.execute(
+                capability: .appApi,
+                argumentsData: Data("{\"action\":\"call\",\"pid\":7,\"method\":\"value\"}".utf8),
+                context: ctx
+            )
+            if case .json(let data) = payload,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                return obj
+            }
+            return [:]
+        }
+        let boundOfflineTask = Task { () -> [String: Any] in
+            var ctx = CapabilityExecutionContext(caller: .macChat, supportDirectory: support, activePhoneKey: "phys-key-1", isEmulatorTarget: false)
+            ctx.appAPISession = .unavailable(errorCode: "offline")
+            let payload = try? await coordinator.execute(
+                capability: .appApi,
+                argumentsData: Data("{\"action\":\"discover\"}".utf8),
+                context: ctx
+            )
+            if case .json(let data) = payload,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                return obj
+            }
+            return [:]
+        }
+
+        // Rotate both Preview session and physical link epoch while the calls are queued!
+        backend.livePreviewSessionID = 102
+        backend.livePhysicalSession = ("phys-key-1", 2)
+        _ = await blocker2.value
+        let boundPhysObj = await boundPhysTask.value
+        let boundPrevObj = await boundPrevTask.value
+        let boundOffObj = await boundOfflineTask.value
+        try check(boundPhysObj["ok"] as? Bool == false && boundPhysObj["errorCode"] as? String == "disconnected",
+                  "Physical app_api call must stay bound to original link epoch 1, got \(boundPhysObj)")
+        try check(boundPrevObj["ok"] as? Bool == false && boundPrevObj["errorCode"] as? String == "disconnected",
+                  "Preview app_api call must stay bound to original session 101, got \(boundPrevObj)")
+        try check(boundOffObj["ok"] as? Bool == false && boundOffObj["errorCode"] as? String == "offline",
+                  "Call captured while offline must never rebind to a newly online session, got \(boundOffObj)")
+        backend.slowInputDelayNs = 5_000_000
+
+        // Authenticated Unix HTTP route POST /v1/app-api (discover, call, invalid -> 400, oversize -> 413).
+        let discResp = try unixHTTP(
+            socketPath: sockPath,
+            method: "POST",
+            path: "/v1/app-api",
+            headers: ["Authorization": "Bearer \(token)", "Content-Type": "application/json"],
+            body: Data("{\"action\":\"discover\"}".utf8)
+        )
+        try check(discResp.status == 200, "Expected 200 on POST /v1/app-api discover, got \(discResp.status)")
+        let discJSON = try JSONSerialization.jsonObject(with: discResp.body) as? [String: Any]
+        try check(discJSON?["app"] as? String == "calculator" && (discJSON?["methods"] as? [String]) == ["value", "clear"],
+                  "HTTP /v1/app-api discover payload mismatch")
+
+        let callResp = try unixHTTP(
+            socketPath: sockPath,
+            method: "POST",
+            path: "/v1/app-api",
+            headers: ["Authorization": "Bearer \(token)", "Content-Type": "application/json"],
+            body: Data("{\"action\":\"call\",\"pid\":7,\"method\":\"value\"}".utf8)
+        )
+        try check(callResp.status == 200, "Expected 200 on POST /v1/app-api call, got \(callResp.status)")
+        let callJSON = try JSONSerialization.jsonObject(with: callResp.body) as? [String: Any]
+        try check(callJSON?["payloadText"] as? String == "42" && callJSON?["id"] == nil,
+                  "HTTP /v1/app-api call must resolve directly without exposing request ID")
+
+        let badActionResp = try unixHTTP(
+            socketPath: sockPath,
+            method: "POST",
+            path: "/v1/app-api",
+            headers: ["Authorization": "Bearer \(token)", "Content-Type": "application/json"],
+            body: Data("{\"action\":\"result\",\"id\":1}".utf8)
+        )
+        try check(badActionResp.status == 400, "Unsupported app_api action must return 400, got \(badActionResp.status)")
+
+        let oversizeBody = Data("{\"action\":\"call\",\"pid\":7,\"method\":\"value\",\"payloadText\":\"\(String(repeating: "x", count: 209))\"}".utf8)
+        let oversizeResp = try unixHTTP(
+            socketPath: sockPath,
+            method: "POST",
+            path: "/v1/app-api",
+            headers: ["Authorization": "Bearer \(token)", "Content-Type": "application/json"],
+            body: oversizeBody
+        )
+        try check(oversizeResp.status == 413, "Oversize Preview app_api payload must return 413, got \(oversizeResp.status)")
 
         // Two-phase os.build_app: phase 1 (buildLane) releases before phase 2 (lifecycleLane).
         let buildAppBody = Data("{\"name\":\"home\",\"arch\":\"aarch64\",\"patchInitfs\":true,\"reboot\":true}".utf8)

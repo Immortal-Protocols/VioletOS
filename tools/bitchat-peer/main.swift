@@ -6,7 +6,10 @@
 //
 //   make bitchat-peer
 //   open -W -n build/BitchatPeer.app --stdout LOG --stderr LOG --args \
-//       [--name VioletOS|any] [--scan] [--say TEXT] [--expect TEXT] [--seconds N]
+//       [--name NAME] [--scan] [--say TEXT] [--expect TEXT] [--seconds N]
+//
+// It connects to the first device with the bitchat service; VioletOS sends no
+// name. With another bitchat phone in range, --name picks the one that has it.
 //
 // It is an app bundle because macOS gives Bluetooth only to apps that say why
 // (Info.plist). It asks once and keeps the answer while the signing identity
@@ -38,7 +41,7 @@ var args = CommandLine.arguments.dropFirst().makeIterator()
 var say = "hello from the Mac"
 var expect: String? = nil
 var seconds = 60.0
-var name: String? = "VioletOS"
+var name: String? = nil
 var scanOnly = false
 var gatt = false
 var central16 = false
@@ -46,7 +49,7 @@ while let a = args.next() {
     switch a {
     case "--say": say = args.next() ?? say
     case "--expect": expect = args.next()
-    case "--name": name = args.next(); if name == "any" { name = nil }
+    case "--name": name = args.next()
     case "--scan": scanOnly = true
     case "--gatt": gatt = true
     case "--central": central16 = true

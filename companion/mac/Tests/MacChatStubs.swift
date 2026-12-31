@@ -14,7 +14,10 @@ final class MemoryDefaults: UserDefaults {
 }
 
 final class AppDelegate {
-    struct Phone { let key: String }
+    struct Phone {
+        let key: String
+        var isEmulator: Bool = false
+    }
     struct Tenant { let workspace: URL? }
     final class Onboarding { func connectedChatGPT() {}; var tooSmallForLocal: Bool { false } }
     struct Services {
@@ -75,6 +78,14 @@ final class AppDelegate {
     func claudeDidSignIn() {}
 }
 
+enum AppAPISessionBinding: Equatable, Sendable {
+    case preview(sessionID: UInt32)
+    case physical(phoneKey: String, linkEpoch: UInt64)
+    case unavailable(errorCode: String)
+}
+enum AppAPIWire {
+    static let defaultTimeoutNs: UInt64 = 10_000_000_000
+}
 struct CapabilityExecutionContext {
     enum Caller { case macChat }
     var caller: Caller
@@ -86,6 +97,8 @@ struct CapabilityExecutionContext {
     var screenshotDirectory: URL?
     var ownFolders: [URL] = []
     var verifyProjectInstall = false
+    var appAPISession: AppAPISessionBinding? = nil
+    var appAPIDeadlineUptimeNs: UInt64? = nil
 }
 final class Emulator {
     final class Coordinator {
@@ -98,6 +111,9 @@ final class Emulator {
     let coordinator = Coordinator()
     var osWorkspaceURL: URL? { nil }
     var supportDirectory: URL { AppDelegate.home }
+    static func captureAppAPISession(isEmulatorTarget: Bool, activePhoneKey: String?) -> AppAPISessionBinding {
+        .unavailable(errorCode: isEmulatorTarget ? "unavailable" : "offline")
+    }
 }
 final class HermeticToolchain {
     struct Workspace { func ensureSeeded() throws {} }

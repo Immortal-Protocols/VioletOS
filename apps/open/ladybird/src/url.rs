@@ -547,7 +547,10 @@ pub fn interpret_address(text: &str) -> Option<(Url, bool)> {
             || host_part
                 .split(':')
                 .next()
-                .is_some_and(|h| Ipv4Addr::from_str(h).is_ok());
+                .is_some_and(|h| Ipv4Addr::from_str(h).is_ok())
+            // A name on this network (`mymac.local:3000`) has no public certificate.
+            || host_part.contains('.')
+                && Url::parse(&format!("http://{t}")).is_some_and(|u| u.is_private_or_local_host());
         if looks_like_local {
             if let Some(u) = Url::parse(&format!("http://{t}")) {
                 return Some((u, false));
@@ -838,6 +841,15 @@ mod tests {
         let (u, up) = interpret_address("localhost:8080/test").unwrap();
         assert_eq!(u.document(), "http://localhost:8080/test");
         assert!(!up);
+
+        // Development servers on this network open over HTTP as typed.
+        for typed in ["mymac.local:3000/app", "192.168.1.20:8000", "10.0.2.2:5173/", "build.internal", "127.0.0.1:8080"] {
+            let (u, up) = interpret_address(typed).unwrap();
+            assert!(!u.https && !up, "{typed}");
+        }
+        // A public name that only looks like one still gets HTTPS.
+        let (u, up) = interpret_address("local.example.com:3000").unwrap();
+        assert!(u.https && up);
 
         let (u, up) = interpret_address("violet os browser").unwrap();
         assert_eq!(u.document(), "https://lite.duckduckgo.com/lite/?q=violet+os+browser");

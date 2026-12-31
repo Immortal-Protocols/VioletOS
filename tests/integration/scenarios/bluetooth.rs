@@ -595,7 +595,7 @@ fn settings_can_ask_the_controller_about_br_edr() {
 
 #[test]
 fn raw_hci_is_for_the_images_apps_and_bluetooth_asks_an_installed_one() {
-    let mut w = World::boot(Image::new().app("bitchat", "caps: hci net").app("scanner", "caps: bluetooth"));
+    let mut w = World::boot(Image::new().app("bitchat", "caps: hci").app("scanner", "caps: bluetooth"));
     let chat = w.open_app("bitchat");
     assert!(w.app(chat).open("/dev/violet/hci", O_RDWR).is_ok());
     let scan = w.open_app("scanner");

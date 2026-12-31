@@ -27,7 +27,9 @@
 //! back to. The copy with the higher counter that verifies is the record;
 //! one that does not verify (a write cut short) leaves the other, which is
 //! the newest record or, if the cut was in copy 0, the one before the
-//! commit that was cut. A transaction is committed when the
+//! commit that was cut. `mount` then writes the record over the copy that
+//! differs: were it left, a cut in copy 0 of the next commit would leave a
+//! record older than the metadata. A transaction is committed when the
 //! record naming its sequence number is durable: the journal record is
 //! written and flushed first, then the integrity record (the commit point),
 //! then the blocks are copied home. `mount`, with the record `A` and the
@@ -38,18 +40,22 @@
 //!     metadata as it is must have A's tag.
 //!   - R is older than A: something was put back. Refused before anything
 //!     is written.
-//!   - R is the next one and the metadata as it is has A's tag: the commit
-//!     was cut before its record was durable; R is zeroed (rolled back).
-//!   - R is newer than that: a build without integrity (another branch's
-//!     image on the same phone, or an earlier one) mounted this volume and
-//!     committed since. Its state is taken and the record made again
-//!     (`SealEvent::Reanchored`, logged). Only something that ran with the
-//!     volume key writes such a record: putting back old sectors cannot make
-//!     one newer than the last that was written. When one copy did not
-//!     verify, the other may be the record before a commit that was cut in
-//!     copy 0, whose journal record is the next one: then R must be at
-//!     least two newer, so the one cut commit cannot be used to have other
-//!     metadata taken.
+//!   - R is newer and the metadata as it is has A's tag: a commit cut before
+//!     its record was durable; its blocks never went home. R is zeroed
+//!     (rolled back). R is usually the next number, but not always: one that
+//!     a cut tore is counted when it is rolled back, so after a second cut R
+//!     can be further ahead.
+//!   - R is newer and the metadata has another tag: `Error::Newer`, refused
+//!     before anything is written. No power cut or failed write of this
+//!     build leaves this, however many follow each other: blocks go home
+//!     only once A, in both copies, names their transaction, and `mount`
+//!     makes the copies equal again before anything is committed. What does
+//!     leave it: an older record put back from a saved image, under the
+//!     newest journal record and metadata of someone's choosing; or a build
+//!     without integrity (development images of November 2026, no release)
+//!     that mounted the volume and committed since. They look the same from
+//!     here, so neither is taken. The volume stays as it was found, so that
+//!     build still opens it and its files can be copied off there.
 //!   - Anything else: `Error::Integrity`. What may have been written
 //!     before the tag was compared is only what any mount writes: the
 //!     replay of the journal record (the bytes its transaction committed)
@@ -65,10 +71,8 @@
 //!
 //! What this does not stop, without a counter the disk cannot roll back
 //! (docs/hardware-root-of-trust.md): someone who puts back an older copy of
-//! the whole volume together with its record; someone with an older copy of
-//! the record (a saved image of the disk) who also writes the newest
-//! journal record back over metadata of their choosing (the "newer" case
-//! above); someone who erases the record and puts back a state block from
+//! the whole volume together with its record; someone who erases the
+//! record and puts back a state block from
 //! before this build first ran (also from a saved image). File data is not
 //! covered: a data block can be put back from an older state of the same
 //! block (XTS only stops it being moved).
@@ -104,8 +108,6 @@ pub enum SealEvent {
     Checked,
     /// There was no record: one was made for the metadata as it was.
     First,
-    /// A build without integrity committed since the record: made again.
-    Reanchored,
 }
 
 pub struct Seal {
@@ -406,17 +408,17 @@ impl<D: BlockDev> Fs<D> {
             found[k] = Anchor::decode(s, &self.dev);
             blank_copy |= blank(s);
         }
-        // `alone`: the other copy is not a record (a write cut short, or
-        // one that was never made).
-        let (best, alone) = match (found[0], found[1]) {
+        // A copy that is not a record is a write cut short, or one that was
+        // never made: the other is the record.
+        let best = match (found[0], found[1]) {
             // Both written by one write: the same. (Records written over the
             // older copy only, by the first build with integrity, differ by one.)
             (Some(a), Some(b)) if a.count == b.count && a != b => return Err(Error::Integrity),
-            (Some(a), Some(b)) => (Some(if b.count > a.count { 1 } else { 0 }), false),
-            (Some(_), None) => (Some(0), true),
-            (None, Some(_)) => (Some(1), true),
+            (Some(a), Some(b)) => Some(if b.count > a.count { 1 } else { 0 }),
+            (Some(_), None) => Some(0),
+            (None, Some(_)) => Some(1),
             // Never written, or the very first write cut short.
-            (None, None) if blank_copy => (None, false),
+            (None, None) if blank_copy => None,
             (None, None) => return Err(Error::Integrity),
         };
         let rec = self.record_seq()?;
@@ -443,25 +445,13 @@ impl<D: BlockDev> Fs<D> {
         match rec {
             Some(seq) if seq < a.seq => return Err(Error::Integrity),
             Some(seq) if seq > a.seq => {
-                let now = self.audit(a.hw)?;
-                if seq == a.seq + 1 && now == a.tag {
-                    // The commit that was cut before its record: rolled back.
-                    self.wipe_record()?;
-                    self.seal.tag = now;
-                } else if alone && seq == a.seq + 1 {
-                    // The record may be the one before a commit cut in copy
-                    // 0, and this its journal record over other metadata.
-                    return Err(Error::Integrity);
-                } else {
-                    // Committed by a build without integrity since.
-                    self.replay()?;
-                    let hw = self.high_water()?.max(a.hw);
-                    let tag = self.audit(hw)?;
-                    self.seal.tag = tag;
-                    let again = Anchor { count: a.count + 1, seq, tag, hw, ..a };
-                    self.anchor_write(again)?;
-                    self.seal.event = SealEvent::Reanchored;
+                // Only a commit that was cut before its record, whose
+                // blocks never went home, is rolled back.
+                if self.audit(a.hw)? != a.tag {
+                    return Err(Error::Newer);
                 }
+                self.wipe_record()?;
+                self.seal.tag = a.tag;
             }
             // The record's own transaction, or no whole journal record.
             _ => {
@@ -472,6 +462,15 @@ impl<D: BlockDev> Fs<D> {
                 }
                 self.seal.tag = tag;
             }
+        }
+        // A cut between the two copies: the same record in both again,
+        // before the next commit writes over copy 0.
+        if found[0] != found[1] {
+            if a.encode(&self.dev, &mut self.tmp[..SECTOR_BYTES]).is_none() {
+                return Err(Error::Io);
+            }
+            self.dev.side_write(1 - k as u64, &self.tmp[..SECTOR_BYTES]).map_err(|_| Error::Io)?;
+            self.dflush()?;
         }
         self.seq = self.seq.max(self.seal.anchor.seq);
         Ok(())

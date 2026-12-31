@@ -5,6 +5,8 @@ mod files;
 // /data: VioletFS on the data volume, served by path (vfs.rs).
 #[path = "legacy.rs"]
 mod legacy;
+#[path = "reseal.rs"]
+mod reseal;
 #[path = "vfs.rs"]
 mod vfs;
 #[path = "vfsproto.rs"]
@@ -403,11 +405,37 @@ fn publish_bluetooth_key() {
     }
 }
 
+/// The Moto G Play: the page Storage shares with the Sentinel alone
+/// (supervisor.c STORAGE_SENTINEL_KEY; the Sentinel maps it read-only), for
+/// the root key it seals under, as a provisioning blob (crypt/provision.rs).
+/// Written once, when the volume is open and before the next request, so the
+/// Open Runtime has no sealed file to show the Sentinel before the Sentinel
+/// has its key. Until then the page is empty and the Sentinel seals nothing.
+#[cfg(fogona_board)]
+fn publish_sentinel_key() {
+    static mut DONE: bool = false;
+    if unsafe { DONE } {
+        return;
+    }
+    if let Some(mut key) = data().sentinel_root() {
+        let mut blob = crypt::provision::blob(&key);
+        for (i, b) in blob.iter().enumerate() {
+            unsafe { ((0x0d33_1000 + i) as *mut u8).write_volatile(*b) };
+        }
+        crypt::wipe(&mut key);
+        crypt::wipe(&mut blob);
+        unsafe { DONE = true };
+    }
+}
+
 /// /data: the filesystem server (vfs.rs) on the volume mount.rs places.
 /// The server is a static that outlives every borrow of the disk, so the
 /// disk is lent to it for the length of one call.
 #[path = "mount.rs"]
 mod mount;
+/// Storage's seed from the phone's hardware random source (crypt/stir.rs).
+#[path = "../hwseed.rs"]
+mod hwseed;
 static mut MOUNT: mount::Mount = mount::Mount::new();
 fn data() -> &'static mut mount::Mount {
     unsafe { &mut *core::ptr::addr_of_mut!(MOUNT) }
@@ -445,8 +473,11 @@ fn seconds() -> u64 {
 }
 
 /// The device root key. QEMU: the provisioning blob's page (tools/root_key.py,
-/// tools/run.py), mapped read-only into Storage alone. The handset: kept on
-/// the eMMC itself (mount.rs `disk_root`), which no hardware binds.
+/// tools/run.py), mapped read-only into Storage and the Sentinel. The
+/// handsets: kept on the disk itself (mount.rs `disk_root`), which no
+/// hardware binds. The Moto G Play's image also carries the key every G Play
+/// used before, in the same page, for Storage alone: mount.rs `settle` moves
+/// what is under it.
 fn root() -> mount::Root {
     #[cfg(disk_root_key)]
     return mount::Root::OnDisk;
@@ -463,6 +494,10 @@ fn root() -> mount::Root {
 #[no_mangle]
 pub extern "C" fn storage_task() {
     unsafe { clock_init() };
+    if let Some(mut seed) = unsafe { hwseed::take(hwseed::STORAGE) } {
+        data().stir = crypt::Stir::new(seed);
+        crypt::wipe(&mut seed);
+    }
     let opened = Disk::open_checked();
     let mut diagnostic = opened.as_ref().err().copied().unwrap_or(b"");
     let mut disk = opened.ok();
@@ -526,6 +561,13 @@ pub extern "C" fn storage_task() {
         // Before each request: the volume may have opened in the last one.
         #[cfg(all(target_arch = "aarch64", target_os = "none"))]
         publish_bluetooth_key();
+        // For the USB status, before the diagnostic's words below: which
+        // root key /data is under (mount.rs `root_state`).
+        #[cfg(fogona_board)]
+        {
+            publish_sentinel_key();
+            unsafe { READY_PAGE.add(8).write_volatile(data().root_state()) };
+        }
         // What the disk's runs moved (DISK_INFO's rate), for the
         // supervisor's status (the Moto G Play's USB status).
         if let Some(d) = disk.as_ref() {

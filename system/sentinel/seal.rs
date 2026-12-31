@@ -19,7 +19,8 @@
 //! (the blob tools/root_key.py makes, in a page the supervisor maps into
 //! Storage and, read-only, into this process: never into the Open Runtime,
 //! never in any package or update), so a sealed text opens only on the phone
-//! that sealed it. The handset has no device root key yet: there the master
+//! that sealed it. The Moto G Play's comes from Storage the same way, once /data
+//! is open. The Moto G Pure has no device root key here yet: there the master
 //! comes from a build secret compiled into this package (README.md, "The key").
 //! Sealing proves where a text came from, not when: a text this phone sealed
 //! earlier still opens after a restart (no monotonic counter exists).

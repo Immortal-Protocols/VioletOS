@@ -186,6 +186,8 @@ if STAGE == "trial":
 until("Home", lambda: "home: ready" in everything(), 120)
 if "entropy: seeded" not in everything() and "too little timer jitter" in everything():
     fail("The random generator was not seeded")
+if "entropy: seeded from the hardware source and timer jitter" not in everything():
+    fail("The random generator did not get virtio-rng's seed")
 time.sleep(3)
 
 # ---- 1. Linux ABI on the real kernel (was targets/qemu/test_abi.py) ----
@@ -622,6 +624,7 @@ AARCH64_ABI = [
     "re:abi64: another app's fsync took \\d+ ms, this app's slowest call \\d+ ms meanwhile: answered beside it true",
     "abi64: fault endpoint receive refused true",
     r"re:abi64 \(pid \d+\): fault 1 at pc",
+    "abi64: a confined process: refused true, works true",
     "abi64: a forged message for a waiting thread closed the app true",
     "abi64: a TCP echo through the network bridge true",
     "a message of its own on its fault endpoint, as a thread waiting in a call: closed",

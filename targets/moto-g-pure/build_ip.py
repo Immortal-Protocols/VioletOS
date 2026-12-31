@@ -14,7 +14,7 @@ def android_target(common):
 def objects(repo, out, common):
     root = repo / "build/sel4/lwip-STABLE-2_2_1_RELEASE/src"
     port = Path(__file__).with_name("ip")
-    dest = out / ("lwip-lto" if "-flto" in common else "lwip")
+    dest = out / (("lwip-lto" if "-flto" in common else "lwip") + ("-guard" if "-fstack-protector-strong" in common else ""))
     dest.mkdir(exist_ok=True)
     flag_strs = set(map(str, common))
     fogona_wide = "-DVIOLET_FOGONA_WIDE_SOCKETS" in flag_strs
