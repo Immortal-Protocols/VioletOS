@@ -883,14 +883,14 @@ fn an_app_from_the_mac_waits_for_an_answer_at_the_top_edge() {
     let mut p = Phone::on(true, &[]);
     p.sets("agent.offer", "app|ready|0|Blindfold~Chess");
     p.event(LIFECYCLE, 0, 0, CONFIG_CHANGED);
-    p.until("install question", |p| !p.asked("top say app-offer").is_empty());
+    p.until("install question", |p| !p.asked("top say app-offer-chess-1").is_empty());
     assert!(p.asked("set agent.cmd").is_empty());
-    p.answered("app-offer-old no\napp-offer yes");
+    p.answered("app-offer-old no\napp-offer-chess-1 yes");
     p.until("install accepted", |p| !p.asked("set agent.cmd").is_empty());
     let commands = p.asked("set agent.cmd");
     assert_eq!(commands.len(), 1);
     assert!(commands[0].ends_with(":offer_accept"));
-    p.until("question withdrawn", |p| p.asked("top say app-offer").iter().any(|s| s == "top say app-offer"));
+    p.until("question withdrawn", |p| p.asked("top say app-offer-chess-1").iter().any(|s| s == "top say app-offer-chess-1"));
 }
 
 #[test]
@@ -901,9 +901,9 @@ fn declining_an_app_from_the_mac_only_dismisses_it() {
     let mut p = Phone::on(true, &[]);
     p.sets("agent.offer", "app|ready|0|Blindfold~Chess");
     p.event(LIFECYCLE, 0, 0, CONFIG_CHANGED);
-    p.until("install question", |p| !p.asked("top say app-offer").is_empty());
-    p.answered("app-offer no");
-    p.until("question withdrawn", |p| p.asked("top say app-offer").iter().any(|s| s == "top say app-offer"));
+    p.until("install question", |p| !p.asked("top say app-offer-chess-1").is_empty());
+    p.answered("app-offer-chess-1 no");
+    p.until("question withdrawn", |p| p.asked("top say app-offer-chess-1").iter().any(|s| s == "top say app-offer-chess-1"));
     let commands = p.asked("set agent.cmd");
     assert_eq!(commands.len(), 1);
     assert!(commands[0].ends_with(":offer_dismiss"));

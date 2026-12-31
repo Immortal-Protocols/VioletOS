@@ -304,7 +304,13 @@ impl Offer {
 
     /// Read the active offer from `agent.offer` + `/tmp/.agent-offer.json`.
     pub fn read() -> Option<Self> {
-        Self::from_setting(&violet::sys("get agent.offer"), |path| std::fs::read_to_string(path).ok())
+        let raw = violet::sys("get agent.offer");
+        // The in-memory phone must never pick up the host's /tmp/.agent-offer.json.
+        #[cfg(test)]
+        if crate::phone::edge().is_some() {
+            return Self::from_setting(&raw, |_| Some(r#"{"offer_id":"chess-1"}"#.into()));
+        }
+        Self::from_setting(&raw, |path| std::fs::read_to_string(path).ok())
     }
 
     /// The offer the setting says, with what its file (`read`) has more of it.
