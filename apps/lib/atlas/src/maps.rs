@@ -191,6 +191,7 @@ pub struct Maps {
     ground: Arc<Ground>,
     online: Option<Online>,
     consent: Consent,
+    prompt_view: Option<Camera>,
     notice: glides::Glide,
     tiles: Option<Cache>,
     loaded: Option<LocalMaps>,
@@ -302,6 +303,7 @@ impl Maps {
             ground: Arc::default(),
             online: None,
             consent: Consent::open("/data/maps.openfreemap".into()),
+            prompt_view: None,
             notice: glides::Glide::at(0.0),
             tiles: None,
             loaded: None,
@@ -362,8 +364,13 @@ impl Maps {
             self.you = (0.0, 0.0);
             let places = self.catalog.iter().filter_map(|db| db.places(fix, REGION).ok()).find(|p| !p.is_empty()).unwrap_or_default();
             self.place(places, fix);
-            self.look_at(0.0, 0.0, camera::FIRST);
-            self.panned = false;
+            if let Some(view) = self.prompt_view.take() {
+                self.look_at(view.x, view.y, view.z);
+                self.panned = true;
+            } else {
+                self.look_at(0.0, 0.0, camera::FIRST);
+                self.panned = false;
+            }
             self.loaded = None;
             self.online = None;
             self.load(true);
@@ -1582,6 +1589,12 @@ impl Maps {
 
     /// The application leaves the front: nothing of where the handset was is kept.
     pub fn leave(&mut self) {
+        // Display takes focus for permission prompts. Remember only the pan
+        // relative to the handset, never its coordinates or the loaded map.
+        self.prompt_view = (self.consent.waiting() && self.panned).then(|| {
+            let cam = self.camera();
+            Camera { x: cam.x - self.you.0, y: cam.y - self.you.1, z: cam.z }
+        });
         self.touch = None;
         self.styles_open = false;
         self.list_scale.set(LIST_FROM);
@@ -1594,6 +1607,7 @@ impl Maps {
 
     /// The application comes to the front: the look may have changed.
     pub fn arrive(&mut self) {
+        self.consent.resume();
         fp::refresh();
         self.tiles = None;
         self.style = sheets::chosen();
@@ -1661,6 +1675,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join("maps.openfreemap");
         maps.consent = Consent::open(file.clone());
+        maps.consent.check = || crate::consent::Network::Allowed;
         let mut at = Instant::now();
         let advance = |maps: &mut Maps, at: &mut Instant| {
             for _ in 0..40 {
@@ -1702,6 +1717,7 @@ mod tests {
         advance(&mut maps, &mut at);
         assert_eq!(std::fs::read(&file).unwrap(), b"offline");
         maps.consent = Consent::open(file.clone());
+        maps.consent.check = || crate::consent::Network::Allowed;
         assert!(maps.online_hit(180., 616.));
         assert!(!maps.online_hit(324., 168.), "only one way to reopen the sheet");
         maps.tray.set(TRAY);
@@ -1719,7 +1735,7 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"offline", "a tap queued before the sheet cannot grant access");
         tap(&mut maps, 260., 750., device::monotonic_us(), at);
         assert!(Consent::open(file.clone()).allowed());
-        assert!(!maps.consent.allowed(), "wait for the sheet to leave before asking the OS");
+        assert!(!maps.consent.allowed(), "wait for the sheet to leave before fetching tiles");
         assert_eq!(maps.online.as_ref().unwrap().status, "");
         advance(&mut maps, &mut at);
         assert_eq!(maps.status(), "Network access is off", "the host has no OS grant");
@@ -1776,10 +1792,46 @@ mod tests {
     }
 
     #[test]
+    fn network_prompt_returns_to_the_requested_area_without_a_second_sheet() {
+        let _look = crate::worn();
+        let fix = Point { lat: 52.543, lon: 13.409 };
+        let mut maps = berlin(fix);
+        let file = std::env::temp_dir().join(format!("maps-system-grant-{}", std::process::id()));
+        std::fs::write(&file, "offline").unwrap();
+        maps.consent = Consent::open(file.clone());
+        maps.consent.check = || crate::consent::Network::Pending;
+        maps.look_at(40., 950., camera::FIRST * 2.);
+        maps.panned = true;
+        let before = maps.camera();
+        let start = Instant::now();
+        maps.advance(start);
+        let now = start + Duration::from_secs(1);
+        maps.advance(now);
+        assert!(maps.online_hit(180., 616.));
+        maps.down(180., 616., now);
+        maps.up(180., 616., now);
+        assert!(maps.consent.waiting() && !maps.consent.allowed());
+        assert_eq!(std::fs::read(&file).unwrap(), b"offline");
+        maps.leave();
+        assert!(maps.origin.is_none() && maps.fix.is_none() && maps.online.is_none());
+        maps.consent.check = || crate::consent::Network::Allowed;
+        maps.arrive();
+        maps.stand(fix);
+        assert_eq!(maps.camera(), before);
+        assert!(maps.online.is_some() && !maps.needs_notice());
+        assert!(maps.consent.allowed() && Consent::open(file.clone()).allowed());
+        maps.leave();
+        maps.stand(fix);
+        assert_eq!(maps.camera().y, 0., "ordinary backgrounding still forgets the pan");
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
     fn first_drag_past_berlin_offers_online_maps_without_opening_a_sheet() {
         let _look = crate::worn();
         let mut maps = berlin(Point { lat: 52.5301, lon: 13.409 });
         maps.consent = Consent::open(std::path::PathBuf::new());
+        maps.consent.check = || panic!("a drag must never request network access");
         let start = Instant::now();
         maps.down(177., 115., start);
         maps.moved(177., 118.5, start + Duration::from_millis(100));

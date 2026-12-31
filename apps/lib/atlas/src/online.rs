@@ -2,6 +2,7 @@
 //! current view survives a pan. No provider data is written to storage.
 use super::{
     camera::Camera,
+    consent::{network, Network},
     ground::Ground,
     vector::{self, Tile},
 };
@@ -165,14 +166,14 @@ impl Online {
         if tiles == self.view {
             return None;
         }
-        match violet::sys("consent net").trim() {
-            "allow" => {}
-            "pending" => {
+        match network() {
+            Network::Allowed => {}
+            Network::Pending => {
                 self.status = "Waiting for network permission";
                 self.retry = Some(now + Duration::from_millis(250));
                 return None;
             }
-            _ => {
+            Network::Denied => {
                 self.status = "Network access is off";
                 self.view = tiles;
                 return None;

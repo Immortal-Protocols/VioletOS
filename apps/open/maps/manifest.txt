@@ -1,4 +1,4 @@
 caps: location net
 data: lastbook-map.vmap
 tmp: .faceplate-target .faceplate-open .faceplate-ask
-why: Maps shows your location and loads missing areas from OpenFreeMap, which sees your IP.
+why: Maps shows your location. For online maps, OpenFreeMap receives your IP address and the area you view.

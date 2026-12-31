@@ -22,20 +22,26 @@ search tray. The tray and notice use the same Faceplate motion. A drag
 can start on the notice and pan back to the installed map. The notice
 fades out without saving a choice or requesting network access.
 
-Only tapping the notice opens the Faceplate confirmation sheet. It
-explains that OpenFreeMap sees the IP address and the area being viewed.
-**Privacy details** expands the sheet locally. It shows what Maps
-sends, where to disable downloads, and the address of the
-[OpenFreeMap privacy policy](https://openfreemap.org/privacy/).
-Reading it makes no request and records no decision. The sheet uses the
-original touch timestamps so a queued tap cannot grant access or pan
-the map. **Stay offline** and dismissing the sheet
-both leave downloads off and bring back the notice.
+Only a tap on the notice asks VioletOS for internet access. Maps waits
+for a first-use choice before contacting OpenFreeMap.
 
-**Go online** saves the choice. Maps waits until the sheet closes before
-checking system network access. By default VioletOS asks for permission
-if Maps has no existing grant. With automatic internet access enabled,
-VioletOS can grant that permission without another prompt.
+- If VioletOS opens its permission dialog, the Maps manifest explains
+  that OpenFreeMap receives the IP address and the area being viewed.
+  Display takes focus. When focus returns, Maps checks the answer and
+  saves the online choice only after **Allow**. It restores the zoom
+  and pan relative to the next location fix. The pending request and
+  relative view live only in memory.
+- If access is already allowed, including through **Allow internet
+  automatically**, Maps shows its own sheet with the same disclosure.
+  **Privacy details** expands it locally. **Go online** saves the
+  choice. Dismissal or **Stay offline** brings back the notice.
+- If VioletOS denies access, Maps stays offline and shows **Network
+  access is off**. It cannot grant itself access.
+
+The manifest has one reason for both location and internet access, so
+it also explains why Maps uses location. A location grant alone never
+enables online maps. A restart during the permission dialog leaves the
+OpenFreeMap choice unset. The next tap checks access again.
 
 To stop downloads, turn off **Go online** in **Settings → Apps → Maps**.
 An explicit denial overrides automatic internet access. Leaving Maps
