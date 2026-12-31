@@ -61,6 +61,7 @@ Three things follow from this.
 - **No `unsafe`, no `static`, and no build condition except `vma::WIDE`.** Each core is then proved twice, for 32-bit and 64-bit apps, and not once per board.
 - **Checked arithmetic on anything an app supplied.** No `as` that can shorten a number.
 - **Hardware and other services sit behind one module chosen at build time**, the way the host tests already replace `sys` and `pool`. Not a trait object: the runtime has 8 KiB left in its load window on the G Play and 33 KiB on the G Pure (#569), so each step must be checked for size.
+- **Nothing added on a hot path.** A permit is a type with no size. A decision is a small value on the stack, never a list on the heap. A typed command borrows its words from the line. Proof-only code is under `cfg(kani)`. The hot paths are read, write, futex, poll, page faults, touch and presenting a frame.
 - **A proof names the shipped file by `#[path]`** and lists what it assumes, as `runtime/verify/README.md` does.
 
 ## Steps
@@ -98,6 +99,12 @@ Step 3 is a move of code with no change in behaviour, in the file a dozen branch
 
 ## Cost and risk
 
+- **Speed.** No step may make the phone slower, and none was measured for this document. Most steps remove work: one parse of a command where there are three, numbers compared where there are strings, one clock read where a call makes several. Three places can cost time and are the ones to watch:
+  - *Step 2.* A handler that measures something (frame cost, touch-to-frame latency in `frames.rs`, the loop meter) needs the real clock, not the pass's. Those reads stay.
+  - *Steps 1, 4 and 5.* A decoder or a check that returns a new `String` or `Vec` where today's code works in place.
+  - *Step 3.* Moving types between files can change what the compiler inlines.
+
+  Each step is measured before and after on both phones with the runtime's own meters: `tools/loop_bench.py` (time per system call and per pass of the serve loop, in a `VIOLET_LOOP_METER=1` image) and the frame figures from `frames.rs`. A step that is slower beyond the noise of two runs does not land.
 - **Image size.** The G Play's 8 KiB is the limit. Compare the runtime package before and after every step.
 - **CI time.** Proofs stay in `runtime-proofs.yml`, on pushes to main, not in `ci.yml`. Each new group gets its own shard with the existing 10 minute limit.
 - **Merge conflicts.** Steps 3 and 5 are the two that can cost other sessions work. Both are named above.
