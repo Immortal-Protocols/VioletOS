@@ -2780,11 +2780,6 @@ impl Runtime {
                 s.push('\n');
                 s
             }
-            // Phone Internet (runtime/open/wifi.rs).
-            Some("relay") => {
-                let admin = self.holds(i, Cap::WifiAdmin);
-                self.wifi.relay(admin, &mut words)
-            }
             Some("auto-internet") => self.auto_internet(i, words.next()),
             #[cfg(fogona_board)]
             Some("meter") => {

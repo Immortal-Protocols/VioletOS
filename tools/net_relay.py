@@ -9,7 +9,7 @@ VIOLET_NET_HOSTS maps names to "host:port" (for tests), e.g.
 
 VIOLET_NET_SOCKS="127.0.0.1:1080" sends every connection through a SOCKS5
 relay instead (RFC 1928/1929, user "violet", password VIOLET_NET_SOCKS_PASS),
-the way the handset's Phone Internet mode goes through the iPhone companion.
+the Mac companion's loopback relay, which Violet Shield watches.
 Names ending in ".violet" are the companion's own endpoints; without a relay
 they fail at once instead of reaching the Mac's resolver. The Mac companion's
 private checkout-local discovery file enables its loopback SOCKS relay and
@@ -26,8 +26,8 @@ other addresses), on the port VIOLET_NET_LISTEN maps the app's port to
 ({"8080": 18080}) or any; `forwarded` maps the app's port to it. Connections
 wait there, at most the backlog (word 5), word 15 counting them, until an
 accepting slot (command 5, word 5 the listener) of the same owner takes the
-oldest. With a SOCKS relay set, listening fails with EOPNOTSUPP, as through
-the phone's relay.
+oldest. With a SOCKS relay set, listening fails with EOPNOTSUPP: SOCKS
+CONNECT carries outgoing connections only.
 
 As Radio does, the relay empties its side of a slot's rings (words 8, 9, 12,
 13, 15) when it takes a command, and refuses a "name" that is an IPv4 address

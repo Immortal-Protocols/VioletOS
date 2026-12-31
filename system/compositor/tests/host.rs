@@ -594,7 +594,7 @@ fn locked_nothing_else_comes_to_the_front_or_changes_the_system() {
         assert!(locked_refuses(EXECUTE, QUIT, from_open));
         // Reading is never refused, nor are files, sleep and wake, or the
         // radio switch (the launcher's one-shot restore and USB Wi-Fi jobs).
-        for key in [OPEN, QUIT, INSTALL, REMOVE, radio, RELAY, PRESENT, MICROPHONE, focus, power] {
+        for key in [OPEN, QUIT, INSTALL, REMOVE, radio, PRESENT, MICROPHONE, focus, power] {
             assert!(!locked_refuses(GET, key, from_open));
         }
         for key in [power, save, file_write, focus, radio] {
@@ -602,9 +602,9 @@ fn locked_nothing_else_comes_to_the_front_or_changes_the_system() {
         }
     }
     // Anyone but the Open Runtime (whose lock screen it is) draws nothing,
-    // makes no sound, listens to nothing, and installs, removes and relays
+    // makes no sound, listens to nothing, and installs and removes
     // nothing; the Open Runtime's own requests go on.
-    for key in [PRESENT, VOLUME, PLAYBACK, MICROPHONE, INSTALL, REMOVE, RELAY] {
+    for key in [PRESENT, VOLUME, PLAYBACK, MICROPHONE, INSTALL, REMOVE] {
         assert!(locked_refuses(EXECUTE, key, false), "key {key}");
         assert!(!locked_refuses(EXECUTE, key, true), "key {key}");
     }
