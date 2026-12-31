@@ -241,7 +241,7 @@ impl Runtime {
             33 | 334 | 195 | 196 | 327 => {
                 let (dirfd, ptr) = if matches!(n, 334 | 327) { (a[0] as i32, a[1]) } else { (AT_FDCWD, a[0]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return e };
-                if let Err(e) = self.path_allowed(i, &p, false) { return e; }
+                if let Err(e) = self.see(i, &p) { return e; }
                 if p == "/dev/violet/gpu" {
                     return if super::gpu::present() { 0 } else { ENOENT };
                 }
@@ -249,7 +249,7 @@ impl Runtime {
             }
             12 => {
                 let p = match self.at(i, AT_FDCWD, a[0]) { Ok(p) => p, Err(e) => return e };
-                if let Err(e) = self.path_allowed(i, &p, false) { return e; }
+                if let Err(e) = self.see(i, &p) { return e; }
                 match self.fs.stat(&p) {
                     Some(s) if s.mode & super::fs::S_IFMT == super::fs::S_IFDIR => {
                         self.apps[i].as_mut().unwrap().cwd = p;
@@ -263,8 +263,8 @@ impl Runtime {
                 let (dirfd, ptr) = if n == 39 { (AT_FDCWD, a[0]) } else { (a[0] as i32, a[1]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return e };
                 if self.fs.stat(&p).is_none() { if let Some(e) = self.gate_errno(i, &p, AccessMode::Write) { return e; } }
-                let seen = self.fs.stat(&p).is_some() && self.path_allowed(i, &p, false).is_ok();
-                if !seen { if let Err(e) = self.path_allowed(i, &p, true) { return e; } }
+                let seen = self.fs.stat(&p).is_some() && self.see(i, &p).is_ok();
+                if !seen { if let Err(e) = self.change(i, &p) { return e; } }
                 if let Err(e) = self.tmp_grow(i, &p, 0) { return e; }
                 match self.fs.mkdir(&p) { Ok(()) => 0, Err(e) => e }
             }
@@ -276,7 +276,7 @@ impl Runtime {
                 };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return e };
                 if let Some(e) = self.gate_errno(i, &p, AccessMode::Write) { return e; }
-                if let Err(e) = self.path_allowed(i, &p, true) { return e; }
+                if let Err(e) = self.change(i, &p) { return e; }
                 match self.fs.unlink(&p, dir) {
                     Ok(()) => {
                         0
@@ -294,7 +294,7 @@ impl Runtime {
                 }
                 if let Some(e) = self.gate_errno(i, &from, AccessMode::Write) { return e; }
                 if let Some(e) = self.gate_errno(i, &to, AccessMode::Write) { return e; }
-                if let Err(e) = self.path_allowed(i, &from, true).and(self.path_allowed(i, &to, true)) { return e; }
+                if let Err(e) = self.change(i, &from).and(self.change(i, &to)) { return e; }
                 if to.starts_with("/tmp/") && !from.starts_with("/tmp/") {
                     let size = self.fs.stat(&from).map_or(0, |s| s.size);
                     if let Err(e) = self.tmp_grow(i, &to, size) { return e; }
@@ -323,7 +323,7 @@ impl Runtime {
                     // By path: the Shield (guard.rs `gate_change`), then the policy.
                     None => {
                         if let Some(e) = self.gate_errno(i, &path, AccessMode::Write) { return e; }
-                        if let Err(e) = self.path_allowed(i, &path, true) { return e; }
+                        if let Err(e) = self.change(i, &path) { return e; }
                     }
                     // By descriptor: only if it was opened for writing, and the rules are asked again.
                     Some(flags) => {
@@ -609,7 +609,7 @@ impl Runtime {
             Gate::Killed => return ESRCH,
             _ => return EACCES,
         }
-        if let Err(e) = self.open_allowed(i, &path, mode == AccessMode::Write) {
+        if let Err(e) = self.see_open(i, &path, mode == AccessMode::Write) {
             let asking = super::policy::device_cap(&path).ok().flatten().is_some_and(|c| trusted_ui::pending(self.apps[i].as_ref().unwrap().pid, c));
             return if asking { EAGAIN } else { e };
         }
