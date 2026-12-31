@@ -75,7 +75,8 @@ fn take_stops_at_a_fixed_limit() {
     }
 }
 
-/// Every step is in `END` once, and a row released by a step names one of them.
+/// Every step is in `END` once, a row released by a step names one of
+/// them, and the walk written out for `reap` is `END` in order.
 #[test]
 fn ending_an_app_is_one_list() {
     for (n, e) in END.into_iter().enumerate() {
@@ -88,9 +89,14 @@ fn ending_an_app_is_one_list() {
             assert_eq!(END.iter().filter(|x| **x == e).count(), 1, "{:?}", row.res);
         }
     }
+    let mut walked: Vec<End> = Vec::new();
+    limits::end_in_slot!(|e| walked.push(e));
+    assert_eq!(walked.len(), limits::END_IN_SLOT);
+    limits::end_taken!(|e| walked.push(e));
+    assert_eq!(walked, END);
     // What the order rests on (mod.rs `reap`).
     let at = |e: End| END.iter().position(|x| *x == e).unwrap();
-    assert!(at(End::SharedFiles) < at(End::Gpu) && at(End::Gpu) < at(End::AppApi));
+    assert!(at(End::SharedFiles) < limits::END_IN_SLOT && at(End::Gpu) < limits::END_IN_SLOT);
     assert!(at(End::Parent) < at(End::Fds) && at(End::Fds) < at(End::Mic));
     assert!(at(End::Threads) < at(End::Objects));
 }

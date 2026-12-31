@@ -189,6 +189,13 @@ const PER_APP_PAGES: usize = 2 * device::BUFFER_BYTES / sys::PAGE + 2 * sys::MIB
 const APP_CNODE_BITS: u32 = 8;
 // The most threads of a process (limits.rs) is what that CNode has room for.
 const _: () = assert!(limits::THREADS == (1 << APP_CNODE_BITS) - 2);
+/// What one step of ending an app (`reap`) leaves for a later one.
+struct EndCx {
+    /// When its descriptors began to close (ns), for the log line.
+    began: u64,
+    /// It had the microphone open.
+    had_mic: bool,
+}
 /// Pages of the pool kept for the runtime's own heap.
 const HEAP_PAGES: usize = sys::HEAP_PAGES; // 48 MiB: the runtime, pushed apps and file data (pages.rs)
 
@@ -1321,13 +1328,9 @@ impl Runtime {
 
     /// Tear an app down: its threads stop and its memory returns to the pool.
     pub fn reap(&mut self, index: usize) {
-        // What it wrote into its shared file mappings is the files' (as an
-        // exit unmaps them on Linux), while its memory is still there.
-        #[cfg(target_arch = "aarch64")]
-        if self.apps[index].as_ref().is_some_and(|a| !a.shared_files.is_empty()) {
-            self.sync_shared(index, 0, vma::Va::MAX, true);
-        }
-        self.gpu_ended(index);
+        // What ending an app gives back is limits.rs `END`, in its order:
+        // the first steps while the app is in its place, the rest below.
+        limits::end_in_slot!(|e| self.end_in_slot(e, index));
         // The programs an installed bundle's program started from its own
         // bundle (a browser's network, GPU and render processes) end with
         // it, as an app's processes do: an orphan the lifecycle freezes in
@@ -1351,49 +1354,9 @@ impl Runtime {
             )
         });
         let Some(mut app) = self.apps[index].take() else { return };
-        self.app_api.remove(app.pid);
-        // Its descriptors close with it: their peers' waits may end.
-        self.waits.full();
-        let began = sys::now_ns();
-        // Its parent learns its wait status (syscall.rs, processes).
-        self.proc_ended(&app);
-        // Close its descriptors before checking whether another mic reader stays
-        // active, so an exiting background listener cannot leave MIC_KEEP_ASLEEP set.
-        let had_mic = app.fds.iter().flatten().any(|f| matches!(f.borrow().kind, device::Kind::Mic { .. }));
-        app.fds.clear();
-        net::vpn_release(app.pid);
-        if had_mic {
-            self.sync_mic_keep_asleep();
-        }
-        // Its wake lock, if it held one, ends with it.
-        powerctl::app_gone(app.pid);
-        // Any screen share or prompt bound to this process ends with it.
-        if trusted_ui::screen_share_app_gone(app.pid) {
-            let _ = self.fs.unlink("/tmp/.agent-screen", false);
-        }
-        if !app.new_hash && app.path == appstore::INSTALLER {
-            trusted_ui::call(snapshot::process_ended(app.pid));
-            let _ = self.fs.unlink(snapshot::PATH, false);
-        }
-        // The resolver forgets the names it resolved (names.rs).
-        self.net.forget(app.pid);
-        for t in &app.threads {
-            if t.alive {
-                sys::tcb_suspend(t.tcb);
-            }
-            if let Some(r) = t.reply {
-                sys::delete(r);
-                self.k.release(r);
-            }
-        }
-        // Its page directory goes first (with its kernel objects), so giving
-        // back each page costs no page-table walk or TLB flush of its own.
-        // `release_objects` (`DROP`) already destroyed the space and freed its
-        // pages/surfaces in `procmgr`, so no separate `DESTROY` IPC is needed.
-        self.release_objects(index, core::mem::take(&mut app.space.object_slots));
-        // (Its screen pages went back with the slot: release_objects.)
-        app.surface = None;
-        log!("{} (pid {}) exited with status {} ({} ms to end)", app.name, app.pid, app.exit_code.unwrap_or(-1), (sys::now_ns() - began) / 1_000_000);
+        let mut cx = EndCx { began: 0, had_mic: false };
+        limits::end_taken!(|e| self.end_taken(e, index, &mut app, &mut cx));
+        log!("{} (pid {}) exited with status {} ({} ms to end)", app.name, app.pid, app.exit_code.unwrap_or(-1), (sys::now_ns() - cx.began) / 1_000_000);
         if self.home == Some(index) {
             self.home = None;
         }
@@ -1427,6 +1390,87 @@ impl Runtime {
         if let Some((path, pid, exit_code, was_home, was_front)) = meta {
             self.on_hotswap_reaped(index, &path, pid, exit_code, was_home, was_front);
             self.on_overlay_reaped(&path, pid, exit_code, was_home, was_front);
+        }
+    }
+
+    /// One step of ending an app that runs while it is still in its place.
+    #[inline(always)]
+    fn end_in_slot(&mut self, e: limits::End, index: usize) {
+        use limits::End::*;
+        match e {
+            // What it wrote into its shared file mappings is the files' (as an
+            // exit unmaps them on Linux), while its memory is still there.
+            SharedFiles => {
+                #[cfg(target_arch = "aarch64")]
+                if self.apps[index].as_ref().is_some_and(|a| !a.shared_files.is_empty()) {
+                    self.sync_shared(index, 0, vma::Va::MAX, true);
+                }
+            }
+            Gpu => self.gpu_ended(index),
+            AppApi | Waits | Parent | Fds | Vpn | Mic | WakeLock | ScreenShare | Snapshot | Names | Threads | Objects | Surface => {}
+        }
+    }
+
+    /// One step of ending an app, on the App taken out of place `index`.
+    #[inline(always)]
+    fn end_taken(&mut self, e: limits::End, index: usize, app: &mut App, cx: &mut EndCx) {
+        use limits::End::*;
+        match e {
+            SharedFiles | Gpu => {}
+            AppApi => self.app_api.remove(app.pid),
+            // Its descriptors close with it: their peers' waits may end.
+            Waits => {
+                self.waits.full();
+                cx.began = sys::now_ns();
+            }
+            // Its parent learns its wait status (syscall.rs, processes).
+            Parent => self.proc_ended(app),
+            // Close its descriptors before checking whether another mic reader stays
+            // active, so an exiting background listener cannot leave MIC_KEEP_ASLEEP set.
+            Fds => {
+                cx.had_mic = app.fds.iter().flatten().any(|f| matches!(f.borrow().kind, device::Kind::Mic { .. }));
+                app.fds.clear();
+            }
+            Vpn => net::vpn_release(app.pid),
+            Mic => {
+                if cx.had_mic {
+                    self.sync_mic_keep_asleep();
+                }
+            }
+            // Its wake lock, if it held one, ends with it.
+            WakeLock => powerctl::app_gone(app.pid),
+            // Any screen share or prompt bound to this process ends with it.
+            ScreenShare => {
+                if trusted_ui::screen_share_app_gone(app.pid) {
+                    let _ = self.fs.unlink("/tmp/.agent-screen", false);
+                }
+            }
+            Snapshot => {
+                if !app.new_hash && app.path == appstore::INSTALLER {
+                    trusted_ui::call(snapshot::process_ended(app.pid));
+                    let _ = self.fs.unlink(snapshot::PATH, false);
+                }
+            }
+            // The resolver forgets the names it resolved (names.rs).
+            Names => self.net.forget(app.pid),
+            Threads => {
+                for t in &app.threads {
+                    if t.alive {
+                        sys::tcb_suspend(t.tcb);
+                    }
+                    if let Some(r) = t.reply {
+                        sys::delete(r);
+                        self.k.release(r);
+                    }
+                }
+            }
+            // Its page directory goes first (with its kernel objects), so giving
+            // back each page costs no page-table walk or TLB flush of its own.
+            // `release_objects` (`DROP`) already destroyed the space and freed its
+            // pages/surfaces in `procmgr`, so no separate `DESTROY` IPC is needed.
+            Objects => self.release_objects(index, core::mem::take(&mut app.space.object_slots)),
+            // (Its screen pages went back with the slot: release_objects.)
+            Surface => app.surface = None,
         }
     }
 

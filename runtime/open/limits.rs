@@ -10,7 +10,7 @@
 //! the limit should be is still to be decided.
 //!
 //! `END` is the order in which ending an app (mod.rs `reap`) gives things
-//! back.
+//! back, and `end_in_slot!` and `end_taken!` are that order as code.
 //!
 //! Nothing here reads a clock, a global or app memory, and nothing
 //! allocates.
@@ -236,6 +236,40 @@ pub const END: [End; 15] = [
     End::Objects,
     End::Surface,
 ];
+
+/// How many of `END` run while the App is still in its place. The rest
+/// run on the App once it has been taken out.
+pub const END_IN_SLOT: usize = 2;
+
+/// `END[..END_IN_SLOT]`: one call of `$step` for each, in order. Written
+/// out and not a loop, so that each call is built for the one step it
+/// names and `reap` is the same code as before. The host test holds the
+/// two lists to `END`. (`limits` is this file, as the caller names it.)
+macro_rules! end_in_slot {
+    ($step:expr) => {
+        ($step)(limits::End::SharedFiles);
+        ($step)(limits::End::Gpu);
+    };
+}
+/// `END[END_IN_SLOT..]`, likewise.
+macro_rules! end_taken {
+    ($step:expr) => {
+        ($step)(limits::End::AppApi);
+        ($step)(limits::End::Waits);
+        ($step)(limits::End::Parent);
+        ($step)(limits::End::Fds);
+        ($step)(limits::End::Vpn);
+        ($step)(limits::End::Mic);
+        ($step)(limits::End::WakeLock);
+        ($step)(limits::End::ScreenShare);
+        ($step)(limits::End::Snapshot);
+        ($step)(limits::End::Names);
+        ($step)(limits::End::Threads);
+        ($step)(limits::End::Objects);
+        ($step)(limits::End::Surface);
+    };
+}
+pub(crate) use {end_in_slot, end_taken};
 
 /// Whether an app holding `held` of `res` may take `want` more: the row's
 /// error if that passes a fixed limit. A row without one always may.
