@@ -1961,6 +1961,7 @@ impl Agent {
         use violet::voice_hold::Action;
         match self.mac_hold.read(value) {
             Some(Action::Begin(_)) if self.session.is_some() && self.composer.dictation.is_none() => {
+                self.held_audio = None;
                 self.handle_agent_cmd(if self.speaking { "barge" } else { "talk" });
                 self.held_audio = Some(Vec::new());
             }

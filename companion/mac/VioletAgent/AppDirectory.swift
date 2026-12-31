@@ -644,6 +644,37 @@ struct DirectoryRank {
         let schema_version, generated_at, expires: Int
         let apps: [App]
         let verdicts: Verdicts
+        let delegated: Delegated?
+        struct Delegated: Decodable {
+            struct Approval: Decodable {
+                let repo_id: UInt64
+                let sha256: String
+            }
+            let key, certificate, signature: String
+            let reviews: [Approval]
+        }
+    }
+
+    private static func grants(_ value: Index.Delegated?, decisions: Data, keys: Keys) throws -> Set<Data> {
+        guard let value else { return [] }
+        let key = try Curve25519.Signing.PublicKey(rawRepresentation: hex(value.key))
+        let parent = Data(SHA256.hash(data: decisions))
+        let cert = try P256.Signing.ECDSASignature(derRepresentation: hex(value.certificate))
+        guard key.rawRepresentation != keys.index.rawRepresentation,
+              (1...512).contains(value.reviews.count),
+              keys.verdict.isValidSignature(cert, for: Data("VDA1".utf8) + parent + key.rawRepresentation)
+        else { throw AppDirectory.Malformed() }
+        var records = Set<Data>()
+        for review in value.reviews {
+            let hash = try hex(review.sha256)
+            let repo = withUnsafeBytes(of: review.repo_id.littleEndian) { Data($0) }
+            guard review.repo_id > 0, review.repo_id < (1 << 53), hash.count == 32,
+                  hash != Data(count: 32), records.insert(repo + hash).inserted else { throw AppDirectory.Malformed() }
+        }
+        var payload = Data("VRA1".utf8) + parent
+        for row in records.sorted(by: { $0.lexicographicallyPrecedes($1) }) { payload.append(row) }
+        guard key.isValidSignature(try hex(value.signature), for: payload) else { throw AppDirectory.Malformed() }
+        return records
     }
 
     private struct Offer: Hashable {
@@ -655,6 +686,7 @@ struct DirectoryRank {
     private let start, end: Date
     private let decisions: Data
     private let revoked: Set<Data>
+    private let delegated: Set<Data>
     private var offers = Set<Offer>()
     private var indexed = [Int64: [DirectoryRelease]]()
     private var blocked = Set<Int64>()
@@ -688,7 +720,8 @@ struct DirectoryRank {
             let hash = row.suffix(32) != Data(count: 32)
             guard i < count ? (repo && hash) : (repo != hash) else { throw AppDirectory.Malformed() }
         }
-        reviewed = Set(rows.prefix(count))
+        delegated = try Self.grants(doc.delegated, decisions: decisions, keys: keys)
+        reviewed = Set(rows.prefix(count)).union(delegated)
         revoked = Set(rows.dropFirst(count))
         let dates = ISO8601DateFormatter()
         var ids = Set<Int64>(), names = Set<String>()
@@ -773,7 +806,8 @@ struct DirectoryRank {
         guard now >= start.addingTimeInterval(-300), now < end else { return false }
         guard let old else { return true }
         return sequence > old.sequence && revoked.isSuperset(of: old.revoked)
-            && (verdictSequence > old.verdictSequence || decisions == old.decisions)
+            && (verdictSequence > old.verdictSequence ||
+                (decisions == old.decisions && delegated.isSuperset(of: old.delegated)))
     }
 
     func includes(_ app: DirectoryApp, now: Date = Date()) -> Bool {

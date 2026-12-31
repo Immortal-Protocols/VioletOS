@@ -36,9 +36,9 @@ pub fn action(press: Press, c: KeyContext) -> KeyAction {
         Press::Short if !c.awake => Wake,
         Press::Short if !c.covered && (c.voice_on || c.mac && c.shortcut) => ToggleVoice,
         Press::Short => Sleep,
+        Press::Long if c.waking => Nothing,
         Press::Long if !c.shortcut => if c.awake { Sleep } else { Wake },
         Press::Double => Sleep,
-        Press::Long if c.waking => Nothing,
         Press::Long if c.covered => Nothing,
         Press::Long => Hold,
     };
@@ -347,6 +347,7 @@ mod routing_tests {
     #[test] fn wake_lock_and_disabled_shortcut_do_not_start_voice() {
         assert_eq!(action(Press::Short,KeyContext {awake:false,..mac()}),KeyAction::Wake);
         assert_eq!(action(Press::Long,KeyContext {waking:true,..mac()}),KeyAction::Nothing);
+        assert_eq!(action(Press::Long,KeyContext {waking:true,shortcut:false,..mac()}),KeyAction::Nothing);
         assert_eq!(action(Press::Short,KeyContext {covered:true,..mac()}),KeyAction::Sleep);
         assert_eq!(action(Press::Short,KeyContext {shortcut:false,..mac()}),KeyAction::Sleep);
         assert_eq!(action(Press::Long,KeyContext {shortcut:false,..mac()}),KeyAction::Sleep);

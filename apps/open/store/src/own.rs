@@ -41,7 +41,7 @@ impl Front<'_> {
         for (i, app) in mine.iter().enumerate() {
             let n = self.no(app);
             let end = if app.own { p::pill_width(f, "Add") + 12.0 } else { 0.0 };
-            let got = self.kept.get(&app.repo).filter(|f| !f.releases.is_empty()).map_or(String::new(), |f| count(f.total()));
+            let got = self.figures(app).filter(|f| !f.releases.is_empty()).and_then(|f| f.total()).map_or(String::new(), count);
             let room = TW - p::BY_SIGN - st::IN - end - if got.is_empty() { 0.0 } else { f.width(p::body(), &got) + 32.0 };
             Self::row(page, i == 0, p::ROW_H, El::Own(Own::Mine(Mine { sign: self.marked(app), name: app.name.clone(), line: self.last_of(f, app, room), got, end })), Some(Hit::App(n)));
             if app.own {
@@ -57,7 +57,7 @@ impl Front<'_> {
         if app.own {
             return HERE_ALONE.into();
         }
-        match self.kept.get(&app.repo).map(|f| f.releases.first()) {
+        match self.figures(app).map(|f| f.releases.first()) {
             Some(Some(r)) => {
                 let (number, day) = (version(&r.tag), if r.at > 0 { made::date(self.clock.day(r.at)) } else { String::new() });
                 let ways = [format!("Version {number}, {day}"), format!("{number}, {day}"), format!("Version {number}")];
@@ -85,7 +85,8 @@ impl Front<'_> {
         app.own || self.mine(app) || app.here && app.removable
     }
     /// What GitHub said came out of it.
-    fn figures(&self, app: &App) -> Option<&made::Figures> {
+    pub(super) fn figures(&self, app: &App) -> Option<&made::Figures> {
+        if app.indexed { return self.signed_figures.get(&app.key); }
         self.about.get(&app.key).and_then(|a| a.figures.as_ref()).or_else(|| self.kept.get(&app.repo))
     }
     /// Which version the phone has: its number, or "1.2+" for a build that came after that. None: it has none, or nobody knows which.
@@ -113,7 +114,7 @@ impl Front<'_> {
     }
     /// Whether the phone has a newer build of one's own than everybody else gets.
     fn newer(&self, app: &App) -> bool {
-        self.mine(app) && self.copies.get(&app.id).is_some_and(|c| made::newer(c, self.kept.get(&app.repo), app.pushed))
+        self.mine(app) && self.copies.get(&app.id).is_some_and(|c| made::newer(c, self.figures(app), app.pushed))
     }
 
     // ------------------------------------------------------------ its page
@@ -152,10 +153,9 @@ impl Front<'_> {
         if listed {
             known.push(one(self.stars.count(&app.repo, app.stars) as u64, "star", None));
         }
-        match figures {
-            Some(f) if !releases.is_empty() || !mine => known.push(one(f.total(), "download", past(From::Downloads))),
-            // (its place stands there until GitHub has said)
-            None if listed && !mine => known.push(("\u{2013}".into(), "downloads".into(), None)),
+        match figures.and_then(|f| f.total()) {
+            Some(n) if !releases.is_empty() || !mine => known.push(one(n, "download", past(From::Downloads))),
+            None if listed && !mine => known.push(("\u{2013}".into(), "downloads".into(), past(From::Downloads))),
             _ => {}
         }
         match mine {
@@ -292,19 +292,25 @@ impl Front<'_> {
                 }
                 None => (key, r.news.clone()),
             };
-            rows.push(Version { name: format!("Version {number}"), day: self.clock.when(r.at, now), got: count(r.downloads), here: here == Some(n), news, key });
+            rows.push(Version { name: format!("Version {number}"), day: self.clock.when(r.at, now), got: r.downloads.map(count).unwrap_or_default(), here: here == Some(n), news, key });
             numbers.push(Some(number));
         }
-        let all = figures.filter(|f| f.total() > 0).map(|f| {
-            let (n, lately) = (f.total(), f.recent(self.clock.day(now)));
+        let all = figures.and_then(|f| f.total()).filter(|n| *n > 0).map(|n| {
+            let lately = figures.and_then(|f| f.recent(self.clock.day(now)));
             (count(n), format!("download{}{}", if n == 1 { "" } else { "s" }, lately.map_or(String::new(), |l| format!(", {l}"))))
         });
         // (nobody has counted one: then the rows say nothing of it either)
-        if all.is_none() {
+        if figures.and_then(|f| f.total()) == Some(0) {
             rows.iter_mut().for_each(|r| r.got.clear());
         }
         let why = self.gone.get(&app.repo.to_lowercase()).copied().or(self.why).filter(|_| self.follows(app));
-        let notes = made::note(self.kept.get(&app.repo).filter(|_| self.follows(app)).map_or(0, |f| f.at), why, now, &self.clock);
+        let mut notes = made::note(figures.filter(|_| app.indexed || self.follows(app)).map_or(0, |f| f.at),
+                                   why.filter(|_| !app.indexed), now, &self.clock);
+        match figures.map(|f| f.sample) {
+            Some(made::Sample::Truncated) => notes.push("Showing a partial download history".into()),
+            Some(made::Sample::Unknown) => notes.push("Download totals unavailable".into()),
+            _ => {}
+        }
         (Versions { app: app.name.clone(), all, rows, notes }, numbers)
     }
     /// A row of them was touched: it opens, or closes.
@@ -338,7 +344,7 @@ impl Front<'_> {
         self.store.message.clear();
         self.wrong = None;
         self.inspects(&app);
-        self.store.browse_versions(&entry);
+        self.store.request_number(&entry, &number);
         self.wants = Some((app.key.clone(), number.clone()));
         self.bringing = Some((app.key, number));
         Some(Ask::Close)
