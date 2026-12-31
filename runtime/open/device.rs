@@ -294,7 +294,7 @@ fn lip_call(value: u32, x: f32, under: bool, now: bool) -> Option<f32> {
     m.arg = x.to_bits();
     m.data[0] = under as u8;
     m.data[1] = now as u8;
-    let r = m.call(sys::SLOT_DISPLAY);
+    let r = super::services::call(super::services::Service::Display, m);
     super::trusted_ui::note_word(r.value);
     (r.op == OK).then(|| f32::from_bits(r.arg))
 }
