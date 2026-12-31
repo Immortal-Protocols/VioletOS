@@ -3,10 +3,12 @@
 //! Only the types and what can be asked of them without hardware. Boot, the
 //! serve loop, the log page and every `impl Runtime` stay in mod.rs, which
 //! re-exports all of this, so the names are where they were.
+use super::device::OpenFile;
 use super::memory::Pool;
 use super::pool::Kernel;
 use super::procmgr::Space;
 use super::shield::ShieldPolicy;
+use super::signal::Info;
 use super::{
     abi, app_api, appstore, device, diary, entropy, frames, guard, hotswap, lifecycle, location, loopback, manifest,
     mapsync, meter, net, night, overlay, policy, power, scanout, sentinel, shm, signal, small, snapshot, sort, sysui,
@@ -389,4 +391,37 @@ impl Stats {
     pub(super) fn step(&mut self, i: usize, ns: u64) {
         self.slowest_step[i] = self.slowest_step[i].max(ns);
     }
+}
+
+/// What a system call came to (syscall.rs `dispatch`).
+pub enum Outcome {
+    Done(i32),
+    Block(Wait, Option<u64>),
+    /// The thread or its whole app ended; nothing to answer.
+    Gone,
+}
+
+/// A descriptor to close at execve: its number and the open file it held
+/// when FD_CLOEXEC was set. A number since reused for another file no longer
+/// matches, so the record cannot close it.
+pub type CloseOnExec = (u32, alloc::rc::Weak<RefCell<OpenFile>>);
+
+/// The process a vfork child is while it runs in its parent's memory. Its
+/// fields are swapped with the parent app's for the length of each of its
+/// system calls (`vfork_swap`).
+pub struct Vfork {
+    pub pid: u32,
+    pub fds: Vec<Option<FileRef>>,
+    pub cwd: String,
+    pub actions: alloc::boxed::Box<[signal::Action; 64]>,
+    pub cloexec: Vec<CloseOnExec>,
+    pub children: Vec<signal::Child>,
+    pub ppid: u32,
+    /// Signals sent to the child's pid, and its timers.
+    pub pending: Vec<Info>,
+    pub timers: Vec<signal::Timer>,
+    /// The parent's thread, waiting until the child calls execve or exits.
+    pub parent_slot: usize,
+    /// Its fields are in the App now (during one of its calls), the App's here.
+    pub swapped: bool,
 }

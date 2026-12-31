@@ -20,6 +20,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 pub use super::errno::*;
+pub use super::state::{CloseOnExec, Outcome, Vfork};
 
 const AT_FDCWD: i32 = -100;
 const O_ACCMODE: u32 = 3;
@@ -113,12 +114,6 @@ fn trace_path(p: &str) {
     }
 }
 
-pub enum Outcome {
-    Done(i32),
-    Block(Wait, Option<u64>),
-    /// The thread or its whole app ended; nothing to answer.
-    Gone,
-}
 use Outcome::*;
 
 fn align_up(v: u32, a: u32) -> u32 {
@@ -2717,31 +2712,6 @@ impl Runtime {
 // handler is delivered by a register write. Handlers enter and leave through
 // the signal gate in the trampoline page (signal.rs); Thumb code resumes
 // through the thread's trampoline, as threads start.
-
-/// A descriptor to close at execve: its number and the open file it held
-/// when FD_CLOEXEC was set. A number since reused for another file no longer
-/// matches, so the record cannot close it.
-pub type CloseOnExec = (u32, alloc::rc::Weak<RefCell<OpenFile>>);
-
-/// The process a vfork child is while it runs in its parent's memory. Its
-/// fields are swapped with the parent app's for the length of each of its
-/// system calls (`vfork_swap`).
-pub struct Vfork {
-    pub pid: u32,
-    pub fds: Vec<Option<FileRef>>,
-    pub cwd: String,
-    pub actions: alloc::boxed::Box<[signal::Action; 64]>,
-    pub cloexec: Vec<CloseOnExec>,
-    pub children: Vec<signal::Child>,
-    pub ppid: u32,
-    /// Signals sent to the child's pid, and its timers.
-    pub pending: Vec<Info>,
-    pub timers: Vec<signal::Timer>,
-    /// The parent's thread, waiting until the child calls execve or exits.
-    pub parent_slot: usize,
-    /// Its fields are in the App now (during one of its calls), the App's here.
-    pub swapped: bool,
-}
 
 /// How a stopped thread gets its new registers.
 enum Via {
