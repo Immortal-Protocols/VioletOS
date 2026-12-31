@@ -9,7 +9,7 @@ use super::gather::{self, Gathering, Glide, Glides, Spot};
 use super::ground::{self, Ground, Taken, Tones};
 use super::online::Online;
 use super::sheets::{self, STYLES};
-use super::tiles::Cache;
+use super::tiles::{Cache, Pan};
 use super::world::*;
 use std::path::Path;
 use std::sync::Arc;
@@ -639,6 +639,29 @@ impl Maps {
     }
 
     // ---------------------------------------------------------------- one frame
+
+    // Express both a drag and its coast as viewport pixels per second.
+    // The raster scheduler never needs to know which gesture moved the map.
+    fn pan_velocity(&self, now: Instant, cam: Camera) -> Option<(f32, f32)> {
+        if self.glide.is_some() || self.lz.motion.moving() {
+            return None;
+        }
+        if let Some(touch) = self.touch.as_ref().filter(|t| t.hold == Hold::Map && t.slid) {
+            let (x, y) = touch.trail.speed(now).unwrap_or_default();
+            return Some((-x * fp::SCALE, -y * fp::SCALE));
+        }
+        let scale = cam.z as f32 * fp::SCALE;
+        (self.vx.motion.moving() || self.vy.motion.moving())
+            .then(|| (self.vx.motion.velocity * scale, -self.vy.motion.velocity * scale))
+    }
+
+    pub fn finish_frame(&mut self, start: Instant, moving: bool) {
+        let cam = self.camera();
+        let pan = self.pan_velocity(start, cam).map(|velocity| Pan { camera: cam, velocity });
+        if let Some(cache) = &mut self.tiles {
+            cache.finish_frame(start.elapsed(), moving || self.touch.is_some(), pan);
+        }
+    }
 
     fn camera_moving(&self) -> bool {
         self.glide.is_some() || self.vx.motion.moving() || self.vy.motion.moving() || self.lz.motion.moving()
@@ -1645,6 +1668,24 @@ fn square_key(cv: &mut Canvas, (x, y, side): (f32, f32, f32), glyph: &str, fill:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_and_coast_predict_the_same_viewport_direction() {
+        let mut maps = town();
+        let start = Instant::now();
+        let end = start + Duration::from_millis(32);
+        assert!(maps.pan_velocity(start, maps.camera()).is_none());
+        maps.down(240., 300., start);
+        maps.moved(225., 308., start + Duration::from_millis(16));
+        maps.moved(210., 316., end);
+        let drag = maps.pan_velocity(end, maps.camera()).unwrap();
+        assert!(drag.0 > 0. && drag.1 < 0.);
+        maps.up(210., 316., end);
+        let coast = maps.pan_velocity(end, maps.camera()).unwrap();
+        assert!((drag.0 - coast.0).abs() < 1. && (drag.1 - coast.1).abs() < 1.);
+        maps.zoom_at(210., 316., 2.);
+        assert!(maps.pan_velocity(end, maps.camera()).is_none());
+    }
 
     #[test]
     fn coming_closer_is_one_straight_movement_and_the_ground_under_the_finger_stays() {
