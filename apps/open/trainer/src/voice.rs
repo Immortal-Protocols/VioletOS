@@ -251,13 +251,37 @@ impl Cache {
             }
         }
         spare.sort_by_key(|&(used, _, _)| used);
-        for (_, len, path) in spare {
-            if total <= max_bytes {
+        let mut left = Vec::new();
+        for (used, len, path) in spare {
+            if total > max_bytes && fs::remove_file(&path).is_ok() {
+                total -= len;
+            } else {
+                left.push((used, path));
+            }
+        }
+        self.give_back_room(left);
+    }
+
+    /// While /data has less than `RESERVE` free, delete clips, oldest first:
+    /// those no coming line needs (`spare`), then kept ones this session holds
+    /// in memory. Saving the workout matters more than a faster next start.
+    fn give_back_room(&self, spare: Vec<(SystemTime, PathBuf)>) {
+        let short = || room(&self.dir).is_some_and(|free| free < RESERVE);
+        if !short() {
+            return;
+        }
+        let held: Vec<String> = self.held.lock().map(|h| h.keys().cloned().collect()).unwrap_or_default();
+        let mut kept: Vec<(SystemTime, PathBuf)> = held
+            .iter()
+            .map(|k| self.dir.join(k))
+            .filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p)))
+            .collect();
+        kept.sort_by_key(|(used, _)| *used);
+        for (_, path) in spare.into_iter().chain(kept) {
+            if !short() {
                 break;
             }
-            if fs::remove_file(path).is_ok() {
-                total -= len;
-            }
+            let _ = fs::remove_file(path);
         }
     }
 }

@@ -50,7 +50,7 @@ pub(crate) const LENGTHS: [u16; 5] = [15, 20, 30, 45, 60];
 /// A plan made this recently is today's plan.
 const TODAY_MS: u64 = 16 * 3600 * 1000;
 /// The coach's clips kept on the phone, at most.
-const VOICE_BYTES: u64 = 24 << 20;
+const VOICE_BYTES: u64 = 8 << 20;
 /// A finger that goes this far is moving the page, not pressing a key.
 const DRAG: f32 = 10.0;
 
@@ -287,9 +287,13 @@ impl App {
         let mut app = App::new(store::load_profile(), history, week, now);
         if let Some(plan) = store::load_plan().filter(|p| now.saturating_sub(p.created_ms) < TODAY_MS) {
             app.ask = plan.ask.clone();
+            app.prepare_voice(&plan);
             app.plan = Some(plan);
         }
         if let Some((plan, snapshot)) = store::load_live() {
+            if app.plan.as_ref().map(|p| &p.id) != Some(&plan.id) {
+                app.prepare_voice(&plan);
+            }
             match Session::restore(plan, &snapshot, now) {
                 Some(s) if s.finished() => app.finish(s, now),
                 Some(s) => app.begin(s, Vec::new(), now),
@@ -396,19 +400,27 @@ impl App {
     /// A plan to look at: kept, and its coach's lines prepared meanwhile.
     fn show_plan(&mut self, plan: Plan) {
         store::save_plan(Some(&plan));
-        self.voice_rx = None;
-        self.voice = Voice::Off;
-        if self.profile.voice {
-            let cache = self.cache.get_or_insert_with(voice::Cache::open);
-            let lines = coach::lines(&plan, &self.profile);
-            self.voice = Voice::Preparing { have: 0, want: lines.len() };
-            self.voice_rx = Some(cache.fetch(lines));
-        }
+        self.prepare_voice(&plan);
         self.plan = Some(plan);
         if self.screen != Screen::Plan {
             self.go(Screen::Plan);
         }
         self.redraw();
+    }
+
+    /// Have the coach's lines for `plan` rendered (those already kept cost
+    /// nothing): for a new plan, and for one kept from before a restart,
+    /// whose clips may have been only in memory.
+    fn prepare_voice(&mut self, plan: &Plan) {
+        self.voice_rx = None;
+        self.voice = Voice::Off;
+        if self.profile.voice {
+            let cache = self.cache.get_or_insert_with(voice::Cache::open);
+            let lines = coach::lines(plan, &self.profile);
+            cache.tidy(&lines, VOICE_BYTES);
+            self.voice = Voice::Preparing { have: 0, want: lines.len() };
+            self.voice_rx = Some(cache.fetch(lines));
+        }
     }
 
     fn voice_news(&mut self) {
