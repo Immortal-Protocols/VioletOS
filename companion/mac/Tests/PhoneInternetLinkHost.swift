@@ -174,7 +174,9 @@ struct PhoneInternetLinkHost {
         wait("it is not advertised") { queue.sync { !seen.on.isEmpty } }
         // The other interfaces' would come with it: give them a second.
         sleep(1)
-        check(queue.sync { seen.on } == [if_nametoindex("lo0")], "it is advertised on interfaces \(queue.sync { seen.on })")
+        // macOS 15 calls loopback's "local only".
+        let here: Set<UInt32> = [if_nametoindex("lo0"), UInt32.max]  // kDNSServiceInterfaceIndexLocalOnly
+        check(queue.sync { seen.on }.isSubset(of: here), "it is advertised on interfaces \(queue.sync { seen.on })")
         DNSServiceRefDeallocate(browser)
     }
 
