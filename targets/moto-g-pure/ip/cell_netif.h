@@ -62,7 +62,7 @@ void cell_netif_poll(void);
  * Updates netif_set_default(), dns_setserver(), flushes DNS cache and drops stale PCBs
  * whenever the active egress interface or cellular DNS configuration changes.
  * Returns 1 if a route/DNS failover occurred, 0 otherwise. */
-int cell_netif_sync_route(int wifi_online, int wifi_hosting);
+int cell_netif_sync_route(int wifi_online);
 
 /* Route/bearer queries for sockets.c, client.c, and Radio status. */
 int cell_netif_is_attached(void);

@@ -268,8 +268,9 @@ fn devices_and_commands() {
     assert_eq!(sys_cap("radios wifi off"), Some(Cap::System));
     assert_eq!(sys_cap("radios bluetooth on"), Some(Cap::System));
     assert_eq!(sys_cap("wifi forget"), Some(Cap::WifiAdmin));
-    assert_eq!(sys_cap("relay on 1234"), Some(Cap::WifiAdmin));
-    assert_eq!(sys_cap("relay off"), Some(Cap::WifiAdmin));
+    // Phone Internet's command is gone: like any unknown word, it needs `system`.
+    assert_eq!(sys_cap("relay on 1234"), Some(Cap::System));
+    assert_eq!(sys_cap("relay off"), Some(Cap::System));
     assert_eq!(sys_cap("mic record"), Some(Cap::Mic));
     assert_eq!(sys_cap("sound chime"), Some(Cap::AudioOut));
     assert_eq!(sys_cap("volume up"), Some(Cap::AudioOut));
@@ -282,7 +283,7 @@ fn devices_and_commands() {
         assert_eq!(sys_cap(verb), (*verb == "location").then_some(Cap::Location), "{verb}");
     }
     // Deny by default: what is not named needs `system`, a word nobody knows too.
-    for line in ["relay", "shield", "shield-local", "cellular", "bluetooth", "auto-internet", "ui-tree", "overlay status", "support-package x", "camera flip", "sudo", "Set x y", "wifi scann"] {
+    for line in ["relay", "relay on", "shield", "shield-local", "cellular", "bluetooth", "auto-internet", "ui-tree", "overlay status", "support-package x", "camera flip", "sudo", "Set x y", "wifi scann"] {
         assert_eq!(sys_cap(line), Some(Cap::System), "{line}");
     }
 }
@@ -501,7 +502,7 @@ fn built_in_manifests_grant_what_the_apps_use() {
     let m = |text: &str| image(text);
     let settings = m(include_str!("../../../apps/open/settings/manifest.txt"));
     assert_eq!(settings.caps, Cap::Net.bit() | Cap::WifiAdmin.bit() | Cap::System.bit() | Cap::AudioOut.bit() | Cap::Bluetooth.bit() | Cap::Biometrics.bit());
-    assert_eq!(settings.shared, ["networks", "relay", "certificates"]);
+    assert_eq!(settings.shared, ["networks", "certificates"]);
     let home = m(include_str!("../../../apps/open/home/manifest.txt"));
     assert_eq!(home.caps, Cap::Net.bit() | Cap::System.bit());
     let agent = m(include_str!("../../../apps/open/agent/manifest.txt"));

@@ -6,7 +6,7 @@ import os
 
 // Violet Shield on the Mac companion (docs/violet-shield-rfc.md, docs/violet-shield-poc.md).
 //
-// - `sentinel.violet` is answered by this relay itself (next to `time.violet`):
+// - `sentinel.violet` is answered by this relay itself:
 //   VioletOS's Sentinel streams syscall telemetry here and receives signed warnings.
 // - The SOCKS5 relay is the second, independent ground truth: every connection
 //   VioletOS makes passes through it, so a connection the Sentinel never reported
@@ -528,7 +528,7 @@ final class Shield {
         let local = socksSeen(now)
         let window = t.window(unreported: []) { r in
             guard !r.udp, let host = r.target.split(separator: ":").dropLast().last,
-                  !["agent-relay.violet", "agent-pair.violet", "time.violet"].contains(host) else { return nil }
+                  !["agent-relay.violet", "agent-pair.violet"].contains(host) else { return nil }
             if self.agentSession == nil { return local?.contains(r.target.lowercased()) }
             guard now.timeIntervalSince(self.proxyReceived) < 5 else { return nil }
             return self.proxySnapshot?.observation(for: r.target, eventMs: r.tMs,

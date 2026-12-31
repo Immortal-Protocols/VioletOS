@@ -594,7 +594,7 @@ fn locked_nothing_else_comes_to_the_front_or_changes_the_system() {
         assert!(locked_refuses(EXECUTE, QUIT, from_open));
         // Reading is never refused, nor are files, sleep and wake, or the
         // radio switch (the launcher's one-shot restore and USB Wi-Fi jobs).
-        for key in [OPEN, QUIT, INSTALL, REMOVE, radio, RELAY, PRESENT, MICROPHONE, focus, power] {
+        for key in [OPEN, QUIT, INSTALL, REMOVE, radio, PRESENT, MICROPHONE, focus, power] {
             assert!(!locked_refuses(GET, key, from_open));
         }
         for key in [power, save, file_write, focus, radio] {
@@ -602,9 +602,9 @@ fn locked_nothing_else_comes_to_the_front_or_changes_the_system() {
         }
     }
     // Anyone but the Open Runtime (whose lock screen it is) draws nothing,
-    // makes no sound, listens to nothing, and installs, removes and relays
+    // makes no sound, listens to nothing, and installs and removes
     // nothing; the Open Runtime's own requests go on.
-    for key in [PRESENT, VOLUME, PLAYBACK, MICROPHONE, INSTALL, REMOVE, RELAY] {
+    for key in [PRESENT, VOLUME, PLAYBACK, MICROPHONE, INSTALL, REMOVE] {
         assert!(locked_refuses(EXECUTE, key, false), "key {key}");
         assert!(!locked_refuses(EXECUTE, key, true), "key {key}");
     }
@@ -975,7 +975,7 @@ fn double_buffered_scanout_stays_pixel_exact_across_partial_band_and_pending_fli
                 iterations: 0,
                 wait: 0,
                 salt: [0; 16],
-                usb: false,
+                usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -1114,7 +1114,7 @@ fn multi_touch_routing_gating_and_security_isolation() {
                 iterations: 0,
                 wait: 0,
                 salt: [0; 16],
-                usb: false,
+                usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -1263,7 +1263,7 @@ fn fogona_irq_ring_primary_and_mt_delivery_without_polling_or_dup_down() {
             let info = server::vfsproto::KeyInfo {
                 state: server::vfsproto::OPEN,
                 pin_set: false, alnum: false, formatted: false, seal: 0,
-                failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false,
+                failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -1578,7 +1578,7 @@ fn fogona_zerocopy_dual_pipe_app_band_and_covered_transitions() {
             let info = server::vfsproto::KeyInfo {
                 state: server::vfsproto::OPEN,
                 pin_set: false, alnum: false, formatted: false, seal: 0,
-                failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false,
+                failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -2702,7 +2702,7 @@ impl server::Board for ZcAlphaBoard {
         };
         let info = server::vfsproto::KeyInfo {
             state, pin_set, alnum: false, formatted: false, seal: 0,
-            failures: self.pin_failures, iterations, wait: 0, salt, usb: false,
+            failures: self.pin_failures, iterations, wait: 0, salt, usb: false, screen: false, finger: false,
         };
         info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
         server::vfsproto::reply(&mut self.key_win, 0, 0, state, server::vfsproto::KEYINFO, false);
@@ -4473,7 +4473,7 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
             self.key_win[..len].fill(0);
             let info = server::vfsproto::KeyInfo {
                 state: server::vfsproto::OPEN, pin_set: false, alnum: false, formatted: false,
-                seal: 0, failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false,
+                seal: 0, failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -5025,7 +5025,7 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
             };
             let info = server::vfsproto::KeyInfo {
                 state, pin_set, alnum: false, formatted: false, seal: 0,
-                failures: self.pin_failures, iterations, wait: 0, salt, usb: false,
+                failures: self.pin_failures, iterations, wait: 0, salt, usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, state, server::vfsproto::KEYINFO, false);

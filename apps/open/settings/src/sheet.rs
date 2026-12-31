@@ -227,8 +227,6 @@ pub enum Piece<A> {
     Note(String),
     /// The same, of what went wrong.
     Fault(String),
-    /// Something to type in elsewhere, large, and what to do with it. `going`: somebody is waited for.
-    Code { code: String, line: String, going: bool },
     Key { word: String, front: Front, fill: Fill, act: Option<A> },
     /// Two acts beside each other.
     Keys([(String, A); 2]),
@@ -287,8 +285,7 @@ const RING: f32 = 72.0;
 /// From a picture to its words.
 const SCENE_GAP: f32 = 32.0;
 const TWO_LINES: f32 = 22.0 + 2.0 + 20.0;
-/// A box with a code in it, one that is as full as the battery, and a key of the figures.
-const CODE_BOX: f32 = 148.0;
+/// A box as full as the battery, and a key of the figures.
 const LEVEL_BOX: f32 = 148.0;
 const DIGIT: f32 = s::ROW;
 /// The small arrow stands so far behind the name it belongs to.
@@ -376,7 +373,6 @@ fn says_of<A>(piece: &Piece<A>) -> Option<u64> {
         Piece::Figure { value, line, .. } | Piece::Say { name: value, line } => (value, line).hash(&mut h),
         Piece::Used { used, of, free } => (used, of, free).hash(&mut h),
         Piece::Note(text) | Piece::Fault(text) => text.hash(&mut h),
-        Piece::Code { code, line, going } => (code, line, going).hash(&mut h),
         _ => return None,
     }
     Some(h.finish())
@@ -427,7 +423,6 @@ impl<A> Piece<A> {
             Piece::Row(r) => r.high(),
             Piece::Tiles { across, high, all, .. } => tile_at(all.len().max(1) - 1, *across, *high)[1] + high,
             Piece::Slider(_) | Piece::Choice { .. } | Piece::Field { .. } => s::ROW,
-            Piece::Code { .. } => CODE_BOX,
             Piece::Level { .. } => LEVEL_BOX,
             Piece::Figure { .. } => s::FIGURE_H,
             Piece::Used { .. } => s::USED_H,
@@ -444,7 +439,7 @@ impl<A> Piece<A> {
     }
     /// One box as wide as the page's, with their corners: what is over its outline is not the page's.
     pub fn boxed(&self) -> bool {
-        matches!(self, Piece::Row(_) | Piece::Slider(_) | Piece::Choice { .. } | Piece::Field { .. } | Piece::Code { .. } | Piece::Level { .. } | Piece::Facts(_) | Piece::Sky(_) | Piece::Course(_))
+        matches!(self, Piece::Row(_) | Piece::Slider(_) | Piece::Choice { .. } | Piece::Field { .. } | Piece::Level { .. } | Piece::Facts(_) | Piece::Sky(_) | Piece::Course(_))
     }
     /// Its parts a finger can find, while it is `h` high.
     pub fn spots(&self, h: f32) -> Vec<Spot<'_, A>> {
@@ -556,7 +551,6 @@ impl<A> Sheet<A> {
                         part(x + TILE_SIGN, y + dy + TILE_SIGN, signs::SIDE);
                     }
                 }
-                Piece::Code { going: true, .. } => part(180.0 - 12.0, y + 108.0, 24.0),
                 Piece::Nothing { ring: true, .. } => part(180.0 - RING / 2.0, y, RING),
                 Piece::Scene { picture: Picture::Made(m), .. } => {
                     if m.borrow().moves() != fp::made::Moves::Still {
@@ -668,14 +662,6 @@ impl Pen<'_> {
             }
             Piece::Note(text) => s::note(cv, f, &s::note_lines(f, text), y, t.quiet),
             Piece::Fault(text) => s::note(cv, f, &s::note_lines(f, text), y, t.fault),
-            Piece::Code { code, line, going: busy } => {
-                s::tile(cv, y, h, t.tile);
-                p::mid(cv, f, s::code_style(), code, 180.0, y + 28.0, t.ink);
-                s::note_mid(cv, f, &s::mid_lines(f, line), y + 80.0, t.soft);
-                if *busy {
-                    going(cv, 180.0, y + 120.0, self.at);
-                }
-            }
             Piece::Key { word, front, fill, .. } => s::key(cv, f, [s::X, y, s::W], word, *front, *fill, (self.press)(n, 0), self.at),
             Piece::Keys(keys) => {
                 for (i, (word, _)) in keys.iter().enumerate() {

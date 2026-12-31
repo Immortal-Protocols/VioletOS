@@ -38,7 +38,6 @@ def objects(repo, out, common, own_crypto=False):
         sources.append(Path(__file__).with_name("crypto.c"))
     sources.append(Path(__file__).with_name("supplicant.c"))
     sources.append(Path(__file__).with_name("supplicant_os.c"))
-    sources.append(Path(__file__).with_name("ap_wpa.c"))
     def compile(source):
         obj = target / (source.stem + ".o")
         if not obj.exists() or obj.stat().st_mtime_ns < max(

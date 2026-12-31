@@ -225,48 +225,6 @@ fn handshake(axi: &mut Axi, ap: &AccessPoint, pmk: &[u8; 32], akm: u8, pmkid: Op
     result
 }
 
-extern "C" {
-    fn station_net_host(mac: *const u8, wait_ms: u32) -> i32;
-    fn station_net_relay_password(p: *const u8, n: u32);
-    fn station_net_leased() -> i32;
-}
-pub fn leased() -> bool {
-    unsafe { station_net_leased() != 0 }
-}
-/// Drop the hosted IP network but keep the access point running.
-pub unsafe fn close_net() {
-    station_net_close();
-    LINK_ERROR = false;
-    TX_FAILURES = 0;
-}
-extern "C" {
-    fn ap_wpa_start(radio: *mut core::ffi::c_void, aa: *const u8, spa: *const u8, pmk: *const u8) -> i32;
-    fn ap_wpa_rx(frame: *const u8, n: usize) -> i32;
-    fn ap_wpa_poll() -> i32;
-    fn ap_wpa_done() -> i32;
-    fn ap_wpa_report() -> u32;
-}
-pub fn handshake_report() -> u32 {
-    unsafe { ap_wpa_report() }
-}
-/// Drive the access point's 4-way handshake with the associated phone.
-/// A failed handshake waits for the phone to associate again.
-pub fn authenticator_step(axi: &mut Axi, pmk: &[u8; 32], eapol: &[u8]) -> Result<(), u32> {
-    unsafe {
-        if core::mem::take(&mut axi.new_client) {
-            let (aa, spa) = (axi.ap.bssid, axi.peer_address());
-            ap_wpa_start((axi as *mut Axi).cast(), aa.as_ptr(), spa.as_ptr(), pmk.as_ptr());
-        }
-        let rc = if eapol.is_empty() { ap_wpa_poll() } else { ap_wpa_rx(eapol.as_ptr(), eapol.len()) };
-        if rc < 0 {
-            axi.client_state = 0;
-        }
-    }
-    Ok(())
-}
-pub fn authenticated() -> bool {
-    unsafe { ap_wpa_done() != 0 }
-}
 /// Read the provisioned pairwise master key for `ssid` from the supervisor.
 pub fn profile_key(ssid: &[u8]) -> Option<[u8; 32]> {
     let mut q = Message::new(GET, 0x405d, ssid.len() as u32);
@@ -280,15 +238,6 @@ pub fn profile_key(ssid: &[u8]) -> Option<[u8; 32]> {
         unsafe { core::ptr::write_volatile(byte, 0) };
     }
     key
-}
-/// Serve the phone's network on the access point and wait for its DHCP lease.
-/// `password` is what the phone's SOCKS relay expects.
-pub unsafe fn host_ip(dev: *mut Axi, password: &[u8]) -> bool {
-    DEVICE = dev;
-    LINK_ERROR = false;
-    station_net_relay_password(password.as_ptr(), password.len() as u32);
-    let mac = (*dev).ap.bssid;
-    station_net_host(mac.as_ptr(), 0) != 0 && !LINK_ERROR
 }
 extern "C" {
     fn station_net_close();
@@ -341,10 +290,6 @@ unsafe extern "C" fn radio_l2_recv(p: *mut u8, n: usize) -> i32 {
             }
             size as i32
         }
-        Ok((_, size)) if (*DEVICE).ap_mode => {
-            ap_wpa_rx(key.as_ptr(), size);
-            0
-        }
         // A key frame after the handshake. Only hostap deciding that the
         // link must go (-1) ends it. A frame it merely rejects (-2: replayed
         // counter, bad MIC, malformed) can be anybody's and is dropped.
@@ -355,33 +300,6 @@ unsafe extern "C" fn radio_l2_recv(p: *mut u8, n: usize) -> i32 {
         }
     }
 }
-/// Unix time from the phone, kept as (seconds, tick at those seconds). The 32-bit tick
-/// counter wraps every few minutes, so `tick_clock` re-anchors it on every loop pass.
-static mut PHONE_CLOCK: Option<(u32, u32)> = None;
-pub fn tick_clock() {
-    unsafe {
-        if let Some((secs, at)) = PHONE_CLOCK {
-            let per_s = ticks_per_ms * 1000;
-            let whole = radio_io::now().wrapping_sub(at) / per_s;
-            if whole > 0 {
-                PHONE_CLOCK = Some((secs + whole, at.wrapping_add(whole * per_s)));
-            }
-        }
-    }
-}
-extern "C" {
-    fn station_net_phone_time(out: *mut u32) -> i32;
-    static ticks_per_ms: u32;
-}
-/// Ask the phone's relay for the time. Returns true when it answered.
-pub unsafe fn phone_time() -> bool {
-    let mut secs = 0u32;
-    if station_net_phone_time(&mut secs) != 1 || secs < 1_704_067_200 {
-        return false;
-    }
-    PHONE_CLOCK = Some((secs, radio_io::now()));
-    true
-}
 /// The best Unix time Radio has (0: none): `radio_unix_time`.
 pub fn unix_time() -> u32 {
     radio_unix_time()
@@ -389,11 +307,7 @@ pub fn unix_time() -> u32 {
 #[no_mangle]
 extern "C" fn radio_unix_time() -> u32 {
     let r = Message::new(GET, 0x405e, 0).call(7);
-    if r.op == OK && r.value != 0 {
-        return r.value;
-    }
-    tick_clock();
-    unsafe { PHONE_CLOCK.map_or(0, |(secs, _)| secs) }
+    if r.op == OK { r.value } else { 0 }
 }
 pub unsafe fn join_ip(dev: *mut Axi) -> bool {
     DEVICE = dev;

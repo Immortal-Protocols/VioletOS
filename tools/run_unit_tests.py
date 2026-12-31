@@ -1878,12 +1878,11 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
     va = REPO / "companion/mac/VioletAgent"
     dag.add("py:test_chat_project_proposal", lambda: run_python_test(sys.executable, MAC_PROPOSAL_TEST))
     ts = REPO / "companion/mac/Tests"
-    ios_socks = REPO / "companion/ios/App/Socks5Server.swift"
     swift_specs: list[tuple[str, list[Path], Path, int]] = [
         # Existing 11 from Makefile + shield_host.sh:
         ("ShieldRelayEvidence", [va / "Shield/ShieldWindows.swift", ts / "ShieldRelayEvidence.swift"], REPO / "build/tests/companion-shield/ShieldRelayEvidence", 12),
         ("ShieldTier0", [va / "Shield/ShieldWindows.swift", ts / "ShieldTier0.swift"], REPO / "build/tests/companion-shield/ShieldTier0", 12),
-        ("ShieldMultiDeviceHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "Shield/ShieldWindows.swift", va / "Shield/ShieldChecker.swift", va / "Shield/ShieldSigner.swift", ios_socks, ts / "ShieldMultiDeviceHost.swift"], REPO / "build/tests/companion-shield/ShieldMultiDeviceHost", 8),
+        ("ShieldMultiDeviceHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "Shield/ShieldWindows.swift", va / "Shield/ShieldChecker.swift", va / "Shield/ShieldSigner.swift", va / "Socks5Server.swift", ts / "ShieldMultiDeviceHost.swift"], REPO / "build/tests/companion-shield/ShieldMultiDeviceHost", 8),
         ("MultiPhoneStoreHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", ts / "MultiPhoneStoreHost.swift"], REPO / "build/tests/companion-store/host", 10),
         ("YourAppsCatalogHost", [va / "PhoneApps.swift", va / "YourAppsCatalog.swift", ts / "YourAppsCatalogHost.swift"], REPO / "build/tests/companion-store/your-apps", 10),
         ("ReleasedAppDownloadHost", [va / "ReleasedAppDownload.swift", ts / "ReleasedAppDownloadHost.swift"], REPO / "build/tests/companion-store/download-host", 10),

@@ -108,7 +108,8 @@ Wi-Fi counters below. When an image does not reach Home, where that is turned on
 build it as a [test image](#usb-access) to read its log and faults.
 
 `fogona-host on-battery SECONDS` measures the phone's own draw with the cable in
-(0 ends it; [what it found](../../services/power/README.md#the-moto-g-play-2024-with-the-screen-off)).
+(0 ends it; it takes USB access and an unlocked phone to start, and goes on when the
+phone locks; [what it found](../../services/power/README.md#the-moto-g-play-2024-with-the-screen-off)).
 
 For Wi-Fi trials, use `fogona-host wifi-health`. It requests only the radio
 stage, last AP disconnect reason, modem state change count, packet counters, per-boot totals for each event type, and
@@ -608,7 +609,8 @@ band shows a USB mark.
 
 | | Off, or not known yet | On | On, with a passcode pad or private sheet up |
 |---|---|---|---|
-| Finding the phone, restart, restart to bootloader (0x5e, 0x5f) | yes | yes | yes |
+| Finding the phone, restart (0x5f) | yes | yes | yes |
+| Restart to bootloader Fastboot (0x5e), running from the battery (0x5d) | no, see below | yes | yes |
 | Status (0x51) | a short health text | all of it | all but touch, motion, microphone and the display's frame counters |
 | Wi-Fi counters (0x57), loader and supervisor log (0x52) | no | yes | yes |
 | Installing apps and files (0x48–0x4b) | no, see below | yes | yes |
@@ -629,6 +631,10 @@ so a station can provision it before it is handed over. Right after a flash
 `fogona-host` waits for the phone to start, for at most a minute. A phone that is
 set up, or has a key, takes a new one only with USB access on.
 
+Fastboot can write the phone, so only its owner's computer gets there over the cable:
+USB access on, and the phone unlocked. By hand it always works, whatever state the
+system is in: hold Power and Volume Down until the phone restarts into Fastboot.
+
 When the phone refuses, `fogona-host` ends with **exit code 4** and says what to do:
 
 | Standard error | When |
@@ -636,6 +642,7 @@ When the phone refuses, `fogona-host` ends with **exit code 4** and says what to
 | `USB access is off. On the phone: Settings, USB access, then Allow. If it is on already, unlock the phone once.` | off, or on and not unlocked since the phone started |
 | `The phone is locked. Unlock it and try again.` | on, with a passcode, locked |
 | `The phone is showing its passcode pad or a question. Answer it on the phone first.` | `touch`, `screenshot` |
+| the first or second line, then `Or start Fastboot by the buttons: hold Power and Volume Down until the phone restarts into it.` | `reboot-bootloader` |
 | `Fingerprints are added and removed on the phone: Settings, Fingerprint.` | `fp enrol`, `fp delete`, `fp clear` |
 | `This phone is already set up or has a key. …` / `The phone is still starting. …` | a publishing key |
 | `The phone refused that just now. Try again.` | it changed while the request ran |
@@ -784,7 +791,8 @@ serving diagnostics. In `fogona-host status`, `reboot_error` is 1 when Power
 is unavailable and 2 when the preparation call fails.
 
 To verify a temporary build, boot it with Fastboot, wait for Home in
-`fogona-host status` (for `healthy 0x1` while USB access is off), then run `fogona-host reboot-bootloader`. Confirm the
+`fogona-host status`, then run `fogona-host reboot-bootloader`. It needs
+[USB access](#usb-access) and an unlocked phone; without them, hold Power and Volume Down. Confirm the
 same handset returns in `fastboot devices` and answers `getvar product` with
 `fogona`. The USB acknowledgment alone establishes only that the command
 reached the handset.

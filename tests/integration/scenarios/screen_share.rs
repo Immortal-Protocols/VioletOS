@@ -1,7 +1,8 @@
 //! Whole-display screen access for the paired Violet Agent,
-//! governed solely by Settings > Agent > Allow screen access (ON by default for
-//! a new pairing, explicit Off preserved across restarts/reboots, and immediate
-//! denial without any per-app or per-shot prompts when Off).
+//! governed solely by Settings > Agent > Allow screen access: off until the
+//! person says yes on Display's own sheet, for the Mac that is paired then,
+//! kept across restarts and reboots by Display and not by the Open Runtime,
+//! and immediate denial without any per-app or per-shot prompts when off.
 use crate::open::sysui::Mode;
 use crate::world::*;
 
@@ -70,6 +71,16 @@ fn enable_screen_access(w: &mut World, settings: usize) {
     assert_eq!(w.mode(), Mode::Prompt, "ordinary app approval coordinates cannot enable the grant");
     answer_display(w, true);
     assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+    w.present(settings, GREEN);
+}
+
+/// A paired Mac which the person has let see the screen, in Settings.
+fn allowed_pairing(w: &mut World, agent: usize) -> (String, usize) {
+    let pairing = write_pairing(w, agent, 'a', '1');
+    let settings = w.open_app("settings");
+    w.present(settings, GREEN);
+    enable_screen_access(w, settings);
+    (pairing, settings)
 }
 
 fn assert_standing_capture(w: &mut World, agent: usize, pairing: &str, expected_mode: Mode) {
@@ -83,7 +94,7 @@ fn assert_standing_capture(w: &mut World, agent: usize, pairing: &str, expected_
 }
 
 #[test]
-fn new_pairing_is_on_by_default_and_captures_whole_display_across_surfaces() {
+fn an_allowed_pairing_captures_whole_display_across_surfaces() {
     let (mut w, agent) = phone();
     let settings = w.open_app("settings");
     assert_eq!(w.app(settings).sys("auto-internet off"), "ok");
@@ -95,9 +106,13 @@ fn new_pairing_is_on_by_default_and_captures_whole_display_across_surfaces() {
     assert_eq!(w.app(agent).sys("screenshot display"), "error denied");
     assert_eq!(w.mode(), Mode::App, "unpaired display capture denies without prompting");
 
-    // A new pairing starts with Allow screen access ON by default.
+    // Pairing a Mac is not letting it see the screen: that is asked, once.
     let pairing = write_pairing(&mut w, agent, 'a', '1');
-    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=0 save_failed=0");
+    assert_eq!(w.app(agent).sys(&format!("screenshot display paired {pairing}")), "error denied");
+    w.settle();
+    assert_eq!(w.mode(), Mode::App);
+    enable_screen_access(&mut w, settings);
     assert_eq!(w.app(agent).sys("screen-access on"), "error not allowed");
 
     // Captures Settings, Home (with system band), installed apps, and app switches without prompts.
@@ -141,7 +156,7 @@ fn new_pairing_is_on_by_default_and_captures_whole_display_across_surfaces() {
 #[test]
 fn full_display_uses_the_committed_hardware_layer() {
     let (mut w, agent) = phone();
-    let pairing = write_pairing(&mut w, agent, 'a', '1');
+    let (pairing, _) = allowed_pairing(&mut w, agent);
     let home = w.open_app("home");
     crate::display::with(|_, b| b.layer_capable = true);
     w.present(home, GREEN);
@@ -154,10 +169,7 @@ fn full_display_uses_the_committed_hardware_layer() {
 #[test]
 fn explicit_off_denies_without_prompts_and_persists_across_restart_and_reboot() {
     let (mut w, agent) = phone();
-    let pairing = write_pairing(&mut w, agent, 'a', '1');
-    let settings = w.open_app("settings");
-    w.present(settings, GREEN);
-    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+    let (pairing, settings) = allowed_pairing(&mut w, agent);
 
     // Revoking cancels pending and staged captures immediately.
     let pending = paired_capture(&mut w, agent, &pairing);
@@ -217,7 +229,7 @@ fn legacy_global_off_file_is_preserved_until_explicit_reenable_or_new_pairing() 
     assert_eq!(w.app(agent).sys(&format!("screenshot display paired {pairing}")), "error denied");
     assert_eq!(w.mode(), Mode::App);
 
-    // Unpairing (`forget`) and pairing a brand-new Mac starts ON by default.
+    // Unpairing (`forget`) clears the record, and a brand-new Mac is asked for anew.
     w.app(agent).write_file("/data/agent", b"").unwrap();
     assert_eq!(w.app(agent).sys("screen-access forget"), "error pairing unavailable");
     assert_eq!(w.rt.fs.contents("/data/.screen-share"), Some(b"off".as_slice()));
@@ -226,16 +238,14 @@ fn legacy_global_off_file_is_preserved_until_explicit_reenable_or_new_pairing() 
     assert_eq!(w.app(agent).sys("screen-access forget"), "ok");
     assert!(w.rt.fs.stat("/data/.screen-share").is_none());
     let fresh = write_pairing(&mut w, agent, 'b', '2');
-    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+    enable_screen_access(&mut w, settings);
     assert_standing_capture(&mut w, agent, &fresh, Mode::App);
 }
 
 #[test]
-fn pair_replacement_revokes_old_pairing_and_defaults_new_pairing_on() {
+fn pair_replacement_revokes_old_pairing_and_the_new_one_is_asked_for() {
     let (mut w, agent) = phone();
-    let pairing = write_pairing(&mut w, agent, 'a', '1');
-    let settings = w.open_app("settings");
-    w.present(settings, GREEN);
+    let (pairing, settings) = allowed_pairing(&mut w, agent);
 
     // A staged frame from the old pairing is revoked immediately when replaced.
     let staged = paired_capture(&mut w, agent, &pairing);
@@ -243,11 +253,11 @@ fn pair_replacement_revokes_old_pairing_and_defaults_new_pairing_on() {
     let replacement = write_pairing(&mut w, agent, 'a', '2');
     assert_eq!(w.app(agent).sys(&format!("screen-access release {staged}")), "error revoked");
     assert_eq!(w.app(agent).sys(&format!("screenshot display paired {pairing}")), "error revoked");
-    // The new pairing starts ON by default even if the old one was explicitly Off.
-    assert_eq!(w.app(settings).sys("screen-access off"), "ok");
+    // The yes was for the old one.
     assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=0 save_failed=0");
+    assert_eq!(w.app(agent).sys(&format!("screenshot display paired {replacement}")), "error denied");
     let third = write_pairing(&mut w, agent, 'a', '3');
-    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+    enable_screen_access(&mut w, settings);
     assert_eq!(w.app(agent).sys(&format!("screenshot display paired {replacement}")), "error revoked");
     assert_standing_capture(&mut w, agent, &third, Mode::App);
 }
@@ -277,9 +287,7 @@ fn legacy_per_app_screenshot_never_prompts_and_non_agent_apps_are_blocked() {
 #[test]
 fn standing_display_shows_pristine_lock_and_blocks_active_passcode_entry() {
     let (mut w, agent) = phone();
-    let pairing = write_pairing(&mut w, agent, 'a', '1');
-    let settings = w.open_app("settings");
-    w.present(settings, GREEN);
+    let (pairing, settings) = allowed_pairing(&mut w, agent);
     assert_eq!(w.app(settings).sys("passcode set"), "ok");
     w.settle();
     assert_eq!(w.mode(), Mode::Entry);
@@ -318,9 +326,9 @@ fn screen_access_status_reuses_cached_pairing_during_storage_commit() {
     let _ = write_pairing(&mut w, agent, 'a', '1');
     assert_eq!(w.app(settings).sys("screen-access status"), "paired=0 on=0 save_failed=0");
 
-    // Once the commit finishes, the next status poll reads `/data/agent` fresh (ON by default).
+    // Once the commit finishes, the next status poll reads `/data/agent` fresh.
     crate::open::data::set_commit_in_flight(false);
-    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=0 save_failed=0");
 }
 
 #[test]
@@ -331,11 +339,11 @@ fn only_status_reports_reuse_the_pairing_and_only_one_that_was_read() {
     w.present(settings, GREEN);
     write_pairing(&mut w, agent, 'a', '1');
     crate::open::data::set_commit_in_flight(true);
-    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=0 save_failed=0");
 
     // Unpaired during the commit: the report is behind, a decision is not.
     w.app(agent).write_file("/data/agent", b"").unwrap();
-    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=0 save_failed=0");
     assert_eq!(w.app(settings).sys("screen-access on"), "pending");
     answer_display(&mut w, false);
     crate::open::data::set_commit_in_flight(false);
@@ -349,18 +357,16 @@ fn only_status_reports_reuse_the_pairing_and_only_one_that_was_read() {
     crate::open::data::set_commit_in_flight(true);
     write_pairing(&mut w, agent, 'b', '2');
     answer_display(&mut w, true);
-    // The new pairing starts ON by default and the old confirm was cancelled rather than saving a1.
-    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+    // The old confirm was cancelled rather than turning anything on.
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=0 save_failed=0");
     crate::open::data::set_commit_in_flight(false);
-    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=0 save_failed=0");
 }
 
 #[test]
 fn malformed_screen_preference_denies_at_every_capture_boundary() {
     let (mut w, agent) = phone();
-    let pairing = write_pairing(&mut w, agent, 'a', '1');
-    let settings = w.open_app("settings");
-    w.present(settings, GREEN);
+    let (pairing, settings) = allowed_pairing(&mut w, agent);
     let path = "/data/.screen-share";
     let request = format!("screenshot display paired {pairing}");
     let pending = paired_capture(&mut w, agent, &pairing);
@@ -372,7 +378,7 @@ fn malformed_screen_preference_denies_at_every_capture_boundary() {
         assert_eq!(w.mode(), Mode::App);
     }
     assert_eq!(w.app(agent).sys(&format!("screenshot display {pending}")), "error revoked");
-    // A legacy explicit On record still works. A bad read must not release an already staged frame.
+    // Back as it was, it is on: Display never took it back. A bad read must not release an already staged frame.
     *w.rt.fs.writable(path, true, true, 0).unwrap() = pairing.as_bytes().to_vec();
     let staged = paired_capture(&mut w, agent, &pairing);
     assert!(w.app(agent).sys(&format!("screenshot display {staged}")).starts_with("ok "));
@@ -416,6 +422,7 @@ fn who_may_know_whether_the_agent_sees_the_screen() {
     let settings = w.open_app("settings");
     w.present(settings, GREEN);
     write_pairing(&mut w, agent, 'a', '1');
+    enable_screen_access(&mut w, settings);
     let mine = w.open_app("myviolet");
     assert_eq!(w.app(mine).sys("screen-access status"), "paired=1 on=1 save_failed=0");
     for word in ["on", "off", "forget", "release 1"] {
@@ -425,6 +432,24 @@ fn who_may_know_whether_the_agent_sees_the_screen() {
     assert_eq!(w.app(calc).sys("screen-access status"), "error not allowed");
     w.rt.set_foreground(Some(settings));
     assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=1 save_failed=0");
+}
+
+/// The record in /data is the Open Runtime's to write, so it turns nothing on: not one that an
+/// earlier build kept, and not one that says yes where Display never heard it.
+#[test]
+fn a_record_without_displays_approval_is_not_one() {
+    let (mut w, agent) = phone();
+    let pairing = write_pairing(&mut w, agent, 'a', '1');
+    let settings = w.open_app("settings");
+    w.present(settings, GREEN);
+    *w.rt.fs.writable("/data/.screen-share", true, true, 0).unwrap() = pairing.as_bytes().to_vec();
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=1 on=0 save_failed=0");
+    assert_eq!(w.app(agent).sys(&format!("screenshot display paired {pairing}")), "error denied");
+    // Asked of Display itself, past the Open Runtime's own check.
+    let mut m = crate::protocol::Message::new(crate::protocol::EXECUTE, crate::protocol::SCREEN_SNAPSHOT, crate::protocol::SNAPSHOT_BEGIN_GRANTED);
+    m.data[..4].copy_from_slice(&77u32.to_le_bytes());
+    assert_eq!(crate::open::trusted_ui::call(m).op, crate::protocol::DENIED);
+    assert_eq!(w.mode(), Mode::App);
 }
 
 #[test]

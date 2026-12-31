@@ -10,6 +10,9 @@
 //!   - Level 2: enroll / identify / delete / status commands submitted via
 //!     `FP_CMD_PAGE` (`0x0930_0000`) from Open Runtime (`/dev/violet/bio`,
 //!     Sentinel `Cap::Biometrics`) or Supervisor USB diagnostics (`fogona-host fp`).
+//!     Enrolling and deleting are not among them: those come only from Display, on
+//!     `FP_ORDER_PAGE` (`0x0933_0000`, which nobody else writes), once it has checked
+//!     the passcode on its own pad (orders.rs).
 //!
 //! Security invariant: raw images and raw templates NEVER leave this process or
 //! TrustZone. Only state words, progress counters, and integer template IDs are
@@ -17,16 +20,20 @@
 
 #[path = "../storage/vfsproto.rs"]
 mod vfsproto;
+mod orders;
 
 use core::sync::atomic::{fence, Ordering};
 
 use crate::fingerprint_backend::{self as board, Board};
-use crate::protocol::{delay_ms, Message, OK, STORAGE_APPS};
+use crate::protocol::{delay_ms, Message, FINGER_CANCEL, FINGER_CLEAR, FINGER_ENROL, FINGER_REMOVE, OK, STORAGE_APPS};
+use orders::{takes, From};
 
 // Shared pages mapped by fogona_supervisor.h into FINGERPRINT.
 const CMD_PAGE: *mut u32 = 0x0930_0000 as *mut u32;
 const STORAGE_WIN: *mut u8 = 0x0931_0000 as *mut u8;
 const STATE_PAGE: *mut u32 = 0x0932_0000 as *mut u32;
+/// Read-only here; Display writes it (services/display/process.rs `fp_order`): count, order, finger.
+const ORDER_PAGE: *const u32 = 0x0933_0000 as *const u32;
 
 const STORAGE_SLOT: u32 = 5;
 const DB_PATH: &[u8] = b".fp.db";
@@ -105,12 +112,12 @@ const C_USB_ARG: usize = 18;
 
 // Command opcodes (C_OP / C_USB_OP).
 const CMD_WAKEUP_ARM: u32 = 1;
-const CMD_ENROL_START: u32 = 2;
-const CMD_ENROL_CANCEL: u32 = 3;
+const CMD_ENROL_START: u32 = FINGER_ENROL;
+const CMD_ENROL_CANCEL: u32 = FINGER_CANCEL;
 const CMD_IDENTIFY_START: u32 = 4;
 const CMD_IDENTIFY_STOP: u32 = 5;
-const CMD_DELETE_ID: u32 = 6;
-const CMD_DELETE_ALL: u32 = 7;
+const CMD_DELETE_ID: u32 = FINGER_REMOVE;
+const CMD_DELETE_ALL: u32 = FINGER_CLEAR;
 const CMD_DEEP_SLEEP: u32 = 8;
 const CMD_RELOAD_IDS: u32 = 9;
 
@@ -124,6 +131,11 @@ fn st_set(i: usize, v: u32) {
 #[inline(always)]
 fn cmd_get(i: usize) -> u32 {
     unsafe { CMD_PAGE.add(i).read_volatile() }
+}
+
+#[inline(always)]
+fn order_get(i: usize) -> u32 {
+    unsafe { ORDER_PAGE.add(i).read_volatile() }
 }
 
 // ---- Private Storage (`/.fp.db`) persistence client ----
@@ -382,6 +394,7 @@ struct Service {
     id_count: usize,
     rt_seq: u32,
     usb_seq: u32,
+    order_seq: u32,
     op_seq: u32,
     op_kind: u32,
     op_status: u32,
@@ -408,6 +421,7 @@ impl Service {
             id_count: 0,
             rt_seq: 0,
             usb_seq: 0,
+            order_seq: 0,
             op_seq: 0,
             op_kind: OP_NONE,
             op_status: OS_IDLE,
@@ -588,6 +602,12 @@ impl Service {
         }
     }
 
+    fn command(&mut self, who: From, op: u32, arg: u32) {
+        if takes(who, op) {
+            self.handle_cmd(op, arg);
+        }
+    }
+
     fn poll_commands(&mut self) {
         fence(Ordering::Acquire);
         let seq = cmd_get(C_SEQ);
@@ -595,14 +615,25 @@ impl Service {
             let op = cmd_get(C_OP);
             let arg = cmd_get(C_ARG);
             self.rt_seq = seq;
-            self.handle_cmd(op, arg);
+            self.command(From::Others, op, arg);
         }
         let useq = cmd_get(C_USB_SEQ);
         if useq != self.usb_seq {
             let op = cmd_get(C_USB_OP);
             let arg = cmd_get(C_USB_ARG);
             self.usb_seq = useq;
-            self.handle_cmd(op, arg);
+            self.command(From::Others, op, arg);
+        }
+        let oseq = order_get(0);
+        if oseq != self.order_seq {
+            fence(Ordering::Acquire);
+            let op = order_get(1);
+            let arg = order_get(2);
+            self.order_seq = oseq;
+            // (it ends what it ordered; with nothing to end, the sensor goes on as it is)
+            if op != CMD_ENROL_CANCEL || matches!(self.mode, Mode::Enrolling { .. }) {
+                self.command(From::Display, op, arg);
+            }
         }
     }
 
@@ -765,6 +796,8 @@ pub fn run() -> ! {
     fence(Ordering::Release);
 
     let mut svc = Service::new();
+    // An order from before this start was for the one before: not carried out again.
+    svc.order_seq = order_get(0);
     if svc.board.init() {
         svc.refresh_ids();
         svc.arm_wakeup();

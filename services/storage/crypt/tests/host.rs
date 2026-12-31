@@ -706,7 +706,7 @@ fn usb_access_is_off_until_turned_on_and_both_copies_say_so() {
     assert_eq!(sector(&disk, 0)[28..32], [0; 4]);
     // On, with no passcode asked here; the wrap is not touched, so the same one opens it.
     let wrapped = sector(&disk, 0)[32..128].to_vec();
-    crypt::set_access(&mut disk, &root(), true).unwrap();
+    crypt::set_access(&mut disk, &root(), crypt::ACCESS_USB, true).unwrap();
     for copy in 0..2 {
         assert_eq!(sector(&disk, copy)[28..32], [1, 0, 0, 0]);
         assert_eq!(sector(&disk, copy)[32..128], wrapped[..]);
@@ -720,7 +720,7 @@ fn usb_access_is_off_until_turned_on_and_both_copies_say_so() {
     crypt::set_pin(&mut disk, &root(), Some(&pin(5)), None, &[8; 16], &mut Throttle::new(), 0).unwrap();
     assert!(usb(&disk));
     // Nobody turns it on by writing the disk: the seal covers it.
-    crypt::set_access(&mut disk, &root(), false).unwrap();
+    crypt::set_access(&mut disk, &root(), crypt::ACCESS_USB, false).unwrap();
     assert!(!usb(&disk));
     let forged = TestDisk::from_image(disk.image());
     poke(&forged, 28, |b| *b = 1);
@@ -735,23 +735,54 @@ fn usb_access_is_off_until_turned_on_and_both_copies_say_so() {
     }
     // Another phone's root key changes nothing; an erased phone is off.
     let image = disk.image();
-    assert!(crypt::set_access(&mut disk, &RootKey::new(&[9; 32]), true).is_err());
+    assert!(crypt::set_access(&mut disk, &RootKey::new(&[9; 32]), crypt::ACCESS_USB, true).is_err());
     assert_eq!(disk.image(), image);
-    crypt::set_access(&mut disk, &root(), true).unwrap();
+    crypt::set_access(&mut disk, &root(), crypt::ACCESS_USB, true).unwrap();
     crypt::format(&mut disk, &root(), &mut entropy(5)).unwrap();
     assert!(!usb(&disk));
+}
+
+#[test]
+fn each_approval_is_a_bit_of_its_own() {
+    let has = |d: &TestDisk| crypt::params(&mut d.clone(), &root()).map(|p| (p.usb, p.screen, p.finger)).unwrap();
+    let (mut disk, _) = with_pin(4);
+    for (which, on, want) in [
+        (crypt::ACCESS_SCREEN, true, (false, true, false)),
+        (crypt::ACCESS_USB, true, (true, true, false)),
+        (crypt::ACCESS_FINGER, true, (true, true, true)),
+        (crypt::ACCESS_SCREEN, false, (true, false, true)),
+        (crypt::ACCESS_FINGER, false, (true, false, false)),
+        (crypt::ACCESS_USB, false, (false, false, false)),
+    ] {
+        crypt::set_access(&mut disk, &root(), which, on).unwrap();
+        assert_eq!(has(&disk), want);
+    }
+    // A phone that moves to a root key of its own (`move_root`) keeps what was allowed.
+    let mut moved = TestDisk::from_image(disk.image());
+    for which in [crypt::ACCESS_SCREEN, crypt::ACCESS_FINGER] {
+        crypt::set_access(&mut moved, &root(), which, true).unwrap();
+    }
+    let (secret, own) = (pin(4), RootKey::new(&[9; 32]));
+    let key = unlock(&moved, Some(&secret)).unwrap();
+    crypt::move_root(&mut moved, &root(), &own, Some(&secret), &key).unwrap();
+    crypt::move_root_last(&mut moved, &own).unwrap();
+    let kept = crypt::params(&mut moved, &own).unwrap();
+    assert_eq!((kept.usb, kept.screen, kept.finger), (false, true, true));
+    // A bit nobody knows is not kept.
+    crypt::set_access(&mut disk, &root(), 1 << 20, true).unwrap();
+    assert_eq!(sector(&disk, 0)[28..32], [0; 4]);
 }
 
 #[test]
 fn turning_usb_access_off_is_done_only_when_both_copies_say_so() {
     let usb = |d: &TestDisk| crypt::params(&mut d.clone(), &root()).unwrap().usb;
     let (mut disk, _) = formatted();
-    crypt::set_access(&mut disk, &root(), true).unwrap();
+    crypt::set_access(&mut disk, &root(), crypt::ACCESS_USB, true).unwrap();
     // Each of the four operations (write, flush, twice) failing is told.
     for step in 0..4 {
         let mut d = TestDisk::from_image(disk.image());
         d.fail_at(Some(step));
-        assert_eq!(crypt::set_access(&mut d, &root(), false), Err(Error::Io), "step {step}");
+        assert_eq!(crypt::set_access(&mut d, &root(), crypt::ACCESS_USB, false), Err(Error::Io), "step {step}");
         d.fail_at(None);
         // One copy off: the next start with no passcode mends the other.
         if !usb(&d) {
@@ -766,7 +797,7 @@ fn turning_usb_access_off_is_done_only_when_both_copies_say_so() {
     // A cut at any moment of turning it on leaves on or off, and a block that opens.
     let (mut disk, key) = formatted();
     disk.record();
-    crypt::set_access(&mut disk, &root(), true).unwrap();
+    crypt::set_access(&mut disk, &root(), crypt::ACCESS_USB, true).unwrap();
     let s = disk.0.borrow();
     sweep(&s.base, &s.log, |cut, image| {
         assert_eq!(key_of(unlock(&TestDisk::from_image(image), None)), Ok(*key.expose()), "cut {cut}");

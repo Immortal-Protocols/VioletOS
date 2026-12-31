@@ -128,6 +128,7 @@ static int dump_req(libusb_device_handle *h, uint8_t req) {
 #define SAY_FINGERS "Fingerprints are added and removed on the phone: Settings, Fingerprint."
 #define SAY_SET_UP "This phone is already set up or has a key. On the phone: Settings, USB access, then Allow. Then try again."
 #define SAY_STARTING "The phone is still starting. Wait for Home, then try again."
+#define SAY_KEYS "Or start Fastboot by the buttons: hold Power and Volume Down until the phone restarts into it."
 #define SAY_AGAIN "The phone refused that just now. Try again."
 
 enum ask { ASK_ANY, ASK_GLASS, ASK_FINGERS, ASK_KEY, ASK_BENCH };
@@ -499,7 +500,7 @@ int main(int argc, char **argv) {
 
     /* Nothing refuses `status`: a stall there is a fault of the cable or the phone. */
     const char *refused = rc == LIBUSB_ERROR_PIPE && strcmp(cmd, "status") ? why_refused(h, ask) : NULL;
-    if (refused) fprintf(stderr, "%s\n", refused);
+    if (refused) fprintf(stderr, "%s\n%s", refused, strcmp(cmd, "reboot-bootloader") ? "" : SAY_KEYS "\n");
     else if (rc < 0) fprintf(stderr, "%s: %s\n", cmd, libusb_error_name(rc));
     libusb_close(h);
     libusb_exit(ctx);

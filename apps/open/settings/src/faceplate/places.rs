@@ -61,7 +61,7 @@ pub fn by_name(name: &str) -> Option<(Page, &'static str)> {
 /// The same of the pages that hold a device of their own.
 pub fn section_named(name: &str) -> Option<Section> {
     Some(match name {
-        "iphone" | "vpn" => Section::Wifi,
+        "vpn" => Section::Wifi,
         "passcode" | "lock" | "usb" => Section::Fingerprint,
         _ => return None,
     })
@@ -268,7 +268,6 @@ fn wifi_says(st: &Status) -> String {
     match st.wifi.as_str() {
         _ if st.wifi_off && !st.wifi_up => "Off".into(),
         "" => "Not connected".into(),
-        "Phone Internet" => "Through your iPhone".into(),
         name => name.into(),
     }
 }
@@ -925,7 +924,6 @@ const WORDS: &[(&str, &str)] = &[
     ("Wi-Fi", "wlan network networks internet wireless password join scan"),
     ("Bluetooth", "headphones keyboard mouse pair devices nearby"),
     ("Mobile data", "cellular sim lte 4g carrier connections pin"),
-    ("Your iPhone\u{2019}s internet", "phone link relay cellular tethering hotspot pairing code go online"),
     ("VPN", "wireguard tunnel"),
     ("Test the connection", "speed ping names page round trip network fast"),
     ("Stop at 100 MB a day", "meter limit data control"),
@@ -1046,9 +1044,6 @@ fn elsewhere(st: &Status) -> Vec<R> {
     }
     if st.usb_here {
         out.push(Row::new("A computer may use this phone").line("Lock").end(End::Switch(st.usb_on)).act(Act::Usb(!st.usb_on)));
-    }
-    if !st.relay.is_empty() && pages::relay_usable(st) {
-        out.push(there("Your iPhone\u{2019}s internet", "Wi-Fi", Section::Wifi));
     }
     if !matches!(st.vpn.as_str(), "") {
         out.push(there("VPN", "Wi-Fi", Section::Wifi));

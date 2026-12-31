@@ -176,6 +176,10 @@ def to_fastboot(fallback_reboots):
     if now == "violet":
         log("VioletOS answered; requesting fastboot over USB Diagnostics")
         request = ok(BUILD / "moto-package", "reboot-bootloader")
+        if request and request.returncode == 4:
+            # USB access is off or the phone is locked (moto-package says which). A plain
+            # restart is allowed, but it would come back to the same answer.
+            raise SystemExit(request.stderr.strip() + "\nThen run this again.")
         if request and request.returncode == 0:
             now = wait_for({"fastboot", "android"}, 45)
         else:
