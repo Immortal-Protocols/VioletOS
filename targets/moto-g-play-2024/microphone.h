@@ -4,6 +4,10 @@
 
 static int mic_bias(unsigned reg)
 {
+    /* Apply the WCD937x MICB2 setup before powering the jack for either
+     * contact detection or capture. Leave the onboard mic's bias alone. */
+    if (reg == 0x3023 && (!wcd_update(0x306e, 0xff, 0xfa) ||
+                          !wcd_update(0x306f, 0x38, 0))) return 0;
     /* Both analog mics use 2.8 V in bengal-fogona-audio-overlay.dtsi. */
     return wcd_update(0x3409, 0xf0, 0xf0) && wcd_update(0x3408, 0x10, 0x10) &&
         wcd_update(0x306c, 1, 1) && wcd_update(0x306f, 1, 1) &&
@@ -115,15 +119,19 @@ static int mic_port(unsigned enabled, unsigned headset)
     codec_wait_us(2000);
     return (*word(FG_SWR_TX + 0x104c) & 1) == bank;
 }
-static int microphone_on(unsigned headset)
+static int microphone_on(unsigned headset, unsigned smic5_div4)
 {
     tx_bits(0x90, 1, 1);
     tx_bits(0, 1, 1);
     tx_bits(0x42c, 0x3f, 0x0a);
     tx_bits(4, 3, 1);
+    /* Bolero 2.1 needs the matching DEC0 input mode and a 2.4 MHz
+     * clock for SWR_MIC5. The phone mic always uses the lower input. */
+    int upper = headset && smic5_div4;
+    tx_bits(0x404, 0x86, upper ? 0x80 : 0);
+    if (upper) tx_bits(0xc0, 0x0e, 2 << 1); /* 9.6 MHz / 4 */
     tx_bits(0x100, 15, headset ? 6 : 1); /* DEC0: SWR_MIC5 or SWR_MIC0 */
     tx_bits(0x104, 3, 1);
-    tx_bits(0x404, 0x86, 0);
     tx_bits(0x40c, 255, 0);
     tx_bits(0x400, 0x3f, 0x31);
     if (!mic_bias(headset ? 0x3023 : 0x3022) || !wcd_update(0x3408, 8, 8) ||

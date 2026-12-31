@@ -38,6 +38,7 @@ static int wcd_read(unsigned reg, unsigned *value)
     assert(reg < sizeof wcd);
     if (reg == fail_reg) return 0;
     if (reg == 0x3126) {
+        assert(wcd[0x306e] == 0xfa && wcd[0x306f] == 0x81);
         assert(wcd[0x3023] == 0x64 && (wcd[0x3015] & 0x80));
         assert((wcd[0x3121] & 0x70) == 0x10 && (wcd[0x3120] & 0x18) == 8);
     }
@@ -65,7 +66,10 @@ int main(void)
     wcd[0x3015] = 9;
     wcd[0x3120] = 0x82;
     wcd[0x3121] = 5;
-    assert(microphone_on(0));
+    wcd[0x306e] = 0x1a;
+    wcd[0x306f] = 0x98; /* Reset value 0x18 with an unrelated bit set. */
+    assert(microphone_on(0, 1));
+    assert(!(tx[0x404 / 4] & 0x80) && !tx[0xc0 / 4]);
     assert(tx[0x100 / 4] == 1 && slave[0x130] == 1 && !slave[0x230]);
     assert(swr[0x1164 / 4] == 0x01000103 && wcd[0x3022] == 0x64);
     wcd[0x3125] = 0x40;
@@ -99,7 +103,12 @@ int main(void)
     mic_jack_poll(&jack, 0);
     assert(jack.present && !wcd[0x3023]);
     wcd[0x3127] = 0x80;
-    assert(microphone_on(FG_HEADSET_MIC));
+    /* Bolero 2.1 needs the upper SMIC bank and a /4 clock for SWR_MIC5. */
+    tx[0x404 / 4] = 0x16;
+    tx[0xc0 / 4] = 0x81;
+    assert(microphone_on(FG_HEADSET_MIC, 1));
+    assert(tx[0x404 / 4] == 0x90 && tx[0xc0 / 4] == 0x85);
+    assert(wcd[0x306e] == 0xfa && wcd[0x306f] == 0x81);
     assert(tx[0x100 / 4] == 6 && !slave[0x130] && slave[0x230] == 1);
     assert(!swr[0x1164 / 4] && swr[0x1264 / 4] == 0x02000003);
     assert(slave[0x238] == 1 && swr[0x1268 / 4] == 1);
@@ -116,11 +125,17 @@ int main(void)
     microphone_off();
     assert(!(wcd[0x3023] & 0xc0) && wcd[0x3408] == 3 && wcd[0x3409] == 11);
     fail_reg = 0x3127; /* ADC2 MUX readback failed after MICBIAS2 came up */
-    assert(!microphone_on(FG_HEADSET_MIC));
+    assert(!microphone_on(FG_HEADSET_MIC, 1));
     microphone_off();
     fail_reg = 0;
     assert(!(wcd[0x3023] & 0xc0));
-    assert(microphone_on(0) && tx[0x100 / 4] == 1 && !slave[0x230]);
+    assert(microphone_on(0, 1) && tx[0x100 / 4] == 1 && !slave[0x230]);
+    assert(tx[0x404 / 4] == 0x10);
+    microphone_off();
+    /* Bolero 2.2 selects the same input without the 2.1 clock override. */
+    tx[0xc0 / 4] = 0;
+    assert(microphone_on(FG_HEADSET_MIC, 0));
+    assert(tx[0x100 / 4] == 6 && tx[0x404 / 4] == 0x10 && !tx[0xc0 / 4]);
     microphone_off();
     puts("Fogona wired microphone: ok");
 }

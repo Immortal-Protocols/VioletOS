@@ -352,7 +352,7 @@ void fg_audio_poll(void)
     }
     if (want_mic && want_mic != failed_epoch && !mic_active && !graph_op && !mic_pending) {
         mic_epoch = want_mic;
-        mic_active = microphone_on(want_mic & FG_HEADSET_MIC);
+        mic_active = microphone_on(want_mic & FG_HEADSET_MIC, stats->codec_ready & FG_CODEC_SMIC5_DIV4);
         if (!mic_active) {
             failed_epoch = mic_epoch;
             microphone_off();
