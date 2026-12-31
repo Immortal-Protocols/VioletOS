@@ -249,10 +249,15 @@ fn pending_review_keeps_the_exact_upload_until_a_terminal_answer() {
         let raw = bundle(4096);
         disk.lock().unwrap().review = Some("install approval pending");
         a.on_json(begin(&raw, "review"));
-        a.on_record(&wire(0, &raw));
+        for (i, part) in raw.chunks(14336).enumerate() {
+            a.on_record(&wire(i * 14336, part));
+        }
         a.on_json(end("review"));
         let now = Instant::now();
-        drain_json(&rx, &mut mac).iter().for_each(|m| assert_ne!(m["t"], "installed"));
+        for m in drain_json(&rx, &mut mac) {
+            assert_ne!(m["t"], "installed", "{m}");
+        }
+        let pushes = raw.chunks(14336).count();
         a.on_json(end("review"));
         a.on_json(end("stale"));
         assert_eq!(disk.lock().unwrap().finishes, 1);
@@ -260,7 +265,7 @@ fn pending_review_keeps_the_exact_upload_until_a_terminal_answer() {
         assert!(drain_json(&rx, &mut mac).is_empty());
         {
             let mut d = disk.lock().unwrap();
-            assert_eq!((d.finishes, d.pushes, d.aborts), (2, 1, 0));
+            assert_eq!((d.finishes, d.pushes, d.aborts), (2, pushes, 0));
             assert_eq!(d.staged, raw);
             assert_eq!(d.installed, b"prior-installed");
             match outcome {
@@ -282,7 +287,7 @@ fn pending_review_keeps_the_exact_upload_until_a_terminal_answer() {
         assert_eq!(installed[0]["request"], "review");
         assert_eq!(installed[0]["ok"], outcome == "allow");
         let d = disk.lock().unwrap();
-        assert_eq!(d.pushes, 1);
+        assert_eq!(d.pushes, pushes);
         if outcome == "allow" {
             assert_eq!(d.installed, raw);
             assert_eq!(d.aborts, 0);
