@@ -107,6 +107,8 @@ pub struct App {
     pub description: String,
     pub stars: u32,
     #[serde(default)]
+    pub statistics: Option<Statistics>,
+    #[serde(default)]
     pub topics: Vec<String>,
     #[serde(default)]
     pub language: String,
@@ -115,6 +117,23 @@ pub struct App {
     #[serde(default)]
     mac_releases: Vec<MacDigest>,
     pub releases: Vec<Release>,
+}
+
+/// Sampled once per UTC day. The history is descriptive only, never an offer.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Statistics {
+    pub sampled_at: u64,
+    pub downloads: BTreeMap<String, u64>,
+    pub truncated: bool,
+    #[serde(default)]
+    pub history: Vec<History>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct History {
+    pub tag: String,
+    pub published_at: String,
+    pub notes: String,
 }
 
 #[derive(Debug, Deserialize)]

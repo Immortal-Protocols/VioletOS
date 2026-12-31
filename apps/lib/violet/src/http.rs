@@ -6,7 +6,59 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// One transfer only. Dropping an unfinished exchange closes its socket.
+#[derive(Clone, Default)]
+pub struct Transfer(Arc<Progress>);
+
+#[derive(Default)]
+struct Progress {
+    stopped: AtomicBool,
+    received: AtomicUsize,
+}
+
+impl Transfer {
+    pub fn cancel(&self) { self.0.stopped.store(true, Ordering::Release); }
+    pub fn cancelled(&self) -> bool { self.0.stopped.load(Ordering::Acquire) }
+    pub fn received(&self) -> usize { self.0.received.load(Ordering::Relaxed) }
+    fn check(&self) -> io::Result<()> {
+        // Interrupted is retried by read_exact and rustls.
+        if self.cancelled() { Err(io::Error::other("transfer cancelled")) } else { Ok(()) }
+    }
+}
+
+// Violet's shutdown only closes the send direction. For cancellable requests
+// check the token below TLS, including when a peer stalls mid-record.
+struct Socket(TcpStream, Option<Transfer>);
+impl Socket {
+    fn run(&mut self, timeout: Duration, mut op: impl FnMut(&mut TcpStream) -> io::Result<usize>) -> io::Result<usize> {
+        let Some(token) = &self.1 else { return op(&mut self.0) };
+        let start = Instant::now();
+        loop {
+            token.check()?;
+            match op(&mut self.0) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if start.elapsed() >= timeout { return Err(io::ErrorKind::TimedOut.into()); }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => return result,
+            }
+        }
+    }
+}
+impl Read for Socket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.run(READ_TIMEOUT, |s| s.read(buf))?;
+        if let Some(t) = &self.1 { t.0.received.fetch_add(n, Ordering::Relaxed); }
+        Ok(n)
+    }
+}
+impl Write for Socket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.run(WRITE_TIMEOUT, |s| s.write(buf)) }
+    fn flush(&mut self) -> io::Result<()> { self.0.flush() }
+}
+type Tls = rustls::StreamOwned<rustls::ClientConnection, Socket>;
 
 /// The largest response body read into memory by default.
 const MAX_BODY: usize = 32 << 20;
@@ -156,7 +208,7 @@ fn connect_controlled(authority: &str, control: &dyn RequestControl) -> io::Resu
     let _ = sock.set_nodelay(true);
     let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let conn = rustls::ClientConnection::new(config(), name).map_err(io::Error::other)?;
-    Ok(BufReader::with_capacity(32 << 10, rustls::StreamOwned::new(conn, sock)))
+    Ok(BufReader::with_capacity(32 << 10, rustls::StreamOwned::new(conn, Socket(sock, None))))
 }
 
 fn split(url: &str) -> io::Result<(&str, &str)> {
@@ -248,7 +300,7 @@ fn open_stream_controlled(url: &str, headers: &[(&str, &str)], body: Option<&[u8
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     if let Some(body) = body {
-        let _ = conn.get_mut().sock.set_read_timeout(Some(Duration::from_secs(90).min(control.remaining()?)));
+        let _ = conn.get_mut().sock.0.set_read_timeout(Some(Duration::from_secs(90).min(control.remaining()?)));
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     req.push_str("\r\n");
@@ -360,16 +412,21 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
 /// Any method with an optional body and a caller-specified response body byte limit
 /// (enforced on both compressed transfer and gzip-decompressed output).
 pub fn request_with_limit(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<Response> {
-    request_inner(method, url, headers, body, max_body, matches!(method, "GET" | "HEAD"))
+    request_inner(method, url, headers, body, max_body, matches!(method, "GET" | "HEAD"), None)
 }
 
 /// Same as `request_with_limit`, allowing keep-alive socket reuse & one retry for
 /// idempotent POST RPCs (e.g. VioletGlass `/v1/scroll-frame` over HTTPS Tailscale Funnel).
 pub fn request_idempotent_with_limit(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<Response> {
-    request_inner(method, url, headers, body, max_body, true)
+    request_inner(method, url, headers, body, max_body, true, None)
 }
 
-fn request_inner(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize, allow_pool_reuse: bool) -> io::Result<Response> {
+pub fn get_cancellable(url: &str, headers: &[(&str, &str)], limit: usize, token: &Transfer) -> io::Result<Response> {
+    token.check()?;
+    request_inner("GET", url, headers, &[], limit, true, Some(token))
+}
+
+fn request_inner(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize, allow_pool_reuse: bool, token: Option<&Transfer>) -> io::Result<Response> {
     if has_ctrl(method) || has_ctrl(url) || headers.iter().any(|(k, v)| has_ctrl(k) || has_ctrl(v)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "control character in request"));
     }
@@ -386,6 +443,7 @@ fn request_inner(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8],
     let (host, path) = split(url)?;
     // A kept connection may have been closed by the server: retry once fresh.
     for attempt in 0..2 {
+        if let Some(t) = token { t.check()?; }
         let kept = if attempt == 0 && allow_pool_reuse {
             take_pooled(host)
         } else {
@@ -396,7 +454,18 @@ fn request_inner(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8],
             Some(c) => c,
             None => connect(host)?,
         };
-        match exchange(&mut conn, method, host, path, headers, body, max_body) {
+        if let Some(t) = token {
+            t.check()?;
+            conn.get_mut().sock.0.set_nonblocking(true)?;
+            conn.get_mut().sock.1 = Some(t.clone());
+        }
+        let result = exchange(&mut conn, method, host, path, headers, body, max_body);
+        if let Some(t) = token {
+            t.check()?;
+            conn.get_mut().sock.1 = None;
+            if result.is_ok() { conn.get_mut().sock.0.set_nonblocking(false)?; }
+        }
+        match result {
             Ok((response, reusable)) => {
                 if reusable {
                     put_pooled(host.to_string(), conn);
@@ -700,6 +769,22 @@ mod tests {
         }
         let error = connect_controlled("unused.invalid", &Stopped).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn cancellation_closes_a_stalled_tls_exchange() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/tile", listener.local_addr().unwrap());
+        let token = Transfer::default();
+        let request = token.clone();
+        let task = std::thread::spawn(move || get_cancellable(&url, &[], 1024, &request));
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0; 4096];
+        assert!(peer.read(&mut buf).unwrap() > 0);
+        token.cancel();
+        while peer.read(&mut buf).unwrap() > 0 {}
+        assert_eq!(task.join().unwrap().err().unwrap().to_string(), "transfer cancelled");
     }
 
     #[test]

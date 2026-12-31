@@ -1169,6 +1169,9 @@ mod tests {
             if w.as_slice() == ["usb"] {
                 return "on=0 busy=0 here=1 wait=0".into();
             }
+            if w.as_slice() == ["store-target"] {
+                return "2 aarch64 900000 phone camera".into();
+            }
             match (w[0], w[1]) {
                 ("update", "info") => self.info.clone(),
                 ("update", "manifest") => {

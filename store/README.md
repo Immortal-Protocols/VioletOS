@@ -30,10 +30,11 @@ catalogue field. Updated clients check both signatures before displaying or
 ranking a delegated review. Ship both clients before activation.
 
 The designated GitHub App can propose one exact pass by commenting on an
-open VioletOS pull request. Grant it only the permission to post issue
-comments on VioletOS, with no repository contents, workflow or admin write
-access. Use an isolated reviewer identity. Never give the bot either
-signing key or put its credentials on a shared bot computer.
+open VioletOS pull request. Install it only on VioletOS. GitHub requires Issues write and
+metadata read for this configuration. Issues write also allows editing
+and closing issues. Do not grant contents, workflow or admin access.
+Treat any bot that can use the same app credentials as a trusted reviewer.
+Never give a bot any Store signing key.
 
 The comment starts with `/violet-reviewed ` followed by one JSON object.
 See the synthetic example in `tools/test_store_review.py`. The reviewer's
@@ -247,6 +248,15 @@ tag) and `truncated` (more pages existed). Missing counts are unknown.
 This never extends the eight-record selection window. Later discoveries
 reuse the sample only for the same numeric repository and owner. Readers
 must tolerate older catalogues without these additive fields.
+
+The phone Store and My Violet use the signed daily sample for indexed
+apps. The optional `history` array adds release dates and up to 384
+characters of notes per tag from that same response. Discovery can drop
+optional history to stay within the 2 MiB limit. Only current signed
+release choices can enable installs. A newer release can appear before
+its first count. A truncated list or missing count leaves the total
+unknown. Apps added directly by URL without a signed listing retain
+the live lookup.
 
 ## Local verification
 

@@ -393,12 +393,20 @@ def release_window(api, rid, reviewed, now, stats):
     page, more = api(f"{API}/repositories/{rid}/releases?per_page={100 if refresh else 8}")
     if refresh:
         # Match the phone's native download totals. Never count checksums or policies.
-        totals = {}
+        totals, history = {}, []
         for r in page:
-            if not r["draft"]:
-                totals[r["tag_name"]] = sum(a.get("download_count", 0) for a in r["assets"]
-                                            if a["name"].lower().endswith((".elf", ".vbdl")))
-        stats = dict(sampled_at=now, downloads=totals, truncated=more)
+            if r["draft"]:
+                continue
+            tag = r["tag_name"]
+            counts = [a.get("download_count") for a in r["assets"]
+                      if a["name"].lower().endswith((".elf", ".vbdl"))]
+            if all(type(n) is int and n >= 0 for n in counts):
+                totals[tag] = sum(counts)
+            # Dates and short notes keep the Versions page independent of GitHub.
+            # History never supplies assets or grants installation.
+            history.append(dict(tag=tag, published_at=r.get("published_at") or "",
+                                notes=(r.get("body") or "")[:384]))
+        stats = dict(sampled_at=now, downloads=totals, truncated=more, history=history)
     # The larger statistics sample must never widen the installable release window.
     releases = page[:8]
     tags = {r["tag_name"] for r in releases}
@@ -510,6 +518,26 @@ def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_ran
                 expires=now + 48 * 3600, apps=apps, names=names, verdicts=verdicts)
 
 
+def catalogue_bytes(result, *, discovery):
+    def encode():
+        return json.dumps(result, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+
+    data = encode()
+    if discovery and len(data) > LIMIT:
+        # Optional notes must not crowd out signed releases. Keep the rows
+        # for missing counts so readers never mistake partial sums for totals.
+        for app in result["apps"]:
+            stats = app.get("statistics") or {}
+            if "history" in stats:
+                stats["history"] = [dict(h, notes="") for h in stats["history"]
+                                    if h["tag"] not in stats["downloads"]]
+                if not stats["history"]:
+                    del stats["history"]
+        data = encode()
+    require(len(data) <= LIMIT, "Catalogue too large")
+    return data
+
+
 def build(directory, bootstrap, *, verdicts_only=False, keys=STORE, incoming=None):
     require((directory / "missions.json").is_file(), "Missing Missions feed")
     decisions = json.loads((keys / "verdicts.json").read_text())
@@ -533,8 +561,7 @@ def build(directory, bootstrap, *, verdicts_only=False, keys=STORE, incoming=Non
         require(any(app["repo_id"] == latest["repo_id"] and r["sha256"] == latest["sha256"]
                     and r["tag"] == latest["tag"] for app in result["apps"] for r in app["releases"]),
                 "Reviewed asset missing from fresh catalogue")
-    data = json.dumps(result, separators=(",", ":"), sort_keys=True).encode() + b"\n"
-    require(len(data) <= LIMIT, "Catalogue too large")
+    data = catalogue_bytes(result, discovery=not verdicts_only)
     (directory / "store-index.json").write_bytes(data)
 
 
