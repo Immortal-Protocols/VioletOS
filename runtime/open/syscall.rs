@@ -351,7 +351,7 @@ impl Runtime {
     }
     fn rstr(&mut self, i: usize, va: Va) -> Option<String> {
         let app = self.apps[i].as_mut()?;
-        app.space.read_string(&mut self.k, &mut self.pool, va, 4096)
+        app.space.read_string(&mut self.k, &mut self.pool, va, super::limits::PATH_BYTES)
     }
     pub(super) fn file(&self, i: usize, fd: i32) -> Option<FileRef> {
         self.apps[i].as_ref()?.fds.get(fd as usize)?.clone()
