@@ -1,7 +1,11 @@
 //! The coach's voice: clips companion Violet renders from text (the same
 //! voice Violet speaks with), kept on the phone so a workout never waits on
-//! the network. /data/trainer/voice/ holds one file per line, named by a hash
-//! of its text: 24 kHz µ-law, as `violet::agent::Speak` delivers them.
+//! the network. Each clip is kept in memory for as long as Trainer runs and,
+//! when /data has room to spare, in /data/trainer/voice/, one file per line,
+//! named by a hash of its text: 24 kHz µ-law, as `violet::agent::Speak`
+//! delivers them. The disk copy is only a saving for the next start: clips
+//! never take the room the workout itself is saved in (`RESERVE`), so a small
+//! volume keeps the voice for this session and the workout's progress too.
 //! `Cache::fetch` renders the missing ones in batches on a thread and reports
 //! progress; `Cache::clip` reads one back as 48 kHz s16 ready to play.
 //!
@@ -9,11 +13,12 @@
 //! the 16 hex digits of the text's 64-bit FNV-1a hash.
 //! OWNER: audio agent.
 use crate::audio::{mulaw, upsample};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +32,8 @@ pub enum Progress {
 
 pub struct Cache {
     pub dir: PathBuf,
+    /// Clips rendered while Trainer runs, by `key`: rate and µ-law bytes.
+    held: Arc<Mutex<HashMap<String, (u32, Vec<u8>)>>>,
 }
 
 const MAGIC: &[u8; 4] = b"VCL1";
@@ -46,6 +53,21 @@ const MAX_GAIN: f32 = 16.0;
 const QUIET: i16 = 328;
 /// Silence kept before and after the words: 30 ms at 48 kHz.
 const PAD: usize = 1440;
+/// What /data must still hold after a clip is written there: the plan, the
+/// workout in progress and the history come first.
+const RESERVE: u64 = 1 << 20;
+
+/// Bytes the app may still store under `dir` (its quota or the volume,
+/// whichever is less), when the system says.
+fn room(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 || st.f_frsize == 0 {
+        return None;
+    }
+    Some(st.f_bavail as u64 * st.f_frsize as u64)
+}
 
 /// The file name for a line: its FNV-1a hash in 16 hex digits.
 fn key(text: &str) -> String {
@@ -66,17 +88,33 @@ fn speakable(text: &str) -> bool {
     !text.trim().is_empty() && text.chars().count() <= MAX_CHARS
 }
 
-/// Write a clip under a temporary name, then rename it into place.
+/// Write a clip under a temporary name, then rename it into place. Nothing
+/// is left behind when it does not fit (the quota shows at `sync_all`).
 fn store(dir: &Path, text: &str, rate: u32, mulaw: &[u8]) -> std::io::Result<()> {
     let name = key(text);
     let temp = dir.join(format!("{name}.tmp"));
-    let mut f = fs::File::create(&temp)?;
-    f.write_all(MAGIC)?;
-    f.write_all(&rate.to_le_bytes())?;
-    f.write_all(mulaw)?;
-    f.sync_all()?;
-    drop(f);
+    let written = (|| {
+        let mut f = fs::File::create(&temp)?;
+        f.write_all(MAGIC)?;
+        f.write_all(&rate.to_le_bytes())?;
+        f.write_all(mulaw)?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
     fs::rename(&temp, dir.join(name))
+}
+
+/// Keep a clip on disk too, if that leaves `RESERVE` free. Without an answer
+/// about the room left it is tried, and a failure costs nothing.
+fn keep_on_disk(dir: &Path, text: &str, rate: u32, mulaw: &[u8]) {
+    let need = mulaw.len() as u64 + 8 + RESERVE;
+    if room(dir).is_some_and(|free| free < need) {
+        return;
+    }
+    let _ = store(dir, text, rate, mulaw);
 }
 
 /// Mark a clip used now, for `tidy`.
@@ -92,11 +130,17 @@ impl Cache {
         // On the Mac host the shim maps /data into $VIOLET_HOST_DATA.
         let dir = PathBuf::from("/data/trainer/voice");
         let _ = fs::create_dir_all(&dir);
-        Cache { dir }
+        Cache::at(dir)
+    }
+    fn at(dir: PathBuf) -> Cache {
+        Cache { dir, held: Arc::default() }
     }
     #[cfg(test)]
     pub fn has(&self, text: &str) -> bool {
         self.dir.join(key(text)).is_file()
+    }
+    fn held(&self, text: &str) -> Option<(u32, Vec<u8>)> {
+        self.held.lock().ok()?.get(&key(text)).cloned()
     }
     /// Render every line not yet cached (in batches of at most 24), on a
     /// thread; progress comes on the receiver. Lines already cached cost nothing.
@@ -110,20 +154,18 @@ impl Cache {
             let path = self.dir.join(key(&line));
             if path.is_file() {
                 touch(&path);
-            } else {
+            } else if self.held(&line).is_none() {
                 missing.push(line);
             }
         }
         let dir = self.dir.clone();
+        let held = self.held.clone();
         let progress = tx.clone();
         let spawned = std::thread::Builder::new().name("trainer-voice".into()).spawn(move || {
             let mut have = want - missing.len();
             let _ = tx.send(Progress::Ready { have, want });
             if !missing.is_empty() {
-                if let Err(e) = fs::create_dir_all(&dir) {
-                    let _ = tx.send(Progress::Unavailable(format!("Cannot keep the coach's voice: {e}")));
-                    return;
-                }
+                let _ = fs::create_dir_all(&dir);
             }
             for batch in missing.chunks(BATCH) {
                 let sent = violet::agent::Speak::new(batch.to_vec()).send_with(
@@ -132,10 +174,12 @@ impl Cache {
                         if clip.mulaw.is_empty() || !(8_000..=48_000).contains(&clip.rate) {
                             return;
                         }
-                        if store(&dir, text, clip.rate, &clip.mulaw).is_ok() {
-                            have += 1;
-                            let _ = tx.send(Progress::Ready { have, want });
+                        keep_on_disk(&dir, text, clip.rate, &clip.mulaw);
+                        if let Ok(mut held) = held.lock() {
+                            held.insert(key(text), (clip.rate, clip.mulaw));
                         }
+                        have += 1;
+                        let _ = tx.send(Progress::Ready { have, want });
                     },
                     |_status| {},
                 );
@@ -154,12 +198,17 @@ impl Cache {
     }
     /// The clip for a line, 48 kHz mono s16, peak-normalised; None if not cached.
     pub fn clip(&self, text: &str) -> Option<Vec<i16>> {
-        let bytes = fs::read(self.dir.join(key(text))).ok()?;
-        if bytes.len() <= 8 || &bytes[..4] != MAGIC {
-            return None;
-        }
-        let rate = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-        let pcm: Vec<i16> = bytes[8..].iter().map(|&b| mulaw(b)).collect();
+        let (rate, bytes) = match self.held(text) {
+            Some(held) => held,
+            None => {
+                let bytes = fs::read(self.dir.join(key(text))).ok()?;
+                if bytes.len() <= 8 || &bytes[..4] != MAGIC {
+                    return None;
+                }
+                (u32::from_le_bytes(bytes[4..8].try_into().ok()?), bytes[8..].to_vec())
+            }
+        };
+        let pcm: Vec<i16> = bytes.iter().map(|&b| mulaw(b)).collect();
         let pcm = match rate {
             48_000 => pcm,
             24_000 => upsample(&pcm),
@@ -250,7 +299,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("trainer-voice-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        Cache { dir }
+        Cache::at(dir)
     }
 
     /// The µ-law byte nearest to `v`.
@@ -349,4 +398,23 @@ mod tests {
         assert_eq!(rx.iter().collect::<Vec<_>>(), [Progress::Ready { have: 1, want: 1 }, Progress::Done]);
         let _ = fs::remove_dir_all(&cache.dir);
     }
+
+    #[test]
+    fn a_clip_that_did_not_fit_on_disk_still_plays_this_session() {
+        // A file where the folder should be: every write fails, as at the quota.
+        let base = std::env::temp_dir().join(format!("trainer-voice-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let dir = base.join("voice");
+        fs::write(&dir, b"not a folder").unwrap();
+        let cache = Cache::at(dir.clone());
+        let tone: Vec<u8> = (0..2400).map(|i| enc(((i as f32 * 0.2).sin() * 12_000.0) as i16)).collect();
+        keep_on_disk(&dir, "Go.", 24_000, &tone);
+        assert!(!cache.has("Go."));
+        cache.held.lock().unwrap().insert(key("Go."), (24_000, tone));
+        let clip = cache.clip("Go.").expect("played from memory");
+        assert!(clip.len() > 4000);
+        let _ = fs::remove_dir_all(&base);
+    }
+
 }
