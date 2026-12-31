@@ -8,6 +8,11 @@
 //! answers come back as JSON frames on the same connection, ending with
 //! `done` or `error`. Closing the connection cancels the request.
 //!
+//! A request may instead be `{"speak":[lines]}`: the app's own lines in
+//! Violet's voice, rendered on the Mac without the model. The Mac sends each
+//! line's 24 kHz µ-law audio in 0x25 records and a `tts_clip` after them;
+//! the app gets one `clip` frame per line (base64), then `done`.
+//!
 //! Frames both ways are a 4-byte little-endian length and that many bytes.
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -39,8 +44,16 @@ pub const RAW_SIDE: usize = 768;
 pub const CHUNK: usize = 12 << 10;
 /// Requests one app may have open at once.
 pub const PER_APP: usize = 2;
-/// How long a request may take before the app hears `timeout`.
+/// How long a request may take before the app hears `timeout`; for speech,
+/// how long it may go without a frame.
 pub const TIMEOUT: Duration = Duration::from_secs(180);
+/// Lines in one speech request, characters in one line and in all, at most.
+pub const MAX_LINES: usize = 48;
+pub const MAX_LINE: usize = 240;
+pub const MAX_SPEECH: usize = 6000;
+/// The rate of the speech clips, and the most bytes (20 s) of one.
+pub const CLIP_RATE: usize = 24000;
+pub const MAX_CLIP: usize = CLIP_RATE * 20;
 
 /// An image as it goes to the Mac.
 #[derive(Debug, Clone, PartialEq)]
@@ -97,6 +110,9 @@ pub fn frame(body: &[u8]) -> Vec<u8> {
 /// says follow (kind, width, height, bytes). Err: the error frame for the app.
 pub fn parse_request(header: &[u8]) -> Result<(Value, Vec<(String, usize, usize, usize)>), Value> {
     let v: Value = serde_json::from_slice(header).map_err(|_| error("invalid", "The request is not JSON."))?;
+    if !v["speak"].is_null() {
+        return parse_speak(&v).map(|lines| (json!({"speak": lines}), Vec::new()));
+    }
     let prompt = v["prompt"].as_str().unwrap_or("");
     let images = v["images"].as_array().cloned().unwrap_or_default();
     if prompt.trim().is_empty() && images.is_empty() {
@@ -130,6 +146,35 @@ pub fn parse_request(header: &[u8]) -> Result<(Value, Vec<(String, usize, usize,
         }
     }
     Ok((out, list))
+}
+
+/// A speech request's lines, checked.
+fn parse_speak(v: &Value) -> Result<Vec<String>, Value> {
+    if !v["prompt"].is_null() || !v["images"].is_null() {
+        return Err(error("invalid", "A speech request has only lines."));
+    }
+    let lines = v["speak"].as_array().ok_or_else(|| error("invalid", "The lines must be a list."))?;
+    if lines.is_empty() {
+        return Err(error("invalid", "There are no lines to speak."));
+    }
+    if lines.len() > MAX_LINES {
+        return Err(error("too_large", "At most 48 lines in one request."));
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    let mut total = 0;
+    for line in lines {
+        let text = line.as_str().filter(|t| !t.trim().is_empty()).ok_or_else(|| error("invalid", "Each line must be text."))?;
+        let n = text.chars().count();
+        if n > MAX_LINE {
+            return Err(error("too_large", "A line is longer than 240 characters."));
+        }
+        total += n;
+        out.push(text.to_string());
+    }
+    if total > MAX_SPEECH {
+        return Err(error("too_large", "The lines are longer than 6000 characters in all."));
+    }
+    Ok(out)
 }
 
 /// A raw RGB image no larger than `side` on its longer side (box average).
@@ -251,14 +296,17 @@ fn connection(mut s: TcpStream, submit: impl Fn(Request) -> bool, cancel: impl F
     };
     let (reply, answers) = mpsc::channel();
     let (id_tx, id_rx) = mpsc::channel();
+    let speech = !header["speak"].is_null();
     if !submit(Request { app, header, images, reply, id: id_tx }) {
         return;
     }
-    relay_answers(&mut s, &answers, &id_rx, &cancel);
+    relay_answers(&mut s, &answers, &id_rx, &cancel, speech);
 }
 
-fn relay_answers(s: &mut TcpStream, answers: &Receiver<Value>, id: &Receiver<u32>, cancel: &impl Fn(u32)) {
-    let started = Instant::now();
+/// Pass the answers on until the last. `speech`: the time limit counts from
+/// the latest frame, since a long list of lines arrives clip by clip.
+fn relay_answers(s: &mut TcpStream, answers: &Receiver<Value>, id: &Receiver<u32>, cancel: &impl Fn(u32), speech: bool) {
+    let mut started = Instant::now();
     let mut known = None;
     loop {
         if known.is_none() {
@@ -266,6 +314,9 @@ fn relay_answers(s: &mut TcpStream, answers: &Receiver<Value>, id: &Receiver<u32
         }
         match answers.recv_timeout(Duration::from_millis(500)) {
             Ok(v) => {
+                if speech {
+                    started = Instant::now();
+                }
                 let last = matches!(v["t"].as_str(), Some("done") | Some("error"));
                 if !send(s, &v) {
                     if let Some(id) = known.or_else(|| id.try_recv().ok()) {
@@ -288,7 +339,8 @@ fn relay_answers(s: &mut TcpStream, answers: &Receiver<Value>, id: &Receiver<u32
                         cancel(id);
                     }
                     if gave_up {
-                        send(s, &error("timeout", "The model did not answer in time."));
+                        let why = if speech { "Violet's voice did not answer in time." } else { "The model did not answer in time." };
+                        send(s, &error("timeout", why));
                     }
                     return;
                 }
@@ -377,45 +429,67 @@ pub fn serve(
 pub struct Broker {
     /// The Mac's hello said it answers apps (`llm: true`).
     pub available: bool,
+    /// The Mac's hello said it speaks apps' lines (`tts: true`).
+    pub speech: bool,
     next: u32,
-    open: HashMap<u32, (String, Sender<Value>)>,
+    open: HashMap<u32, Open>,
+}
+
+/// A request in flight.
+struct Open {
+    app: String,
+    reply: Sender<Value>,
+    /// A speech request: the line whose audio is arriving, and its bytes so far.
+    clip: Option<(u16, Vec<u8>)>,
+    speech: bool,
 }
 
 impl Broker {
     /// A new request: its id and the messages for the Mac (the JSON, then the
     /// image records), or the error for the app.
     pub fn start(&mut self, r: &Request, online: bool) -> Result<(u32, Value, Vec<Vec<u8>>), Value> {
+        let speech = !r.header["speak"].is_null();
         if !online {
             return Err(error("offline", "The phone is not connected to the Mac."));
         }
-        if !self.available {
+        if speech && !self.speech {
+            return Err(error("unavailable", "Violet Agent on the Mac cannot speak for apps now."));
+        }
+        if !speech && !self.available {
             return Err(error("unavailable", "Violet Agent on the Mac has no model for apps."));
         }
-        if self.open.values().filter(|(app, _)| *app == r.app).count() >= PER_APP {
+        if self.open.values().filter(|o| o.app == r.app).count() >= PER_APP {
             return Err(error("busy", "This app already has requests waiting for the Mac."));
         }
         self.next = self.next.wrapping_add(1).max(1);
         let id = self.next;
-        let mut msg = r.header.clone();
-        msg["t"] = json!("llm");
-        msg["id"] = json!(id);
-        msg["app"] = json!(r.app);
-        msg["images"] = json!(r.images.iter().map(|i| json!({"type": i.kind, "width": i.width, "height": i.height, "bytes": i.data.len()})).collect::<Vec<_>>());
         let mut parts = Vec::new();
-        for (k, image) in r.images.iter().enumerate() {
-            parts.extend(chunks(id, k as u8, &image.data));
-        }
-        self.open.insert(id, (r.app.clone(), r.reply.clone()));
+        let msg = if speech {
+            json!({"t": "tts", "id": id, "app": r.app, "lines": r.header["speak"]})
+        } else {
+            let mut msg = r.header.clone();
+            msg["t"] = json!("llm");
+            msg["id"] = json!(id);
+            msg["app"] = json!(r.app);
+            msg["images"] = json!(r.images.iter().map(|i| json!({"type": i.kind, "width": i.width, "height": i.height, "bytes": i.data.len()})).collect::<Vec<_>>());
+            for (k, image) in r.images.iter().enumerate() {
+                parts.extend(chunks(id, k as u8, &image.data));
+            }
+            msg
+        };
+        self.open.insert(id, Open { app: r.app.clone(), reply: r.reply.clone(), clip: None, speech });
         let _ = r.id.send(id);
         Ok((id, msg, parts))
     }
 
-    /// A message from the Mac about request `id`: `llm_delta`, `llm_status` or `llm_result`.
+    /// A message from the Mac about request `id`: `llm_delta`, `llm_status`,
+    /// `llm_result`, `tts_status`, `tts_clip` or `tts_result`.
     pub fn answer(&mut self, v: &Value) {
         let Some(id) = v["id"].as_u64().map(|i| i as u32) else { return };
+        let Some(open) = self.open.get_mut(&id) else { return };
         let out = match v["t"].as_str() {
             Some("llm_delta") => json!({"t": "delta", "text": v["text"]}),
-            Some("llm_status") => json!({"t": "status", "message": v["message"]}),
+            Some("llm_status") | Some("tts_status") => json!({"t": "status", "message": v["message"]}),
             Some("llm_result") if v["ok"] == true => {
                 let mut d = json!({"t": "done", "text": v["text"], "model": v["model"]});
                 if !v["json"].is_null() {
@@ -423,34 +497,79 @@ impl Broker {
                 }
                 d
             }
-            Some("llm_result") => error(v["code"].as_str().unwrap_or("failed"), v["error"].as_str().unwrap_or("The Mac could not answer.")),
+            Some("tts_clip") if open.speech => clip(open, v),
+            Some("tts_result") if v["ok"] == true => json!({"t": "done", "count": v["count"]}),
+            Some("llm_result") | Some("tts_result") => error(v["code"].as_str().unwrap_or("failed"), v["error"].as_str().unwrap_or("The Mac could not answer.")),
             _ => return,
         };
-        let last = matches!(out["t"].as_str(), Some("done") | Some("error"));
-        let gone = match self.open.get(&id) {
-            Some((_, reply)) => reply.send(out).is_err(),
-            None => return,
+        self.reply(id, out);
+    }
+
+    /// A 0x25 record: request id (u32 LE), line (u16 LE), offset (u32 LE),
+    /// then µ-law bytes of that line's clip, in order.
+    pub fn piece(&mut self, body: &[u8]) {
+        if body.len() < 10 {
+            return;
+        }
+        let id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        let line = u16::from_le_bytes([body[4], body[5]]);
+        let offset = u32::from_le_bytes([body[6], body[7], body[8], body[9]]) as usize;
+        let Some(open) = self.open.get_mut(&id).filter(|o| o.speech) else { return };
+        if offset == 0 {
+            open.clip = Some((line, Vec::new()));
+        }
+        let fits = match open.clip.as_mut() {
+            Some((at, data)) if *at == line && data.len() == offset && offset + body.len() - 10 <= MAX_CLIP => {
+                data.extend_from_slice(&body[10..]);
+                true
+            }
+            _ => false,
         };
+        if !fits {
+            self.reply(id, error("failed", "A clip from the Mac arrived out of order."));
+        }
+    }
+
+    /// Send `out` to the app; forget the request once it is the last or the app is gone.
+    fn reply(&mut self, id: u32, out: Value) {
+        let last = matches!(out["t"].as_str(), Some("done") | Some("error"));
+        let gone = self.open.get(&id).is_none_or(|o| o.reply.send(out).is_err());
         if last || gone {
             self.open.remove(&id);
         }
     }
 
-    /// The app went away: true if the Mac should be told.
-    pub fn cancel(&mut self, id: u32) -> bool {
-        self.open.remove(&id).is_some()
+    /// The app went away: the message that tells the Mac, if it should be told.
+    pub fn cancel(&mut self, id: u32) -> Option<Value> {
+        let open = self.open.remove(&id)?;
+        Some(json!({"t": if open.speech { "tts_cancel" } else { "llm_cancel" }, "id": id}))
     }
 
     /// The session ended: every request in flight fails.
     pub fn fail_all(&mut self, code: &str, message: &str) {
-        for (_, (_, reply)) in self.open.drain() {
-            let _ = reply.send(error(code, message));
+        for (_, open) in self.open.drain() {
+            let _ = open.reply.send(error(code, message));
         }
     }
 
     pub fn busy(&self) -> bool {
         !self.open.is_empty()
     }
+}
+
+/// `tts_clip` (`i`, `bytes`): the line whose pieces all came, as the app's
+/// `clip` frame, or the error if they did not.
+fn clip(open: &mut Open, v: &Value) -> Value {
+    let (line, bytes) = (v["i"].as_u64(), v["bytes"].as_u64());
+    let data = match open.clip.take() {
+        Some((at, data)) if Some(at as u64) == line => data,
+        None if bytes == Some(0) => Vec::new(),
+        _ => return error("failed", "A clip from the Mac is missing pieces."),
+    };
+    if bytes != Some(data.len() as u64) {
+        return error("failed", "A clip from the Mac is missing pieces.");
+    }
+    json!({"t": "clip", "i": line, "rate": CLIP_RATE, "format": "mulaw", "data": crate::control::base64(&data)})
 }
 
 #[cfg(test)]
@@ -533,10 +652,116 @@ mod tests {
         b.answer(&json!({"t": "llm_result", "id": id1, "ok": true, "text": "{}", "json": {"kcal": 4}}));
         assert_eq!(rx1.try_recv().unwrap(), json!({"t": "delta", "text": "4"}));
         assert_eq!(rx1.try_recv().unwrap()["json"]["kcal"], 4);
-        assert!(!b.cancel(id1), "done requests are gone");
+        assert!(b.cancel(id1).is_none(), "done requests are gone");
         b.fail_all("offline", "gone");
         assert!(!b.busy());
     }
+    #[test]
+    fn speech_requests_are_checked() {
+        let (v, images) = parse_request(r#"{"speak":["Ten seconds.","Go!"]}"#.as_bytes()).unwrap();
+        assert_eq!((v, images.len()), (json!({"speak": ["Ten seconds.", "Go!"]}), 0));
+        assert!(parse_request(json!({"speak": ["é".repeat(MAX_LINE)]}).to_string().as_bytes()).is_ok(), "characters, not bytes");
+        for (bad, code) in [
+            (json!({"speak": []}), "invalid"),
+            (json!({"speak": "Go"}), "invalid"),
+            (json!({"speak": ["Go", 3]}), "invalid"),
+            (json!({"speak": ["  "]}), "invalid"),
+            (json!({"speak": ["Go"], "prompt": "x"}), "invalid"),
+            (json!({"speak": ["Go"], "images": []}), "invalid"),
+            (json!({"speak": vec!["Go"; MAX_LINES + 1]}), "too_large"),
+            (json!({"speak": ["x".repeat(MAX_LINE + 1)]}), "too_large"),
+            (json!({"speak": vec!["x".repeat(200); 31]}), "too_large"),
+        ] {
+            assert_eq!(parse_request(bad.to_string().as_bytes()).unwrap_err()["code"], code, "{bad}");
+        }
+    }
+
+    fn piece(id: u32, line: u16, offset: u32, data: &[u8]) -> Vec<u8> {
+        [&id.to_le_bytes()[..], &line.to_le_bytes(), &offset.to_le_bytes(), data].concat()
+    }
+
+    #[test]
+    fn speech_clips_are_put_together_and_passed_on() {
+        let mut b = Broker { available: true, ..Broker::default() };
+        let request = |app: &str| {
+            let (reply, rx) = mpsc::channel();
+            let (id, _) = mpsc::channel();
+            (Request { app: app.into(), header: json!({"speak": ["Ten seconds.", "Go!"]}), images: vec![], reply, id }, rx)
+        };
+        let (r, rx) = request("trainer");
+        assert_eq!(b.start(&r, true).unwrap_err()["code"], "unavailable", "the Mac did not say tts");
+        b.speech = true;
+        let (id, msg, parts) = b.start(&r, true).unwrap();
+        assert_eq!(msg, json!({"t": "tts", "id": id, "app": "trainer", "lines": ["Ten seconds.", "Go!"]}));
+        assert!(parts.is_empty());
+        b.answer(&json!({"t": "tts_status", "id": id, "message": "Rendering"}));
+        b.piece(&piece(id, 0, 0, &[1, 2]));
+        b.piece(&piece(id, 0, 2, &[3]));
+        b.answer(&json!({"t": "tts_clip", "id": id, "i": 0, "bytes": 3}));
+        b.answer(&json!({"t": "tts_clip", "id": id, "i": 1, "bytes": 0}));
+        b.answer(&json!({"t": "tts_result", "id": id, "ok": true, "count": 2}));
+        assert_eq!(rx.try_recv().unwrap(), json!({"t": "status", "message": "Rendering"}));
+        assert_eq!(rx.try_recv().unwrap(), json!({"t": "clip", "i": 0, "rate": 24000, "format": "mulaw", "data": "AQID"}));
+        assert_eq!(rx.try_recv().unwrap()["data"], "");
+        assert_eq!(rx.try_recv().unwrap(), json!({"t": "done", "count": 2}));
+        assert!(!b.busy());
+
+        let (r, rx) = request("trainer");
+        let (id, _, _) = b.start(&r, true).unwrap();
+        b.piece(&piece(id, 0, 0, &[1, 2]));
+        b.piece(&piece(id, 0, 5, &[3]));
+        assert_eq!(rx.try_recv().unwrap()["code"], "failed", "a gap fails the request");
+        assert!(!b.busy());
+
+        let (r, rx) = request("trainer");
+        let (id, _, _) = b.start(&r, true).unwrap();
+        b.piece(&piece(id, 0, 0, &[1, 2]));
+        b.answer(&json!({"t": "tts_clip", "id": id, "i": 0, "bytes": 3}));
+        assert_eq!(rx.try_recv().unwrap()["code"], "failed", "a short clip fails the request");
+
+        let (r, _rx) = request("trainer");
+        let (id, _, _) = b.start(&r, true).unwrap();
+        b.answer(&json!({"t": "tts_result", "id": id, "ok": false, "code": "unavailable", "error": "no voice"}));
+        assert!(b.cancel(id).is_none());
+        let (r, _rx) = request("trainer");
+        let (id, _, _) = b.start(&r, true).unwrap();
+        assert_eq!(b.cancel(id), Some(json!({"t": "tts_cancel", "id": id})));
+        b.piece(&piece(id, 0, 0, &[1]));
+        assert!(!b.busy(), "pieces of a cancelled request are dropped");
+    }
+
+    #[test]
+    fn speech_and_model_requests_share_each_apps_limit() {
+        let mut b = Broker { available: true, speech: true, ..Broker::default() };
+        let request = |header: Value| {
+            let (reply, rx) = mpsc::channel();
+            let (id, _) = mpsc::channel();
+            (Request { app: "trainer".into(), header, images: vec![], reply, id }, rx)
+        };
+        let (r1, _a) = request(json!({"speak": ["Go"]}));
+        let (r2, _b) = request(json!({"prompt": "plan"}));
+        let (r3, _c) = request(json!({"speak": ["Go"]}));
+        let ids = [b.start(&r1, true).unwrap().0, b.start(&r2, true).unwrap().0];
+        assert_eq!(b.start(&r3, true).unwrap_err()["code"], "busy");
+        assert_eq!(b.cancel(ids[1]).unwrap()["t"], "llm_cancel");
+    }
+
+    #[test]
+    fn a_speech_connection_waits_while_clips_keep_arriving() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut app = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut agent, _) = listener.accept().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (id_tx, id_rx) = mpsc::channel();
+        id_tx.send(7).unwrap();
+        tx.send(json!({"t": "clip", "i": 0, "rate": 24000, "format": "mulaw", "data": ""})).unwrap();
+        tx.send(json!({"t": "done", "count": 1})).unwrap();
+        relay_answers(&mut agent, &rx, &id_rx, &|_| panic!("not cancelled"), true);
+        app.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&read_frame(&mut app, 1 << 20).unwrap()).unwrap()["t"], "clip");
+        assert_eq!(serde_json::from_slice::<Value>(&read_frame(&mut app, 1 << 20).unwrap()).unwrap()["t"], "done");
+    }
+
     #[test]
     fn one_listener_is_retained_across_mode_servers_and_closes_waiting_reads() {
         let owner = owner::local_test_owner();

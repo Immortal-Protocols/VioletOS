@@ -29,6 +29,9 @@ pub(super) struct Answer {
 }
 impl TextQuestion {
     fn from_request(r: &Request) -> Result<Self, Value> {
+        if !r.header["speak"].is_null() {
+            return Err(llm::error("unavailable", "Speech for apps needs the paired Mac."));
+        }
         if !r.images.is_empty() || !r.header["schema"].is_null() {
             return Err(llm::error(
                 "unsupported",

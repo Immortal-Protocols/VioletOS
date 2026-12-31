@@ -244,3 +244,6 @@ sys running
 sys set
 sys time
 sys top
+
+level 2
+const AUDIO_IOC_DUCK: u32 = 0x5613

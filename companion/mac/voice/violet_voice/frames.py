@@ -2,7 +2,8 @@
 
 Each frame is a kind byte, a 4-byte big-endian length, then the bytes.
 In (Swift to voice server): 1 JSON command, 3 microphone (16 kHz s16le mono).
-Out (voice server to Swift): 1 JSON event, 2 speech (segment id u32 LE, then 24 kHz s16le mono).
+Out (voice server to Swift): 1 JSON event, 2 speech (segment id u32 LE, then 24 kHz s16le mono),
+4 an app's rendered line (request id u32 LE, line index u16 LE, then 24 kHz s16le mono; app_speech.py).
 """
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import struct
 import sys
 import threading
 
-JSON, SPEECH, MIC = 1, 2, 3
+JSON, SPEECH, MIC, RENDER = 1, 2, 3, 4
 
 _lock = threading.Lock()
 _out = sys.stdout.buffer

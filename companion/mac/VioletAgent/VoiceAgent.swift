@@ -81,6 +81,10 @@ final class VoiceAgent: VoiceBackend {
     var onBus: ([String: Any]) -> Void = { _ in }
     var onControl: ([String: Any]) -> Void = { _ in }
     var onPCM: (UInt32, Data) -> Void = { _, _ in }
+    /// An app's rendered line (AppSpeech.swift): render token, line index, 24 kHz s16le.
+    var onRenderClip: (Int, Int, Data) -> Void = { _, _, _ in }
+    /// The end of an app's render: its token and the `render_end` event.
+    var onRenderEnd: (Int, [String: Any]) -> Void = { _, _ in }
     var onCall: (Int, String, [String: Any]) -> Void = { _, _, _ in }
     var onPhoneBuild: ((Int, String, Int, String?) -> Void)?
     var onBuild: (Int, String) -> Void = { _, _ in }
@@ -343,6 +347,9 @@ final class VoiceAgent: VoiceBackend {
     func buildDone(_ task: Int, status: String, result: String) {
         command(["cmd": "build_done", "task": task, "status": status, "result": result])
     }
+    /// Render an app's lines in Violet's voice, without the model (app_speech.py).
+    func render(_ token: Int, lines: [String]) { command(["cmd": "render", "id": token, "lines": lines]) }
+    func cancelRender(_ token: Int) { command(["cmd": "render_cancel", "id": token]) }
 
     private func received(_ d: Data) {
         buffer.append(d)
@@ -355,6 +362,10 @@ final class VoiceAgent: VoiceBackend {
             if b[0] == 2, body.count >= 4 {
                 let seg = body.prefix(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
                 onPCM(UInt32(littleEndian: seg), body.dropFirst(4))
+            } else if b[0] == 4, body.count >= 6 {
+                let b = [UInt8](body.prefix(6))
+                let token = Int(UInt32(b[0]) | UInt32(b[1]) << 8 | UInt32(b[2]) << 16 | UInt32(b[3]) << 24)
+                onRenderClip(token, Int(UInt16(b[4]) | UInt16(b[5]) << 8), body.dropFirst(6))
             } else if b[0] == 1, let e = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
                 event(e)
             }
@@ -456,6 +467,8 @@ final class VoiceAgent: VoiceBackend {
             if let id = e["id"] as? String {
                 handsetReplies.removeValue(forKey: id)?(e["result"] as? [String: Any] ?? ["ok": false])
             }
+        case "render_end":
+            onRenderEnd(e["id"] as? Int ?? 0, e)
         case "call":
             onCall(e["id"] as? Int ?? 0, e["name"] as? String ?? "", e["args"] as? [String: Any] ?? [:])
         case "build":

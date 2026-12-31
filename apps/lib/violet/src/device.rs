@@ -241,6 +241,23 @@ pub fn media_controls(file: &File, token: i32) -> bool {
     use std::os::fd::AsRawFd;
     unsafe { libc::ioctl(file.as_raw_fd(), 0x5611, token as usize) == 0 }
 }
+/// Duck every other app's audio while this stream speaks (AUDIO_IOC_DUCK,
+/// API level 2): `gain` 0..1 is the level the others are brought down to,
+/// with a short ramp; 1.0 (or any value >= 1) lets them back up. The duck ends
+/// by itself when the stream closes, and after 30 s unless asked again.
+/// Older systems answer an error: play on without ducking.
+pub fn duck(file: &File, gain: f32) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    if unsafe { libc::ioctl(file.as_raw_fd(), 0x5613, duck_arg(gain) as usize) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+/// AUDIO_IOC_DUCK's argument for `gain`: Q15, 32767 (and NaN) lets the others back up.
+fn duck_arg(gain: f32) -> u32 {
+    if gain < 1.0 { (gain.max(0.0) * 32767.0) as u32 } else { 32767 }
+}
 /// KEY_DOWN codes of a Bluetooth keyboard: KEY_HID | its HID usage.
 pub const KEY_HID: u16 = 0x100;
 pub const KEY_ENTER: u16 = KEY_HID | 0x28;
@@ -760,6 +777,22 @@ mod pinch_tests {
             p.touch(MT_MOVE, 1, 145.0, 100.0),
             Some(PinchEvent::Move { cx: 122.5, cy: 100.0, dx: 7.5, dy: 0.0, scale: 1.5, span: 45.0 })
         );
+    }
+}
+
+#[cfg(test)]
+mod duck_tests {
+    use super::duck_arg;
+
+    #[test]
+    fn gains_become_q15_and_one_or_more_lets_go() {
+        assert_eq!(duck_arg(0.0), 0);
+        assert_eq!(duck_arg(-2.0), 0);
+        assert_eq!(duck_arg(0.25), 8191);
+        assert_eq!(duck_arg(0.9999), 32763);
+        for up in [1.0, 4.0, f32::INFINITY, f32::NAN] {
+            assert_eq!(duck_arg(up), 32767, "{up}");
+        }
     }
 }
 

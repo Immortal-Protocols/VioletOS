@@ -109,6 +109,10 @@ impl Relay {
 #[cfg(target_os = "none")]
 pub fn notify(rt: &mut super::super::Runtime, code: u16, value: u32) {
     use super::super::{abi, device::Kind, sys};
+    if code == 0 {
+        // What plays on the next route starts at full level.
+        super::super::device::audio_route_lost();
+    }
     // Only explicit media subscribers receive controls, including while
     // Music is in the background. Never synthesize foreground key presses.
     let mut player = None;
