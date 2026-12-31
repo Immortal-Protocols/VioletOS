@@ -11,6 +11,7 @@ mod closing;
 mod compositor;
 mod corewait;
 mod lifecycle;
+mod limits;
 mod memory;
 mod procmgr;
 mod net;

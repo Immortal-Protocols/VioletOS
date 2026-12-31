@@ -84,6 +84,8 @@ pub mod names;
 #[cfg_attr(target_arch = "aarch64", path = "netlink.rs")]
 pub mod net;
 pub mod loopback;
+/// What an app can hold, the most of it, and what gives it back.
+pub mod limits;
 pub mod seqpacket;
 pub mod sockaddr;
 pub mod slots;

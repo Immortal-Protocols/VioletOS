@@ -99,6 +99,8 @@ shipped! {
     seqpacket = "../../../runtime/open/seqpacket.rs";
     // The closed list of ways between apps, and the gate of each (scenarios/channels.rs).
     channels = "../../../runtime/open/channels.rs";
+    // What an app can hold, with its limit and what gives it back (scenarios/limits.rs).
+    limits = "../../../runtime/open/limits.rs";
     sockaddr = "../../../runtime/open/sockaddr.rs";
     // The records apps hand the system calls, as bytes.
     decode = "../../../runtime/open/decode.rs";
