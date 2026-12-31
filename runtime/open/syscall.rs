@@ -4440,7 +4440,7 @@ impl Runtime {
     fn execve(&mut self, i: usize, slot: usize, path: String, argv_ptr: Va, envp_ptr: Va) -> Outcome {
         let argv = match self.strings(i, argv_ptr) { Ok(v) => v, Err(e) => return Done(e) };
         let envp = match self.strings(i, envp_ptr) { Ok(v) => v, Err(e) => return Done(e) };
-        if let Err(e) = self.path_allowed(i, &path, false) {
+        if let Err(e) = self.see(i, &path) {
             return Done(e);
         }
         match self.fs.stat(&path) {
@@ -4498,7 +4498,7 @@ impl Runtime {
                 super::trusted_ui::private_path(p)
             });
             program = match named { Ok(p) => p.into_string(), Err(e) => return Done(e) };
-            if let Err(e) = self.path_allowed(i, &program, false) {
+            if let Err(e) = self.see(i, &program) {
                 return Done(e);
             }
             match self.fs.stat(&program) {
