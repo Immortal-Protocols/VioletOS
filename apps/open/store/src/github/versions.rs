@@ -271,12 +271,31 @@ fn check_release(release: &json::Val, asset: &ReleaseAsset) -> Result<u64, Strin
         .ok_or_else(|| "Missing release identity".into())
 }
 
+pub(super) fn policy_digest(asset: &ReleaseAsset) -> Option<&str> {
+    asset.policy.as_ref().map(|p| p.digest.as_str())
+}
+
+fn indexed_asset(release: &json::Val, row: &violet::store_index::Release) -> Result<ReleaseAsset, String> {
+    let kind = match row.asset.to_ascii_lowercase().rsplit('.').next() {
+        Some("vbdl") => AssetKind::Vbdl,
+        Some("elf") => AssetKind::Elf,
+        _ => return Err("Unsupported release format".into()),
+    };
+    let asset = ReleaseAsset { name: row.asset.clone(), url: row.url.clone(), size: row.size,
+        tag: Some(row.tag.clone()), digest: Some(row.sha256.clone()), kind, policy: policy_asset(release)? };
+    if !valid_download_url(&asset.url) || policy_digest(&asset) != row.policy_sha256.as_deref() {
+        return Err("Release policy changed. Refresh Store.".into());
+    }
+    Ok(asset)
+}
+
 // Get resolves the exact signed tag, including a Reviewed offer outside
 // the recent releases window. verify_release checks the live asset again.
-pub(super) fn indexed_version(repo: &str, pkg: &str, tag: &str, id: u64) -> Result<Version, String> {
+pub(super) fn indexed_version(repo: &str, row: &violet::store_index::Release, id: u64) -> Result<Version, String> {
+    let tag = row.tag.as_str();
     if !safe_tag(tag) { return Err("Invalid release tag".into()); }
     let release = github_json(&format!("https://api.github.com/repositories/{id}/releases/tags/{}", escaped_ref(tag)))?;
-    let asset = candidate(&release, pkg, TargetArch::current())?.ok_or("Release no longer available")?;
+    let asset = indexed_asset(&release, row)?;
     check_release(&release, &asset)?;
     Ok(Version { repo: repo.into(), tag: tag.into(), commit: resolve_ref(repo, "tags", tag)?, asset })
 }
@@ -381,7 +400,7 @@ fn pin_versions(
     Ok(pinned)
 }
 
-pub fn fetch_versions(repo: &str, pkg_id: &str) -> Result<Vec<Version>, String> {
+pub fn fetch_versions(repo: &str, pkg_id: &str, preview: Option<&index::Preview>) -> Result<Vec<Version>, String> {
     let repo = normalize_repo(repo).ok_or("Invalid GitHub repository")?;
     let resp = http_get_follow(
         &format!("https://api.github.com/repos/{repo}/releases?per_page={VERSION_LIMIT}"),
@@ -393,7 +412,18 @@ pub fn fetch_versions(repo: &str, pkg_id: &str) -> Result<Vec<Version>, String> 
     if resp.status != 200 {
         return Err(format!("GitHub returned HTTP {}", resp.status));
     }
-    pin_versions(&repo, candidates(&resp.body, pkg_id, TargetArch::current())?, |tag| {
+    let assets = if let Some(p) = preview {
+        let root = json::parse(&resp.body)?;
+        let mut assets = Vec::new();
+        for release in root.as_arr().ok_or("Invalid release list")? {
+            let Some(row) = release.get("tag_name").and_then(json::Val::as_str).and_then(|tag| p.by_tag(tag)) else { continue };
+            let asset = indexed_asset(release, row)?;
+            check_release(release, &asset)?;
+            assets.push(asset);
+        }
+        assets
+    } else { candidates(&resp.body, pkg_id, TargetArch::current())? };
+    pin_versions(&repo, assets, |tag| {
         resolve_ref(&repo, "tags", tag)
     })
 }

@@ -1020,6 +1020,7 @@ impl Agent {
             "t": "hello",
             "typed_status": true,
             "app_bundle_stream": 1,
+            "store_target": (self.sys_hook)("store-target"),
             "chats": 1,
             "single_timeline": 1,
             "conversation_id": self.chat.conversation,
@@ -1904,6 +1905,7 @@ impl Agent {
         use violet::voice_hold::Action;
         match self.mac_hold.read(value) {
             Some(Action::Begin(_)) if self.session.is_some() && self.composer.dictation.is_none() => {
+                self.held_audio = None;
                 self.handle_agent_cmd(if self.speaking { "barge" } else { "talk" });
                 self.held_audio = Some(Vec::new());
             }

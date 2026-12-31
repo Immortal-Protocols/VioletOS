@@ -169,6 +169,14 @@ class ConductorCase(unittest.TestCase):
 
 
 class TurnRouteTests(ConductorCase):
+    def test_find_apps_uses_the_mac_catalog_and_surfaces_unavailability(self):
+        c = self.conductor()
+        for result in ({"ok": True, "topic": "violetos", "apps": [{"repo": "maker/radio"}]},
+                       {"ok": False, "error": "Catalog unavailable"}):
+            c.bridge.call = Mock(return_value=result)
+            self.assertEqual(c._conversation_tool("find_apps", {"query": "radio"})[0], result)
+            c.bridge.call.assert_called_once_with("find_apps", {"query": "radio"}, timeout=45)
+
     def test_typed_handset_dispatch_uses_phone_packages_and_shared_controls(self):
         c = self.conductor()
         apps = [{"name": "store", "title": "App Store", "builtIn": True},

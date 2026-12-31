@@ -1,16 +1,13 @@
 //! A single signed source once the OS ships trust roots. URL adds do not
 //! acquire a review mark or permissions from a similarly named listing.
 mod selection;
+mod compatibility;
 use super::{cache_path, classify_kind, versions, ReleaseAsset, RemoteRepo, TargetArch};
 use std::{
     fs,
-    io::Read,
-    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-use violet::store_index::{Catalogue, Release, INDEX_KEY, LIMIT, VERDICT_KEY};
-
-const URL: &str = "https://immortal-protocols.github.io/VioletOS/store-index.json";
+use violet::store_index::{cache::Cache, Catalogue, Release, INDEX_KEY, VERDICT_KEY};
 
 // The layout fixtures exercise a pre-provisioning image. Select that fixture
 // explicitly in tests, independent of the keys in the checkout.
@@ -55,6 +52,8 @@ pub struct Preview {
     end: u64,
     installed: Option<selection::Installed>,
     pub developer: bool,
+    statistics: Option<std::sync::Arc<violet::store_index::Statistics>>,
+    blocked: std::collections::HashMap<String, String>,
     choices: Vec<(Release, &'static str)>,
 }
 
@@ -62,8 +61,8 @@ impl Preview {
     fn choice(&self, version: Option<&ReleaseAsset>) -> Option<&(Release, &'static str)> {
         match version {
             None if self.developer => self.latest(),
-            None => self.primary().or_else(|| self.choices.first()),
-            Some(asset) => self.choices.iter().find(|(r, _)| matches_asset(r, asset)),
+            None => self.primary().or_else(|| self.choices.iter().find(|(r, status)| *status == "Revoked" && self.available(r))),
+            Some(asset) => self.choices.iter().find(|(r, _)| self.available(r) && matches_asset(r, asset)),
         }
     }
 
@@ -100,17 +99,24 @@ impl Preview {
         Ok(())
     }
 
+    pub fn figures(&self) -> crate::made::Figures {
+        let sample = self.statistics.as_deref().filter(|s| s.sampled_at > 0 && s.sampled_at <= self.start);
+        let releases = self.choices.iter().map(|(r, _)| (r.tag.as_str(), r.published_at.as_str(), self.permits(&r.tag)));
+        crate::made::signed(sample, releases, self.offer().map(|r| (r.tag.as_str(), r.size)))
+    }
+
     pub fn source(&self) -> String {
         format!("{}/{}", self.owner, self.repo)
     }
 
     pub fn for_tag(&self, tag: &str, installed: Option<&[String]>) -> Option<String> {
         if self.stale() { return None; }
-        self.choices.iter().find(|(r,status)| r.tag == tag && *status != "Revoked").map(|(r,status)| Self::details(r,status,installed))
+        self.choices.iter().find(|(r,status)| r.tag == tag && self.available(r) && *status != "Revoked").map(|(r,status)| Self::details(r,status,installed))
     }
 
     pub fn summary(&self, asset: Option<&ReleaseAsset>, installed: Option<&[String]>) -> String {
         if self.stale() { return "Review status unavailable · Refresh Store".into(); }
+        if let Some(why) = self.unavailable() { return why.into(); }
         let chosen = match asset {
             Some(a) => self.choice(Some(a)),
             None => self.offer().and_then(|offer| self.choices.iter().find(|(r, _)| r == offer)),
@@ -176,10 +182,12 @@ fn matches_asset(r: &Release, asset: &ReleaseAsset) -> bool {
         && asset.name == r.asset
         && asset.url == r.url
         && asset.size == r.size
+        && versions::policy_digest(asset) == r.policy_sha256.as_deref()
         && asset.digest.as_deref() == Some(&r.sha256)
 }
 
 fn listings(doc: &Catalogue) -> Vec<RemoteRepo> {
+    let target = violet::sys("store-target");
     doc.apps
         .iter()
         .map(|a| {
@@ -189,29 +197,27 @@ fn listings(doc: &Catalogue) -> Vec<RemoteRepo> {
                 let n = releases.iter().take_while(|r| r.tag == first.tag).count();
                 let (assets, rest) = releases.split_at(n);
                 releases = rest;
-                let mut best = None;
-                for r in assets {
-                    if let Some((score, _)) =
-                        super::asset_score(&r.asset, r.size, &a.name, TargetArch::current())
-                    {
-                        if best.is_none_or(|(s, _)| score > s) {
-                            best = Some((score, r));
-                        }
-                    }
-                }
-                if let Some((_, r)) = best {
-                    choices.push((r.clone(), doc.status(a.repo_id, r)));
-                }
+                // Keep siblings until the target check. A preferred bundle
+                // can require hardware that the standalone build does not.
+                let mut group: Vec<_> = assets.iter().map(|r| (r.clone(), doc.status(a.repo_id, r))).collect();
+                group.sort_by_key(|(r, status)| {
+                    let score = super::asset_score(&r.asset, r.size, &a.name, TargetArch::current());
+                    (*status != "Reviewed", core::cmp::Reverse(score.map(|s| s.0)))
+                });
+                choices.extend(group);
             }
-            let preview = Preview {
+            let mut preview = Preview {
                 owner: a.owner_id,
                 repo: a.repo_id,
                 start: doc.generated_at,
                 end: doc.expires,
+                statistics: a.statistics.clone().map(std::sync::Arc::new),
                 choices,
+                blocked: Default::default(),
                 installed: None,
                 developer: false,
             };
+            preview.assess(&a.name, &target, violet::sys);
             let date = preview.primary().map_or("", |(r, _)| r.published_at.as_str());
             RemoteRepo {
                 full_name: format!("{}/{}", a.owner, a.repo),
@@ -248,79 +254,6 @@ fn publish(doc: &Catalogue) -> Result<(), String> {
     Ok(())
 }
 
-struct Cache<'a> {
-    path: &'a Path,
-    index: &'a str,
-    verdict: &'a str,
-}
-
-impl Cache<'_> {
-    fn read(&self) -> Result<(Catalogue, String), String> {
-        let mut buf = Vec::new();
-        fs::File::open(self.path)
-            .and_then(|f| f.take((LIMIT + 512) as u64).read_to_end(&mut buf))
-            .map_err(|_| "No saved catalogue")?;
-        let end = buf
-            .iter()
-            .take(256)
-            .position(|b| *b == b'\n')
-            .ok_or("Invalid cache")?;
-        let tag = std::str::from_utf8(&buf[..end]).map_err(|_| "Invalid cache")?;
-        let data = &buf[end + 1..];
-        let sig = data.get(..64).ok_or("Missing signature")?;
-        Ok((
-            Catalogue::verify(&data[64..], sig, self.index, self.verdict)?,
-            safe_tag(tag).into(),
-        ))
-    }
-
-    fn refresh(
-        &self,
-        time: u64,
-        mut fetch: impl FnMut(&str, &str, usize) -> Result<violet::http::Response, String>,
-        apply: impl Fn(&Catalogue) -> Result<(), String>,
-    ) -> Result<Vec<RemoteRepo>, String> {
-        let prior = self.read().ok();
-        let etag = prior
-            .as_ref()
-            .filter(|(d, _)| !d.stale(time))
-            .map_or("", |(_, t)| t.as_str());
-        let resp = fetch(URL, etag, LIMIT)?;
-        if resp.status == 304 && !etag.is_empty() {
-            let (doc, _) = prior.ok_or("Missing saved catalogue")?;
-            apply(&doc)?;
-            return Ok(listings(&doc));
-        }
-        if resp.status != 200 {
-            return Err("Catalogue unavailable".into());
-        }
-        let sig = fetch(&format!("{URL}.sig"), "", 64)?;
-        if sig.status != 200 {
-            return Err("Missing catalogue signature".into());
-        }
-        let doc = Catalogue::verify(&resp.body, &sig.body, self.index, self.verdict)?;
-        doc.accept(prior.as_ref().map(|(doc, _)| doc), time)?;
-        apply(&doc)?;
-        let mut buf = safe_tag(resp.header("etag").unwrap_or(""))
-            .as_bytes()
-            .to_vec();
-        buf.push(b'\n');
-        buf.extend_from_slice(&sig.body);
-        buf.extend_from_slice(&resp.body);
-        versions::replace_receipt_bytes(self.path, &self.path.with_extension("pending"), &buf)
-            .map_err(|_| "Cannot save catalogue")?;
-        Ok(listings(&doc))
-    }
-}
-
-fn safe_tag(tag: &str) -> &str {
-    if tag.len() <= 240 && tag.bytes().all(|b| b.is_ascii_graphic()) {
-        tag
-    } else {
-        ""
-    }
-}
-
 pub fn load() -> Vec<RemoteRepo> {
     let path = cache_path().with_extension("index");
     let cache = Cache {
@@ -341,25 +274,16 @@ pub fn fetch() -> Result<Vec<RemoteRepo>, String> {
         index: INDEX_KEY,
         verdict: VERDICT_KEY,
     };
-    cache.refresh(
-        now(),
-        |url, tag, limit| {
-            let mut headers = vec![("User-Agent", "VioletOS")];
-            if !tag.is_empty() {
-                headers.push(("If-None-Match", tag));
-            }
-            violet::http::request_with_limit("GET", url, &headers, &[], limit)
-                .map_err(|e| e.to_string())
-        },
-        publish,
-    )
+    cache.refresh(now(), Cache::get, publish).map(|doc| listings(&doc))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::catalogue;
+    use std::path::Path;
     use violet::http::Response;
+    use violet::store_index::{cache::URL, LIMIT};
 
     const BODY: &[u8] = include_bytes!("../../../../../store/tests/catalogue.json");
     const SIG: &str = include_str!("../../../../../store/tests/signature.hex");
@@ -418,7 +342,7 @@ mod tests {
                 apply,
             )
             .unwrap();
-        assert_eq!(first, again);
+        assert_eq!(listings(&first), listings(&again));
         assert!(cache
             .refresh(
                 123,
@@ -440,7 +364,7 @@ mod tests {
         assert!(cache.read().unwrap().0.stale(172920));
         fs::write(&path, b"corrupt").unwrap();
         assert!(cache.read().is_err());
-        assert_eq!(cache.refresh(124, response, apply).unwrap(), first);
+        assert_eq!(listings(&cache.refresh(124, response, apply).unwrap()), listings(&first));
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
     }
@@ -453,6 +377,9 @@ mod tests {
         let sig = response(&format!("{URL}.sig"), "", 64).unwrap();
         let doc = Catalogue::verify(BODY, &sig.body, keys.index, keys.verdict).unwrap();
         let mut remote = listings(&doc);
+        // This signed schema-1 fixture predates inspection. Supply a compatible
+        // result for these layout/identity tests only.
+        for r in &mut remote { r.preview.as_mut().unwrap().blocked.clear(); }
         // Exercise presentation with synthetic outcomes after signature verification.
         for repo in &mut remote {
             let p = repo.preview.as_mut().unwrap();
@@ -514,6 +441,9 @@ mod tests {
         let sig = response(&format!("{URL}.sig"), "", 64).unwrap();
         let doc = Catalogue::verify(BODY, &sig.body, keys.index, keys.verdict).unwrap();
         let mut remote = listings(&doc);
+        // This signed schema-1 fixture predates inspection. Supply a compatible
+        // result for these layout/identity tests only.
+        for r in &mut remote { r.preview.as_mut().unwrap().blocked.clear(); }
         for repo in &mut remote {
             repo.preview.as_mut().unwrap().end = now() + 600;
         }
@@ -533,6 +463,20 @@ mod tests {
         assert_eq!(first.uses, ["mic", "net"]);
         let preview = first.preview.as_ref().unwrap();
         let r = preview.release().unwrap();
+        assert_eq!(preview.figures().total(), None);
+        let mut sampled = preview.clone();
+        sampled.statistics = Some(std::sync::Arc::new(violet::store_index::Statistics {
+            sampled_at: sampled.start,
+            downloads: [(r.tag.clone(), 14), ("v0".into(), 3)].into(),
+            truncated: false,
+            history: Vec::new(),
+        }));
+        let figures = sampled.figures();
+        assert_eq!(figures.total(), Some(17));
+        assert!(figures.releases.iter().any(|row| row.fits && row.tag == r.tag));
+        assert!(!figures.releases.iter().any(|row| row.fits && row.tag == "v0"));
+        sampled.choices.iter_mut().for_each(|(_, status)| *status = "Revoked");
+        assert!(sampled.figures().releases.iter().all(|row| !row.fits));
         assert_eq!(first.status().unwrap(), format!("{} · Not reviewed · mic, net · Adds mic", r.tag));
         assert!(catalogue::narrowed(&entries, "bob/")[0]
             .status()
@@ -580,7 +524,7 @@ mod tests {
         store.page = None;
         store.inspect_url("other/unlisted");
         let url = store.page_entry().unwrap();
-        assert!(url.preview.is_none());
+        assert!(url.preview.is_none() && url.unavailable().is_some());
         assert_eq!(
             url.line.as_deref(),
             Some("Not reviewed · Permissions unavailable")

@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import os
 import time
-import urllib.parse
-import urllib.request
 import json
 from pathlib import Path
 
@@ -22,44 +20,11 @@ def _named(tool_name, description):
     return t
 
 
-GITHUB_TOPIC = "violetos"
-
-
-def github_search(query, fetch=None):
-    """Public GitHub repositories with the violetos topic that match query."""
-    q = " ".join(w for w in [str(query or "").strip(), f"topic:{GITHUB_TOPIC}"] if w)
-    url = "https://api.github.com/search/repositories?" + urllib.parse.urlencode(
-        {"q": q, "sort": "stars", "per_page": 10}
-    )
-    if fetch is None:
-        def fetch(u):
-            req = urllib.request.Request(
-                u,
-                headers={"Accept": "application/vnd.github+json", "User-Agent": "violet-agent"},
-            )
-            with urllib.request.urlopen(req, timeout=10) as r:
-                return json.load(r)
-    try:
-        found = fetch(url)
-    except Exception as exc:
-        return {"ok": False, "error": f"GitHub search failed: {exc}"}
-    apps = [
-        {
-            "repo": r.get("full_name"),
-            "description": r.get("description") or "",
-            "stars": r.get("stargazers_count", 0),
-            "language": r.get("language") or "",
-        }
-        for r in found.get("items", [])
-    ]
-    return {"ok": True, "topic": GITHUB_TOPIC, "apps": apps}
-
-
 VIOLET_TOOLS = [
     tool(
         "find_apps",
-        "Search GitHub for VioletOS apps: public repositories with the violetos topic. "
-        "This is the main place apps for the phone come from. An empty query lists them all.",
+        "Search the signed VioletOS catalog for up to ten public projects, including source-only projects. "
+        "An empty query returns the most starred projects.",
         query="string",
     ),
     tool(
@@ -578,7 +543,7 @@ class VioletConductor(CodexConductor):
             return share.share_app(workspace, app, a.get("description", ""),
                                    namespace=permission.get("namespace", "")), None
         if name == "find_apps":
-            return github_search(a.get("query", "")), None
+            return self.bridge.call(name, {"query": str(a.get("query") or "")}, timeout=45), None
         if name == "list_apps":
             return self.phone.inventory(), None
         if name == "reinstall_app":

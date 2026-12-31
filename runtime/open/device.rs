@@ -3094,6 +3094,8 @@ impl Runtime {
             Some("diary") if words.next().is_none() => self.diary_text(),
             // Refresh cannot install or launch anything. Require the immutable
             // Store, without asking for install permission just to browse.
+            Some("store-target") if self.is_trusted_installer(i) => self.store.target_info(self.fs.local()),
+            Some("store-fit") if self.image_store(i) => self.store.store_query(self.fs.local(), words),
             Some("store-status") if self.image_store(i) => self.store.status(),
             Some("store-artifacts") if self.image_store(i) => self.store.artifacts(),
             Some("store-verdicts") if self.image_store(i) => match self.sys_store_verdicts(&mut words) {
@@ -4607,7 +4609,7 @@ impl Runtime {
                 let digest = super::appstore::parse_hex32(digest).ok_or("bad download digest")?;
                 let provenance = super::appstore::Provenance::parse(publisher, repository, release, version, commit, digest, slots)
                     .ok_or("invalid protected release details")?;
-                let candidate = self.store.prepare_release(&mut super::data::AppWindow, name, total_len, provenance)?;
+                let candidate = self.store.prepare_release(self.fs.local(), &mut super::data::AppWindow, name, total_len, provenance)?;
                 self.protected_release_consent(i, &candidate)?;
                 self.reap_protected_owner(name);
                 self.store.commit_release(self.fs.local_mut(), &mut super::data::AppWindow, candidate, now)?;

@@ -750,6 +750,7 @@ final class AgentModel: ObservableObject {
     private var phoneHello = false
     private var helloWatch = HelloWatch()
     @Published private(set) var phoneHelloDone = false
+    private(set) var storeTarget: StoreTarget?
     /// Whether the phone has Python (its hello says); nil until it says.
     private var phonePython: Bool?
     private var phonePythonHTTPS: Bool?
@@ -4180,6 +4181,7 @@ final class AgentModel: ObservableObject {
                 phoneSupportsAppBundleStream = false
                 phoneTakesBuilds = false
                 phoneHelloDone = false
+                storeTarget = nil
                 peer.autoApps = nil
             }
             online = up
@@ -5047,6 +5049,7 @@ final class AgentModel: ObservableObject {
                 ownerOSPhone = OwnerOSPhone(hello: o)
                 phoneHello = true
                 let firstHello = helloWatch.heard()
+                storeTarget = (o["store_target"] as? String).flatMap(StoreTarget.init)
                 phoneHelloDone = true
                 phoneTakesBuilds = o["build_snapshot"] != nil
                 tellPhoneBuilds()
@@ -5395,6 +5398,16 @@ final class AgentModel: ObservableObject {
            ["open_app", "remove_app", "emulator_capability"].contains(action ?? "") {
             return answer(["ok": false, "status": "failed",
                            "reason": "Keep the current app open. Use build_app for the edit or ask which project to use."])
+        }
+        if name == "find_apps" {
+            let query = args["query"] as? String ?? ""
+            Task { @MainActor in
+                guard let apps = await AppDirectoryStore.shared.search(query) else {
+                    return answer(["ok": false, "error": "No current verified app catalog. Try again shortly."])
+                }
+                answer(["ok": true, "topic": "violetos", "apps": apps])
+            }
+            return
         }
         if name == "publishing_allowed" {
             guard let phone, phone.allowPublishing != false else { return answer(["ok": false]) }
