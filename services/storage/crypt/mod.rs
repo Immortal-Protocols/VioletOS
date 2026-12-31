@@ -20,7 +20,7 @@ mod kat;
 pub mod kdf;
 mod keys;
 pub mod provision;
-mod sha;
+mod sha; #[cfg(all(test, host_aes))] #[path = "tests/host_sha.rs"] mod host_sha; #[cfg(all(test, host_aes))] use host_sha::block as fast_sha; // one line: package line numbers stay
 mod stir;
 #[cfg_attr(all(test, host_aes), path = "tests/host_aes.rs")] mod xts; // one line: package line numbers stay
 
