@@ -29,6 +29,7 @@ pub mod data;
 #[cfg(any(moto_board, fogona_board))]
 pub mod display;
 pub mod device;
+pub mod file;
 mod usb_serial;
 #[cfg(usb_coherent_shot)]
 mod usb_shot_frame;
