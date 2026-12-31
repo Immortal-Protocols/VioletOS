@@ -4302,10 +4302,10 @@ impl Runtime {
         let Some(app) = self.apps[i].as_ref() else { return };
         let signal::WaitFor::Child { pid, status, options, waitid, rusage } = app.threads[s].sig.waiting else { return };
         let infop = waitid.then_some(status);
-        match signal::wait_pick(&app.sig.children, pid, app.pid) {
+        match super::channels::child_status(super::channels::Party { owner: &app.owner, pid: app.pid }, &app.sig.children, pid) {
             Err(()) => self.wake(i, s, ECHILD),
             Ok(None) => {}
-            Ok(Some(k)) => {
+            Ok(Some((k, _))) => {
                 let r = self.wait_result(i, k, if waitid { 0 } else { status }, options, rusage, infop);
                 self.wake(i, s, r);
             }
@@ -4315,9 +4315,9 @@ impl Runtime {
     /// wait4(pid, status, options, rusage), and waitid with `infop`.
     fn wait4(&mut self, i: usize, slot: usize, pid: i32, status: Va, options: u32, rusage: Va, infop: Option<Va>) -> Outcome {
         let app = self.apps[i].as_ref().unwrap();
-        match signal::wait_pick(&app.sig.children, pid, app.pid) {
+        match super::channels::child_status(super::channels::Party { owner: &app.owner, pid: app.pid }, &app.sig.children, pid) {
             Err(()) => Done(ECHILD),
-            Ok(Some(k)) => Done(self.wait_result(i, k, status, options, rusage, infop)),
+            Ok(Some((k, _))) => Done(self.wait_result(i, k, status, options, rusage, infop)),
             Ok(None) if options & 1 != 0 => {
                 // WNOHANG; waitid then reports si_pid 0.
                 if let Some(ptr) = infop.filter(|&p| p != 0) {
