@@ -22,6 +22,69 @@ behavior before assigning Reviewed. Document the reviewer, date, numeric
 repository ID, digest, findings and supporting evidence in the verdict PR.
 Each new digest needs its own review. Reviewed is no guarantee of safety.
 
+## Optional automated review grants
+
+This path is **off by default**. The owner's offline VVT1 decisions, blocks
+and runtime enforcement stay unchanged. Older clients ignore the new optional
+catalogue field. Updated clients check both signatures before displaying or
+ranking a delegated review. Ship both clients before activation.
+
+The designated GitHub App can propose one exact pass by commenting on an
+open VioletOS pull request. Install it only on VioletOS. GitHub requires Issues write and
+metadata read for this configuration. Issues write also allows editing
+and closing issues. Do not grant contents, workflow or admin access.
+Treat any bot that can use the same app credentials as a trusted reviewer.
+Never give a bot any Store signing key.
+
+The comment starts with `/violet-reviewed ` followed by one JSON object.
+See the synthetic example in `tools/test_store_review.py`. The reviewer's
+decision must be `pass`. Include the numeric repository, owner, release
+and asset IDs, repository slug, tag, full commit, builder fingerprint, ELF
+digest and public findings on source, dependencies, permissions and observed
+behavior. The reviewer is trusted for the qualitative findings. Automation
+can check their presence but cannot prove that a smoke test happened.
+Keep incomplete, sensitive or failing reviews private. Do not submit them.
+
+Only a new comment from the configured numeric bot identity can start the
+review jobs. They read the event as data and never fetch PR code. A fresh
+GitHub-hosted ARM64 job independently runs the fixed VioletOS verifier
+without deployment or signing credentials. A different job checks release
+identity again, verifies the latest signed Pages snapshot, rejects blocks
+and duplicates, then signs the existing approvals plus the one new row.
+The Pages job verifies the signed set, confirms the new download is still
+listed, and publishes through the regular combined site. A failure leaves
+the previous site in place. Inspect the job and published digest before
+retrying. Submit a fresh comment if the original is older than an hour.
+
+### Owner setup and recovery
+
+1. Keep `STORE_DELEGATION_ENABLED` unset during testing. Validate the
+   bot identity and pinned builder revision on a trusted branch. Use
+   `python3 tools/test_store_review.py` for offline synthetic checks.
+2. Provision a distinct Ed25519 key in a main-only `store-review`
+   environment as `STORE_REVIEW_KEY` (PEM). Protect main, the environment,
+   the workflow and all signing code. The Pages key must remain separate.
+3. Generate the certificate bytes on a trusted checkout with
+   `python3 tools/store_review.py authority-payload --public-key HEX`.
+   Redirect the binary output to a file. Confirm its 68 bytes are ASCII
+   VDA1, SHA-256 of the current signed VVT1 body and the 32-byte review
+   public key. The owner signs those bytes with the offline P-256 key
+   using SHA-256. Commit only `store/review-authority.json` with hex
+   fields `key` and `certificate` (DER). Enable the repository variable
+   `STORE_DELEGATION_ENABLED=true` only after checking the setup.
+4. The optional `delegated` object carries those two fields, `reviews`
+   and an Ed25519 `signature`. Sign ASCII VRA1, the same VVT1 hash and
+   1–512 unique lexicographically sorted 40-byte rows (little-endian u64
+   repo ID plus digest). The outer catalogue also authenticates discovery
+   tags. Preserve the last verified combined site for recovery.
+5. Disable the variable to suspend additions. To invalidate a delegation,
+   publish a higher signed offline sequence. **Every change to the offline
+   body ends the entire delegation.** Before a planned change, carry the
+   grants worth retaining into the offline review set with their evidence
+   or arrange fresh authorization. Emergency blocks always take precedence.
+   An offline client learns of a change only on refresh. Never reset a
+   sequence or sign away an existing block.
+
 ## Discovery order
 
 The phone Store and Mac Apps and Games put listings with a compatible
