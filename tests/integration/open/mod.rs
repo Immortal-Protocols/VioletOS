@@ -61,6 +61,8 @@ shipped! {
     policy = "../../../runtime/open/policy.rs";
     // What a process that gave up its powers may still do.
     confine = "../../../runtime/open/confine.rs";
+    // The paths apps name, by how far they have been checked.
+    paths = "../../../runtime/open/paths.rs";
     manifest = "../../../runtime/open/manifest.rs";
     // What the phone was used for (scenarios/policy.rs), and the phone's own days.
     diary = "../../../runtime/open/diary.rs";

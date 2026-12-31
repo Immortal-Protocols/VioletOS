@@ -53,6 +53,8 @@ pub mod frames;
 pub mod fs;
 pub mod fileops;
 pub mod tmpquota;
+/// Paths an app named, by how far they have been checked.
+pub mod paths;
 /// The files apps see by path (fs.rs here, /data in the file bridge on AArch64).
 pub mod vfs;
 pub use vfs::{Files, Who};

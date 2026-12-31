@@ -11,6 +11,7 @@
 //!     installed as /apps/NAME (its entrypoint and the helpers it starts);
 //!   - none otherwise: its own /data, the screen and touch.
 use super::Files;
+use super::paths::{Seen, Writ};
 use super::policy::{self, Cap, Decision, Grants, Origin, Profile};
 use super::Runtime;
 use alloc::string::String;
@@ -223,6 +224,25 @@ impl Runtime {
             Ok(Some(cap)) if !self.may(i, cap) => Err(policy::EACCES),
             _ => Ok(()),
         }
+    }
+
+    /// `path` to read, if app `i` may (`path_allowed`, asked once).
+    #[inline]
+    pub fn see<'a>(&self, i: usize, path: &'a str) -> Result<Seen<'a>, i32> {
+        self.path_allowed(i, path, false).map(|()| Seen::checked(path))
+    }
+
+    /// `path` to change, if app `i` may (`path_allowed`, asked once).
+    #[inline]
+    pub fn change<'a>(&self, i: usize, path: &'a str) -> Result<Writ<'a>, i32> {
+        self.path_allowed(i, path, true).map(|()| Writ::checked(path))
+    }
+
+    /// `path` to open, if app `i` may (`open_allowed`), and to change as
+    /// well when it was asked about for writing.
+    #[inline]
+    pub fn see_open<'a>(&mut self, i: usize, path: &'a str, write: bool) -> Result<(Seen<'a>, Option<Writ<'a>>), i32> {
+        self.open_allowed(i, path, write).map(|()| (Seen::checked(path), write.then(|| Writ::checked(path))))
     }
 
     /// A directory's entries as app `i` may see them (getdents).
