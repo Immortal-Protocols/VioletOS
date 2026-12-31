@@ -2560,9 +2560,12 @@ impl Runtime {
         if line.trim() == "confine" {
             return if self.confine(i) { b"ok\n".to_vec() } else { b"error holds more than pipes\n".to_vec() };
         }
-        let mut words = line.split_whitespace();
-        if words.next() == Some("twin-apps") && words.next() == Some("read") {
-            if self.sys_refused_line(i, line).is_some() || !self.is_image_installer(i) {
+        // The line's words, split once for the one answer given here (sysui.rs `Command`); `system` splits the line it is handed the same way.
+        let Some(cmd) = super::sysui::Command::parse(line) else { return super::sysui::NO_WORD.as_bytes().to_vec() };
+        let mut words = cmd.words();
+        if cmd.verb == "twin-apps" && words.next() == Some("read") {
+            // (a gap: this one answer is not asked of `ui_may`, as every `twin-apps` in `system` is; the capability and the image's installer are all it asks)
+            if self.sys_refused(i, &cmd).is_some() || !self.is_image_installer(i) {
                 return b"ERR\n".to_vec();
             }
             let (Some(name), Some(off_s), Some(len_s), None) = (words.next(), words.next(), words.next(), words.next()) else {

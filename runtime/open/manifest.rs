@@ -271,11 +271,6 @@ impl Runtime {
         (!self.may(i, cap)).then(|| alloc::format!("error not allowed (needs {})\n", cap.name()))
     }
 
-    /// `sys_refused` of a line not split yet. A line with no word needs nothing.
-    pub fn sys_refused_line(&mut self, i: usize, line: &str) -> Option<String> {
-        self.sys_refused(i, &super::sysui::Command::parse(line)?)
-    }
-
     /// The user answered a consent prompt for app `owner` (the trusted UI
     /// calls this): kept in /data/.grants for the next time.
     pub fn record_consent(&mut self, owner: &str, cap: Cap, allow: bool) {

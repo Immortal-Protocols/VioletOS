@@ -876,12 +876,13 @@ impl Runtime {
             app.confined = true;
             return b"ok\n".to_vec();
         }
-        let mut words = line.split_whitespace();
-        if words.next() == Some("twin-apps") && words.next() == Some("read") {
+        let Some(cmd) = super::sysui::Command::parse(line) else { return super::sysui::NO_WORD.as_bytes().to_vec() };
+        let mut words = cmd.words();
+        if cmd.verb == "twin-apps" && words.next() == Some("read") {
             let image_agent = self.apps[i].as_ref().is_some_and(|a| {
                 !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::INSTALLER
             });
-            if self.sys_refused_line(i, line).is_some() || !image_agent {
+            if self.sys_refused(i, &cmd).is_some() || !image_agent {
                 return b"ERR\n".to_vec();
             }
             let (Some(name), Some(off_s), Some(len_s), None) = (words.next(), words.next(), words.next(), words.next()) else {
