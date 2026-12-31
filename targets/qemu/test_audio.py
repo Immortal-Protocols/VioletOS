@@ -67,16 +67,29 @@ def ring():
     base = 4096
     return [struct.unpack_from("<h", card, base + 4 * ((end - n) % size))[0] for n in range(4096, 0, -1)]
 
+def check_recording(expected_hz, volume):
+    until("the recording finishes", lambda: word(9) == 0, 6)
+    # Check the final 80 ms after any jack changes, excluding padding in the last block.
+    samples = ring()[:3840]
+    crossings = sum(1 for a, b in zip(samples, samples[1:]) if a < 0 <= b)
+    hz = crossings * 48000 / len(samples)
+    if abs(hz - expected_hz) > 20: fail(f"recording played back at {hz:.0f} Hz, expected {expected_hz}")
+    expected = 16384 * GAIN[volume] >> 15
+    if not 0.85 * expected <= max(samples) <= 1.02 * expected:
+        fail(f"recording peak {max(samples)}, expected about {expected}")
+
 def microphone():
-    # A 1 kHz tone at -12 dBFS, delivered at 16 kHz in real time while the guest listens.
+    # Different -12 dBFS tones identify the selected mic in the playback PCM.
     start, sent = time.monotonic(), 0
     while True:
         due = int((time.monotonic() - start) * 16000)
-        if word(12) & 1:
+        source = word(12)
+        if source & 1:
+            hz = 750 if source & 2 else 1000
             written = word(13)
             for n in range(sent, due):
                 struct.pack_into("<h", card, 9 * 4096 + 2 * (written % 4096),
-                                 int(8192 * math.sin(2 * math.pi * 1000 * n / 16000)))
+                                 int(8192 * math.sin(2 * math.pi * hz * n / 16000)))
                 written += 1
             put(13, written)
         sent = due
@@ -99,6 +112,7 @@ if os.environ["AUDIO_BOOT"] == "restored":
     until("Sounds after restart", lambda: bar(8), 60)
     tap(190, 1210)
     until("saved headset mic", lambda: mic_mode() == 2 and word(12) == 3 and word(15) >> 16 >= 50)
+    until("headset signal before unplug", lambda: 75 <= word(16) <= 85, 2)
     for jack, capture in [(0, 1), (3, 3)]:
         previous = word(15) >> 16
         put(1, jack)
@@ -109,6 +123,7 @@ if os.environ["AUDIO_BOOT"] == "restored":
     until("whole recording after unplug and replug", lambda: mic_mode() == 0 and word(15) >> 16 == 400, 7)
     tap(530, 1210)
     until("speaker playback with headset still connected", lambda: word(9) == 5 and word(3) == 1)
+    check_recording(750, 8)
     sys.exit(0)
 
 hold(1, 0.12); until("volume up", lambda: word(4) == 9)
@@ -169,15 +184,7 @@ if word(12) & 1: fail("the microphone stayed on after recording")
 if not word(15) & 0x100: fail("no recording reported")
 tap(530, 1210)  # Play
 until("the recording plays", lambda: word(9) == 5)
-time.sleep(0.4)
-samples = ring()
-crossings = sum(1 for a, b in zip(samples, samples[1:]) if a < 0 <= b)
-hz = crossings * 48000 / len(samples)
-if not 980 <= hz <= 1020: fail(f"recording played back at {hz:.0f} Hz")
-expected = 16384 * GAIN[13] >> 15
-if not 0.85 * expected <= max(samples) <= 1.02 * expected:
-    fail(f"recording peak {max(samples)}, expected about {expected}")
-until("the recording finishes", lambda: word(9) == 0, 6)
+check_recording(1000, 13)
 tap(190, 1210)  # Record again, then leave the app while it records.
 until("second recording starts", lambda: mic_mode() == 2)
 tap(100, 113)  # Home
