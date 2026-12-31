@@ -48,6 +48,7 @@ enum {
   FG_PA_QSCRATCH    = 0x04ef8000u,
   FG_PA_IMEM        = 0x0c125000u,
   FG_PA_MDSS_SMMU_CB3 = 0x0c643000u,
+  FG_PA_SMMU_CB0    = 0x0c640000u, /* apps_smmu context bank 0; banks 4..47 mapped read-only */
   FG_PA_OSM_LITTLE  = 0x0f521000u,
   FG_PA_OSM_BIG     = 0x0f523000u,
   FG_PA_FB          = 0x5c000000u,
@@ -98,6 +99,9 @@ enum {
   FG_VA_TOUCH_RING   = 0x0e07c000u,
   FG_VA_TLMM_GPIO80  = 0x0e07d000u,
   FG_VA_MDSS_DMA0_RO = 0x0e07e000u,
+  /* apps_smmu context banks read-only, bank n at FG_VA_SMMU_CB_RO + n pages
+   * (only 4..47 mapped): the IPA streams' fault registers (fg_report_ipa_smmu). */
+  FG_VA_SMMU_CB_RO   = 0x0e0c0000u,
   FG_VA_FB1_TOP      = 0x0e200000u,
   FG_VA_FB_TOP       = 0x0e800000u,
   FG_DISPLAY_MDSS_VA = 0x09830000u,
@@ -1058,6 +1062,37 @@ static bool fg_gpu_rate_snapshot(const volatile uint32_t *src, uint32_t out[12])
 /* Who asks the timekeeper to wake: each client's kicks (its bit in the badge). */
 static unsigned fg_tk_kicks[TK_CLIENTS];
 
+#ifdef FOGONA_WLAN_LOADER
+static volatile unsigned fg_smmu_cb_mapped;
+/* The loader's IPA SMMU record and, per stream, its bank's fault registers:
+ *   ipa_smmu      banks (0x140 | 0x141 << 8 | 0x142 << 16) << 32 | status
+ *                 (wlan/memory.h FgIpaSmmuStatus: 1 confined, else the IPA is off)
+ *   ipa_cb_14N    bank << 56 | FSR << 32 | FSYNR0
+ *   ipa_far_14N   the first faulting IOVA, only while FSR shows a fault.
+ * A fault in 0x141 or 0x142 is any access at all; in 0x140, one outside IMEM
+ * and the DMA window (loader/ipa_smmu.h). */
+static unsigned fg_report_ipa_smmu(unsigned char *dst, unsigned p, unsigned cap) {
+  static const char *const cb_keys[3] = {"ipa_cb_140   ", "ipa_cb_141   ", "ipa_cb_142   "};
+  static const char *const far_keys[3] = {"ipa_far_140  ", "ipa_far_141  ", "ipa_far_142  "};
+  const volatile struct FgIpaSmmuHandoff *sm =
+      (const volatile struct FgIpaSmmuHandoff *)((uintptr_t)fg_wlan_status + FG_IPA_SMMU_HANDOFF_OFFSET);
+  unsigned status = sm->magic == FG_IPA_SMMU_HANDOFF_MAGIC ? sm->status : FG_IPA_SMMU_NOT_RUN;
+  unsigned banks = sm->magic == FG_IPA_SMMU_HANDOFF_MAGIC ? sm->banks : 0u;
+  p = fg_append_kv(dst, p, cap, "ipa_smmu     ", ((unsigned long)banks << 32) | status);
+  if (status != FG_IPA_SMMU_CONFINED || !fg_smmu_cb_mapped) return p;
+  for (unsigned i = 0; i < 3; i++) {
+    unsigned bank = (banks >> (8u * i)) & 0xffu;
+    if (bank < 4u || bank > 47u) continue;
+    unsigned long cb = FG_VA_SMMU_CB_RO + bank * PAGE;
+    unsigned fsr = *(volatile unsigned *)(cb + 0x58u);
+    unsigned fsynr0 = *(volatile unsigned *)(cb + 0x68u);
+    p = fg_append_kv(dst, p, cap, cb_keys[i], ((unsigned long)bank << 56) | ((unsigned long)fsr << 32) | fsynr0);
+    if (fsr) p = fg_append_kv(dst, p, cap, far_keys[i], *(volatile unsigned long *)(cb + 0x60u));
+  }
+  return p;
+}
+#endif
+
 static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word) {
   unsigned p = 0;
   /* Not while the passcode pad or a question is up: taps on the glass can be
@@ -1589,6 +1624,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
         p = fg_append_ascii(dst, p, cap, "cell_crash_611 ", cr->smem611, sizeof(cr->smem611), 0);
       }
     }
+    p = fg_report_ipa_smmu(dst, p, cap);
     const volatile struct FgIpaHandoff *ih =
         (const volatile struct FgIpaHandoff *)((uintptr_t)fg_wlan_status + FG_IPA_HANDOFF_OFFSET);
     if (ih->magic == FG_IPA_HANDOFF_MAGIC) {
@@ -2731,6 +2767,9 @@ static void fogona_wire_devices(void) {
   fg_mdss_root_mapped = 0;
   fg_mdss_ro_mapped = 0;
   fg_mdss_cb3_mapped = 0;
+#ifdef FOGONA_WLAN_LOADER
+  fg_smmu_cb_mapped = 0;
+#endif
   fg_open_surf_mapped = 0;
   fg_disp_status_mapped = 0;
   fg_disp_status = 0;
@@ -2875,6 +2914,16 @@ static void fogona_wire_devices(void) {
   map_device_rights(FG_PA_MDSS_SMMU_CB3, FG_VA_MDSS_SMMU_CB3_RO, 12, seL4_CanRead);
   fg_mdss_cb3_cap = WINDOW_FIRST;
   fg_mdss_cb3_mapped = 1;
+#ifdef FOGONA_WLAN_LOADER
+  /* Read-only context banks 4..47 (0x0c644000..0x0c66ffff), in ascending
+   * order right after CB3: wherever the loader put the IPA's banks, their
+   * fault status, address and syndrome are in the USB status. */
+  map_device_rights(FG_PA_SMMU_CB0 + 0x4000u, FG_VA_SMMU_CB_RO + 0x4000u, 14, seL4_CanRead);
+  map_device_rights(FG_PA_SMMU_CB0 + 0x8000u, FG_VA_SMMU_CB_RO + 0x8000u, 15, seL4_CanRead);
+  map_device_rights(FG_PA_SMMU_CB0 + 0x10000u, FG_VA_SMMU_CB_RO + 0x10000u, 16, seL4_CanRead);
+  map_device_rights(FG_PA_SMMU_CB0 + 0x20000u, FG_VA_SMMU_CB_RO + 0x20000u, 16, seL4_CanRead);
+  fg_smmu_cb_mapped = 1;
+#endif
 #ifdef FOGONA_WLAN_LOADER
   fg_radio_window(FG_WLAN_CE, 0xd000u, seL4_AllRights);
 #endif
