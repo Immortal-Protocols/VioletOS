@@ -1084,7 +1084,7 @@ impl Runtime {
                 let to = match self.at(i, ta, tp) { Ok(p) => p, Err(e) => return Done(e) };
                 // Violet Shield: a rename changes both names and takes the contents along.
                 if let Some(o) = self.gate_rename(i, &from, &to) { return o; }
-                if let Err(e) = self.path_allowed(i, &from, true).and(self.path_allowed(i, &to, true)) { return Done(e); } // policy
+                if let Err(e) = self.change(i, &from).and(self.change(i, &to)) { return Done(e); } // policy
                 let who = self.who(i, if from.starts_with(super::data::DIR) { &from } else { &to });
                 // What comes into /tmp from elsewhere is written there; within it a file only changes its name.
                 if to.starts_with("/tmp/") && !from.starts_with("/tmp/") {
