@@ -49,6 +49,8 @@ use serde_json::{json, Value};
 use violet::{colors::*, device::has_python, mix, rgb, Canvas, Fonts, Rect, Screen, W};
 
 const SAVED: &str = "/data/agent";
+/// The identity's file off the phone, where `SAVED` has it instead: never there.
+const SEED_OFF_PHONE: &str = "/data/agent.identity";
 const LEGACY_RELAY: &str = "https://agent-2af29451c05342fcbb9db79b4df48ce1.apps.chariots.sh";
 /// The relay unless the shared setting "relay" names another.
 const RELAY: &str = match option_env!("VIOLET_AGENT_RELAY") {
@@ -104,6 +106,10 @@ enum Msg {
 #[derive(Clone)]
 struct Saved {
     seed: [u8; 32],
+    /// `seed` is the kept identity. False: that one could not be opened (or a
+    /// new one not saved), so this stands in for it until the restart and is
+    /// never written over it, unless the person pairs with it.
+    seed_kept: bool,
     peer: Option<[u8; 32]>,
     /// A new identity for every pairing, including a new pairing with the same Mac.
     pairing: Option<[u8; 16]>,
@@ -125,6 +131,7 @@ impl Saved {
         let key = |k: &str| get(k).and_then(|h| secure::unhex(&h)).and_then(|v| <[u8; 32]>::try_from(v).ok());
         let mut s = Saved {
             seed: key("seed ").unwrap_or([0; 32]),
+            seed_kept: true,
             peer: key("peer "),
             pairing: get("pairing ").and_then(|h| secure::unhex(&h)).and_then(|v| v.try_into().ok()),
             peer_name: get("peer_name ").unwrap_or_default(),
@@ -138,7 +145,7 @@ impl Saved {
         let new_seed = s.seed == [0; 32];
         let old_pairing = s.peer.is_some() && s.pairing.is_none();
         if new_seed {
-            s.seed = secure::random();
+            s.identity(violet::secret::load, violet::secret::is_plain, violet::secret::save, Duration::from_millis(500));
         }
         if old_pairing {
             s.pairing = Some(secure::random());
@@ -147,6 +154,40 @@ impl Saved {
             let _ = s.save_to(path);
         }
         s
+    }
+    /// The identity where the file has none: the vault's, or a new one if
+    /// there is none there either. One that is there and does not open is
+    /// asked for again, and never replaced by a new one.
+    fn identity(&mut self, load: impl Fn(&str) -> std::io::Result<Vec<u8>>, plain: impl Fn() -> bool,
+        save: impl Fn(&str, &[u8]) -> std::io::Result<()>, wait: Duration) {
+        self.seed = secure::random();
+        for _ in 0..5 {
+            match load(SEED_OFF_PHONE) {
+                Ok(d) => {
+                    if let Some(seed) = std::str::from_utf8(&d).ok().and_then(secure::unhex).and_then(|v| v.try_into().ok()) {
+                        self.seed = seed;
+                        self.seed_kept = true;
+                        return;
+                    }
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.keep_seed(plain, save),
+                Err(_) => std::thread::sleep(wait),
+            }
+        }
+        self.seed_kept = false;
+        println!("agent: the phone's identity cannot be opened; its Mac will not know it until it can");
+    }
+    /// Make `seed` the kept identity.
+    fn keep_seed(&mut self, plain: impl Fn() -> bool, save: impl Fn(&str, &[u8]) -> std::io::Result<()>) {
+        // (While it belongs in the file, `save_to` writes it.)
+        self.seed_kept = plain() || match save(SEED_OFF_PHONE, secure::hex(&self.seed).as_bytes()) {
+            Ok(()) => true,
+            Err(e) => {
+                println!("agent: could not save the phone's identity: {e}");
+                false
+            }
+        };
     }
     fn screenshot_pairing(&self) -> Option<String> {
         Some(format!("{}{}", secure::hex(&self.peer?), secure::hex(&self.pairing?)))
@@ -159,7 +200,19 @@ impl Saved {
     }
 
     fn save_to(&self, path: &str) -> std::io::Result<()> {
-        let mut t = format!("seed {}\nname {}\n", secure::hex(&self.seed), self.name.replace('\n', " "));
+        // The runtime moves the seed between this file and the vault
+        // (runtime/open/secrets.rs): written again if it did so meanwhile.
+        loop {
+            let plain = violet::secret::is_plain();
+            self.write_to(path, plain && self.seed_kept)?;
+            if violet::secret::is_plain() == plain {
+                return Ok(());
+            }
+        }
+    }
+    fn write_to(&self, path: &str, seed: bool) -> std::io::Result<()> {
+        let mut t = if seed { format!("seed {}\n", secure::hex(&self.seed)) } else { String::new() };
+        t += &format!("name {}\n", self.name.replace('\n', " "));
         if let Some(p) = self.peer {
             t += &format!("peer {}\npeer_name {}\n", secure::hex(&p), self.peer_name.replace('\n', " "));
             if let Some(id) = self.pairing {
@@ -433,7 +486,7 @@ pub(crate) fn test_agent() -> Agent {
         auto_apps: false,
         speech_origin_mac: false,
         me: Identity::from_seed(seed),
-        saved: Saved { seed, peer: None, pairing: None, peer_name: String::new(), name: "Violet".into(), relay: None },
+        saved: Saved { seed, seed_kept: true, peer: None, pairing: None, peer_name: String::new(), name: "Violet".into(), relay: None },
         relay: RELAY.into(),
         relay_set: false,
         using: RELAY.into(),
@@ -961,6 +1014,9 @@ impl Agent {
             self.saved.pairing = Some(secure::random());
             self.saved.peer_name = scanned.as_ref().map(|i| i.name.clone()).unwrap_or_default();
             self.saved.relay = scanned.map(|i| i.relay).filter(|r| *r != self.relay);
+            if !self.saved.seed_kept {
+                self.saved.keep_seed(violet::secret::is_plain, violet::secret::save);
+            }
             self.saved.save();
             self.chat.path = Some(chat::PATH.into());
             self.persist_chat();
@@ -4041,6 +4097,40 @@ pub(crate) mod tests {
         assert!(loaded.peer_name.is_empty());
         assert!(!std::path::Path::new(&format!("{path}.next")).exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The vault's identity is used when the file has none; one that does not
+    /// open is waited for and never replaced; a new one is saved where it belongs.
+    #[test]
+    fn the_identity_comes_from_the_vault_and_is_never_replaced_by_mistake() {
+        use std::cell::{Cell, RefCell};
+        use std::io::{Error, ErrorKind};
+        let fresh = || super::Saved { seed: [0; 32], seed_kept: true, ..super::test_agent().saved };
+        let stored = RefCell::new(None);
+        let keep = |_: &str, d: &[u8]| { *stored.borrow_mut() = Some(d.to_vec()); Ok(()) };
+        let wait = Duration::ZERO;
+        let mut s = fresh();
+        let tries = Cell::new(0);
+        s.identity(|_| { tries.set(tries.get() + 1); if tries.get() < 3 { Err(Error::other("closed")) } else { Ok(secure::hex(&[9; 32]).into_bytes()) } }, || false, keep, wait);
+        assert!(s.seed == [9; 32] && s.seed_kept && stored.borrow().is_none());
+        let mut s = fresh();
+        s.identity(|_| Err(Error::other("damaged")), || false, keep, wait);
+        assert!(!s.seed_kept && s.seed != [0; 32] && stored.borrow().is_none(), "nothing is written over it");
+        let dir = std::env::temp_dir().join(format!("violet-identity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent");
+        s.save_to(path.to_str().unwrap()).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("seed "), "a stand-in is not saved as the identity");
+        std::fs::remove_dir_all(dir).unwrap();
+        // None yet: a new one goes to the vault, or into the file while that is its place.
+        let none = |_: &str| Err(Error::from(ErrorKind::NotFound));
+        let mut s = fresh();
+        s.identity(none, || true, keep, wait);
+        assert!(s.seed_kept && stored.borrow().is_none());
+        s.identity(none, || false, keep, wait);
+        assert!(s.seed_kept && *stored.borrow() == Some(secure::hex(&s.seed).into_bytes()));
+        s.identity(none, || false, |_, _| Err(Error::other("full")), wait);
+        assert!(!s.seed_kept);
     }
 
     #[test]

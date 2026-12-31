@@ -3,6 +3,12 @@
 //! actual app record and current foreground/Display state, never the app.
 use super::{Origin, OWNER_MAX};
 pub const SLOT_MAX: usize = 32;
+/// The system's own secrets, (owner, slot): the saved Wi-Fi networks, the
+/// Agent's identity and the WireGuard profile. An app credential is bound to
+/// the program's bytes and needs the person at the unlocked screen. These
+/// must outlive a system update and open without either (Wi-Fi rejoins by
+/// itself), so they are bound to the volume and to a name in this list alone.
+pub const SYSTEM: [(&str, &str); 3] = [("settings", "networks"), ("agent", "identity"), ("wireguard", "profile")];
 
 fn valid_name(text: &str, max: usize) -> bool {
     !text.is_empty()
@@ -43,9 +49,15 @@ impl Label {
     }
 }
 impl Binding {
+    /// One of the `SYSTEM` secrets; nothing else can be named this way.
+    pub fn system(owner: &str, slot: &str) -> Result<Self> {
+        Self::from_runtime(owner, &[0; 32], Origin::System, slot)
+    }
     pub fn from_runtime(owner: &str, digest: &[u8], origin: Origin, slot: &str) -> Result<Self> {
+        let system = origin == Origin::System;
+        if system && !SYSTEM.contains(&(owner, slot)) { return Err(Refusal::Invalid); }
         if origin == Origin::Other || !valid_name(owner, OWNER_MAX) || !valid_name(slot, SLOT_MAX)
-            || digest.len()!=32 || digest.iter().all(|b|*b==0) { return Err(Refusal::Invalid); }
+            || digest.len()!=32 || digest.iter().all(|b|*b==0) != system { return Err(Refusal::Invalid); }
         let mut binding=Self {
             owner:[0;OWNER_MAX],owner_len:owner.len() as u8,
             digest:digest.try_into().map_err(|_|Refusal::Invalid)?,origin,
@@ -62,6 +74,13 @@ impl Binding {
     pub fn label(&self)->Label{
         const HEX:&[u8;16]=b"0123456789abcdef";
         let mut label=Label{bytes:[0;192],len:0};
+        if self.origin == Origin::System {
+            label.append(b"violet system credential v1/");
+            label.append(self.owner().as_bytes());
+            label.append(b"/");
+            label.append(self.slot().as_bytes());
+            return label;
+        }
         label.append(b"violet app credential v1/");
         label.append(&[b'0'+self.origin as u8,b'/']);
         label.append(self.owner().as_bytes());
@@ -96,7 +115,7 @@ pub struct RuntimeCaller<'a> {
 /// binding. Supporting authenticated publisher upgrades is separate work.
 pub fn authorize(caller: RuntimeCaller<'_>, slot: &str) -> Result<Binding> {
     if caller.pid == 0
-        || caller.origin == Origin::Other
+        || matches!(caller.origin, Origin::Other | Origin::System)
         || caller.program_path.strip_prefix("/apps/") != Some(caller.owner)
     {
         return Err(Refusal::UntrustedApp);

@@ -693,7 +693,4 @@ mod volume;
 #[cfg(target_os = "none")]
 pub use volume::{log_rate, room, unlock, AppWindow};
 
-#[cfg(target_os = "none")]
 pub fn wipe_credential_window() { window(|win| { for b in win { unsafe { core::ptr::write_volatile(b,0) } } }); }
-#[cfg(target_os = "none")]
-pub use volume::credential_call;

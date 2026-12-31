@@ -241,6 +241,20 @@ fn main() {
     println!("abi64: child exit {:?}", status.ok().and_then(|s| s.code()));
     let out = Command::new("/apps/abi64").arg("child").output();
     println!("abi64: child said {:?}", out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default());
+    // The networks, the identity and the VPN profile are for the three programs
+    // that own them (runtime/open/secrets.rs): load, save, where it is kept.
+    {
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn ioctl(fd: i32, request: i32, ...) -> i32;
+        }
+        let sys = std::fs::OpenOptions::new().read(true).write(true).open("/dev/violet/sys").unwrap();
+        let mut buffer = [0u8; 64];
+        let refused = [0x56b4, 0x56b5, 0x56b6].iter().all(|&c| {
+            (unsafe { ioctl(sys.as_raw_fd(), c, buffer.as_mut_ptr()) }) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(13)
+        });
+        println!("abi64: the system's secrets refused {refused}");
+    }
     println!("abi64: missing program refused {}", Command::new("/apps/no-such-program").status().is_err());
     // A file in its own /data, made durable: test_system.py then looks for
     // these bytes on the raw disk, where the encrypted volume must not show them.

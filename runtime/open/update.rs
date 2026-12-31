@@ -336,6 +336,12 @@ pub fn command<'a>(path: &str, replaced: bool, fs: &mut Files, mut words: impl I
             if !trusted_ui::system_ask(|a| a.may_go_back(path)) {
                 return String::from("error not approved\n");
             }
+            // The system before may be from before the vault (secrets.rs): it
+            // finds the Wi-Fi networks and keys where it keeps them, or the
+            // phone does not go back.
+            if !super::secrets::put_back(fs, 0) {
+                return String::from("error the saved networks and keys cannot be put back now\n");
+            }
             let r = Verdict::ask(BACK);
             crate::log!("update back: {} {}", if r.ok() { "ok" } else { "refused" }, r.0.value);
             if !r.ok() {

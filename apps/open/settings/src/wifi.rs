@@ -8,8 +8,8 @@
 //! Enterprise (802.1X): the credential carries the identity, the password or
 //! client certificate, the authority the server's certificate must chain to
 //! and the name it must carry; there is no way to skip that check.
-//! Keys and credentials of joined networks are kept in /data/networks, so a
-//! known network joins with one tap.
+//! Keys and credentials of joined networks are kept in the phone's vault
+//! (violet::secret), so a known network joins with one tap.
 use std::time::{Duration, Instant};
 
 use violet::keyboard::{self, Key, Keyboard};
@@ -24,6 +24,7 @@ use violet::{Canvas, Fonts};
 mod page;
 pub use page::{Sees, RELAY};
 
+/// Where the list is off the phone, and on a system from before the vault.
 const SAVED: &str = "/data/networks";
 
 /// What a saved network joins with.
@@ -56,14 +57,22 @@ impl Secret {
 
 /// Known networks, most recently joined first. Stored one per line, the SSID
 /// in hex and then "KEY" (WPA2), "open", "sae PMK|- CRED" or "eap CRED", all
-/// in hex; the Open Runtime reads the same file (runtime/open/wifi.rs SAVED)
-/// to rejoin them on its own after a restart.
+/// in hex; the Open Runtime reads the same list (runtime/open/secrets.rs
+/// NETWORKS) to rejoin them on its own after a restart. The flag: the list
+/// could not be opened, so what is here is not all of it.
 #[derive(Default)]
-struct Saved(Vec<(Vec<u8>, Secret)>);
+struct Saved(Vec<(Vec<u8>, Secret)>, bool);
 
 impl Saved {
     fn load() -> Saved {
-        Saved::parse(&std::fs::read_to_string(SAVED).unwrap_or_default())
+        match violet::secret::load(SAVED) {
+            Ok(d) => Saved::parse(&String::from_utf8_lossy(&d)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
+            Err(e) => {
+                println!("wifi: could not read the saved networks: {e}");
+                Saved(Vec::new(), true)
+            }
+        }
     }
     /// The file's lines; a line that cannot be read is skipped, and only the
     /// first line for an SSID counts.
@@ -98,10 +107,27 @@ impl Saved {
         }
         s
     }
-    fn store(&self) {
-        if let Err(e) = std::fs::write(SAVED, self.text()) {
+    fn store(&mut self) {
+        if self.1 {
+            // Never a short list over one that was only out of reach.
+            let old = Saved::load();
+            if old.1 {
+                return println!("wifi: could not save networks: the list cannot be read");
+            }
+            self.merge(old);
+        }
+        if let Err(e) = violet::secret::save(SAVED, self.text().as_bytes()) {
             println!("wifi: could not save networks: {e}");
         }
+    }
+    /// Add what `old` has and this does not, after it.
+    fn merge(&mut self, old: Saved) {
+        for (ssid, key) in old.0 {
+            if !self.contains(&ssid) {
+                self.0.push((ssid, key));
+            }
+        }
+        self.1 = old.1;
     }
     fn text(&self) -> String {
         self.0
@@ -1150,6 +1176,17 @@ mod tests {
         // Lines that cannot be read are skipped; the first line for a name counts.
         let messy = format!("zz 00\n{h} sae\n{h} {k}\n{h} open\n", h = wifi::hex(b"Home"), k = wifi::hex(&[3; 32]));
         assert_eq!(Saved::parse(&messy).0, vec![(b"Home".to_vec(), Secret::Psk([3; 32]))]);
+    }
+
+    /// A list that could not be opened when Settings started is not lost to
+    /// the first network joined after that.
+    #[test]
+    fn a_list_out_of_reach_is_added_to_and_not_replaced() {
+        let mut s = Saved(Vec::new(), true);
+        s.put_first(b"Home", Secret::Psk([2; 32]));
+        s.merge(Saved(vec![(b"Cafe".to_vec(), Secret::Open), (b"Home".to_vec(), Secret::Psk([1; 32]))], false));
+        assert_eq!(s.0, vec![(b"Home".to_vec(), Secret::Psk([2; 32])), (b"Cafe".to_vec(), Secret::Open)]);
+        assert!(!s.1);
     }
 
     #[test]

@@ -3377,7 +3377,7 @@ impl Runtime {
                 let admin = self.holds(i, Cap::WifiAdmin);
                 if admin && words.clone().eq(["saved"]) {
                     // (is there a network it knows: the key at the top edge leads to Settings without one)
-                    return String::from(if self.fs.with(super::wifi::SAVED, |d| !d.trim_ascii().is_empty()).unwrap_or(false) { "1\n" } else { "0\n" });
+                    return String::from(if super::secrets::any(&self.fs, &super::secrets::NETWORKS) { "1\n" } else { "0\n" });
                 }
                 self.wifi.command(admin, &mut words)
             }
