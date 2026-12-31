@@ -4,8 +4,7 @@
 
 QEMU runs the Open Runtime with the built-in apps plus apps/shield-demo. Every TCP
 connection the guest makes goes through the companion's SOCKS5 relay
-(tools/net_relay.py, VIOLET_NET_SOCKS), exactly like Phone Internet mode on the
-handset, and the Sentinel links to `sentinel.violet` on the companion.
+(tools/net_relay.py, VIOLET_NET_SOCKS), and the Sentinel links to `sentinel.violet` on the companion.
 
 A scripted viewer taps through the demo and checks the Open Runtime's log:
   1. A benign notes fixture runs and gets scored.

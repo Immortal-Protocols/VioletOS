@@ -61,25 +61,25 @@ struct RelayFlowSnapshot: Codable {
     }
 }
 
-/// SOCKS5 server (RFC 1928 CONNECT + RFC 1929 username/password) that dials out over cellular only.
+/// The Mac's loopback SOCKS5 server (RFC 1928 CONNECT + RFC 1929 username/password) for
+/// the emulator's socket bridge (tools/net_relay.py): Shield sees every flow, and the
+/// companion's own names (`sentinel.violet`, `shield-flows.violet`, `agent-pair.violet`)
+/// are answered here.
 final class RelayServer {
     let queue = DispatchQueue(label: "com.immortal.violet.relay.net")
     let counters = RelayCounters()
-    /// The Moto dials a fixed port. Only the Mac's loopback relay can publish an alternate.
+    /// The port asked for first; the next free one of the nine after it is published.
     let port: UInt16
     private var tryPort: UInt16
     private var listener: NWListener?
     private var stopped = false
     private var sessions: [ObjectIdentifier: Socks5Session] = [:]
     private var credentials: (user: String, pass: String)
-    let loopbackOnly: Bool
     let localInvitation: ((@escaping (String?) -> Void) -> Void)?
     var onReady: ((UInt16) -> Void)?
-    var anyUpstream: Bool { loopbackOnly || UserDefaults.standard.string(forKey: "upstream") == "any" }
 
-    init(port: UInt16, username: String, password: String, loopbackOnly: Bool = false,
+    init(port: UInt16, username: String, password: String,
          localInvitation: ((@escaping (String?) -> Void) -> Void)? = nil) {
-        self.loopbackOnly = loopbackOnly
         self.localInvitation = localInvitation
         self.port = port
         self.tryPort = port
@@ -122,11 +122,7 @@ final class RelayServer {
 
     fileprivate func evidence(for peer: NWEndpoint.Host) -> Data {
         let now = ProcessInfo.processInfo.systemUptime
-        #if os(iOS)
-        let source = "iPhone"
-        #else
         let source = "Mac"
-        #endif
         var flows = observed.compactMap { id, f -> RelayFlowSnapshot.Flow? in
             guard f.peer == peer, f.ended.map({ now - $0 < 180 }) ?? true else { return nil }
             return .init(id: id, target: f.target, ageMs: Int((now - f.start) * 1000),
@@ -166,13 +162,9 @@ final class RelayServer {
             tcp.enableKeepalive = true
             tcp.keepaliveIdle = 60
         }
-        // Never accept over cellular: the client is on the local Wi-Fi.
-        if loopbackOnly {
-            params.requiredInterfaceType = .loopback
-            params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: tryPort) ?? .any)
-        } else {
-            params.prohibitedInterfaceTypes = [.cellular]
-        }
+        // Only this Mac's own processes: the emulator's socket bridge.
+        params.requiredInterfaceType = .loopback
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: tryPort) ?? .any)
         let listenPort = tryPort
         do {
             let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: listenPort) ?? .any)
@@ -192,7 +184,7 @@ final class RelayServer {
                     self.counters.listenerState = "failed"
                     self.counters.boundPort = nil
                     l.cancel()
-                    if case .posix(.EADDRINUSE) = err, self.loopbackOnly, listenPort < UInt16.max,
+                    if case .posix(.EADDRINUSE) = err, listenPort < UInt16.max,
                        Int(listenPort) < Int(self.port) + 9 {
                         self.tryPort = listenPort + 1
                         self.counters.noteError("port \(listenPort) in use; trying \(self.tryPort)")
@@ -207,10 +199,6 @@ final class RelayServer {
                 default:
                     break
                 }
-            }
-            // Advertising over Bonjour lets VioletOS discover the relay and triggers the Local Network prompt early.
-            if !loopbackOnly {
-                l.service = NWListener.Service(name: "Violet Relay", type: "_violetrelay._tcp")
             }
             l.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
             l.start(queue: queue)
@@ -252,7 +240,7 @@ final class RelayServer {
     }
 }
 
-/// One SOCKS5 client connection and its cellular upstream.
+/// One SOCKS5 client connection and its upstream.
 final class Socks5Session {
     private enum Reply: UInt8 {
         case succeeded = 0x00, generalFailure = 0x01, notAllowed = 0x02, networkUnreachable = 0x03,
@@ -276,9 +264,7 @@ final class Socks5Session {
     private var phase = "handshake"
     private var target = "?"
     private(set) var targetHost = ""
-    #if os(macOS)
     private var flowId: Int?
-    #endif
     private var currentPairing = false
     fileprivate var observationID: Int?
     fileprivate var peer: NWEndpoint.Host? {
@@ -393,14 +379,9 @@ final class Socks5Session {
                         self.phase = "evidence"
                         return self.write([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]) { self.readEvidenceRequest() }
                     }
-                    if case .name("time.violet", _) = host { return self.sendTime() }
                     if case .name(let name, _) = host,
                        name.lowercased() == "sentinel.violet" || name.lowercased() == "sentinel.violet." {
-                        #if os(macOS)
                         return self.handOffToSentinel()
-                        #else
-                        return self.fail(.hostUnreachable, nil)
-                        #endif
                     }
                     if case .name("agent-pair.violet", _) = host, let invitation = self.server.localInvitation {
                         return self.sendInvitation(invitation)
@@ -430,41 +411,15 @@ final class Socks5Session {
         target = "\(host):\(port)"
         targetHost = Self.name(of: host)
         if currentPairing, let peer { observationID = server.beginFlow(peer: peer, target: "\(targetHost):\(port)") }
-        #if os(macOS)
         flowId = Shield.shared.flowStarted(host: targetHost, port: port)
-        #endif
         phase = "connecting"
         lastActivity = Date()
-        // Demos only: send named test hosts to local stand-ins (-hostMap JSON): a host:port
-        // (the Mac, from the Simulator) or standin:sink / standin:web on this phone's loopback.
-        var host = host, port = port
-        var local = false
-        #if os(iOS)
-        if let mapped = RelayConfig.hostMap[targetHost.lowercased()] {
-            if let (h, p) = StandIns.shared.resolve(mapped) {
-                host = .name(h, nil)
-                port = p
-                local = true
-            } else {
-                let parts = mapped.split(separator: ":")
-                host = .name(String(parts[0]), nil)
-                port = parts.count > 1 ? UInt16(parts[1]) ?? port : port
-            }
-        }
-        #endif
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.connectionTimeout = Int(Self.connectTimeout)
         tcp.enableKeepalive = true
         tcp.keepaliveIdle = 60
         let params = NWParameters(tls: nil, tcp: tcp)
-        // Always leave over cellular, even if Wi-Fi has internet. `-upstream any` exists only to
-        // measure the relay's own overhead (Wi-Fi in, Wi-Fi out) for comparison.
-        if local {
-            params.requiredInterfaceType = .loopback
-        } else if !server.anyUpstream {
-            params.requiredInterfaceType = .cellular
-        }
         params.prohibitExpensivePaths = false
         params.prohibitConstrainedPaths = false
         let up = NWConnection(host: host, port: NWEndpoint.Port(rawValue: port)!, using: params)
@@ -527,7 +482,6 @@ final class Socks5Session {
         }
     }
 
-    #if os(macOS)
     /// Transfer the authenticated local connection to the Mac's Shield.
     private func handOffToSentinel() {
         phase = "sentinel"
@@ -543,7 +497,6 @@ final class Socks5Session {
             done?()
         }
     }
-    #endif
 
     fileprivate func pairingChanged() {
         currentPairing = false
@@ -568,16 +521,6 @@ final class Socks5Session {
         case .dns: return .hostUnreachable
         default: return nil
         }
-    }
-
-    /// VioletOS has no clock of its own: "time.violet" answers with the phone's Unix
-    /// time as four big-endian bytes, then closes.
-    private func sendTime() {
-        phase = "time"
-        let now = UInt32(Date().timeIntervalSince1970)
-        let reply: [UInt8] = [0x05, Reply.succeeded.rawValue, 0x00, 0x01, 0, 0, 0, 0, 0, 0,
-                              UInt8(now >> 24), UInt8(now >> 16 & 0xFF), UInt8(now >> 8 & 0xFF), UInt8(now & 0xFF)]
-        write(reply) { self.finish(nil) }
     }
 
     private func successReply(_ up: NWConnection) -> [UInt8] {
@@ -616,9 +559,7 @@ final class Socks5Session {
                 self.lastActivity = Date()
                 if let id = self.observationID { self.server.transfer(id, bytes: data.count, up: up) }
                 if up { self.counters.bytesUp += UInt64(data.count) } else { self.counters.bytesDown += UInt64(data.count) }
-                #if os(macOS)
                 if let id = self.flowId { Shield.shared.flowBytes(id, up: up ? data.count : 0, down: up ? 0 : data.count) }
-                #endif
                 dst.send(content: data, completion: .contentProcessed { [weak self] sendErr in
                     guard let self, !self.finished else { return }
                     if let sendErr { return self.finish("send error (\(up ? "up" : "down")) \(self.target): \(sendErr)") }
@@ -645,9 +586,7 @@ final class Socks5Session {
         finished = true
         if let id = observationID { server.endFlow(id) }
         if let error { counters.noteError(error) }
-        #if os(macOS)
         if let id = flowId { Shield.shared.flowEnded(id) }
-        #endif
         timer?.cancel()
         timer = nil
         upstream?.cancel()
