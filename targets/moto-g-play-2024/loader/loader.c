@@ -1566,6 +1566,8 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     volatile struct FgWlanHandoff *wlan = (void *)(uintptr_t)FG_WLAN_HANDOFF;
     wlan->ready = wlan->stage = wlan->detail = 0;
     wlan->last_event[0] = 0;
+    /* Not zero after this: the bootloader's (bootstrap.c boot_seed). */
+    for (unsigned i = 0; i < sizeof(wlan->seed); ++i) wlan->seed[i] = 0;
     fast_zero(FG_WLAN_HANDOFF + FG_FW_INFO_HANDOFF_OFFSET, sizeof(struct FgFwInfoHandoff));
     fast_zero(FG_WLAN_HANDOFF + FG_CRASH_DIAG_HANDOFF_OFFSET, sizeof(struct FgCrashDiagHandoff));
 #ifdef FOGONA_DAILY_AUDIO

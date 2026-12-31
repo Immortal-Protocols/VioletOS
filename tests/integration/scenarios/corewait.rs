@@ -286,6 +286,31 @@ fn the_bluetooth_seed_lets_the_services_on_its_core_run_and_gathers_their_jitter
 }
 
 #[test]
+fn a_bluetooth_service_with_a_hardware_seed_still_gathers_one_part_first() {
+    // Nothing else runs, so no jitter is credited: without the hardware it
+    // stays unseeded (below); with it one part of samples goes in as well.
+    let boot = |hardware: [u8; 32]| {
+        let mut core = Core0::new(vec![]);
+        let mut d = drbg();
+        d.mix_hardware(&hardware);
+        let mut out = [0u8; 32];
+        assert!(!d.fill(&mut out), "nothing given out before the gather");
+        let mut s = Seeder::new();
+        assert!(s.ensure(&mut d, &mut core) && d.fill(&mut out));
+        assert_eq!((s.gathers, core.at(seed::SERVING)), (1, 0));
+        assert!(core.at(seed::GATHERING) > 0);
+        out
+    };
+    assert_ne!(boot([1; 32]), boot([2; 32]));
+    // A service that cannot step down has gathered nothing: not seeded.
+    let mut core = Core0::new(vec![]);
+    core.refuse = true;
+    let mut d = drbg();
+    d.mix_hardware(&[1; 32]);
+    assert!(!Seeder::new().ensure(&mut d, &mut core) && !d.seeded());
+}
+
+#[test]
 fn an_unseeded_bluetooth_service_gathers_at_most_every_retry_ms() {
     // Nothing else to run: every yield returns at once, a constant step,
     // which entropy.rs credits with nothing. The generator stays unseeded.

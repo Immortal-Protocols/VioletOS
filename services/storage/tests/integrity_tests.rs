@@ -233,7 +233,7 @@ fn a_commit_cut_in_the_record_rolls_back_and_lets_nothing_else_in() {
         let mut t = z.clone();
         put_block(&mut t, b, block(&w, b));
         let e = opens(&t).err().unwrap_or_else(|| panic!("block {b} taken"));
-        assert!(e == "DATA INTEGRITY" || e == "DATA MOUNT", "block {b}: {e}");
+        assert!(e == NEWER || e == "DATA MOUNT", "block {b}: {e}");
         refused += 1;
     }
     assert!(refused > 3, "{refused}");
@@ -322,62 +322,116 @@ impl BlockDev for Plain {
     }
 }
 
+/// The filesystem of the volume on `dev` as a build without integrity has it.
+fn plain(dev: &TestDisk) -> Box<Fs<Plain>> {
+    let count = extent(dev).count;
+    Box::new(Fs::new(Plain(crate::crypt::open(crate::volume::Part::new(extent(dev), 8, count - 8), &KEY))))
+}
+const NEWER: &str = "DATA NEWER THAN RECORD";
+/// Refused with `why`, twice, without a byte of the disk written.
+fn refused_untouched(img: &[u8], why: &str) {
+    let dev = TestDisk::from_image(img.to_vec());
+    for _ in 0..2 {
+        assert_eq!(Client::open(&dev).err().as_deref(), Some(why));
+        assert!(dev.image() == img, "a refused mount wrote to the disk");
+    }
+}
+
 #[test]
-fn what_a_build_without_integrity_wrote_since_is_taken_and_sealed_again() {
-    let dev = disk(256);
+fn what_a_build_without_integrity_wrote_since_is_refused_and_left_as_it_is() {
+    // One commit and several: the journal record is one ahead, and more.
+    for more in [0, 2] {
+        let dev = disk(256);
+        let mut c = Client::open(&dev).unwrap();
+        c.put("grants", b"camera=no").unwrap();
+        c.commit().unwrap();
+        drop(c);
+        let mut fs = plain(&dev);
+        fs.mount().unwrap();
+        let ino = fs.create(crate::violetfs::ROOT, b"from-wave1", 0o100644, 0).unwrap();
+        fs.write(ino, 0, b"kept").unwrap();
+        fs.commit().unwrap();
+        for k in 0..more {
+            fs.write(ino, 0, &[b'0' + k; 4]).unwrap();
+            fs.commit().unwrap();
+        }
+        drop(fs);
+        refused_untouched(&dev.image(), NEWER);
+        // Nobody's files are gone: that build still reads them all.
+        let mut fs = plain(&dev);
+        fs.mount().unwrap();
+        let mut b = [0u8; 9];
+        let ino = fs.lookup(crate::violetfs::ROOT, b"from-wave1").unwrap();
+        assert_eq!(fs.read(ino, 0, &mut b).unwrap(), 4);
+        let ino = fs.lookup(crate::violetfs::ROOT, b"grants").unwrap();
+        assert_eq!(fs.read(ino, 0, &mut b).unwrap(), 9);
+        assert_eq!(&b, b"camera=no");
+    }
+}
+
+#[test]
+fn an_older_record_under_newer_metadata_is_refused() {
+    // The record from a saved image of the disk, everything else as it is
+    // now or any one metadata block from then too: never sealed again.
+    let (old, new, (state, data_start, _)) = two_states();
+    let mut img = new.clone();
+    img[copy_at(0)..copy_at(0) + 1024].copy_from_slice(anchor(&old));
+    refused_untouched(&img, NEWER);
+    for b in (state..data_start).filter(|&b| block(&old, b) != block(&new, b)) {
+        let mut t = img.clone();
+        put_block(&mut t, b, block(&old, b));
+        refused_untouched(&t, NEWER);
+    }
+    // In one copy, the other damaged.
+    for k in 0..2 {
+        let mut t = img.clone();
+        t[copy_at(k)..copy_at(k) + 512].fill(0x5a);
+        refused_untouched(&t, NEWER);
+    }
+}
+
+#[test]
+fn no_power_cut_is_taken_for_a_mismatch_not_even_during_recovery() {
+    // The first mount, commits, and the app store's generation (seal_apps).
+    let dev = disk(128);
+    dev.record();
     let mut c = Client::open(&dev).unwrap();
-    c.put("grants", b"camera=no").unwrap();
-    c.commit().unwrap();
-    drop(c);
-    // An earlier build (gaps-wave1's Storage) mounts the same volume and
-    // commits twice; it knows nothing of the record.
-    let count = extent(&dev).count;
-    let raw = crate::volume::Part::new(extent(&dev), 8, count - 8);
-    let mut fs = Box::new(Fs::new(Plain(crate::crypt::open(raw, &KEY))));
-    fs.mount().unwrap();
-    let ino = fs.create(crate::violetfs::ROOT, b"from-wave1", 0o100644, 0).unwrap();
-    fs.write(ino, 0, b"kept").unwrap();
-    fs.commit().unwrap();
-    fs.write(ino, 0, b"KEPT").unwrap();
-    fs.commit().unwrap();
-    drop(fs);
-    let before = dev.image();
-    let mut c = Client::open(&dev).unwrap();
-    assert_eq!(c.v.fs().seal.event, SealEvent::Reanchored);
-    assert_eq!(c.read("from-wave1"), Ok(b"KEPT".to_vec()));
-    c.fsck();
-    drop(c);
-    // From then on it is checked as before: a block put back from the
-    // state the earlier build left is refused.
-    let (state, data_start, _) = Client::open(&dev).unwrap().v.fs().layout();
-    let sealed = dev.image();
-    let mut c = Client::open(&dev).unwrap();
+    assert!(c.v.fs().seal_apps(1).is_ok());
     c.put("grants", b"camera=yes").unwrap();
     c.commit().unwrap();
-    c.put("small", b"last").unwrap();
-    c.commit().unwrap();
     drop(c);
-    let newer = dev.image();
-    let mut refused = 0;
-    for b in state..data_start {
-        if block(&sealed, b) != block(&newer, b) {
-            let mut t = newer.clone();
-            put_block(&mut t, b, block(&sealed, b));
-            match opens(&t) {
-                Err(e) => {
-                    assert_eq!(e, "DATA INTEGRITY", "block {b}");
-                    refused += 1;
-                }
-                // Named by the last journal record: the replay put it right.
-                Ok(mut c) => assert_eq!(c.read("grants"), Ok(b"camera=yes".to_vec()), "block {b}"),
-            }
+    let s = dev.0.borrow();
+    // Each different image once: many cuts leave the same one.
+    let seen = std::sync::Mutex::new(std::collections::HashSet::new());
+    let fresh = |img: &[u8]| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        img.hash(&mut h);
+        seen.lock().unwrap().insert(h.finish())
+    };
+    let first = std::sync::atomic::AtomicUsize::new(0);
+    sweep_par(&s.base, &s.log, |cut, image| {
+        if !fresh(&image) {
+            return;
         }
-    }
-    assert!(refused > 0);
-    // And so is the whole of what the earlier build left, under the newer record.
-    let mut t = before.clone();
-    t[(OLD + 10) * 512..(OLD + 12) * 512].copy_from_slice(anchor(&newer));
-    assert_eq!(opens(&t).err().as_deref(), Some("DATA INTEGRITY"));
+        first.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = TestDisk::from_image(image);
+        d.record();
+        let mut c = Client::open(&d).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+        c.put("after", b"the first commit since").unwrap();
+        c.commit().unwrap();
+        drop(c);
+        // Cut again at every step of that recovery and of the commit after
+        // it, writes torn and out of order as at the first.
+        let again = d.0.borrow();
+        sweep(&again.base, &again.log, |at, img| {
+            if fresh(&img) {
+                opens(&img).unwrap_or_else(|e| panic!("cut {cut}, then {at}: {e}"));
+            }
+        });
+    });
+    let (first, all) = (first.into_inner(), seen.into_inner().unwrap().len());
+    assert!(first > 100 && all > 10 * first, "{first} images, {all} with the second cut");
 }
 
 #[test]
@@ -480,12 +534,12 @@ fn jumping_the_inode_high_water_mark_includes_skipped_inode_blocks() {
     let dev = disk(512);
     drop(Client::open(&dev).unwrap());
 
-    // An earlier build advances S_ICURSOR past block 1 and frees the inodes,
-    // so reanchoring keeps hw at 1.
-    let count = extent(&dev).count;
-    let raw = crate::volume::Part::new(extent(&dev), 8, count - 8);
-    let mut fs = Box::new(Fs::new(Plain(crate::crypt::open(raw, &KEY))));
-    fs.mount().unwrap();
+    // An earlier build's volume (made by it, so with no record and no mark)
+    // whose S_ICURSOR went past block 1 before the inodes were freed: the
+    // first record's hw is 1.
+    dev.0.borrow_mut().image[copy_at(0)..copy_at(0) + 1024].fill(0);
+    let mut fs = plain(&dev);
+    fs.format(256, 0).unwrap();
     for half in [0..32, 32..64] {
         for k in half {
             let name = format!("f{k}");
@@ -496,14 +550,16 @@ fn jumping_the_inode_high_water_mark_includes_skipped_inode_blocks() {
     }
     drop(fs);
 
-    let mut c = Client::open(&dev).unwrap();
-    assert_eq!(c.v.fs().seal.event, SealEvent::Reanchored);
-    assert_eq!(c.v.fs().anchor().unwrap().hw, 1);
-
-    c.put("after", b"ok").unwrap();
-    c.commit().unwrap();
-    assert!(c.v.fs().anchor().unwrap().hw >= 3);
-    drop(c);
+    let count = extent(&dev).count;
+    let mut fs = Box::new(Fs::new(crate::crypt::open(crate::volume::Part::new(extent(&dev), 8, count - 8), &KEY)));
+    fs.mount().unwrap();
+    assert_eq!(fs.seal.event, SealEvent::First);
+    assert_eq!(fs.anchor().unwrap().hw, 1);
+    let ino = fs.create(crate::violetfs::ROOT, b"after", 0o100644, 0).unwrap();
+    fs.write(ino, 0, b"ok").unwrap();
+    fs.commit().unwrap();
+    assert!(fs.anchor().unwrap().hw >= 3);
+    drop(fs);
 
     let mut c = Client::open(&dev).unwrap();
     assert_eq!(c.v.fs().seal.event, SealEvent::Checked);

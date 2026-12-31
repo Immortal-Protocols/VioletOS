@@ -3525,7 +3525,10 @@ class FogonaExtractor:
                 # Tag Sentinel / Storage / BT / Fingerprint / Audio / Camera / Net / Files shared windows semantically
                 ctx = ""
                 if isinstance(st, IfStmt):
-                    if "SENTINEL" in st.cond:
+                    seed = re.search(r"\b(STORAGE|OPEN|BT)_SEED\b", str(st.then_branch))
+                    if seed:
+                        ctx = f"{seed[1].lower()}_seed"
+                    elif "SENTINEL" in st.cond:
                         ctx = "sentinel_window"
                     elif "NET" in st.cond:
                         ctx = "net_window"

@@ -186,6 +186,8 @@ if STAGE == "trial":
 until("Home", lambda: "home: ready" in everything(), 120)
 if "entropy: seeded" not in everything() and "too little timer jitter" in everything():
     fail("The random generator was not seeded")
+if "entropy: seeded from the hardware source and timer jitter" not in everything():
+    fail("The random generator did not get virtio-rng's seed")
 time.sleep(3)
 
 # ---- 1. Linux ABI on the real kernel (was targets/qemu/test_abi.py) ----
