@@ -129,7 +129,7 @@ pub fn notify(rt: &mut super::super::Runtime, code: u16, value: u32) {
         if code <= 2 {
             // Interruptions and volume changes concern every subscriber.
             let app = rt.apps[i].as_mut().unwrap();
-            if code == 0 && app.events.len() == 256 {
+            if code == 0 && app.events.len() == super::super::limits::EVENTS {
                 app.events.pop_front();
             }
             rt.event(i, abi::InputEvent { timestamp_us: sys::now_ns() / 1000, kind: abi::EVENT_MEDIA,

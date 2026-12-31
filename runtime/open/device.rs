@@ -1486,7 +1486,7 @@ impl Runtime {
             self.frames.focus_at = Some(sys::now_ns());
         }
         if let Some(app) = self.apps[i].as_mut() {
-            if app.events.len() < 256 {
+            if app.events.len() < super::limits::EVENTS {
                 app.events.push_back(e);
             }
         }
@@ -3382,7 +3382,7 @@ impl Runtime {
                 let (Some(pid), Some(method), Some(payload), None) = (words.next().and_then(|n| n.parse::<u32>().ok()), words.next(), words.next(), words.next()) else {
                     return "error invalid_request\n".into();
                 };
-                let Some(i) = self.foreground.filter(|&i| self.apps[i].as_ref().is_some_and(|a| a.pid == pid && a.events.len() < 256)) else {
+                let Some(i) = self.foreground.filter(|&i| self.apps[i].as_ref().is_some_and(|a| a.pid == pid && a.events.len() < super::limits::EVENTS)) else {
                     return "error wrong_app_or_busy\n".into();
                 };
                 match self.app_api.call(caller, front, pid, method, payload, sys::now_ns()) {
