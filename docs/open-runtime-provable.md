@@ -39,7 +39,70 @@ Three terms, as decided:
 - **The Agent is trusted like Home.** It reads other apps' screens and UI trees by design, so it is outside G1 and inside what must be right for G1 to hold. It therefore needs verification of its own, which this document does not plan.
 - **Limits are hard limits, and only where one makes sense.** Memory, app slots, descriptors and storage have them. Processor time and fairness under load do not, and are not claimed.
 
-The listed channels of G1 today are the reserved `/tmp` names, the shared `/data` files, the clipboard, shared memory and passed descriptors within one app, and loopback to the Agent. The list must be written down and closed before G1 can be stated as a theorem.
+### The channels of G1
+
+Read from the code on December 31, 2026. An app is its owner (`App::owner`): a process it forks and a program it starts are the same app. The list is the type `Channel` in `channels.rs`, and each entry has a gate there. A gate asks the rule that exists and adds none. Where nothing is asked today the gate allows and its name ends in `_unchecked`.
+
+**A. File names.** The Sentinel decides all of them (`decide.rs` `path_rule`), so their proof names that file and not the runtime.
+
+- `/tmp` names without a leading dot: every app, with no check.
+- `/tmp` dot names: the image apps whose manifest names them under `tmp:` (22 names today). The clipboard is one of them, `/tmp/.clip`, named by five apps. The runtime has no clipboard code.
+- `/data` names an image manifest shares under `data:` (6 names). `/data/.publish-*` is read by the Agent only.
+- Program files under `/apps`, `/bin` and `/lib`: any app reads any app's. The Shield scores it and nothing refuses it.
+- A `/data` file mapped shared by two apps: a write is copied into every mapping. Nothing is asked beyond the open.
+
+**B. Loopback.**
+
+- TCP: the same app, or a receiver whose manifest says `serve: apps`, or Ladybird to one that says `serve: ladybird` (`loopback.rs` `may_reach_tcp`).
+- UDP: the same app, or `serve: apps` (`may_reach`).
+- The Agent's model: `/dev/violet/agent`, with the capability `llm`, to the listener the Agent of the boot image holds on port 1000. No `connect()` reaches that port. Port 7842 is the Agent's page service, which Ladybird reaches through `serve: ladybird`.
+
+**C. Descriptors.**
+
+- `socketpair` is the only local socket. A descriptor of any kind can be sent over one (SCM_RIGHTS) and no owner is checked. The queue does not record who sent it.
+- Pipes, memfd, eventfd and socketpairs cross to another app only by being kept across an `execve` that changes the owner. Only Home, Settings and the Agent can cause that: for every other caller the new program stays the caller's app.
+- A launch starts with no descriptors.
+
+**D. Processes.**
+
+- `kill`: the caller and its descendants (`signal.rs` `may_signal`). A descendant can be another app, after a start by Home, Settings or the Agent.
+- `wait4` and SIGCHLD: the caller's own children.
+- `/proc`: the caller only.
+
+**E. `/dev/violet/sys` commands that carry something between apps.** Each is gated by the command table (step 5).
+
+- The settings store: `get` and `get-prefix` by any app, `set` by those the table names.
+- `notify` by any app, read by Home and by the top edge.
+- What an app tells the top edge (`top say`, `playing`, `live`, `copied`, `answers`, `tell`).
+- app-api: an app with a manifest exposes calls, and the Agent calls the app in front.
+- The UI tree an app wrote, read by the Agent.
+- The screen: `front`, `screenshot`, `picture`, `gesture`, `screen-share`.
+- `open`, `launch`, `open-here`, `home`.
+- Facts about other apps: `running` by any app, and `memory`, `storage`, `consents`, `diary`, `incident`, `log`.
+
+**F. Execution.** No data passes, but one app changes whether another runs.
+
+- The app in front closes one behind it for a slot.
+- Loopback traffic keeps the receiver running.
+- The Shield ends a family of processes.
+- `install`, `uninstall`, `update`, `overlay`.
+
+Checked and found not to be channels: futex (per app), file locks (always granted), SysV shared memory, message queues, ptrace, `process_vm` and pidfd (no such calls), `shm.rs` (host to guest, emulator only).
+
+**Open: not yet ruled out.** Each must be read and either listed or shown closed before G1 is a theorem.
+
+- The bundle page cache shared between apps (`vfs.rs`).
+- Bluetooth clients in `hcimux.rs` and `btlink.rs`.
+- The VPN socket kind: WireGuard sees other apps' packets.
+- GPU contexts, the audio mix, the microphone, and the DNS cache in `names.rs`.
+- `usb_serial.rs` and `credential_runtime.rs`.
+- `app_motion` drawing another app's last frame.
+- `ephemeral_settings` in `device.rs`.
+- The Preview caller of app-api over shared memory.
+- `/tmp` quota charges moving between owners (`tmpquota.rs`).
+- Whether shared mappings and the working directory survive an in-place `execve` that changes the owner.
+- The `/dev/violet/sys` arms not yet read for this list.
+- Who sent a passed descriptor: the queue would have to record it before the gate can take both apps.
 
 Left out on purpose: timing and other side channels, what the services and the kernel must uphold (assumed here, proved elsewhere), and two apps the user gave the same permission.
 
@@ -148,7 +211,7 @@ Step 7 collides with little and can start as soon as step 3 lands.
 | | Step | Done when | Files | Others in it |
 | --- | --- | --- | --- | --- |
 | 7 | **Paths.** `at()` returns a checked path, and the file operations in `vfs.rs` and `fileops.rs` accept only that | Proved: no path reaches another app's files or an app's own program files for writing. No file operation compiles without a checked path | `syscall.rs`, `vfs.rs`, `fileops.rs` | Few |
-| 8 | **Channels.** Write the closed list of ways data passes between apps: reserved `/tmp` names, shared `/data` files, the clipboard, loopback, shared memory, passed descriptors, signals, `/proc`. Each gets one gate that takes both apps and returns a permit | The list is in the code as one type. Proved: each gate allows a crossing only with consent or a manifest entry on both sides, or within one app | `loopback.rs`, `shm.rs`, `sockets.rs`, `syscall.rs`, `manifest.rs` | Some |
+| 8 | **Channels.** Write the closed list of ways data passes between apps (the list under Guarantees, the type `Channel` in `channels.rs`). Each gets one gate that takes both apps and returns a permit | The list is in the code as one type. Proved: each gate allows a crossing only with consent or a manifest entry on both sides, or within one app | `loopback.rs`, `shm.rs`, `sockets.rs`, `syscall.rs`, `manifest.rs` | Some |
 
 ### Phase 5: state (G5, G6, G7, then G3 and G9)
 
