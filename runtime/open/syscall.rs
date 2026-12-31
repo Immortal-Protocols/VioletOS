@@ -991,7 +991,7 @@ impl Runtime {
                 // statfs64(path), fstatfs64(fd).
                 let (stored, p) = if n == 266 {
                     let p = match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) };
-                    if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
+                    if let Err(e) = self.see(i, &p) { return Done(e); } // policy (manifest.rs)
                     (None, p.into_string())
                 } else {
                     let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
@@ -1005,7 +1005,7 @@ impl Runtime {
             33 | 334 | 439 => {
                 let (dirfd, ptr) = if n == 33 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
-                if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
+                if let Err(e) = self.see(i, &p) { return Done(e); } // policy (manifest.rs)
                 if p == "/dev/violet/gpu" {
                     return Done(if super::gpu::present() { 0 } else { ENOENT });
                 }
@@ -1029,7 +1029,7 @@ impl Runtime {
                     let f = f.borrow();
                     match &f.kind { Kind::Dir { path, .. } => path.clone(), _ => return Done(ENOTDIR) }
                 };
-                if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
+                if let Err(e) = self.see(i, &p) { return Done(e); } // policy (manifest.rs)
                 match self.fs.look(&self.who(i, &p), &p) {
                     Ok(s) if s.mode & S_IFMT == S_IFDIR => {
                         self.apps[i].as_mut().unwrap().cwd = p;
@@ -1114,7 +1114,7 @@ impl Runtime {
                     let count = bytes.len() as i32;
                     return Done(if self.wr(i, buf, bytes) { count } else { EFAULT });
                 }
-                if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
+                if let Err(e) = self.see(i, &p) { return Done(e); } // policy (manifest.rs)
                 Done(self.fs.look(&self.who(i, &p), &p).err().unwrap_or(EINVAL))
             }
             92 | 93 | 193 | 194 => {
@@ -2569,7 +2569,7 @@ impl Runtime {
         if self.wr(i, buf, &b) { 0 } else { EFAULT }
     }
     fn stat_path(&mut self, i: usize, path: &str, buf: Va) -> i32 {
-        if let Err(e) = self.path_allowed(i, path, false) {
+        if let Err(e) = self.see(i, path) {
             return e; // policy (manifest.rs): another app's files do not exist
         }
         if path == "/dev/violet/gpu" {
