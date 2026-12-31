@@ -125,6 +125,74 @@ fn tmp_is_shared_but_its_dot_names_are_not() {
     assert_eq!(w.app(settings).write_file("/tmp/.ota-chunk", b"piece"), Ok(()));
 }
 
+/// /tmp is memory of the Open Runtime's own, which serves every app.
+#[test]
+fn one_app_cannot_fill_tmp() {
+    const EDQUOT: i32 = -122;
+    let (mut w, hog) = phone();
+    let settings = w.open_app("settings");
+    // Sixteen files of 1 MiB fit, and what is left of its share. (The room a file holds is counted by its buffer.)
+    fn mib(p: &mut crate::world::AppHandle<'_>, path: &str) -> Result<(), i32> {
+        let fd = p.open(path, O_RDWR | O_CREAT)?;
+        let grown = p.ftruncate(fd, 1 << 20, false).map(|_| ());
+        p.close(fd).unwrap();
+        grown
+    }
+    let mut p = w.app(hog);
+    let mut kept = 0;
+    let refused = loop {
+        match mib(&mut p, &format!("/tmp/hog-{kept}")) {
+            Ok(()) => kept += 1,
+            Err(e) => break e,
+        }
+        assert!(kept < 40, "no limit");
+    };
+    assert_eq!(refused, EDQUOT);
+    assert!((16..=18).contains(&kept), "{kept} MiB");
+    // Every way to more room is the same limit: a longer file, a new one, a folder, a file moved in from /data.
+    let fd = p.open("/tmp/hog-0", O_RDWR).unwrap();
+    assert_eq!(p.ftruncate(fd, 9 << 20, false), Err(EDQUOT));
+    assert_eq!(p.truncate("/tmp/hog-0", 9 << 20), Err(EDQUOT));
+    assert_eq!(mib(&mut p, "/data/probe"), Ok(()));
+    assert_eq!(p.rename("/data/probe", "/tmp/hog-more"), Err(EDQUOT));
+    assert_eq!((p.stat("/data/probe"), p.stat("/tmp/hog-more")), (Ok(0), Err(ENOENT)), "still where it was");
+    // Within what it has it goes on writing, and a new name costs nothing.
+    assert_eq!(p.write(fd, b"again"), Ok(5));
+    assert_eq!(p.rename("/tmp/hog-1", "/tmp/hog-one"), Ok(0));
+    // Nobody else is short of room.
+    assert_eq!(mib(&mut w.app(settings), "/tmp/.ota-chunk"), Ok(()));
+    // Emptied or deleted, the room is there again; the new name is still the hog's to pay for.
+    let mut p = w.app(hog);
+    assert_eq!(p.unlink("/tmp/hog-one"), Ok(0));
+    assert_eq!(mib(&mut p, "/tmp/hog-new"), Ok(()));
+    assert_eq!(mib(&mut p, "/tmp/hog-last"), Err(EDQUOT));
+    assert_eq!(p.truncate("/tmp/hog-2", 0), Ok(0));
+    assert_eq!(mib(&mut p, "/tmp/hog-last"), Ok(()));
+}
+
+#[test]
+fn tmp_holds_only_so_many_names_of_one_app() {
+    let (mut w, hog) = phone();
+    let settings = w.open_app("settings");
+    let limit = crate::open::tmpquota::ENTRIES;
+    let mut p = w.app(hog);
+    assert_eq!(p.mkdir("/tmp/many"), Ok(0));
+    for k in 1..limit {
+        assert_eq!(p.write_file(&format!("/tmp/many/{k}"), b""), Ok(()), "{k}");
+    }
+    assert_eq!(p.write_file("/tmp/one-more", b""), Err(-122));
+    assert_eq!(p.mkdir("/tmp/more"), Err(-122));
+    assert_eq!(p.write_file("/tmp/many/7", b"it has this one"), Ok(()));
+    assert_eq!(w.app(settings).write_file("/tmp/.ota-chunk", b"piece"), Ok(()));
+    // Names come and go without end: a deleted one is not remembered.
+    let mut p = w.app(hog);
+    for k in 0..2000 {
+        assert_eq!(p.unlink("/tmp/many/1"), Ok(0), "{k}");
+        assert_eq!(p.stat("/tmp/many/1").err(), Some(ENOENT));
+        assert_eq!(p.write_file("/tmp/many/1", b""), Ok(()), "{k}");
+    }
+}
+
 #[test]
 fn the_images_trees_are_read_only() {
     let (mut w, probe) = phone();
@@ -178,6 +246,64 @@ fn the_systems_sys_commands_are_not_an_apps() {
     assert_eq!(w.logged("trusted ui: prompt"), 0);
     // The shared settings live where no app reaches them.
     assert!(w.rt.fs.contents("/data/.settings").is_some_and(|d| d.windows(17).any(|l| l == b"probecolor=violet")));
+}
+
+/// The names and addresses of the networks in reach say where the phone is.
+#[test]
+fn listing_wifi_networks_needs_the_location() {
+    let mut w = World::boot(Image::new());
+    w.install("clock", "caps: net\n");
+    w.install("walks", "caps: location\n");
+    let clock = w.open_app("clock");
+    for line in ["wifi scan", "wifi list"] {
+        assert_eq!(w.app(clock).sys(line), "error not allowed (needs location)", "{line}");
+    }
+    assert!(!w.app(clock).sys("wifi").starts_with("error"), "whether there is Wi-Fi is any app's to know");
+    // One that declares it waits for the person's yes, once for both.
+    let walks = w.open_app("walks");
+    assert_eq!(w.app(walks).sys("consent location"), "pending");
+    assert!(w.app(walks).sys("wifi list").starts_with("error"));
+    w.answer_prompt(true);
+    assert_eq!(w.app(walks).sys("wifi scan"), "ok");
+    assert_eq!(w.app(walks).sys("wifi list"), "ok");
+    // In front only, like the location itself; and no longer than the yes stands.
+    let settings = w.open_app("settings");
+    assert!(w.app(walks).sys("wifi scan").starts_with("error"));
+    // Settings joins networks and has no `location`.
+    assert!(!w.app(settings).holds(Cap::Location));
+    for line in ["wifi scan", "wifi list"] {
+        assert_eq!(w.app(settings).sys(line), "ok", "{line}");
+    }
+    w.rt.record_consent("walks", Cap::Location, false);
+    let walks = w.open_app("walks");
+    assert!(w.app(walks).sys("wifi list").starts_with("error not allowed"));
+}
+
+/// The whole way of a command (Sentinel, trusted UI, handler), for an installed app that is in front.
+#[test]
+fn an_installed_app_steers_neither_the_agent_nor_the_look() {
+    let mut w = World::boot(Image::new());
+    w.install("skin", "caps:\n");
+    let app = w.open_app("skin");
+    let settings_before = w.rt.fs.contents("/data/.settings").map(|d| d.to_vec());
+    for line in ["set agent.cmd skin1:talk", "set agent.mode text", "set fp.theme navy", "set fp.agentAutoApps on", "set fp.lang de", "set ui.settings wifi"] {
+        assert_eq!(w.app(app).sys(line), "error not allowed", "{line}");
+    }
+    assert_eq!(w.rt.fs.contents("/data/.settings").map(|d| d.to_vec()), settings_before);
+    // What it reads, and its own settings, are as they were.
+    assert_eq!(w.app(app).sys("set skin.level 3"), "ok");
+    assert_eq!(w.app(app).sys("get skin.level"), "3");
+    assert!(!w.app(app).sys("get fp.theme").starts_with("error"));
+    // The system's state, and a word no table knows, need `system`; what only the image's apps read says no more than that.
+    for line in ["shield", "relay", "cellular", "bluetooth", "ui-tree", "camera flip", "no-such-command"] {
+        assert_eq!(w.app(app).sys(line), "error not allowed (needs system)", "{line}");
+    }
+    for line in ["power", "installed", "storage", "audio", "frames"] {
+        assert_eq!(w.app(app).sys(line), "error not allowed", "{line}");
+    }
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("set fp.theme navy"), "ok");
+    assert_eq!(w.app(settings).sys("set agent.mode text"), "error not allowed", "the agent's own to say");
 }
 
 #[test]
@@ -738,10 +864,20 @@ fn revoking_mic_consent_immediately_stops_capture_and_drops_background_reason() 
 fn automatic_internet_only_answers_undecided_declared_network_access() {
     let mut w = World::boot(Image::new());
     let settings = w.open_app("settings");
-    assert_eq!(w.app(settings).sys("auto-internet"), "on");
+    // Nothing chosen: an app that declares the Internet waits for a yes.
+    assert_eq!(w.app(settings).sys("auto-internet"), "off");
     w.install("forecast", "caps: net\n");
     let app = w.open_app("forecast");
-    assert_eq!(w.app(app).sys("auto-internet off"), "error not allowed");
+    assert_eq!(w.app(app).sys("consent net"), "pending");
+    assert!(w.app(app).socket(AF_INET, SOCK_STREAM).is_err(), "no socket while the question stands");
+    // Turned on in Settings, before this version or now: kept across a restart.
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("auto-internet on"), "ok");
+    let mut w = w.reboot();
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("auto-internet"), "on");
+    let app = w.open_app("forecast");
+    assert_eq!(w.app(app).sys("auto-internet off"), "error not allowed (needs system)");
     assert_eq!(w.app(app).sys("consent net"), "allow");
     assert!(w.app(app).socket(AF_INET, SOCK_STREAM).is_ok());
     assert_eq!(w.app(app).sys("consent mic"), "deny");

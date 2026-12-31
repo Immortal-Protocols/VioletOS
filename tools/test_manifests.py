@@ -289,6 +289,7 @@ class Manifests(unittest.TestCase):
             apps = [folder(t, "srv", "caps: net\nserve: apps, lan # loopback and the wildcard\n")]
             self.assertEqual(build_initfs.pack_manifests(apps), "@srv\ncaps: net\nserve: apps lan\n")
         self.assertEqual(build_initfs.read_manifest("serve: lan", "x"), ["serve: lan"])
+        self.assertEqual(build_initfs.read_manifest("serve: ladybird", "x"), ["serve: ladybird"])
         for text in ["serve: world", "serve: apps internet", "serves: lan"]:
             with self.assertRaises(SystemExit, msg=text):
                 build_initfs.read_manifest(text, "x")

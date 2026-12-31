@@ -265,6 +265,7 @@ impl Runtime {
                 if self.fs.stat(&p).is_none() { if let Some(e) = self.gate_errno(i, &p, AccessMode::Write) { return e; } }
                 let seen = self.fs.stat(&p).is_some() && self.path_allowed(i, &p, false).is_ok();
                 if !seen { if let Err(e) = self.path_allowed(i, &p, true) { return e; } }
+                if let Err(e) = self.tmp_grow(i, &p, 0) { return e; }
                 match self.fs.mkdir(&p) { Ok(()) => 0, Err(e) => e }
             }
             40 | 10 | 328 => {
@@ -276,7 +277,12 @@ impl Runtime {
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return e };
                 if let Some(e) = self.gate_errno(i, &p, AccessMode::Write) { return e; }
                 if let Err(e) = self.path_allowed(i, &p, true) { return e; }
-                match self.fs.unlink(&p, dir) { Ok(()) => 0, Err(e) => e }
+                match self.fs.unlink(&p, dir) {
+                    Ok(()) => {
+                        0
+                    }
+                    Err(e) => e,
+                }
             }
             38 | 329 | 382 => {
                 let (fa, fp, ta, tp) = if n == 38 { (AT_FDCWD, a[0], AT_FDCWD, a[1]) } else { (a[0] as i32, a[1], a[2] as i32, a[3]) };
@@ -289,7 +295,17 @@ impl Runtime {
                 if let Some(e) = self.gate_errno(i, &from, AccessMode::Write) { return e; }
                 if let Some(e) = self.gate_errno(i, &to, AccessMode::Write) { return e; }
                 if let Err(e) = self.path_allowed(i, &from, true).and(self.path_allowed(i, &to, true)) { return e; }
-                match self.fs.rename(&from, &to) { Ok(()) => 0, Err(e) => e }
+                if to.starts_with("/tmp/") && !from.starts_with("/tmp/") {
+                    let size = self.fs.stat(&from).map_or(0, |s| s.size);
+                    if let Err(e) = self.tmp_grow(i, &to, size) { return e; }
+                }
+                match self.fs.rename(&from, &to) {
+                    Ok(()) => {
+                        self.tmp.renamed(&from, &to);
+                        0
+                    }
+                    Err(e) => e,
+                }
             }
             // truncate, ftruncate, truncate64, ftruncate64 (syscall.rs 92 | 93 | 193 | 194)
             92 | 93 | 193 | 194 => {
@@ -314,13 +330,8 @@ impl Runtime {
                         if let Some(e) = self.fd_write_error(i, &path, flags) { return e; }
                     }
                 }
-                match self.fs.writable(&path, false, false, 0) {
-                    Some(data) => {
-                        data.resize(len as usize, 0);
-                        0
-                    }
-                    None => ENOENT,
-                }
+                if self.fs.stat(&path).is_some() { if let Err(e) = self.tmp_grow(i, &path, len) { return e; } }
+                self.fs.resize(&path, len, 0).err().unwrap_or(0)
             }
             // socket: a network socket needs the Net capability, then a slot.
             281 => {
@@ -628,6 +639,9 @@ impl Runtime {
             return ENOENT;
         }
         if write || st.is_none() {
+            if st.is_none() {
+                if let Err(e) = self.tmp_grow(i, &path, 0) { return e; }
+            }
             if self.fs.writable(&path, flags & O_CREAT != 0, flags & O_TRUNC != 0, 0).is_none() {
                 return if st.is_none() { ENOENT } else { EACCES };
             }
@@ -667,6 +681,14 @@ impl Runtime {
         if app.space.write(&mut self.k, &mut self.pool, buf.into(), &data) { data.len() as i32 } else { EFAULT }
     }
 
+    /// syscall.rs `tmp_grow` (without its look at the heap, which the tests do not have).
+    fn tmp_grow(&mut self, i: usize, path: &str, end: u64) -> Result<(), i32> {
+        if !path.starts_with("/tmp/") {
+            return Ok(());
+        }
+        self.tmp.grow(&self.fs, &self.apps[i].as_ref().unwrap().owner, path, end)
+    }
+
     fn write(&mut self, i: usize, fd: i32, buf: u32, len: u32) -> i32 {
         let mut data = alloc::vec![0u8; len.min(64 << 10) as usize];
         {
@@ -681,12 +703,9 @@ impl Runtime {
                 if let Some(e) = self.fd_write_error(i, &path, flags) {
                     return e;
                 }
-                let Some(file) = self.fs.writable(&path, false, false, 0) else { return EBADF };
                 let end = pos + data.len();
-                if file.len() < end {
-                    file.resize(end, 0);
-                }
-                file[pos..end].copy_from_slice(&data);
+                if let Err(e) = self.tmp_grow(i, &path, end as u64) { return e; }
+                if let Err(e) = self.fs.write_at(&path, pos as u64, false, &data, 0) { return e; }
                 if let Some(Some(File::Regular { pos, .. })) = self.apps[i].as_mut().unwrap().fds.get_mut(fd as usize) {
                     *pos = end;
                 }

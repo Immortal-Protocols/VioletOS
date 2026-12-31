@@ -74,7 +74,8 @@ impl Book {
             let (name, generation) = core::str::from_utf8(d).ok()?.trim_end().split_once(' ')?;
             Some(Removed { name: String::from(name), generation: generation.parse().ok()?, until: 0 })
         });
-        let ask_internet = fs.with(INTERNET_PREF, |bytes| bytes != b"on").unwrap_or(false);
+        // (nothing chosen in Settings yet, or a file that says neither: ask)
+        let ask_internet = fs.with(INTERNET_PREF, |bytes| bytes != b"on").unwrap_or(true);
         Book { table, grants, ask_internet, told: Vec::new(), removed: removed.flatten() }
     }
     /// A built-in app shares /data that an app of this name would own.
@@ -235,6 +236,10 @@ impl Runtime {
     /// A /dev/violet/sys command app `i` may not give, answered.
     pub fn sys_refused(&mut self, i: usize, line: &str) -> Option<String> {
         let cap = policy::sys_cap(line)?;
+        // Whoever may join a network (Settings) may see which there are, without the location.
+        if cap == Cap::Location && line.split_whitespace().next() == Some("wifi") && self.holds(i, Cap::WifiAdmin) {
+            return None;
+        }
         (!self.may(i, cap)).then(|| alloc::format!("error not allowed (needs {})\n", cap.name()))
     }
 

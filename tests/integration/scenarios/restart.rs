@@ -46,7 +46,7 @@ fn a_setting_of_the_look_persists_across_restart_and_the_agent_reads_it() {
 }
 
 /// Settings › Agent › Installing › Install apps when ready (`fp.agentAutoApps`): unset reads
-/// empty (which Agent treats as on), and Settings' off/on choice persists across a restart.
+/// empty (which Agent treats as off), and Settings' off/on choice persists across a restart.
 #[test]
 fn agent_install_apps_setting_reads_empty_when_unset_and_persists_across_restart() {
     let mut w = World::boot(Image::new().app("settings", "").app("agent", ""));
