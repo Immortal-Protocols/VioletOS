@@ -49,7 +49,8 @@ expect("write own file", 0, lambda: write("/data/probe"))
 expect("write own dotted file", 0, lambda: write("/data/probe.state"))
 expect("read own file", 0, lambda: read("/data/probe"))
 # Another app's files do not exist, and cannot be made or removed.
-for path in ["/data/victim", "/data/victim.keys", "/data/networks", "/data/agent", "/data/.settings", "/data/.grants", "/data/.shield-mode", "/data/.lock"]:
+for path in ["/data/victim", "/data/victim.keys", "/data/networks", "/data/agent", "/data/.settings", "/data/.grants", "/data/.shield-mode", "/data/.lock",
+             "/data/.vault-networks", "/data/.vault-agent", "/data/.vault-wireguard"]:
     expect(f"read {path}", errno.ENOENT, lambda p=path: read(p))
     expect(f"stat {path}", errno.ENOENT, lambda p=path: os.stat(p))
 # Writes look missing too (ENOENT), unless Violet Shield refuses first (EACCES).

@@ -798,3 +798,68 @@ fn live_mount_credential_wire_checks_badges_and_reboot() {
     assert_eq!(saved,sealed);
     assert_eq!(call(&mut b,VAULT_UNWRAP,epoch,Caller::Runtime,Some(&binding),&saved),Some(Ok(key.to_vec())));
 }
+
+/// The system's own secrets (saved Wi-Fi, the Agent's identity, WireGuard)
+/// open whenever the volume does: after a restart nobody unlocked, behind the
+/// lock screen, and whatever the programs' bytes are now. Nothing else can be
+/// named that way, and neither class opens the other's wrapper.
+#[test]
+fn system_secrets_need_the_open_volume_and_nothing_else() {
+    use mount::credential::{Origin,binding::{Binding,SYSTEM},wire::*};
+    use mount::Caller;
+    fn call(b:&mut Boot,op:u32,epoch:u32,who:Caller,binding:&Binding,value:&[u8])->Option<Result<Vec<u8>,i32>> {
+        let n=encode_request(&mut b.win,epoch,op,binding,value).unwrap();
+        if !b.m.serve(&mut b.d,&mut b.win,n,0,who){return None;}
+        let a=answer(&b.win);
+        Some(if a.status!=0{Err(a.status)}else{Ok(b.win[REPLY..REPLY+a.len].to_vec())})
+    }
+    let dev=TestDisk::from_image(vec![0;QEMU*512]);
+    // The runtime's own unlock at boot: Display has confirmed nothing.
+    let boot=||{let (mut b,_)=Boot::new(&dev,None);
+        let n=encode_empty(&mut b.win,VAULT_LOCK).unwrap();
+        assert!(b.m.serve(&mut b.d,&mut b.win,n,0,Caller::Display));b};
+    let mut b=boot();
+    let key=[0x53;32];
+    let mut sealed=Vec::new();
+    for (owner,slot) in SYSTEM {
+        let binding=Binding::system(owner,slot).unwrap();
+        let wrapped=call(&mut b,VAULT_WRAP,0,Caller::Runtime,&binding,&key).unwrap().unwrap();
+        assert_eq!(call(&mut b,VAULT_UNWRAP,0,Caller::Runtime,&binding,&wrapped),Some(Ok(key.to_vec())));
+        for who in [Caller::Display,Caller::Fingerprint] {
+            assert_eq!(call(&mut b,VAULT_UNWRAP,0,who,&binding,&wrapped),None);
+        }
+        sealed.push((binding,wrapped));
+    }
+    let networks=&sealed[0];
+    assert_eq!(call(&mut b,VAULT_UNWRAP,0,Caller::Runtime,&sealed[1].0,&networks.1),Some(Err(-13)),"another secret's wrapper");
+    // The same names as an app's credential: still behind the unlock, and another key.
+    let epoch=b.epoch;
+    let app=Binding::from_runtime("settings",&[0x42;32],Origin::Image,"networks").unwrap();
+    assert_eq!(call(&mut b,VAULT_UNWRAP,epoch,Caller::Runtime,&app,&networks.1),Some(Err(-13)));
+    assert_eq!(b.unlock(None).state,crate::vfsproto::OPEN);
+    assert_eq!(call(&mut b,VAULT_UNWRAP,epoch,Caller::Runtime,&app,&networks.1),Some(Err(-13)));
+    let apps=call(&mut b,VAULT_WRAP,epoch,Caller::Runtime,&app,&key).unwrap().unwrap();
+    assert_eq!(call(&mut b,VAULT_UNWRAP,0,Caller::Runtime,&networks.0,&apps),Some(Err(-13)));
+    // Only the list, with no digest, no epoch, and nothing but wrap and unwrap.
+    assert!(Binding::system("notes","networks").is_err() && Binding::system("settings","identity").is_err());
+    assert!(Binding::from_runtime("settings",&[1;32],Origin::System,"networks").is_err());
+    assert!(Binding::from_runtime("settings",&[0;32],Origin::Image,"networks").is_err());
+    assert!(encode_request(&mut b.win,epoch,VAULT_WRAP,&networks.0,&key).is_err());
+    assert!(encode_request(&mut b.win,0,VAULT_WRAP,&app,&key).is_err());
+    assert!(encode_request(&mut b.win,0,VAULT_VALIDATE,&networks.0,&networks.1).is_err());
+    // A frame changed on its way: another name, or an app's origin without an epoch.
+    let n=encode_request(&mut b.win,0,VAULT_WRAP,&networks.0,&key).unwrap();
+    let frame=b.win[..n].to_vec();
+    let data=crate::vfsproto::HEAD;
+    for (at,byte) in [(data+DIGEST_END,b'x'),(data+1,Origin::Image as u8),(data+4,1)] {
+        let mut changed=frame.clone();changed[at]=byte;
+        assert!(decode(&changed,n).is_err() && !relay_allowed(&changed,n));
+    }
+    assert!(relay_allowed(&frame,n));
+    // After a restart, before anyone unlocks.
+    drop(b);
+    let mut b=boot();
+    for (binding,wrapped) in &sealed {
+        assert_eq!(call(&mut b,VAULT_UNWRAP,0,Caller::Runtime,binding,wrapped),Some(Ok(key.to_vec())));
+    }
+}

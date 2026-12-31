@@ -108,6 +108,38 @@ All of these are on the same eMMC: whoever can write it can
 
 RPMB on this phone's eMMC would hold the counter where none of this reaches. Why it is not used, and what a phone that allows it would need: [hardware root of trust](hardware-root-of-trust.md).
 
+## The system's own secrets
+
+The saved Wi-Fi networks (WPA2 keys, WPA3 and Enterprise passwords, client certificates), the Agent's identity and the WireGuard profile are sealed a second time, inside `/data`, with the credential vault Storage has for apps ([credential_store.rs](../services/storage/credential_store.rs)). [secrets.rs](../runtime/open/secrets.rs) in the Open Runtime does all of it; Settings, the Agent and WireGuard load and save theirs through `violet::secret` ([secret.rs](../apps/lib/violet/src/secret.rs)), and no other program is answered.
+
+| Secret | Now | Before |
+|---|---|---|
+| Wi-Fi networks | `/data/.vault-networks` | `/data/networks` |
+| The Agent's identity | `/data/.vault-agent` | the `seed` line of `/data/agent` (the rest of that file, the paired Mac's public key and names, stays) |
+| WireGuard profile | `/data/.vault-wireguard` | `/data/wireguard.conf` |
+
+Each file is a random 32-byte key wrapped by Storage under a key only Storage has, and the secret sealed with it. What this adds: a copy of the file (a backup, a debugging transfer, a mistake in the path policy) is useless without this phone's Storage. What it does not: the Open Runtime itself can have them opened, and a program that takes over Settings gets the networks.
+
+**Not an app's credential.** An app's wrapper is bound to the bytes of its program and opens only with the app in front of an unlocked screen. These three are bound to the volume and a fixed list of names instead (`Origin::System`, [binding.rs](../services/storage/credential/binding.rs)): otherwise every system update would lose them and Wi-Fi could not rejoin by itself.
+
+**What works before the first unlock.**
+
+- *No passcode:* the volume opens at boot with the root key, so saved Wi-Fi rejoins a few seconds after a restart, and a paired Agent starts, with nobody touching the phone.
+- *A passcode:* `/data` is closed until it is typed, so neither happens before the first unlock. That is as it was: the plain files were behind the same door. Afterwards the phone can be locked again; Wi-Fi still rejoins and the Agent and the VPN keep running, because these secrets do not wait for the screen.
+
+**Moving, and power cuts.** About 20 seconds after boot the runtime moves what is still plain: it writes the sealed file, waits for the commit, reads it back and opens it, and then removes the plain one. One rule makes each step safe: *where there is a plain copy, it is the secret*; the sealed one counts only without it. So a cut before the removal starts over from the plain copy, and one after it finds a sealed copy that was already checked. The blocks the plain file had are freed, not overwritten; they are ciphertext on the disk like everything in `/data`.
+
+**Going back to a system from before this** without joining Wi-Fi or pairing again:
+
+- A system on trial moves nothing until it is kept. If the phone goes back by itself, the older system finds its files untouched.
+- *Settings › Updates › Go back* writes the plain files again, checks them, removes the sealed ones, and only then changes the slot. If it cannot, the phone does not go back and says so.
+- Before flashing an older image to a Moto G Pure over USB: `build/moto-package "open-run=@sys secrets plain"`, and flash when the log says `secrets plain: ok`. The plain files then stay until the next start of this version.
+- Where the phone cannot be asked (a Moto G Play over fastboot): start an image of this version built with `VIOLET_SECRETS_PLAIN=1`, unlock, wait for the log's `is a plain file again` lines (20 seconds), then flash the older one.
+
+What the older system then changes or deletes is what counts when this version comes back, and it is moved again. If an older image was flashed without any of this, the sealed files are still there, and open again when this version returns: until then the phone asks for Wi-Fi and pairing. An older system that makes a new identity or saves a network meanwhile leaves plain files, and those win.
+
+Tests: [secrets.rs](../tests/integration/scenarios/secrets.rs) (the real Storage and file bridge; the power lost around every commit of the move, of going back and of a save, or at each of 1,000 writes with `SECRETS_SWEEP=1`), `mount_tests.rs` for Storage's side, and a line in `make test-system` where the real kernel's Storage takes a plain profile and gives it back.
+
 ## Formatting, and an earlier plaintext `/data`
 
 Storage formats only in these cases, and never because something fails to open:
