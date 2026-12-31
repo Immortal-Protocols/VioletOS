@@ -6,7 +6,7 @@ VioletOS has no cellular radio support. It cannot place or receive calls, send o
 
 ## What exists
 
-- **Phone Internet.** The handset hosts a WPA2 Wi-Fi network. An iPhone running [Violet Relay](../companion/ios/README.md) joins it and relays the handset's TCP connections over its own cellular data through SOCKS5. TLS runs end to end from VioletOS; the iPhone sees only encrypted bytes. See the [relay plan](cellular-relay-plan.md).
+- **Phone Internet.** The handset hosts a WPA2 Wi-Fi network. An iPhone running [Violet Relay](../companion/ios/README.md) joins it and relays the handset's TCP connections over its own cellular data, through an encrypted link that both sides authenticate. TLS runs end to end from VioletOS inside that; for a TLS connection the iPhone sees the host's name and encrypted bytes. See [how it is protected](#how-phone-internet-is-protected) and the [relay plan](cellular-relay-plan.md).
 - **Wi-Fi** as a station: WPA2-Personal on the phone; WPA3-Personal and WPA2/WPA3-Enterprise are host-tested only.
 
 That is all. Data depends on a second phone with its own SIM and plan.
@@ -52,7 +52,7 @@ All of this is read from the stock firmware for this build (S3RHS32.20-42-13-2-3
 
 | | Through the iPhone relay | Native on the Moto |
 |---|---|---|
-| TCP to the Internet | Yes: SOCKS5 CONNECT to Violet Relay on the iPhone over the phone's own WPA2 network; names are looked up on the iPhone; TLS runs end to end from VioletOS | No |
+| TCP to the Internet | Yes: CONNECT requests to Violet Relay on the iPhone, inside an encrypted link on the phone's own WPA2 network; names are looked up on the iPhone; TLS runs end to end from VioletOS | No |
 | UDP (DNS from apps, QUIC, the Agent's direct path) | No: the relay is CONNECT only | No |
 | Calls, SMS, MMS | No | No |
 | Emergency calls and alerts | No | No |
@@ -60,12 +60,28 @@ All of this is read from the stock firmware for this build (S3RHS32.20-42-13-2-3
 
 The relay works only while the iPhone is near, on, running Violet Relay and has cellular data; the iPhone's carrier sees an iPhone's traffic.
 
+## How Phone Internet is protected
+
+Everything comes from one pairing code, made by the handset's random number generator and typed once into Violet Relay: 20 characters, of which the first four name the network and the other 16 are 80 secret bits. The code itself is never sent. [relay_link.c](../targets/moto-g-pure/ip/relay_link.c) and [RelayPairing.swift](../companion/ios/App/RelayPairing.swift) derive the same keys from it.
+
+- **Wi-Fi.** The network, `VioletRelay-XXXX`, is WPA2-Personal (CCMP) with a password derived from the code. The handset hosts no open network, and Violet Relay does not use one that iOS says has no password. It is not WPA3: the handset's access point does not offer it, and iOS lets an app give a password but not choose the security.
+- **Link.** Inside the Wi-Fi, each connection starts with a Noise handshake (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`) keyed by the code, with fresh keys for each connection. There is no proxy password. Someone who gets onto the Wi-Fi without the code can neither use the relay nor read or change what passes.
+- **Reach.** Violet Relay listens and advertises only while the iPhone holds the handset's lease, `192.168.77.2`, and only at that address on its Wi-Fi interface.
+- **Clock.** Radio takes the time from the iPhone over the link only. It refuses one from before VioletOS's own clock at the time Phone Internet was turned on, which is never earlier than the image's build. The time is for Radio's own certificate checks; apps' clock does not come from the iPhone.
+- **Logs.** Violet Relay keeps visited hosts out of its public log and its status file.
+
+**Versions.** VioletOS and Violet Relay must both be new enough for the link (Violet Relay 2.0). With an older one on either side nothing is relayed: Settings on the handset, or Violet Relay on the iPhone, says which to update. Neither falls back to the open network or the password that earlier versions used. A code from an earlier version (12 characters) has to be replaced: Settings shows a new one, and Phone Internet stays off until the iPhone has it.
+
+What remains: a person who learns the code can join and use the relay until a new code is made. The iPhone sees the names of the hosts the handset connects to, and the contents of any connection that does not use TLS.
+
+This has been tested on computers, not yet between a handset and an iPhone.
+
 ## What software can still do
 
 All of it stays inside the relay design:
 
 - Reconnect and status for the relay link.
-- Hardening the pairing between handset and companion ([VSP1](shield-pairing.md) is specified for the Shield's key; the relay's own pairing code is separate).
+- Showing the pairing code as a QR code, so that nobody types it ([VSP1](shield-pairing.md) is specified for the Shield's key; the relay's own pairing code is separate).
 - A data-only modem over USB would still need a USB host stack VioletOS does not have, and would carry the same certification questions as soon as it is built into a product.
 
 ## What must stay true in the product
