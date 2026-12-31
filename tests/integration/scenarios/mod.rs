@@ -16,6 +16,7 @@ mod net;
 mod netbridge;
 mod ota;
 mod policy;
+mod paths;
 mod places;
 mod power;
 mod suspend;
