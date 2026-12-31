@@ -72,12 +72,15 @@ pub trait Backend {
     fn abort(&mut self, spec: &Spec);
 }
 
+pub enum Finish { Committed, Pending }
+
 pub struct Transfer {
     pub spec: Spec,
     next: u32,
     touched: Instant,
     reported: Instant,
     failed: bool,
+    review_started: Option<Instant>,
 }
 impl Transfer {
     pub fn new(spec: Spec, now: Instant) -> Self {
@@ -87,15 +90,26 @@ impl Transfer {
             touched: now,
             reported: now,
             failed: false,
+            review_started: None,
         }
     }
     pub fn expired(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.touched) >= IDLE_TIMEOUT
+        match self.review_started {
+            // Match the trusted installer's review lifetime. Retries never extend it.
+            Some(start) => now.saturating_duration_since(start) >= Duration::from_secs(120),
+            None => now.saturating_duration_since(self.touched) >= IDLE_TIMEOUT,
+        }
+    }
+    pub fn reviewing(&self) -> bool {
+        self.review_started.is_some()
+    }
+    pub fn review_due(&self, now: Instant) -> bool {
+        self.reviewing() && now.saturating_duration_since(self.reported) >= Duration::from_secs(1)
     }
     /// Reannounce durable progress if the peer stopped sending. A progress
     /// retry never extends the deadline, acknowledges new bytes or commits.
     pub fn progress_retry(&mut self, now: Instant) -> Option<u32> {
-        if self.failed || self.expired(now) || now.saturating_duration_since(self.reported) < PROGRESS_RETRY {
+        if self.reviewing() || self.failed || self.expired(now) || now.saturating_duration_since(self.reported) < PROGRESS_RETRY {
             return None;
         }
         self.reported = now;
@@ -139,20 +153,27 @@ impl Transfer {
         result
     }
     pub fn finish(
-        mut self,
+        &mut self,
         now: Instant,
         backend: &mut dyn Backend,
-    ) -> Result<Spec, (Spec, String)> {
+    ) -> Result<Finish, String> {
         let result = if self.failed || self.expired(now) || self.next != self.spec.size {
             Err("bundle transfer is incomplete or expired".into())
         } else {
             backend.finish(&self.spec)
         };
         if let Err(why) = result {
+            if why == "install approval pending" {
+                // Runtime retained the verified upload. Only retry the same finish,
+                // never replay bytes or publish a receipt before Display approves.
+                self.review_started.get_or_insert(now);
+                self.reported = now;
+                return Ok(Finish::Pending);
+            }
             self.abort(backend);
-            return Err((self.spec, why));
+            return Err(why);
         }
-        Ok(self.spec)
+        Ok(Finish::Committed)
     }
     pub fn abort(&mut self, backend: &mut dyn Backend) {
         if !self.failed {

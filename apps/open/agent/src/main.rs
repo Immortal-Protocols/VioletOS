@@ -1667,11 +1667,21 @@ impl Agent {
         if v["encoding"] != "vbdl1" { return; }
         // A delayed/stale completion cannot finish another request or a legacy transfer.
         if !self.bundle_install.as_ref().is_some_and(|i| i.spec.matches(v["name"].as_str().unwrap_or(""), v["request"].as_str().unwrap_or(""))) { return; }
-        let transfer = self.bundle_install.take().unwrap();
+        if !self.bundle_install.as_ref().unwrap().reviewing() {
+            self.try_bundle_commit(Instant::now());
+        }
+    }
+
+    fn try_bundle_commit(&mut self, now: Instant) {
+        let Some(mut transfer) = self.bundle_install.take() else { return };
         let mut backend = RuntimeBundle { stage: &self.bundle_stage_path, sys: &mut *self.sys_hook };
-        match transfer.finish(Instant::now(), &mut backend) {
-            Ok(spec) => self.bundle_install_result(spec, Ok(())),
-            Err((spec, error)) => self.bundle_install_result(spec, Err(error)),
+        match transfer.finish(now, &mut backend) {
+            Ok(bundle_install::Finish::Pending) => {
+                self.status = format!("Waiting for approval of {}", transfer.spec.title);
+                self.bundle_install = Some(transfer);
+            }
+            Ok(bundle_install::Finish::Committed) => self.bundle_install_result(transfer.spec, Ok(())),
+            Err(error) => self.bundle_install_result(transfer.spec, Err(error)),
         }
     }
 
@@ -1685,7 +1695,10 @@ impl Agent {
 
     fn poll_bundle_install(&mut self, now: Instant) {
         if self.bundle_install.as_ref().is_some_and(|i| i.expired(now)) {
-            self.abort_bundle_install("bundle transfer timed out", true);
+            let reviewing = self.bundle_install.as_ref().unwrap().reviewing();
+            self.abort_bundle_install(if reviewing { "install approval expired" } else { "bundle transfer timed out" }, true);
+        } else if self.bundle_install.as_ref().is_some_and(|i| i.review_due(now)) {
+            self.try_bundle_commit(now);
         } else if let Some(transfer) = self.bundle_install.as_mut() {
             if let Some(offset) = transfer.progress_retry(now) {
                 println!("agent: retry bundle progress {} at {offset}", transfer.spec.name);
