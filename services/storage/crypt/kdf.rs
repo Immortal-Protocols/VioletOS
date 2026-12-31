@@ -11,7 +11,8 @@
 //!   since December 2026: memory-hard, so a guess costs whoever makes it
 //!   `ARGON2_MIB` of memory filled `passes` times, not only processor time.
 //!   The memory is a fixed region the supervisor maps into Display alone
-//!   (`ARGON2_MIB`, the same on both phones' AArch64 builds); the passes are
+//!   (`ARGON2_MIB`, the same on both phones' AArch64 builds; the 32-bit
+//!   builds have none and set PBKDF2); the passes are
 //!   timed on the device when a passcode is set (`passes_for`), about a
 //!   second's worth, never fewer than MIN_PASSES.
 //! - **PBKDF2-HMAC-SHA-256** (RFC 8018), one 32-byte block: what earlier
@@ -72,17 +73,16 @@ impl Cost {
 
 /// The memory every passcode set on the phone gets, in MiB: the region the
 /// supervisor maps into Display (supervisor.c DISPLAY_KDF_BYTES) on both
-/// phones' AArch64 builds and QEMU's; the 32-bit builds map less
-/// (ARGON2_MIB_32) and so set passcodes with less. A passcode set with more
-/// memory than a build has cannot be checked there (`Job::start` says so):
-/// the lock screen says so and the phone opens again on a build with it.
+/// phones' AArch64 builds and QEMU's. The 32-bit builds (the test and legacy
+/// system) map none: their kernels' RAM has no 16 MiB to spare, so they set
+/// PBKDF2 as before, and cannot check an Argon2id passcode (`Job::start`
+/// says so; the lock screen says so and the 64-bit system opens it).
 pub const ARGON2_MIB: u32 = 16;
-pub const ARGON2_MIB_32: u32 = 8;
 /// This build's memory for Argon2id.
 #[cfg(not(target_pointer_width = "32"))]
 pub const BUILD_MIB: u32 = ARGON2_MIB;
 #[cfg(target_pointer_width = "32")]
-pub const BUILD_MIB: u32 = ARGON2_MIB_32;
+pub const BUILD_MIB: u32 = 0;
 /// The fewest passes over that memory a new passcode gets, however fast
 /// the clock says the device is (RFC 9106's second recommended option has
 /// three, over 64 MiB).
@@ -106,7 +106,7 @@ pub fn passes_for(ns: u64, mib: u32) -> u32 {
 
 /// Whether a passcode kept with `stored` should be moved, at its next
 /// unlock, to `to` (what this build sets): from PBKDF2 to Argon2id, or from
-/// Argon2id over less memory to more (a passcode set on a 32-bit build).
+/// Argon2id over less memory to more (should a build ever set less).
 /// The passes are not compared: they are a device's second, timed when the
 /// passcode was set.
 pub fn should_upgrade(stored: Cost, to: Cost) -> bool {

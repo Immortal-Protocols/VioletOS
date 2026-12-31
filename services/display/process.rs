@@ -2165,11 +2165,21 @@ impl server::Board for Board {
     fn owner_os(&mut self, m: Message) -> Message {
         m.call(SLOT_STORAGE)
     }
+    #[cfg(target_arch = "aarch64")]
     fn kdf_iterations(&mut self) -> u32 {
         // Never asked: this board lends Argon2id its memory. 0 is no cost a
         // key block takes, so nothing could be set with it.
         0
     }
+    /// The 32-bit system: no memory for Argon2id (supervisor.c), so PBKDF2
+    /// as before, timed for a second.
+    #[cfg(not(target_arch = "aarch64"))]
+    fn kdf_iterations(&mut self) -> u32 {
+        let t = self.now_ns();
+        let _ = trusted::kdf::pbkdf2(b"calibrate", &[0x5a; 16], trusted::kdf::PROBE);
+        trusted::kdf::iterations_for(self.now_ns() - t)
+    }
+    #[cfg(target_arch = "aarch64")]
     fn kdf_memory(&mut self) -> Option<&'static mut [trusted::argon2::Block]> {
         use core::sync::atomic::{AtomicBool, Ordering};
         static LENT: AtomicBool = AtomicBool::new(false);

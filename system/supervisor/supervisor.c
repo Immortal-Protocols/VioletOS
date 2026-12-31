@@ -1489,19 +1489,15 @@ static seL4_CPtr spare_ram(unsigned type, unsigned bits) {
 }
 // Argon2id's memory for the passcode (services/storage/crypt/kdf.rs
 // BUILD_MIB; services/display/process.rs KDF_MEMORY; mapped where Display is
-// set up): 16 MiB on AArch64, 8 MiB
-// on AArch32, mapped read-write and never executable into Display and nothing
-// else, from the kernel's RAM, which the kernel zeroes as it makes the frames.
+// set up): 16 MiB, AArch64 only (the 32-bit kernels' RAM has no 16 MiB to
+// spare, and their Display sets PBKDF2 as before), mapped read-write and
+// never executable into Display and nothing else, from the kernel's RAM,
+// which the kernel zeroes as it makes the frames.
 // Display fills it to check a passcode and zeroes it after. A board that
 // cannot spare it stops here: Display without it could neither set a
 // passcode nor check one, and a phone that does not boot falls back to its
 // other slot, where one that boots locked would not.
-enum { DISPLAY_KDF_VA = 0x10000000,
-#if VM_AARCH64
-       DISPLAY_KDF_BITS = 21, DISPLAY_KDF_TYPE = seL4_ARM_LargePageObject, DISPLAY_KDF_BYTES = 16u << 20 };
-#else
-       DISPLAY_KDF_BITS = 20, DISPLAY_KDF_TYPE = seL4_ARM_SectionObject, DISPLAY_KDF_BYTES = 8u << 20 };
-#endif
+enum { DISPLAY_KDF_VA = 0x10000000, DISPLAY_KDF_BITS = 21, DISPLAY_KDF_BYTES = 16u << 20 };
 #ifdef VIOLET_MOTO
 #if VM_AARCH64
 // 1 MiB is no frame size on AArch64: a section is 256 pages in consecutive
@@ -2734,12 +2730,6 @@ static void wire(void) {
     for (unsigned off = 0; off < 0x01000000; off += 0x00200000) {
       seL4_CPtr kdf_frame = create(ram, seL4_ARM_LargePageObject);
       map_shared(kdf_frame, d, 0x10000000 + off, seL4_AllRights);
-    }
-#else
-    for (unsigned off = 0; off < DISPLAY_KDF_BYTES; off += 1u << DISPLAY_KDF_BITS) {
-      // A section needs no page table (map_shared would make one there).
-      check(seL4_ARM_Page_Map(create(ram, DISPLAY_KDF_TYPE), d->pd, DISPLAY_KDF_VA + off, seL4_AllRights,
-                              seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));
     }
 #endif
     check(seL4_TCB_SetPriority(d->thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
