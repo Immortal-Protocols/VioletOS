@@ -911,16 +911,18 @@ impl Runtime {
     }
 
     pub fn system(&mut self, i: usize, line: &str) -> String {
+        // device.rs `system`: the line's words, split once.
+        let Some(cmd) = super::sysui::Command::parse(line) else { return String::from(super::sysui::NO_WORD) };
         // The capability each command needs (policy.rs `sys_cap`).
-        if let Some(refused) = self.sys_refused_line(i, line) {
+        if let Some(refused) = self.sys_refused(i, &cmd) {
             return refused;
         }
         // Who may give it, in front or not, locked or not (sysui.rs `may`).
-        if let Err(refused) = self.ui_may(i, line) {
+        if let Err(refused) = self.ui_may(i, &cmd) {
             return String::from(refused);
         }
-        let mut words = line.split_whitespace();
-        let verb = words.next().unwrap_or("");
+        let mut words = cmd.words();
+        let verb = cmd.verb;
         match verb {
             "home" => {
                 if self.foreground == Some(i) {

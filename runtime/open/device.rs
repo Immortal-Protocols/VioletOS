@@ -2597,16 +2597,19 @@ impl Runtime {
 
     /// A command written to /dev/violet/sys. Answers are read back from it.
     pub fn system(&mut self, i: usize, line: &str) -> String {
+        // The line's words, split here and nowhere after: the rules and the arms below read the same ones (sysui.rs `Command`).
+        let Some(cmd) = super::sysui::Command::parse(line) else { return String::from(super::sysui::NO_WORD) };
         // The capability each command needs (policy.rs `sys_cap`).
-        if let Some(refused) = self.sys_refused_line(i, line) {
+        if let Some(refused) = self.sys_refused(i, &cmd) {
             return refused;
         }
         // Who may give it, in front or not, locked or not (trusted_ui.rs, sysui.rs `may`).
-        if let Err(refused) = self.ui_may(i, line) {
-            return String::from(refused);
-        }
-        let mut words = line.split_whitespace();
-        match words.next() {
+        let _permit = match self.ui_may(i, &cmd) {
+            Ok(permit) => permit,
+            Err(refused) => return String::from(refused),
+        };
+        let mut words = cmd.words();
+        match Some(cmd.verb) {
             // Back to the Home app (or, without one, the classic launcher).
             Some("home") => {
                 // set_foreground: the app leaving hears FOCUS_LOST and its grace counts from now.
@@ -2653,7 +2656,7 @@ impl Runtime {
             // The list of every program in /apps.
             // "power off" and "power reboot" (power.rs); plain "power" is Power's state
             // (powerctl.rs, below).
-            Some("power") if matches!(line.split_whitespace().nth(1), Some("off" | "reboot")) => self.power_command(i, &mut words),
+            Some("power") if matches!(cmd.arg, Some("off" | "reboot")) => self.power_command(i, &mut words),
             Some("location") if words.next().is_none() && self.foreground == Some(i) && self.focused && !super::trusted_ui::covers() => self.location.read(i, sys::now_ns()),
             Some("location") => String::from("unavailable\n"),
             // What the phone is (Settings › About › Device).
@@ -2939,7 +2942,7 @@ impl Runtime {
                 answer
             }
             // (deleting and taking it back: what the App Store and My Violet do as well)
-            Some("install-app") if matches!(line.split_whitespace().nth(1), Some(".remove" | ".undo" | ".clear")) => {
+            Some("install-app") if matches!(cmd.arg, Some(".remove" | ".undo" | ".clear")) => {
                 removed_line(self.sys_remove_app(i, &mut words))
             }
             Some("install-app") => {

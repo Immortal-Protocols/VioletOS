@@ -571,7 +571,7 @@ fn authorized_usb_taps_never_start_a_cooldown() {
     assert!(Cable.touch(360, 800, true) && Cable.touch(360, 800, false));
     w.settle();
     for line in ["update hand", "update manifest", "update keep", "update back", "incident read"] {
-        assert_eq!(w.rt.ui_may(settings, line), Ok(()), "{line}");
+        assert_eq!(w.rt.ui_may_line(settings, line), Ok(()), "{line}");
     }
     assert!(w.app(settings).sys("usb").ends_with("wait=0"));
     assert_eq!(w.app(settings).sys("set agent.offer app|ready|0|Fake"), "error not allowed");
@@ -582,7 +582,7 @@ fn authorized_usb_taps_never_start_a_cooldown() {
         assert_eq!(w.app(home).sys(&format!("set agent.cmd home1:{verb}")), "ok");
     }
     trusted_ui::with(|s| s.usb = true);
-    assert!(w.rt.ui_may(home, "set agent.cmd home1:offer_accept").is_err());
+    assert!(w.rt.ui_may_line(home, "set agent.cmd home1:offer_accept").is_err());
     trusted_ui::with(|s| s.usb = false);
     w.front(Some(settings));
     assert_eq!(w.app(settings).sys("usb off"), "ok");
