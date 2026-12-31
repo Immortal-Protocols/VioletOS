@@ -248,12 +248,12 @@ pub fn request_with(op: u32, key: u32, value: u32, arg: u32) -> Message {
     if matches!(key, POWER | POWER_KEY) {
         key_settle();
     }
-    let r = Message::new(op, key, value).with_arg(arg).call(sys::SLOT_RUNTIME);
+    let r = services::call(services::Service::Runtime, Message::new(op, key, value).with_arg(arg));
     if r.op != OK {
         return Message::error(r.op);
     }
     loop {
-        let p = Message::new(POLL, 0, r.value).call(sys::SLOT_RUNTIME);
+        let p = services::call(services::Service::Runtime, Message::new(POLL, 0, r.value));
         if p.op != BUSY {
             return p;
         }
@@ -270,7 +270,7 @@ static mut KEY_ANSWER: Option<Message> = None;
 /// Ask Power for the power key without waiting (the ticket is kept).
 fn key_ask() -> Result<(), u32> {
     key_settle();
-    let r = Message::new(GET, POWER_KEY, 0).call(sys::SLOT_RUNTIME);
+    let r = services::call(services::Service::Runtime, Message::new(GET, POWER_KEY, 0));
     if r.op != OK {
         return Err(r.op);
     }
@@ -287,7 +287,7 @@ fn key_answer() -> Option<Message> {
         return Some(a);
     }
     let ticket = unsafe { *core::ptr::addr_of!(KEY_TICKET) }?;
-    let p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
+    let p = services::call(services::Service::Runtime, Message::new(POLL, 0, ticket));
     if p.op == BUSY {
         return None;
     }
@@ -299,7 +299,7 @@ fn key_answer() -> Option<Message> {
 fn key_settle() {
     let Some(ticket) = (unsafe { (*core::ptr::addr_of_mut!(KEY_TICKET)).take() }) else { return };
     let p = loop {
-        let p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
+        let p = services::call(services::Service::Runtime, Message::new(POLL, 0, ticket));
         if p.op != BUSY {
             break p;
         }
