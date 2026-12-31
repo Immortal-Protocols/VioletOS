@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import store_index as idx
+import store_updates as updates
 
 
 def signing_key(kind, directory):
@@ -69,6 +70,109 @@ class IndexTests(unittest.TestCase):
 
     def generate(self, previous=None, verdicts=None):
         return idx.generate(previous, 120, verdicts or self.verdicts(), directory=self.keys, api=self.api, read=self.read)
+
+    def test_release_check_one_query_filters_stale_or_unsuitable_candidates(self):
+        release = dict(databaseId=801, publishedAt="1970-01-01T00:16:30Z", isDraft=False,
+                       isPrerelease=False, releaseAssets=dict(nodes=[dict(name="tiny.ELF")]))
+        def row(**changes):
+            return dict(databaseId=100, owner=dict(databaseId=130), latestRelease=dict(release, **changes))
+
+        nodes = [row(), row(isDraft=True), row(isPrerelease=True), row(releaseAssets=dict(nodes=[])),
+                 row(publishedAt="1970-01-01T00:01:40Z"), row(publishedAt="1970-01-01T00:16:41Z"),
+                 dict(latestRelease=None)]
+        data = dict(data=dict(search=dict(nodes=nodes)))
+        with patch.dict(updates.os.environ, GH_TOKEN="synthetic"), patch.object(updates, "urlopen") as send:
+            response = send.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = json.dumps(data).encode()
+            self.assertEqual(updates.recent(1000), [(100, 130, 801)])
+            send.assert_called_once()
+            request = send.call_args.args[0]
+            self.assertEqual(request.full_url, "https://api.github.com/graphql")
+            self.assertEqual(json.loads(request.data), {"query": updates.QUERY})
+        with self.assertRaises(ValueError):
+            updates.candidates(dict(data, errors=[{}]), 1000)
+
+    def update_api(self, calls, **fields):
+        def api(url):
+            calls.append(url)
+            self.assertNotIn("/search/", url)
+            if "/releases?" in url:
+                rows, more = self.api(url)
+                rows[0]["id"] += 1
+                rows[0]["tag_name"] = "v2"
+                return rows, more
+            item = next(r for r in self.repos if url == f"{idx.API}/repositories/{r['id']}")
+            return dict(item, visibility="public", fork=False, topics=["violetos"]) | fields, False
+        return api
+
+    def test_release_check_updates_only_requested_rows_without_renewal(self):
+        _, body, sig = self.site_fixture()
+        old = json.loads(body)
+        self.repos.append(repo(300, "new"))
+        calls = []
+        site = self.keys / "updated"
+        missions = dict(schema_version="2.0.0", repo="Immortal-Protocols/VioletOS",
+                        generated_at="1970-01-01T00:00:00Z", count=0, missions=[])
+        hints = [(100, 130, 801), (100, 130, 801), (200, 230, 900), (300, 330, 1001)]
+        with patch.object(idx, "bounded", side_effect=[body, sig, json.dumps(missions).encode()]):
+            self.assertTrue(updates.build(site, 180, keys=self.keys, search=lambda _: hints,
+                                          api=self.update_api(calls), read=self.read))
+        self.assertEqual(calls, [idx.API + suffix for rid in (100, 300)
+                                 for suffix in (f"/repositories/{rid}", f"/repositories/{rid}/releases?per_page={8 if rid == 100 else 100}")])
+        idx.sign(site, self.signer, self.keys)
+        with patch.object(idx, "bounded", side_effect=[(site / name).read_bytes()
+                          for name in ("store-index.json", "store-index.json.sig")]):
+            result = idx.previous(directory=self.keys)
+        self.assertEqual(result["apps"][1], old["apps"][1])
+        self.assertEqual(result["apps"][0]["statistics"], old["apps"][0]["statistics"])
+        self.assertEqual(result["apps"][0]["releases"][0]["tag"], "v2")
+        self.assertEqual(result["names"], dict(old["names"], **{"300": "pixelstudio3"}))
+        self.assertEqual(result["verdicts"], old["verdicts"])
+        self.assertEqual(result["expires"], old["expires"])
+        self.assertEqual(result["sequence"], old["sequence"] + 1)
+        self.assertEqual(json.loads((site / "missions.json").read_bytes()), missions)
+
+    def test_release_check_skips_idle_duplicate_or_invalid_hints(self):
+        _, body, sig = self.site_fixture()
+        old = json.loads(body)
+        decisions = json.loads((self.keys / "verdicts.json").read_text())
+        site = self.keys / "idle"
+        with patch.object(idx, "bounded", side_effect=AssertionError("no Pages reads")):
+            self.assertFalse(updates.build(site, 180, search=lambda _: []))
+        with patch.object(idx, "bounded", side_effect=[body, sig]) as get:
+            self.assertFalse(updates.build(site, 180, keys=self.keys, search=lambda _: [(100, 130, 800)],
+                                           api=lambda _: self.fail("already published")))
+            self.assertEqual(get.call_count, 2)
+        self.assertFalse(site.exists())
+        for fields in [dict(id=777), dict(owner=dict(id=999)), dict(private=True), dict(visibility="private"),
+                       dict(fork=True), dict(topics=[])]:
+            calls = []
+            self.assertIsNone(updates.refresh(old, 180, [(100, 130, 801)], decisions, keys=self.keys,
+                                              api=self.update_api(calls, **fields)))
+            self.assertEqual(len(calls), 1)
+        self.assertIsNone(updates.refresh(old, 180, [(100, 130, 999)], decisions, keys=self.keys,
+                                          api=self.update_api([]), read=self.read))
+        for now, verdicts in [(old["expires"], decisions), (180, dict(decisions, sequence=2))]:
+            with self.assertRaises(ValueError):
+                updates.refresh(old, now, [(100, 130, 801)], verdicts, keys=self.keys, api=self.fail)
+
+    def test_release_check_limits_work_before_attempting_untrusted_repositories(self):
+        old = self.generate()
+        calls = []
+        def down(url):
+            calls.append(url)
+            raise OSError()
+        hints = [(i, 50, i) for i in range(1, 20)] + [(i, i, i) for i in range(20, 90)]
+        self.assertIsNone(updates.refresh(old, 180, hints, dict(sequence=1, reviewed=[], revoked=[]),
+                                          keys=self.keys, api=down))
+        self.assertEqual(calls, [f"{idx.API}/repositories/{i}" for i in [1, 2, 20, 21, 22, 23]])
+        read = updates.limited(lambda: True, 1, float("inf"))
+        self.assertTrue(read())
+        with self.assertRaises(updates.Deferred):
+            read()
+        with self.assertRaises(updates.Deferred):
+            updates.limited(self.fail, 1, 0)()
 
     def test_names_digest_cache_and_tombstones(self):
         first = self.generate()

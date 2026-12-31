@@ -531,8 +531,9 @@ pub mod fp {
         unsafe { STATE_PAGE.add(i).read_volatile() }
     }
 
+    /// The Moto G Pure has no sensor: a constant there, so none of this is in its image.
     pub fn present(mapped: bool) -> bool {
-        mapped && get(0) == MAGIC
+        !cfg!(moto_board) && mapped && get(0) == MAGIC
     }
 
     pub fn touch_seq() -> u32 {
@@ -637,6 +638,9 @@ pub mod fp {
     }
 
     pub fn command(line: &str) -> String {
+        if cfg!(moto_board) {
+            return String::new(); // (nobody can have it open: `present`)
+        }
         let mut w = line.split_whitespace();
         match (w.next(), w.next()) {
             (Some("status"), None) => status_line(),
@@ -3364,7 +3368,7 @@ impl Runtime {
                 let admin = self.holds(i, Cap::WifiAdmin);
                 if admin && words.clone().eq(["saved"]) {
                     // (is there a network it knows: the key at the top edge leads to Settings without one)
-                    return String::from(if self.fs.with(super::wifi::SAVED, |d| !d.trim_ascii().is_empty()).unwrap_or(false) { "1\n" } else { "0\n" });
+                    return String::from(if super::secrets::any(&self.fs, &super::secrets::NETWORKS) { "1\n" } else { "0\n" });
                 }
                 self.wifi.command(admin, &mut words)
             }

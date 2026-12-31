@@ -1,4 +1,5 @@
 //! Rasterize the protected status bar using the same design tokens as Home.
+use super::packed::{self, packed};
 use super::{Hardware, Pen, VoiceRender, BAND_H, W};
 #[allow(dead_code)]
 #[path = "../../apps/lib/violet/src/faceplate/tokens.rs"]
@@ -28,7 +29,11 @@ pub const DOTS_ACCENT: u32 = colors::ACCENT;
 
 /// tools/build_faceplate_band.py: a 60-byte header, then the figures and the colon, the Wi-Fi sign, the words "LTE" and
 /// "No SIM", the bolt, and the figures of the charge (see the tool for the layout).
+/// `ATLAS` is for what is known at compile time; what is drawn is read from `atlas()`.
 const ATLAS: &[u8] = include_bytes!("faceplate-band.alpha");
+fn atlas() -> &'static [u8] {
+    packed!("faceplate-band.alpha")
+}
 const SCALE: f32 = tokens::device::HANDSET.scale;
 const INSET: u32 = (tokens::layout::INSET * SCALE) as u32;
 const GAP: u32 = (tokens::space::S8 * SCALE) as u32;
@@ -42,6 +47,15 @@ const MIDDLE: u32 = GAP + LOWER + 16;
 const fn byte(i: usize) -> usize {
     ATLAS[i] as usize
 }
+/// `N` of them from `i` on. (Whatever is drawn reads such a table: `ATLAS[i]` while drawing would keep all of it in the service.)
+const fn halves<const N: usize>(i: usize) -> [u32; N] {
+    let (mut out, mut k) = ([0; N], 0);
+    while k < N {
+        out[k] = half(i + 2 * k);
+        k += 1;
+    }
+    out
+}
 const fn half(i: usize) -> u32 {
     ATLAS[i] as u32 | (ATLAS[i + 1] as u32) << 8
 }
@@ -51,7 +65,8 @@ const _: () = assert!(ATLAS[0] == b'F' && ATLAS[1] == b'B' && ATLAS[2] == b'A' &
 const TYPE_W: usize = byte(4);
 const TYPE_H: usize = byte(5);
 const fn advance(c: usize) -> u32 {
-    half(16 + 2 * c)
+    const EACH: [u32; 11] = halves(16);
+    EACH[c]
 }
 /// Wi-Fi; the words (their strips end where their advance ends, "LTE"'s in sixteenths); the bolt, which is not how much of a pixel it covers but how far that lies from its outline; the figures in the charge.
 const WIFI_W: usize = byte(6);
@@ -64,7 +79,8 @@ const SMALL_W: usize = byte(12);
 const SMALL_H: usize = byte(13);
 const LTE_ADV: u32 = half(14);
 const fn small_advance(c: usize) -> u32 {
-    half(38 + 2 * c)
+    const EACH: [u32; 11] = halves(38);
+    EACH[c]
 }
 const TYPE_AT: usize = 60;
 const WIFI_AT: usize = TYPE_AT + 11 * TYPE_W * TYPE_H;
@@ -184,13 +200,14 @@ fn blend(under: u32, ink: u32, a: u32) -> u32 {
 /// The atlas cell at `at` (w x h) laid over what is under it in `ink` at `share` (of 256), its
 /// first row at screen row y and its first column at x, as far as the pen's clip lets it.
 fn glyph_over(p: &mut Pen<impl Hardware>, at: usize, w: usize, h: usize, x: u32, y: u32, ink: u32, share: u32) {
+    let cells = atlas();
     let (y0, y1) = (y.max(p.clip.y0), (y + h as u32).min(p.clip.y1));
     for sy in y0..y1 {
         let row = at + (sy - y) as usize * w;
         let Some((first, d)) = p.span(sy, x, x + w as u32) else { continue };
         let skip = (first - x) as usize;
         for (i, px) in d.iter_mut().enumerate() {
-            let a = ATLAS.get(row + skip + i).copied().unwrap_or(0) as u32 * share >> 8;
+            let a = cells.get(row + skip + i).copied().unwrap_or(0) as u32 * share >> 8;
             if a != 0 {
                 *px = blend(*px, ink, a);
             }
@@ -406,6 +423,7 @@ fn round_cover(x: f32, y: f32, w: f32, h: f32, rl: f32, rr: f32, cx: f32, cy: f3
 
 /// The charge: its body full in the ink as far as it goes (a low one in the same ink: "I don't like red design for low battery", 28 December), the rest of it there but not lit, and in it, in the other ink, its figure; or while it charges the bolt, in the same ink as the body, and what is cut out round that.
 fn charge(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, status: u32) {
+    let cells = atlas();
     let both = status & (ST_CHARGING | ST_BOTH) == ST_CHARGING | ST_BOTH;
     let charging = status & ST_CHARGING != 0 && !both;
     let (at, wide) = (CHARGE_AT, CHARGE.0);
@@ -422,7 +440,7 @@ fn charge(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, status: u32) {
             let mut body = round_cover(x, y, w, h, CHARGE_ROUND, CHARGE_ROUND, cx, cy);
             // (how far from the bolt's outline: beside its cell there is nothing of it, and nothing cut)
             let (bx, by) = (col.wrapping_sub(at + (wide - BOLT_W as u32) / 2) as usize, (py + over - top) as usize);
-            let away = if charging && bx < BOLT_W { (ATLAS[BOLT_AT + by * BOLT_W + bx] as f32 - 128.0) / 32.0 } else { 99.0 };
+            let away = if charging && bx < BOLT_W { (cells[BOLT_AT + by * BOLT_W + bx] as f32 - 128.0) / 32.0 } else { 99.0 };
             body *= (away - BOLT_GAP + 0.5).clamp(0.0, 1.0);
             let lit = (full - col as f32).clamp(0.0, 1.0);
             *px = mix(mix(mix(*px, ink, body * (1.0 - lit) * EMPTY), ink, body * lit), ink, (0.5 - away).clamp(0.0, 1.0));
@@ -445,7 +463,7 @@ fn charge(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, status: u32) {
         // (half as large as the one over the middle: every second place of its cell)
         for y in 0..BOLT_H as u32 / 2 {
             for x in 0..BOLT_W as u32 / 2 {
-                let away = (ATLAS[BOLT_AT + (2 * y as usize + 1) * BOLT_W + 2 * x as usize + 1] as f32 - 128.0) / 64.0;
+                let away = (cells[BOLT_AT + (2 * y as usize + 1) * BOLT_W + 2 * x as usize + 1] as f32 - 128.0) / 64.0;
                 self::over(p, (pen / 16 + x) as i32, (MIDDLE - BOLT_H as u32 / 4 + y) as i32, other & 0x00ff_ffff, (0.5 - away).clamp(0.0, 1.0));
             }
         }
@@ -752,7 +770,7 @@ fn word(p: &mut Pen<impl Hardware>, index: usize, width: u32, x: i32, y: i32, in
     let base = WORDS_AT + index * WORD_STRIP * 32;
     for row in 0..32usize {
         for col in 0..width as usize {
-            let a = ATLAS.get(base + row * WORD_STRIP + col).copied().unwrap_or(0);
+            let a = atlas().get(base + row * WORD_STRIP + col).copied().unwrap_or(0);
             if a != 0 {
                 over(p, x + col as i32, y + row as i32, ink, a as f32 / 255.0);
             }
@@ -1450,8 +1468,6 @@ mod night_light {
     }
 }
 
-const TIP_TEXT: &[u8] = include_bytes!("lock-tip.alpha");
-
 pub fn tip_moving(ns: u64, reduced: bool) -> bool {
     !reduced && (ns < 360_000_000 || (3_700_000_000..4_000_000_000).contains(&ns))
 }
@@ -1480,11 +1496,12 @@ pub fn lock_tip(p: &mut Pen<impl Hardware>, frame: u16, top: Option<bool>) {
         Some(false) => (droplet::KEY_Y * 2.) as u32 - 36,
         None => 0,
     };
+    let text: &[u8] = packed!("lock-tip.alpha");
     let mut at = 0;
     for i in 0..3 {
-        let w = u16::from_le_bytes([TIP_TEXT[at], TIP_TEXT[at + 1]]) as u32;
+        let w = u16::from_le_bytes([text[at], text[at + 1]]) as u32;
         at += 2;
-        let mask = &TIP_TEXT[at..at + (w * 18) as usize];
+        let mask = &text[at..at + (w * 18) as usize];
         at += mask.len();
         if i != 2 && i != frame >> 8 { continue; }
         let x0 = if top == Some(false) { W - 352 } else { (W - w) / 2 };

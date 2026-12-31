@@ -1,5 +1,5 @@
 #!/bin/python3
-import subprocess,os,json,time
+import subprocess,json,time
 root='/data/ctest'
 source='extern void _exit(int);\nstatic long value(long x){return x*x+12;}\nvoid _start(void){_exit(value(5));}\n'
 with open(root+'.c','w') as f:f.write(source)

@@ -20,6 +20,7 @@ mod places;
 mod power;
 mod suspend;
 mod restart;
+mod secrets;
 mod screen_share;
 mod shield;
 mod swap;

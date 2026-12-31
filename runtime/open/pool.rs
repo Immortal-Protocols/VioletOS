@@ -173,14 +173,11 @@ impl Pool {
     }
     /// The process manager's pool (system/procmgr/process.rs): the pages
     /// are cut and mapped already, their capabilities from `first_slot` on;
-    /// the first `kept` are not the apps' (the heaps).
-    pub fn from_cut(first_slot: u32, kept: usize) -> Pool {
-        Self::from_cut_without(first_slot, kept, &[])
-    }
-    /// `from_cut`, without the page ranges `absent` ([start, end) indices):
-    /// pool pieces the supervisor did not give (on the 64-bit handset, one a
-    /// reservation touched on this unit), which have no pages. They are
-    /// never free, so never handed out, and not counted.
+    /// the first `kept` are not the apps' (the heaps). The page ranges
+    /// `absent` ([start, end) indices) are pool pieces the supervisor did
+    /// not give (on the 64-bit handset, one a reservation touched on this
+    /// unit), which have no pages. They are never free, so never handed
+    /// out, and not counted.
     pub fn from_cut_without(first_slot: u32, kept: usize, absent: &[(u32, u32)]) -> Pool {
         let gone = |i: u32| absent.iter().any(|&(lo, hi)| (lo..hi).contains(&i));
         let free: alloc::vec::Vec<u32> = (kept as u32..POOL_PAGES as u32).rev().filter(|&i| !gone(i)).collect();

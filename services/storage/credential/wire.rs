@@ -24,6 +24,16 @@ fn payload_size(op: u32) -> Option<usize> {
         _ => None,
     }
 }
+/// Whether `epoch` and `op` fit the binding. An app's request names the mount
+/// it was authorized on. The system's own names none (0): it is not tied to
+/// an unlock, and a wrapper from another volume does not open anyway.
+fn fits(binding: &Binding, epoch: u32, op: u32) -> bool {
+    if binding.origin() == Origin::System {
+        epoch == 0 && matches!(op, VAULT_WRAP | VAULT_UNWRAP)
+    } else {
+        epoch != 0
+    }
+}
 pub fn encode_request(
     window: &mut [u8],
     epoch: u32,
@@ -31,7 +41,7 @@ pub fn encode_request(
     binding: &Binding,
     value: &[u8],
 ) -> Result<usize> {
-    if payload_size(op) != Some(value.len()) || epoch == 0 {
+    if payload_size(op) != Some(value.len()) || !fits(binding, epoch, op) {
         return Err(Refusal::Invalid);
     }
     let mut buffer = [0u8; SLOT_END + REWRAP_BYTES];
@@ -97,8 +107,7 @@ pub fn decode(window: &[u8], len: usize) -> Result<Decoded<'_>> {
             value: data,
         });
     }
-    if req.epoch == 0
-        || payload_size(req.op).is_none_or(|n| data.len() != SLOT_END + n)
+    if payload_size(req.op).is_none_or(|n| data.len() != SLOT_END + n)
         || data[0] != 1
     {
         return Err(Refusal::Invalid);
@@ -122,6 +131,9 @@ pub fn decode(window: &[u8], len: usize) -> Result<Decoded<'_>> {
     let slot = core::str::from_utf8(&data[OWNER_END..OWNER_END + slot_len])
         .map_err(|_| Refusal::Invalid)?;
     let binding = Binding::from_runtime(owner, &data[4..DIGEST_END], origin, slot)?;
+    if !fits(&binding, req.epoch, req.op) {
+        return Err(Refusal::Invalid);
+    }
     Ok(Decoded {
         op: req.op,
         epoch: req.epoch,

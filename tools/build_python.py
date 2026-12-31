@@ -251,9 +251,15 @@ def compiler_wrapper(t=None):
     compile_flags = " ".join([compile_flags, *cas.c_remap_flags(plain(ROOT), t.work)])
     # All extension modules are linked statically. Override CPython's
     # -export-dynamic after its arguments so lld may drop unused functions.
-    compact_link = ""
-    if t.compact:
-        compact_link = f" -Wl,--gc-sections,--no-export-dynamic -Wl,-T{plain(ROOT / 'tools/no-unwind.ld')}"
+    # Nothing in it unwinds: it is C, and Violet's module aborts on a panic.
+    small_link = ""
+    if t.arch == "aarch64":
+        small_link = f" -Wl,--gc-sections,--no-export-dynamic -Wl,-T{plain(ROOT / 'tools/no-unwind.ld')}"
+        if pie:
+            # Its thousands of tables hold pointers: a bit for each instead of 24
+            # bytes. The start code must know DT_RELR (musl 1.2.4 and later; not
+            # the 1.2.3 of the Rust that builds the other apps).
+            small_link += " -Wl,--pack-dyn-relocs=relr"
     what = "ARMv7" if t.arch == "aarch32" else "AArch64"
     text = f"""#!/bin/sh
 # Compile for {what} Linux (musl); link statically with musl's start files.
@@ -261,7 +267,7 @@ cc="{clang} {t.flags} {compile_flags} --sysroot={t.sysroot} -isystem {t.sysroot 
 for a in "$@"; do
   case "$a" in -c|-E|-S|-M|-MM) exec $cc "$@";; esac
 done
-exec $cc {link_flags} -fuse-ld=lld -nostdlib {lib / start} {lib / 'crti.o'} "$@"{compact_link} -L{lib} -lc {builtins} {lib / 'crtn.o'}
+exec $cc {link_flags} -fuse-ld=lld -nostdlib {lib / start} {lib / 'crti.o'} "$@"{small_link} -L{lib} -lc {builtins} {lib / 'crtn.o'}
 """
     wrapper.write_text(text)
     wrapper.chmod(0o755)
@@ -347,7 +353,7 @@ def runtime_stamp(t):
     if not configs:
         return None
     digest = hashlib.sha256(Path(__file__).read_bytes())
-    if t.compact:
+    if t.arch == "aarch64":
         digest.update((ROOT / "tools/no-unwind.ld").read_bytes())
     for file in (*NATIVE_INPUTS, t.pyroot / "bin/python3", *sorted(configs)):
         if not file.is_file():
@@ -436,8 +442,8 @@ def build_python(t=None):
                # configure's abs_builddir is `pwd`: the shell keeps a PWD that names
                # the current folder, so it stays the path without spaces.
                PWD=str(build))
-    if t.compact:
-        env["CFLAGS"] = "-Oz -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables"
+    if t.arch == "aarch64":
+        env["CFLAGS"] = ("-Oz " if t.compact else "") + "-ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables"
     if not (build / "Makefile").exists():
         subprocess.run([source / "configure", f"--host={t.triple}", "--build=aarch64-apple-darwin",
                         "--prefix=/", f"--with-build-python={plain(host_python())}", "--disable-shared",

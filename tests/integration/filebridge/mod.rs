@@ -26,6 +26,10 @@ pub mod twin;
 #[path = "../../../runtime/open/vfs.rs"]
 pub mod vfs;
 pub use vfs::{Files, Who};
+#[path = "../../../runtime/open/entropy.rs"]
+pub mod entropy;
+#[path = "../../../runtime/open/secrets.rs"]
+pub mod secrets;
 pub mod syscall {
     pub const ENOENT: i32 = -2;
     pub const EEXIST: i32 = -17;
@@ -131,7 +135,11 @@ pub fn restart(b: &Rc<RefCell<Bridge>>, rt: &mut Runtime) {
 /// disk as it was (what no commit covered is gone, and no file is open), a
 /// new bridge, /data read in.
 pub fn power_cut(b: &Rc<RefCell<Bridge>>, rt: &mut Runtime) {
-    let image = crate::storage::disk().expect("a disk").image();
+    power_cut_to(crate::storage::disk().expect("a disk").image(), b, rt)
+}
+/// The same, with what the medium holds afterwards given (testdisk.rs `sweep`).
+pub fn power_cut_to(image: Vec<u8>, b: &Rc<RefCell<Bridge>>, rt: &mut Runtime) {
+    secrets::restarted();
     crate::storage::start(crate::testdisk::TestDisk::from_image(image), crate::storage::mount::Root::Given(crate::storage::root_key()));
     bridge::data::after_fault();
     b.borrow_mut().server = bridge::server::Server::new(1);

@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import store_index as idx
+import store_updates as updates
 import store_review as review
 from test_store_index import signing_key
 
@@ -123,6 +124,19 @@ class ReviewTests(unittest.TestCase):
             listing["releases"] = []
             with self.assertRaisesRegex(ValueError, "missing"):
                 idx.build(self.path, False, keys=self.path, incoming=grant)
+
+    def test_partial_release_check_preserves_delegated_reviews(self):
+        grant = review.issue(PROPOSAL, self.old, self.cert, self.secret, self.path)
+        old = dict(self.old, sequence=7, generated_at=100, expires=1000, delegated=grant,
+                   names={}, apps=[])
+        repo = dict(id=7, owner=dict(id=8), fork=False, topics=["violetos"], private=False, visibility="public")
+        with patch.object(idx, "generate", return_value=dict(names={"7": "demo"},
+                          apps=[dict(repo_id=7, releases=[dict(release_id=9)], mac_releases=[])])) as generate:
+            result = updates.refresh(old, 180, [(7, 8, 9)], dict(sequence=3, reviewed=[], revoked=[]),
+                                     keys=self.path, api=lambda url: (repo, False))
+        self.assertEqual(result["delegated"], grant)
+        self.assertEqual(generate.call_args.kwargs["reviewed"][-1]["docker"]["tag"], PROPOSAL["tag"])
+        self.assertEqual(result["expires"], old["expires"])
 
     def test_blocks_and_key_separation(self):
         for block in [dict(repo_id=REPO), dict(sha256=DIGEST)]:

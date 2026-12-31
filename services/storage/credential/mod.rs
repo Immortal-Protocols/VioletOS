@@ -17,8 +17,15 @@ pub const SEALED_START: usize = 65;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub enum Origin { Image=0, Installed=1, Other=2 }
+pub enum Origin {
+    Image=0,
+    Installed=1,
+    Other=2,
+    /// One of the system's own secrets (`binding::SYSTEM`), asked for by Open
+    /// Runtime itself. No app's binding ever has it.
+    System=3,
+}
 impl Origin {
-    pub fn from_wire(n:u8)->Option<Self>{match n{0=>Some(Self::Image),1=>Some(Self::Installed),2=>Some(Self::Other),_=>None}}
+    pub fn from_wire(n:u8)->Option<Self>{match n{0=>Some(Self::Image),1=>Some(Self::Installed),2=>Some(Self::Other),3=>Some(Self::System),_=>None}}
 }
 pub fn wipe(bytes:&mut[u8]){for byte in bytes {unsafe {core::ptr::write_volatile(byte,0)}}}

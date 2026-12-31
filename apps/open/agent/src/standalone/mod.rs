@@ -46,7 +46,6 @@ use std::{
 };
 use violet::{
     device,
-    keyboard,
     Canvas, Fonts, Rect,
 };
 type Result<T> = std::result::Result<T, &'static str>;

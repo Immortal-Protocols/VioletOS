@@ -438,7 +438,8 @@ def verify_transition(old, verdicts, directory):
         require(seq >= prev and (seq != prev or body == prior) and revoked <= blocks, "Verdict rollback")
 
 
-def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_range, reviewed=()):
+def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_range, reviewed=(), selected=None):
+    """Build listings. An explicit subset is only an input to a partial refresh."""
     verify_transition(old, verdicts, directory)
     names = json.loads((directory / "names.json").read_text())
     cached = {}
@@ -452,7 +453,7 @@ def generate(old, now, verdicts, *, directory=STORE, api=read_api, read=read_ran
     require(len(set(names.values())) == len(names) and all(re.fullmatch("[a-z0-9_-]{1,12}", name)
             and name not in RESERVED for name in names.values()), "Invalid or duplicate reserved name")
     apps = []
-    for repo in repositories(api):
+    for repo in repositories(api) if selected is None else selected:
         rid, owner, slug = repo["id"], repo["owner"]["login"], repo["name"]
         full = f"{owner}/{slug}"
         require(re.fullmatch(r"[\w.-]+/[\w.-]+", full, re.ASCII) and full == repo["full_name"], "Invalid repository")

@@ -104,6 +104,17 @@ impl StorageVault {
         self.unlocked_for = None;
     }
 
+    /// The sealer for `binding`. A system secret needs the volume open and no
+    /// more: Wi-Fi rejoins after a restart and behind the lock screen.
+    fn sealer_for(&self, badge: Badge, mounted: Option<&VolumeKey>, binding: &Binding) -> Result<FixedSealer> {
+        if binding.origin() != credential::Origin::System {
+            return self.sealer(badge, mounted);
+        }
+        if badge != Badge::Runtime {
+            return Err(Refusal::WrongCaller);
+        }
+        Ok(Self::master(mounted.ok_or(Refusal::Unavailable)?))
+    }
     fn sealer(&self, badge: Badge, mounted: Option<&VolumeKey>) -> Result<FixedSealer> {
         if badge != Badge::Runtime {
             return Err(Refusal::WrongCaller);
@@ -114,13 +125,16 @@ impl StorageVault {
         if !crypt::same(current.expose(), token.expose()) {
             return Err(Refusal::Unavailable);
         }
+        Ok(Self::master(volume))
+    }
+    fn master(volume: &VolumeKey) -> FixedSealer {
         // Entirely separate from the VolumeKey's XTS and metadata integrity
         // derivations and from Sentinel's QEMU device-root master.
         let master = Secret::take(&mut crypt::hmac(
             volume.expose(),
             &[b"violet storage app vault master v1"],
         ));
-        Ok(FixedSealer(master))
+        FixedSealer(master)
     }
     pub fn wrap(
         &self,
@@ -129,7 +143,7 @@ impl StorageVault {
         binding: &Binding,
         key: &[u8; KEY_BYTES],
     ) -> Result<[u8; SEALED_BYTES]> {
-        let sealer = self.sealer(badge, mounted)?;
+        let sealer = self.sealer_for(badge, mounted, binding)?;
         if key.iter().all(|b| *b == 0) {
             return Err(Refusal::Invalid);
         }
@@ -146,7 +160,7 @@ impl StorageVault {
         binding: &Binding,
         wrapped: &[u8],
     ) -> Result<Secret<KEY_BYTES>> {
-        let sealer = self.sealer(badge, mounted)?;
+        let sealer = self.sealer_for(badge, mounted, binding)?;
         if wrapped.len() != SEALED_BYTES {
             return Err(Refusal::Invalid);
         }
@@ -189,8 +203,9 @@ pub fn serve(window:&mut [u8], len:usize, epoch:u32, badge:Badge, volume:Option<
             vault.sealer(badge,volume)?;
             return Ok(Answer::Empty);
         }
-        if req.epoch!=epoch || epoch==0{return Err(Refusal::Unavailable);}
         let binding=req.binding.as_ref().ok_or(Refusal::Invalid)?;
+        // (A system secret's request carries no epoch: wire.rs `fits`.)
+        if epoch==0 || (binding.origin()!=credential::Origin::System && req.epoch!=epoch){return Err(Refusal::Unavailable);}
         match req.op{
             wire::VAULT_WRAP=>Ok(Answer::Wrapped(vault.wrap(badge,volume,binding,req.value.try_into().map_err(|_|Refusal::Invalid)?)?)),
             wire::VAULT_UNWRAP=>Ok(Answer::Key(vault.unwrap(badge,volume,binding,req.value)?)),

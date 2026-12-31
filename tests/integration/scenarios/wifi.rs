@@ -654,7 +654,7 @@ fn settings_leave_supersedes_a_busy_auto_check_without_starting_its_scan() {
         Message::result(1)
     });
     let mut fs = Fs::new(&[]);
-    *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = b"41 open\n".to_vec();
+    *fs.writable(crate::open::secrets::NETWORKS.plain, true, true, 0).unwrap() = b"41 open\n".to_vec();
     let mut wifi = Wifi::default();
     run_for(&mut wifi, &fs, 9);
     assert_eq!(&*calls.borrow(), &[(GET, PROFILE, 0)]);
@@ -719,7 +719,7 @@ fn control_center_wifi_off_survives_boot_and_automatic_settings_scans() {
         Wifi::boot()
     };
     let mut fs = Fs::new(&[]);
-    *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = b"41 open\n".to_vec();
+    *fs.writable(crate::open::secrets::NETWORKS.plain, true, true, 0).unwrap() = b"41 open\n".to_vec();
     let mut wifi = start_radio();
     wifi.sync_power(&mut fs, 0);
     assert_eq!(wifi.switches(None, None), Some(("1", "-")));
@@ -905,7 +905,7 @@ fn only_settings_sees_the_saved_target_while_an_auto_join_is_pending() {
     });
     let mut wifi = Wifi::default();
     let mut fs = Fs::new(&[]);
-    *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = b"41 open\n".to_vec();
+    *fs.writable(crate::open::secrets::NETWORKS.plain, true, true, 0).unwrap() = b"41 open\n".to_vec();
     run_for(&mut wifi, &fs, 12);
     for (admin, expected) in [(true, "target=7"), (false, "target=0")] {
         let status = wifi.command(admin, &mut "state".split_whitespace());
@@ -947,7 +947,7 @@ fn settings_leave_cancels_a_held_auto_join_before_its_deadline() {
         Message::result(id)
     });
     let mut fs = Fs::new(&[]);
-    *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = b"41 open\n".to_vec();
+    *fs.writable(crate::open::secrets::NETWORKS.plain, true, true, 0).unwrap() = b"41 open\n".to_vec();
     let mut wifi = Wifi::default();
     run_for(&mut wifi, &fs, 10);
     assert_eq!(trace.borrow().last(), Some(&(EXECUTE, PROFILE)));
@@ -1144,7 +1144,7 @@ fn saved_wpa3_and_enterprise_networks_rejoin_with_their_credentials() {
         hexs(&pmk),
         hexs(&record)
     );
-    *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = saved.into_bytes();
+    *fs.writable(crate::open::secrets::NETWORKS.plain, true, true, 0).unwrap() = saved.into_bytes();
     // The auto-connector's first look comes a few seconds after boot.
     run_for(&mut wifi, &fs, 20);
     let r = radio.borrow();
