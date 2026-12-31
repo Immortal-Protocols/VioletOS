@@ -38,6 +38,7 @@ mod usb_access;
 mod fingers;
 mod wifi;
 mod voice_header;
+mod voice_handoff;
 mod usb_serial;
 mod gpu3d;
 
