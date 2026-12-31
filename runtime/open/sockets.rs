@@ -292,7 +292,7 @@ impl Runtime {
     fn add_fd(&mut self, i: usize, file: OpenFile) -> i32 {
         let app = self.apps[i].as_mut().unwrap();
         let pos = app.fds.iter().position(|f| f.is_none()).unwrap_or(app.fds.len());
-        if pos >= 1024 {
+        if pos >= super::limits::FDS {
             return EMFILE;
         }
         if pos == app.fds.len() {

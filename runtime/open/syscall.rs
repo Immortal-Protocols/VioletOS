@@ -365,7 +365,7 @@ impl Runtime {
                 return n as i32;
             }
         }
-        if app.fds.len() >= 1024 {
+        if app.fds.len() >= super::limits::FDS {
             return EMFILE;
         }
         while app.fds.len() < from {
@@ -955,7 +955,7 @@ impl Runtime {
                     return Done(pos as i32);
                 }
                 let target = a[1] as usize;
-                if target >= 1024 {
+                if target >= super::limits::FDS {
                     return Done(EBADF);
                 }
                 let replaced_mic = {
@@ -2654,7 +2654,7 @@ impl Runtime {
 
     fn poll(&mut self, i: usize, ptr: Va, nfds: u32, timeout: Option<u64>) -> Outcome {
         let mut fds = Vec::new();
-        for k in 0..nfds.min(1024) {
+        for k in 0..nfds.min(super::limits::POLL_SET as u32) {
             let Some(at) = ptr.checked_add(8 * Va::from(k)) else { return Done(EFAULT) };
             let Some(entry) = self.rd(i, at, 8).and_then(|b| super::decode::pollfd(&b)) else { return Done(EFAULT) };
             fds.push(entry);
