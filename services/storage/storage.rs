@@ -405,6 +405,26 @@ fn publish_bluetooth_key() {
     }
 }
 
+/// The page Storage shares with Radio alone (supervisor.c STORAGE_WIFI_KEY;
+/// Radio maps it read-only), for the key Radio makes each network's Wi-Fi
+/// address with: HMAC(device root key, mount.rs WIFI_ADDRESS), written once
+/// the volume is open (targets/moto-g-pure/address.rs). Until then the page
+/// is zero and Radio uses an address made at random for the boot.
+#[cfg(target_os = "none")]
+fn publish_wifi_address_key() {
+    static mut DONE: bool = false;
+    if unsafe { DONE } {
+        return;
+    }
+    if let Some(mut key) = data().derived(mount::WIFI_ADDRESS) {
+        for (i, b) in key.iter().enumerate() {
+            unsafe { ((0x0d33_2000 + i) as *mut u8).write_volatile(*b) };
+        }
+        crypt::wipe(&mut key);
+        unsafe { DONE = true };
+    }
+}
+
 /// The Moto G Play: the page Storage shares with the Sentinel alone
 /// (supervisor.c STORAGE_SENTINEL_KEY; the Sentinel maps it read-only), for
 /// the root key it seals under, as a provisioning blob (crypt/provision.rs).
@@ -561,6 +581,8 @@ pub extern "C" fn storage_task() {
         // Before each request: the volume may have opened in the last one.
         #[cfg(all(target_arch = "aarch64", target_os = "none"))]
         publish_bluetooth_key();
+        #[cfg(target_os = "none")]
+        publish_wifi_address_key();
         // For the USB status, before the diagnostic's words below: which
         // root key /data is under (mount.rs `root_state`).
         #[cfg(fogona_board)]

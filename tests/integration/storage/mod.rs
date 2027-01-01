@@ -117,6 +117,12 @@ pub fn bluetooth_key() -> Option<[u8; 32]> {
     STORAGE.with(|s| s.borrow().as_ref().and_then(|st| st.mount.derived(mount::BLUETOOTH_SEAL)))
 }
 
+/// storage.rs `publish_wifi_address_key`: the key Radio makes each
+/// network's Wi-Fi address with (mount.rs `derived`), once the volume is open.
+pub fn wifi_address_key() -> Option<[u8; 32]> {
+    STORAGE.with(|s| s.borrow().as_ref().and_then(|st| st.mount.derived(mount::WIFI_ADDRESS)))
+}
+
 /// storage.rs `apps`: `count` sectors of the installed apps' extent at
 /// `first` through the window (mount.rs `apps`, under the APPS cipher); a
 /// count of 0 asks the size (read) or flushes (write).
