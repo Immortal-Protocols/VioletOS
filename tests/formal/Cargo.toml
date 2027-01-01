@@ -11,5 +11,10 @@ path = "src/lib.rs"
 # Ensure Cargo builds without searching parent directories for a workspace.
 [workspace]
 
+# The exhaustive tests walk millions of states: 68 seconds against 394. Overflow
+# checks and debug assertions stay on, as in any test build.
+[profile.test]
+opt-level = 2
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
