@@ -171,15 +171,19 @@ pub mod sys {
         /// Cache flushes asked for (code pages made executable).
         pub unified: Vec<u32>,
         /// Pool pages the Open Runtime sees (system/procmgr: its surfaces).
-        pub runtime_view: std::collections::BTreeSet<u32>,
+        /// (runtime, pool page): what each Open Runtime sees of the pool.
+        pub runtime_view: std::collections::BTreeSet<(usize, u32)>,
         /// Kernel memory slices revoked, and capabilities placed in the
         /// Open Runtime's CSpace (slot -> the object copied there).
         pub revoked: Vec<u32>,
-        pub runtime_caps: BTreeMap<u32, u32>,
+        /// (runtime, its slot) -> the capability copied there.
+        pub runtime_caps: BTreeMap<(usize, u32), u32>,
         /// Threads made: (TCB, fault endpoint slot in the app's CNode, badge).
         pub threads: Vec<(u32, u32, u32)>,
         /// The rights each fault endpoint was minted with (seL4_CapRights_t's word).
         pub fault_rights: Vec<u32>,
+        /// Whose fault endpoint each of `threads` was minted from (the runtime's index).
+        pub fault_runtime: Vec<usize>,
     }
     thread_local!(pub static HW: RefCell<Hardware> = RefCell::new(Hardware::default()));
     thread_local!(static HEAP_LOW: core::cell::Cell<bool> = const { core::cell::Cell::new(false) });
@@ -263,11 +267,12 @@ pub mod sys {
     pub fn mcs() -> bool {
         false
     }
-    pub fn mint_fault_ep(_cnode: u32, slot: u32, _bits: u32, badge: u32, rights: u32) -> Result<(), i32> {
+    pub fn mint_fault_ep(c: usize, _cnode: u32, slot: u32, _bits: u32, badge: u32, rights: u32) -> Result<(), i32> {
         HW.with(|h| {
             let mut h = h.borrow_mut();
             h.threads.push((0, slot, badge));
             h.fault_rights.push(rights);
+            h.fault_runtime.push(c);
         });
         Ok(())
     }
@@ -280,25 +285,36 @@ pub mod sys {
         Ok(())
     }
     /// The Open Runtime's CSpace is 2^14 slots, the first 64 the supervisor's.
-    pub fn give_runtime(dest: u32, src: u32) -> Result<(), i32> {
-        if dest < 64 || dest >= 1 << 14 {
+    pub fn give_runtime(c: usize, dest: u32, src: u32) -> Result<(), i32> {
+        if dest < 64 || dest >= 1 << 14 || c >= RUNTIMES {
             return Err(4);
         }
         HW.with(|h| {
             let mut h = h.borrow_mut();
-            if h.runtime_caps.contains_key(&dest) {
+            if h.runtime_caps.contains_key(&(c, dest)) {
                 return Err(8); // seL4_DeleteFirst
             }
-            h.runtime_caps.insert(dest, src);
+            h.runtime_caps.insert((c, dest), src);
             Ok(())
         })
     }
-    pub fn runtime_show(_k: &mut super::pool::Kernel, _pool: &super::pool::Pool, index: u32) -> bool {
-        HW.with(|h| h.borrow_mut().runtime_view.insert(index));
-        true
+    /// The Open Runtimes the fake process manager serves (system/procmgr/sys.rs
+    /// CLIENTS is 1 on the phone until the supervisor starts more).
+    pub const RUNTIMES: usize = 3;
+    pub fn runtime_show(_k: &mut super::pool::Kernel, _pool: &super::pool::Pool, c: usize, index: u32) -> bool {
+        // A page maps once: it cannot be in two runtimes' views.
+        HW.with(|h| {
+            let mut h = h.borrow_mut();
+            assert!(!h.runtime_view.iter().any(|&(_, i)| i == index), "pool page {index} shown twice");
+            c < RUNTIMES && h.runtime_view.insert((c, index))
+        })
     }
-    pub fn runtime_hide(_pool: &super::pool::Pool, index: u32) {
-        HW.with(|h| h.borrow_mut().runtime_view.remove(&index));
+    pub fn runtime_hide(_pool: &super::pool::Pool, c: usize, index: u32) {
+        HW.with(|h| {
+            let mut h = h.borrow_mut();
+            assert!(!h.runtime_view.iter().any(|&(o, i)| i == index && o != c), "pool page {index} hidden from a runtime that does not see it");
+            h.runtime_view.retain(|&(_, i)| i != index);
+        });
     }
     /// The hardware mapping of the page at `va` in address space
     /// `pd`: (writable, executable), or None if nothing is mapped there.
