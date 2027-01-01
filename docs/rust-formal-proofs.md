@@ -19,7 +19,7 @@ The counts are taken from the files as they stand. A number in brackets is how m
 | `kani_sockaddr.rs` | `runtime/open/sockaddr.rs` | 7 | none: Kani covers the whole input | |
 | `kani_cmsg.rs` | `runtime/open/cmsg.rs` | 15 | `open_cmsg.rs` | 6 |
 | `kani_shm_ring.rs` | `runtime/open/shm_ring.rs` | 10 | `open_shm_ring.rs` | 6 |
-| `kani_decode.rs` | `runtime/open/decode.rs` | 30 (9) | `open_decode.rs` | 15 (9) |
+| `kani_decode.rs` | `runtime/open/decode.rs` | 30 (2) | `open_decode.rs` | 15 (2) |
 | `kani_elf.rs` | `runtime/open/elf.rs` | 16 (1) | `open_elf.rs` | 15 (1) |
 | `kani_inflate.rs` | `runtime/open/inflate.rs` | 6 | `open_inflate.rs` | 15 (2) |
 | `kani_bundle.rs` | `runtime/open/bundle.rs`, and `bundle_sealed.rs` in the plain tests only | 5 | `open_bundle.rs` | 19 (2) |
@@ -28,10 +28,10 @@ The counts are taken from the files as they stand. A number in brackets is how m
 | `rules_paths.rs` | `runtime/open/manifest.rs`, `paths.rs`, `policy.rs`, `fs.rs` `normalize`, the Sentinel's `decide.rs` | 2 | `open_paths.rs` | 16 (2) |
 | `rules_channels.rs` | `runtime/open/channels.rs`, `loopback.rs`, `signal.rs` | 12 (3) | `open_channels.rs` | 10 (2) |
 | `rules_states.rs` | `runtime/open/mic_policy.rs`, `sysui.rs` (`Consent`, `SystemAsk`), `lock.rs`, and `Pass`, `Ui` and `Taps` of `system/compositor/trusted.rs` | 6 | `open_states.rs` | 13 (3) |
-| `rules_limits.rs` | `runtime/open/limits.rs`, `tmpquota.rs`, `signal.rs`, with `fs.rs` and `fileops.rs` under the quota walk | 6 | `open_limits.rs` | 23 (10) |
-| **Total** | | **144 (16)** | | **184 (36)** |
+| `rules_limits.rs` | `runtime/open/limits.rs`, `tmpquota.rs`, `signal.rs`, with `fs.rs` and `fileops.rs` under the quota walk | 7 | `open_limits.rs` | 22 (2) |
+| **Total** | | **145 (9)** | | **183 (21)** |
 
-Cargo reports 204 plain tests, not 184: `open_decode.rs` and `open_bundle.rs` include `decode.rs` and `bundle.rs` by `#[path]`, so the 16 and 4 unit tests of those two shipped files run too.
+Cargo reports 203 plain tests, not 183: `open_decode.rs` and `open_bundle.rs` include `decode.rs` and `bundle.rs` by `#[path]`, so the 16 and 4 unit tests of those two shipped files run too.
 
 What each area covers, and for which guarantee:
 
@@ -81,8 +81,8 @@ What was run, on a Mac with Kani 0.68.0 and Rust 1.91.1 on December 31, 2026:
 A proof that fails on shipped code is kept. It states what the guarantee needs, so it passes on the day the code is fixed.
 
 - A Kani harness expected to fail has the line `// KNOWN FAILURE: CLASS: text` between the harness before it and its `#[kani::proof]`.
-- A plain test expected to fail has the same line and `#[should_panic(expected = "...")]`. The nine in `open_decode.rs` have no `expected` text: each is a single assert, and `known_failures_answer_as_reported` pins the values.
-- CLASS is FAULT, GAP, GLUE, LATENT or LINUX, defined in `tests/formal/src/lib.rs`. Only FAULT is a bug an app can reach.
+- A plain test expected to fail has the same line and `#[should_panic(expected = "...")]`. The two in `open_decode.rs` have no `expected` text: each is a single assert, and `itimerval_is_the_aarch32_record_only` pins the values.
+- CLASS is FAULT, GAP, GLUE or LATENT, defined in `tests/formal/src/lib.rs`. Only FAULT is a bug an app can reach. A place where shipped code differs from Linux on purpose has no mark: its proof states what the code does and passes (`KNOWN-FAILURES.md`, "Differences from Linux kept on purpose").
 - Where a failure would hide a later change, a second test that passes pins today's answer exactly (for example `public_app_system_commands_may_alone_permits_are_exactly_these`).
 - When a fix lands, remove the mark and the `should_panic`. `run.sh` reports a marked harness that passes.
 
