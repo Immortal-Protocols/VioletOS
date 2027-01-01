@@ -520,9 +520,8 @@ fn kani_elf_mixed_pages_finds_every_shared_page() {
 }
 
 // Bound: as above, but any segment whose end does not wrap, the last page
-// of the 64-bit space included.
-//
-// KNOWN FAILURE: LATENT: mixed_pages misses code and data that share the last 4 KiB page of the 64-bit space (the rounded end saturates).
+// of the 64-bit space included. The end is rounded up in pages, so it does
+// not saturate there. (It did, and code and data on that page were missed.)
 #[kani::proof]
 #[kani::unwind(5)]
 fn kani_elf_mixed_pages_finds_a_shared_last_page() {

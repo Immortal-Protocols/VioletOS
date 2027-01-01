@@ -156,13 +156,18 @@ pub fn keep(first: u32, abs: u64, bytes: Vec<u8>) {
 }
 /// The bytes [abs, abs + len) of the bundle at sector `first` as whole
 /// chunks to read: (start, end) in bundle bytes, both on a chunk. None:
-/// not a chunked bundle, so read as asked (no checks).
+/// not a chunked bundle, so read as asked (no checks). A place past the
+/// bundle's end gives one chunk that is not in it, which `check` refuses;
+/// no place or length makes a sum here overflow.
 pub fn widen(first: u32, abs: u64, len: u64) -> Option<(u64, u64)> {
     let m = mounted().iter().find(|m| m.first == first)?;
     let chunk = 1u64 << CHUNK_SHIFT;
     let start = u64::from(m.header.payload_start()?);
+    // A bundle's size is 32 bits, so a place in the last chunk of the
+    // 64-bit space is past every bundle, as the place one chunk lower is.
+    let abs = abs.min(u64::MAX - chunk);
     let a = abs.max(start) & !(chunk - 1);
-    let z = (abs + len.max(1)).min(u64::from(m.header.total_size)).div_ceil(chunk) * chunk;
+    let z = abs.saturating_add(len.max(1)).min(u64::from(m.header.total_size)).div_ceil(chunk) * chunk;
     Some((a, z.max(a + chunk)))
 }
 /// Whether `bytes`, read from bundle byte `abs` (on a chunk) of the
@@ -176,10 +181,11 @@ pub fn check(first: u32, abs: u64, bytes: &[u8]) -> bool {
     if abs < u64::from(start) || (abs - u64::from(start)) % chunk as u64 != 0 || bytes.is_empty() || bytes.len() % chunk != 0 {
         return false;
     }
-    let k0 = ((abs - u64::from(start)) >> CHUNK_SHIFT) as u32;
+    // A chunk number past 32 bits is past every table: not cut to one inside.
+    let Ok(k0) = u32::try_from((abs - u64::from(start)) >> CHUNK_SHIFT) else { return false };
     #[cfg(target_os = "none")]
     let began = super::super::sys::now_ns();
-    let ok = bytes.chunks(chunk).enumerate().all(|(i, c)| super::check_chunk(&m.header, &m.meta, k0 + i as u32, c));
+    let ok = bytes.chunks(chunk).enumerate().all(|(i, c)| k0.checked_add(i as u32).is_some_and(|k| super::check_chunk(&m.header, &m.meta, k, c)));
     #[cfg(target_os = "none")]
     {
         use core::sync::atomic::Ordering::Relaxed;
