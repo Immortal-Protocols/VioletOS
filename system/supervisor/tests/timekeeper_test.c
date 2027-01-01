@@ -15,10 +15,15 @@ static int failures;
   } while (0)
 
 enum { POWER = 8, TOUCH = 4, AUDIO = 22, APP = 11 };
+#if TK_BADGE_BITS == 64
+_Static_assert(TK_CLIENTS == 59 && sizeof(tk_mask) == 8 && TK_IRQ_BADGE == 1ull << 63 && TK_CLIENTS < 63, "AArch64: 64-bit badges");
+#else
 _Static_assert(TK_CLIENTS <= 27 && (TK_IRQ_BADGE >> 28) == 0 && (TK_BADGE >> 28) == 0, "badges are 28 bits");
+#endif
+_Static_assert(TK_PROCESS_CLIENTS <= TK_CLIENTS && TK_PROCESS_CLIENTS <= TK_RUNTIME_CLIENTS, "process clients come first");
 static struct tk_page pages[TK_CLIENTS];
 static struct timekeeper k;
-static unsigned kicks;
+static tk_mask kicks;
 
 static void fresh(void) {
   memset(pages, 0, sizeof pages);
@@ -32,14 +37,14 @@ static unsigned long long next;
 // What a process does: write its request, then kick.
 static void arm(unsigned i, unsigned ticks) {
   tk_page_arm(&pages[i], ticks);
-  if (ticks) kicks |= 1u << i;
+  if (ticks) kicks |= (tk_mask)1 << i;
 }
-static unsigned scan(unsigned long long now) {
-  unsigned kicked = kicks;
+static tk_mask scan(unsigned long long now) {
+  tk_mask kicked = kicks;
   kicks = 0;
   return tk_scan(&k, now, kicked, &next);
 }
-static unsigned bit(unsigned i) { return 1u << i; }
+static tk_mask bit(unsigned i) { return (tk_mask)1 << i; }
 
 // A request is counted from the look that takes it up (the kick's).
 static void a_deadline_fires_once_and_never_early(void) {
@@ -93,7 +98,7 @@ static void a_client_without_a_page_is_ignored(void) {
   arm(APP, 1);
   EXPECT(scan(50) == 0 && next == 0);
   // Nor is a kick bit beyond the table.
-  kicks = ~0u;
+  kicks = ~(tk_mask)0;
   EXPECT(scan(55) == 0);
   EXPECT(scan(60) == 0);
 }
@@ -311,7 +316,7 @@ static void random_sleepers(void) {
     }
     if (step % 5000 == 2500) tk_page_command(&pages[POWER], TK_OP_SUSPEND, 0);
     if (step % 5000 == 4000) tk_page_command(&pages[POWER], TK_OP_RESUME, 1);
-    unsigned fire = scan(now);
+    tk_mask fire = scan(now);
     for (unsigned c = 0; c < TK_CLIENTS; c++) {
       if (fire >> c & 1) {
         EXPECT(due[c] && due[c] <= now);
@@ -332,8 +337,8 @@ static void random_sleepers(void) {
 // timer, publish when it should fire. `irq` says whether the timer works.
 static struct tk_watch w;
 static unsigned long long programmed; // when the hardware will interrupt; 0: never
-static unsigned tk_pass(unsigned long long now) {
-  unsigned fire = scan(now);
+static tk_mask tk_pass(unsigned long long now) {
+  tk_mask fire = scan(now);
   unsigned value = tk_timer_value(now, next);
   programmed = value ? now + value : 0;
   tk_watch_set(&w, now, value);
@@ -361,7 +366,7 @@ static void an_app_stopping_the_timer_delays_but_never_hangs(void) {
     programmed = 0;
     if (!tk_guard_turn(&w, now, SLACK)) continue;
     kicks_sent++;
-    unsigned fire = tk_pass(now); // a kick with no client bits
+    tk_mask fire = tk_pass(now); // a kick with no client bits
     for (unsigned c = 0; c < TK_CLIENTS; c++)
       if (fire >> c & 1) {
         EXPECT(due[c] && now >= due[c] && now <= due[c] + SLACK + TURN);
@@ -426,6 +431,35 @@ static void the_sentinel_and_the_open_runtime_are_not_attached(void) {
   EXPECT(!tk_serves(27, 40, 0)); // past the clients' pages
 }
 
+// The Open Runtimes after the first are clients above the process IDs. On
+// AArch64 each has its own kick bit, fires on its own and is held by a
+// freeze like any other; it cannot end one (the wake mask is a word).
+static void runtime_clients_above_the_process_ids(void) {
+  EXPECT(!tk_serves(TK_PROCESS_CLIENTS, 64, 0) && tk_serves(TK_PROCESS_CLIENTS - 1, 64, 0));
+  if (TK_CLIENTS <= TK_RUNTIME_CLIENTS) return; // AArch32: none
+  unsigned first = TK_RUNTIME_CLIENTS, last = TK_CLIENTS - 1;
+  fresh();
+  arm(first, 100);
+  arm(last, 150);
+  arm(APP, 120);
+  EXPECT(scan(0) == 0 && next == 100);
+  EXPECT(scan(100) == bit(first) && next == 120);
+  EXPECT(scan(120) == bit(APP) && next == 150);
+  EXPECT(scan(150) == bit(last) && next == 0);
+  // Only its own bit takes up its request.
+  tk_page_arm(&pages[last], 10);
+  EXPECT(scan(200) == 0 && next == 0);
+  // Frozen, it is held with the others, and its wake does not end the freeze.
+  tk_page_command(&pages[POWER], TK_OP_SUSPEND, bit(TOUCH));
+  scan(300);
+  EXPECT(k.frozen);
+  arm(last, 10);
+  pages[last].wake = 7;
+  EXPECT(scan(300) == 0 && k.frozen && next == 800 && pages[last].wake == 0);
+  EXPECT(scan(800) == bit(last));
+  EXPECT(TK_IRQ_BADGE > ((tk_mask)1 << last));
+}
+
 int main(void) {
   an_app_stopping_the_timer_delays_but_never_hangs();
   the_guard_reads_whole_deadlines_and_idles_only_when_alone();
@@ -443,7 +477,8 @@ int main(void) {
   gpu_urgent_alias_does_not_delay_other_clients();
   timer_values();
   random_sleepers();
+  runtime_clients_above_the_process_ids();
   if (failures) return 1;
-  puts("timekeeper: 16 tests passed");
+  printf("timekeeper (%d-bit badges, %d clients): 17 tests passed\n", TK_BADGE_BITS, TK_CLIENTS);
   return 0;
 }
