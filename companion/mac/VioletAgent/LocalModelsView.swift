@@ -769,6 +769,7 @@ struct LocalModelsListView: View {
             VStack(spacing: 0) {
                 ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
                     ModelRowView(item: item, compact: compact, actions: actions)
+                        .id("model.\(item.id)")
                     if index < rows.count - 1 {
                         Rectangle().fill(Violet.line).frame(height: 1)
                             .padding(.leading, ModelsLayout.inset)

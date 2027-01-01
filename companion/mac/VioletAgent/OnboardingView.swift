@@ -29,6 +29,7 @@ final class ShellRouter: ObservableObject {
     /// Settings opens on Models (read as the page is made), and turns to it when already open
     var openModels = false
     @Published var modelsAsked = 0
+    var modelsAnchor: String?
     /// the phone was open beside the conversation
     var panel = false
 }
