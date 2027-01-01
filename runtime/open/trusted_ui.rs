@@ -214,7 +214,7 @@ fn st() -> &'static mut State {
 
 /// A call to Display; its state word is kept.
 pub(super) fn call(m: Message) -> Message {
-    let r = m.call(sys::SLOT_DISPLAY);
+    let r = super::services::call(super::services::Service::Display, m);
     st().word = r.value;
     if m.key == SCREEN_SYNC && r.op == OK && r.data[SYNC_MOVED] != 0 {
         super::device::moving::of_display(&r.data[SYNC_MOVED..]);
@@ -618,7 +618,7 @@ fn voice_pack(now: u64, host_demo: bool) -> (u8, u8, u8) {
 }
 /// Files no app may open, list, rename or remove.
 pub fn private_path(path: &str) -> bool {
-    path == LOCK_FILE || path == sysui::incident::FILE
+    path == LOCK_FILE || path == sysui::incident::FILE || path == sysui::AUDIO_ROUTE_FILE
 }
 
 /// Ask the user whether app `pid` (Violet Shield owner `owner`) may use
@@ -1446,13 +1446,13 @@ impl Runtime {
 
     /// What `may` needs to know about the caller of a /dev/violet/sys command.
     pub(super) fn caller(&self, i: usize) -> sysui::Caller {
-        let path = self.apps[i].as_ref().map_or("", |a| a.path.as_str());
+        let app = self.apps[i].as_ref();
+        let path = app.map_or("", |a| a.path.as_str());
         // new_hash: written since boot, or another app's program started by
         // an app (manifest.rs `exec_identity`), which is not that app.
-        let image = self
-            .apps[i]
-            .as_ref()
-            .is_some_and(|a| !a.new_hash && (!self.fs.from_layer(path) || self.is_authentic_layer(path, &a.digest)));
+        // (`bare`: of the image itself; `image`: that, or a layer over it that is vouched for)
+        let bare = app.is_some_and(|a| !a.new_hash && !self.fs.from_layer(path));
+        let image = bare || app.is_some_and(|a| !a.new_hash && self.is_authentic_layer(path, &a.digest));
         let own = if image { path.strip_prefix("/apps/").map_or(0, sysui::own) } else { 0 };
         let is = |app: u16| own & app != 0;
         let (home, settings, agent, edge) = (is(sysui::HOME_), is(sysui::SETTINGS), is(sysui::AGENT), is(sysui::EDGE));
@@ -1469,6 +1469,13 @@ impl Runtime {
             own,
             locked: locked(),
             covered,
+            // What the arms asked after `may` and `may` asks now, each as its arm has it (power.rs `power_command`,
+            // device.rs `image_store` and `vpn_service`). `sys` and `data` are the Sentinel's answers: `ui_may` fills them in.
+            sys: false,
+            power: path == super::HOME_APP || path == super::wifi::SETTINGS_APP || self.is_top(i),
+            bare,
+            vpn: image && path == "/apps/wireguard" && app.is_some_and(|a| a.owner == "wireguard"),
+            data: false,
         }
     }
 
@@ -1582,18 +1589,24 @@ impl Runtime {
         }
     }
 
-    /// The trusted UI's check of a /dev/violet/sys command, before it runs.
-    pub fn ui_may(&self, i: usize, line: &str) -> Result<(), &'static str> {
-        let mut w = line.split_whitespace();
-        let Some(verb) = w.next() else { return Ok(()) };
-        let caller = self.caller(i);
-        sysui::may(verb, w.next(), &caller)?;
+    /// The trusted UI's check of a /dev/violet/sys command, before it runs. `sys`: the command needs `system` and the
+    /// Sentinel gave it (manifest.rs `sys_refused`, which device.rs `system` asks first).
+    pub fn ui_may(&self, i: usize, cmd: &sysui::Command, sys: bool) -> Result<sysui::Permit, &'static str> {
+        let mut caller = self.caller(i);
+        caller.sys = sys;
+        // `storage` is for who holds `system` or `phone-data`. Asked here and not again in its arm, and only for a line
+        // that arm would take from an app of the image: `may` refuses every other before it looks.
+        // (the 32-bit emulator's image has no such command: nothing is asked, and the word stays unknown there)
+        if cmd.verb == "storage" && cmd.third.is_none() && caller.own != 0 {
+            caller.data = cfg!(small_catalog) || self.holds(i, Cap::System) || self.holds(i, Cap::PhoneData);
+        }
+        let permit = sysui::may(cmd, &caller)?;
         let agent = self.apps[i].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER);
-        if caller.usb && sysui::direct_usb_blocked(line, agent) {
+        if caller.usb && sysui::direct_usb_blocked(cmd, agent) {
             note("refused: direct USB command");
             return Err("error touch the phone\n");
         }
-        Ok(())
+        Ok(permit)
     }
 
     /// Whether the cable may write this now (sysui.rs `usb_install`).
@@ -1619,8 +1632,8 @@ impl Runtime {
     /// in front; Display's keypad asks for the digits), "lock", "consent
     /// CAP" (allow, deny or pending), "notify TEXT", "notifications" (Home),
     /// "usb" (on=0|1 busy=0|1 here=0|1 wait=0 for older clients), "usb on" (Settings: Display asks), "usb off".
-    pub fn ui_sys(&mut self, i: usize, verb: &str, line: &str) -> String {
-        let mut words = line.split_whitespace().skip(1);
+    pub fn ui_sys(&mut self, i: usize, cmd: &sysui::Command, _: &sysui::Permit) -> String {
+        let (verb, line, mut words) = (cmd.verb, cmd.line, cmd.words());
         let ok = |b: bool| String::from(if b { "ok\n" } else { "error\n" });
         match (verb, words.next()) {
             ("passcode", None) => {
@@ -1638,7 +1651,7 @@ impl Runtime {
                 m.put_text(&salts);
                 let r = call(m);
                 if r.op == OK && what == "set" {
-                    crate::log!("trusted ui: passcode KDF {} iterations", r.arg);
+                    crate::log!("trusted ui: passcode KDF {:?}", sysui::kdf::Cost::decode(r.arg));
                 }
                 ok(r.op == OK)
             }

@@ -60,7 +60,11 @@ pub struct Inputs {
     pub up: bool,
     pub down: bool,
     pub headphones: bool,
+    pub headset_mic: bool,
 }
+// Radio sets this bit in the jack sample. Audio sets it in the same word
+// as the capture generation so a switch cannot race the source selection.
+const HEADSET_MIC: u32 = 1 << 31;
 pub fn init() -> u32 {
     if read(0) == 0x31414746 {
         let codec = read(16);
@@ -73,10 +77,13 @@ pub fn init() -> u32 {
 }
 pub fn inputs() -> Inputs {
     let keys = unsafe { (0x0902_0004 as *const u32).read_volatile() };
+    let jack = read(14);
+    let headphones = read(16) & 2 != 0 && jack & 0x110 == 0x100;
     Inputs {
         up: keys & 5 == 5,
         down: keys & 6 == 6,
-        headphones: read(16) & 2 != 0 && read(14) & 0x110 == 0x100,
+        headphones,
+        headset_mic: headphones && jack & HEADSET_MIC != 0,
     }
 }
 pub fn set_volume(level: u32, _: bool) { write_word(13, level); }
@@ -216,19 +223,19 @@ fn observe_sample(sample: i16) {
         }
     }
 }
-pub fn mic_start() -> bool {
-    if read(16) == 0 { return false; }
+pub fn mic_start(headset: bool) -> bool {
+    if read(16) & 1 == 0 || (headset && !inputs().headset_mic) { return false; }
     unsafe {
         TONE_PHASE = [0; 4];
         TONE_SUM = [[0; 2]; 4];
         TONE_COUNT = 0;
-        MIC_GENERATION = MIC_GENERATION.wrapping_add(1).max(1);
+        MIC_GENERATION = (MIC_GENERATION.wrapping_add(1) & !HEADSET_MIC).max(1);
         MIC_OFFSET = 0;
         TRACK.reset(read(2));
         write_word(23, 0);
         write_word(19, read(18));
         barrier();
-        write_word(17, MIC_GENERATION);
+        write_word(17, MIC_GENERATION | if headset { HEADSET_MIC } else { 0 });
     }
     true
 }
@@ -238,6 +245,13 @@ pub fn mic_read(samples: &mut [i16]) -> usize {
     if tail == read(18) { return 0; }
     barrier();
     let slot = (tail % 2) as usize;
+    // An old DMA completion can race the queue reset in mic_start. Radio
+    // versions predating source selection leave the generation word zero.
+    let generation = read(66 + slot);
+    if generation != 0 && generation != read(17) {
+        write_word(19, tail.wrapping_add(1));
+        return 0;
+    }
     let size = read(20 + slot).min(1024) as usize;
     unsafe {
         let n = samples.len().min(size.saturating_sub(MIC_OFFSET));

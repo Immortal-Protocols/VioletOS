@@ -701,6 +701,13 @@ fn aarch64_programs_are_refused_as_aarch32_ones_are() {
     // Code and data on one 4 KiB page.
     let mixed = elf64_file(2, &[(PT_LOAD, 5, 0, 0x40_0000, 0x200, 0x200), (PT_LOAD, 6, 0x200, 0x40_0200, 0x10, 0x10)], &[0u8; 0x210]);
     assert!(elf::plan64(&mixed, TOP64).unwrap().mixed_pages());
+    // The same on the last page of the 64-bit space (no image gets there:
+    // plan64 refuses it as too high), where a rounded end must not saturate.
+    let mut last = elf::plan64(&mixed, TOP64).unwrap();
+    (last.segs[0].vaddr, last.segs[1].vaddr) = (u64::MAX - 0xfff, u64::MAX - 0x7ff);
+    assert!(last.mixed_pages());
+    last.segs[0].vaddr = u64::MAX - 0x1fff;
+    assert!(!last.mixed_pages(), "code on the page below");
     // Only musl's AArch64 loader, exactly: not the AArch32 one, not a prefix.
     for name in [&b"/lib/ld-musl-armhf.so.1\0"[..], b"/lib/ld-musl-aarch64.so.1", b"/lib/ld-musl-aarch64.so.1x\0", b"/tmp/ld.so\0"] {
         let at = 64 + 2 * 56;

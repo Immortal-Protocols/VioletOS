@@ -42,11 +42,11 @@ fn factory_code_is_visible_only_to_the_image_agent_after_a_restart() {
         fb::restart(&bridge, &mut rt);
         // Access checks exercise the actual Files service independently of Runtime.
         let who = rt.who(0, path);
-        assert_eq!(rt.fs.read_at_as(&who, path, 0, 32).as_deref(), Some(&b"test credential"[..]));
-        assert!(!rt.fs.create_as(&who, path, true, true, 2));
+        assert_eq!(rt.fs.read_at_as(&who, fb::seen(path), 0, 32).as_deref(), Some(&b"test credential"[..]));
+        assert!(!rt.fs.create_as(&who, fb::writ(path), true, true, 2));
         for i in [1, 2] {
             let who = rt.who(i, path);
-            assert!(rt.fs.read_at_as(&who, path, 0, 32).is_none());
+            assert!(rt.fs.read_at_as(&who, fb::seen(path), 0, 32).is_none());
         }
     }
 }
@@ -59,37 +59,37 @@ fn an_apps_calls_reach_only_its_own_view() {
         assert!(rt.fs.replace(p, d, 1), "{p}");
     }
     let me = rt.who(0, "/data/notes");
-    assert!(rt.fs.create_as(&me, "/data/notes", true, true, 2));
-    assert_eq!(rt.fs.write_as(&me, "/data/notes", 0, false, b"hello", 2).map(|w| w.end), Ok(5));
-    assert_eq!(rt.fs.write_as(&me, "/data/notes", 0, true, b", world", 2).map(|w| w.end), Ok(12));
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes", 0, 64).as_deref(), Some(&b"hello, world"[..]));
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes", 7, 3).as_deref(), Some(&b"wor"[..]));
-    assert!(rt.fs.mkdir_as(&me, "/data/notes.d").is_ok());
+    assert!(rt.fs.create_as(&me, fb::writ("/data/notes"), true, true, 2));
+    assert_eq!(rt.fs.write_as(&me, fb::writ("/data/notes"), 0, false, b"hello", 2).map(|w| w.end), Ok(5));
+    assert_eq!(rt.fs.write_as(&me, fb::writ("/data/notes"), 0, true, b", world", 2).map(|w| w.end), Ok(12));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes"), 0, 64).as_deref(), Some(&b"hello, world"[..]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes"), 7, 3).as_deref(), Some(&b"wor"[..]));
+    assert!(rt.fs.mkdir_as(&me, fb::writ("/data/notes.d")).is_ok());
     // Everything else under /data is not there for it, whatever the
     // runtime's own check (which these calls skip) would have said.
     for p in ["/data/.settings", "/data/weather.cache", "/data/networks", "/data/notesx", "/data/.grants"] {
         let w = rt.who(0, p);
-        assert!(rt.fs.stat_as(&w, p).is_none(), "{p}");
-        assert_eq!(rt.fs.read_at_as(&w, p, 0, 64), None, "{p}");
-        assert!(!rt.fs.create_as(&w, p, true, true, 3), "{p}");
-        assert_eq!(rt.fs.write_as(&w, p, 0, false, b"x", 3), Err(ENOENT), "{p}");
-        assert_eq!(rt.fs.resize_as(&w, p, 0, 3), Err(ENOENT), "{p}");
-        assert_eq!(rt.fs.unlink_as(&w, p, false), Err(ENOENT), "{p}");
-        assert_eq!(rt.fs.rename_as(&w, p, "/data/notes.stolen"), Err(ENOENT), "{p}");
+        assert!(rt.fs.stat_as(&w, fb::seen(p)).is_none(), "{p}");
+        assert_eq!(rt.fs.read_at_as(&w, fb::seen(p), 0, 64), None, "{p}");
+        assert!(!rt.fs.create_as(&w, fb::writ(p), true, true, 3), "{p}");
+        assert_eq!(rt.fs.write_as(&w, fb::writ(p), 0, false, b"x", 3), Err(ENOENT), "{p}");
+        assert_eq!(rt.fs.resize_as(&w, fb::writ(p), 0, 3), Err(ENOENT), "{p}");
+        assert_eq!(rt.fs.unlink_as(&w, fb::writ(p), false), Err(ENOENT), "{p}");
+        assert_eq!(rt.fs.rename_as(&w, fb::writ(p), fb::writ("/data/notes.stolen")), Err(ENOENT), "{p}");
     }
     // Nor can it move its own file onto another's name, or make /data's names.
-    assert_eq!(rt.fs.rename_as(&me, "/data/notes", "/data/weather.cache"), Err(ENOENT));
-    assert_eq!(rt.fs.mkdir_as(&me, "/data"), Err(EACCES));
+    assert_eq!(rt.fs.rename_as(&me, fb::writ("/data/notes"), fb::writ("/data/weather.cache")), Err(ENOENT));
+    assert_eq!(rt.fs.mkdir_as(&me, fb::writ("/data")), Err(EACCES));
     // Its listing of /data has its own names only; /data itself is there.
-    let names: Vec<String> = rt.fs.list_as(&me, "/data").into_iter().map(|(n, _)| n).collect();
+    let names: Vec<String> = rt.fs.list_as(&me, fb::seen("/data")).into_iter().map(|(n, _)| n).collect();
     assert_eq!(names, ["notes", "notes.d"]);
-    assert!(rt.fs.stat_as(&me, "/data").is_some());
+    assert!(rt.fs.stat_as(&me, fb::seen("/data")).is_some());
     // Settings' image manifest shares networks; an installed app's naming it does not.
     let s = rt.who(1, "/data/networks");
-    assert_eq!(rt.fs.read_at_as(&s, "/data/networks", 0, 64).as_deref(), Some(&b"home\n"[..]));
+    assert_eq!(rt.fs.read_at_as(&s, fb::seen("/data/networks"), 0, 64).as_deref(), Some(&b"home\n"[..]));
     let w = rt.who(2, "/data/networks");
-    assert_eq!(rt.fs.read_at_as(&w, "/data/networks", 0, 64), None);
-    assert_eq!(rt.fs.read_at_as(&w, "/data/weather.cache", 0, 64).as_deref(), Some(&b"sunny"[..]));
+    assert_eq!(rt.fs.read_at_as(&w, fb::seen("/data/networks"), 0, 64), None);
+    assert_eq!(rt.fs.read_at_as(&w, fb::seen("/data/weather.cache"), 0, 64).as_deref(), Some(&b"sunny"[..]));
     // The runtime's own requests reach all of /data.
     assert_eq!(rt.fs.with("/data/notes", |d| d.to_vec()).as_deref(), Some(&b"hello, world"[..]));
     assert_eq!(rt.fs.list("/data").len(), 5);
@@ -117,22 +117,22 @@ fn notes_publishes_titles_across_a_restart_without_sharing_snapshots() {
     let stage = "/data/violet-note-titles.new";
     let snapshot = "/data/notes.faceplate.0";
     let notes = rt.who(0, index);
-    assert!(rt.fs.create_as(&notes, snapshot, true, true, 1));
-    assert!(rt.fs.write_as(&notes, snapshot, 0, false, b"private", 1).is_ok());
+    assert!(rt.fs.create_as(&notes, fb::writ(snapshot), true, true, 1));
+    assert!(rt.fs.write_as(&notes, fb::writ(snapshot), 0, false, b"private", 1).is_ok());
     // The volume only allows atomic rename within one storage owner.
     for data in [b"old", b"new"] {
-        assert!(rt.fs.create_as(&notes, stage, true, true, 2));
-        assert!(rt.fs.write_as(&notes, stage, 0, false, data, 2).is_ok());
-        assert_eq!(rt.fs.rename_as(&notes, stage, index), Ok(()));
+        assert!(rt.fs.create_as(&notes, fb::writ(stage), true, true, 2));
+        assert!(rt.fs.write_as(&notes, fb::writ(stage), 0, false, data, 2).is_ok());
+        assert_eq!(rt.fs.rename_as(&notes, fb::writ(stage), fb::writ(index)), Ok(()));
     }
     assert!(fb::data::sync(&mut rt.fs));
     fb::restart(&bridge, &mut rt);
     let home = rt.who(1, index);
-    assert_eq!(rt.fs.read_at_as(&home, index, 0, 64).as_deref(), Some(&b"new"[..]));
-    assert!(rt.fs.read_at_as(&home, snapshot, 0, 64).is_none());
-    assert!(!rt.fs.create_as(&home, stage, true, true, 3));
+    assert_eq!(rt.fs.read_at_as(&home, fb::seen(index), 0, 64).as_deref(), Some(&b"new"[..]));
+    assert!(rt.fs.read_at_as(&home, fb::seen(snapshot), 0, 64).is_none());
+    assert!(!rt.fs.create_as(&home, fb::writ(stage), true, true, 3));
     let other = rt.who(2, index);
-    assert!(rt.fs.read_at_as(&other, index, 0, 64).is_none());
+    assert!(rt.fs.read_at_as(&other, fb::seen(index), 0, 64).is_none());
 }
 
 #[test]
@@ -143,29 +143,29 @@ fn files_go_through_the_bridge_and_come_back_after_a_restart() {
     // hold a quarter of it), a folder with a file in it, a rename,
     // a move in from /tmp (the runtime's) and one out to /tmp.
     let big: Vec<u8> = (0..60_000u32).map(|i| (i * 7 % 251) as u8).collect();
-    assert!(rt.fs.create_as(&me, "/data/notes.big", true, true, 5));
-    assert_eq!(rt.fs.write_as(&me, "/data/notes.big", 0, false, &big, 5).map(|w| w.end), Ok(big.len() as u64));
-    assert_eq!(rt.fs.stat_as(&me, "/data/notes.big").map(|s| s.size), Some(big.len() as u64));
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes.big", 0, 1 << 20).as_deref(), Some(&big[..]));
-    assert_eq!(rt.fs.rename_as(&me, "/data/notes.big", "/data/notes.bigger"), Ok(()));
-    assert!(rt.fs.stat_as(&me, "/data/notes.big").is_none());
-    assert_eq!(rt.fs.mkdir_as(&me, "/data/notes"), Ok(()));
-    assert!(rt.fs.create_as(&me, "/data/notes/a.txt", true, false, 6));
-    assert_eq!(rt.fs.write_as(&me, "/data/notes/a.txt", 3, false, b"abc", 6).map(|w| w.end), Ok(6));
-    assert_eq!(rt.fs.resize_as(&me, "/data/notes/a.txt", 5, 6), Ok(()));
+    assert!(rt.fs.create_as(&me, fb::writ("/data/notes.big"), true, true, 5));
+    assert_eq!(rt.fs.write_as(&me, fb::writ("/data/notes.big"), 0, false, &big, 5).map(|w| w.end), Ok(big.len() as u64));
+    assert_eq!(rt.fs.stat_as(&me, fb::seen("/data/notes.big")).map(|s| s.size), Some(big.len() as u64));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes.big"), 0, 1 << 20).as_deref(), Some(&big[..]));
+    assert_eq!(rt.fs.rename_as(&me, fb::writ("/data/notes.big"), fb::writ("/data/notes.bigger")), Ok(()));
+    assert!(rt.fs.stat_as(&me, fb::seen("/data/notes.big")).is_none());
+    assert_eq!(rt.fs.mkdir_as(&me, fb::writ("/data/notes")), Ok(()));
+    assert!(rt.fs.create_as(&me, fb::writ("/data/notes/a.txt"), true, false, 6));
+    assert_eq!(rt.fs.write_as(&me, fb::writ("/data/notes/a.txt"), 3, false, b"abc", 6).map(|w| w.end), Ok(6));
+    assert_eq!(rt.fs.resize_as(&me, fb::writ("/data/notes/a.txt"), 5, 6), Ok(()));
     assert!(rt.fs.local_mut().replace("/tmp/x", b"from tmp", 7));
-    assert_eq!(rt.fs.rename_as(&me, "/tmp/x", "/data/notes.moved"), Ok(()));
+    assert_eq!(rt.fs.rename_as(&me, fb::writ("/tmp/x"), fb::writ("/data/notes.moved")), Ok(()));
     assert!(rt.fs.local().contents("/tmp/x").is_none());
-    assert!(rt.fs.create_as(&me, "/data/notes.out", true, true, 7) && rt.fs.write_as(&me, "/data/notes.out", 0, false, b"out", 7).is_ok());
-    assert_eq!(rt.fs.rename_as(&me, "/data/notes.out", "/tmp/out"), Ok(()));
+    assert!(rt.fs.create_as(&me, fb::writ("/data/notes.out"), true, true, 7) && rt.fs.write_as(&me, fb::writ("/data/notes.out"), 0, false, b"out", 7).is_ok());
+    assert_eq!(rt.fs.rename_as(&me, fb::writ("/data/notes.out"), fb::writ("/tmp/out")), Ok(()));
     assert_eq!(rt.fs.local().contents("/tmp/out"), Some(&b"out"[..]));
     // An app's file is on the volume, not in the bridge's memory: its size
     // is bounded by its owner's quota (EDQUOT), not by 16 MiB (EFBIG).
     // (Here the quota lets in the first block of two, far past 16 MiB.)
-    assert_eq!(rt.fs.write_as(&me, "/data/notes/a.txt", 17 << 20, false, &[7; 8192], 8).map(|w| w.end), Ok((17 << 20) + 4096));
-    assert_eq!(rt.fs.write_as(&me, "/data/notes/a.txt", 18 << 20, false, &[7; 8192], 8), Err(-122));
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes/a.txt", (17 << 20) - 1, 3), Some(vec![0, 7, 7]));
-    assert_eq!(rt.fs.resize_as(&me, "/data/notes/a.txt", 5, 8), Ok(()));
+    assert_eq!(rt.fs.write_as(&me, fb::writ("/data/notes/a.txt"), 17 << 20, false, &[7; 8192], 8).map(|w| w.end), Ok((17 << 20) + 4096));
+    assert_eq!(rt.fs.write_as(&me, fb::writ("/data/notes/a.txt"), 18 << 20, false, &[7; 8192], 8), Err(-122));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes/a.txt"), (17 << 20) - 1, 3), Some(vec![0, 7, 7]));
+    assert_eq!(rt.fs.resize_as(&me, fb::writ("/data/notes/a.txt"), 5, 8), Ok(()));
     assert!(b.borrow().server.fs.list("/data").is_empty(), "the bridge holds none of the app's files");
     // An fsync of a file waits for the write-back's passes (Wait::Sync on
     // the phone), then says it is stored.
@@ -196,10 +196,10 @@ fn files_go_through_the_bridge_and_come_back_after_a_restart() {
     // After a clean restart the bridge has them all from Storage.
     fb::restart(&b, &mut rt);
     let me = rt.who(0, "/data/notes");
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes.bigger", 0, 1 << 20).as_deref(), Some(&big[..]));
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes/a.txt", 0, 64).as_deref(), Some(&b"\0\0\0ab"[..]));
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes.moved", 0, 64).as_deref(), Some(&b"from tmp"[..]));
-    let mut names: Vec<String> = rt.fs.list_as(&me, "/data").into_iter().map(|(n, _)| n).collect();
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes.bigger"), 0, 1 << 20).as_deref(), Some(&big[..]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes/a.txt"), 0, 64).as_deref(), Some(&b"\0\0\0ab"[..]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes.moved"), 0, 64).as_deref(), Some(&b"from tmp"[..]));
+    let mut names: Vec<String> = rt.fs.list_as(&me, fb::seen("/data")).into_iter().map(|(n, _)| n).collect();
     names.sort();
     assert_eq!(names, ["notes", "notes.bigger", "notes.moved"]);
     assert_eq!(rt.fs.with("/data/.shield-mode", |d| d.to_vec()).as_deref(), Some(&b"sealed"[..]));
@@ -209,28 +209,28 @@ fn files_go_through_the_bridge_and_come_back_after_a_restart() {
 fn a_fault_in_the_bridge_fails_the_call_in_flight_and_restarts_it_alone() {
     let (mut rt, b) = fb::phone(vec![notes()]);
     let me = rt.who(0, "/data/notes");
-    assert!(rt.fs.create_as(&me, "/data/notes", true, true, 1) && rt.fs.write_as(&me, "/data/notes", 0, false, b"kept", 1).is_ok());
+    assert!(rt.fs.create_as(&me, fb::writ("/data/notes"), true, true, 1) && rt.fs.write_as(&me, fb::writ("/data/notes"), 0, false, b"kept", 1).is_ok());
     assert!(fb::data::sync(&mut rt.fs), "on the volume");
     assert!(rt.fs.local_mut().replace("/tmp/scratch", b"the runtime's", 1));
     // A write no commit covers yet, and an fsync waiting for the commit.
-    assert!(rt.fs.create_as(&me, "/data/notes.more", true, true, 2) && rt.fs.write_as(&me, "/data/notes.more", 0, false, b"more", 2).is_ok());
+    assert!(rt.fs.create_as(&me, fb::writ("/data/notes.more"), true, true, 2) && rt.fs.write_as(&me, fb::writ("/data/notes.more"), 0, false, b"more", 2).is_ok());
     let fb::data::Sync::Later(id) = fb::data::fsync(&mut rt.fs, &me, Some("/data/notes.more"), 0, 2) else { panic!("the fsync waits for the passes") };
     // The bridge faults on the next request: that call fails with EIO, the
     // runtime sees the new start and reads /data into the new bridge.
     b.borrow_mut().fault_next = true;
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes", 0, 64), None, "the call in flight fails");
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes"), 0, 64), None, "the call in flight fails");
     assert_eq!(fb::data::restarts(), 1);
     assert_eq!(b.borrow().server.starts, 2);
     assert!(fb::data::kept(), "/data was read into the new bridge");
     // An app's files were never the bridge's: Storage has them, the write
     // the bridge had passed on included. The fsync that waited is answered
     // EIO, not left waiting: nothing has said the write is durable.
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes", 0, 64).as_deref(), Some(&b"kept"[..]));
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes.more", 0, 64).as_deref(), Some(&b"more"[..]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes"), 0, 64).as_deref(), Some(&b"kept"[..]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes.more"), 0, 64).as_deref(), Some(&b"more"[..]));
     assert_eq!(fb::data::answer(id, 0), Some(-5));
     // The runtime's own files were never the bridge's; new calls go on.
     assert_eq!(rt.fs.local().contents("/tmp/scratch"), Some(&b"the runtime's"[..]));
-    assert!(rt.fs.create_as(&me, "/data/notes.after", true, true, 3));
+    assert!(rt.fs.create_as(&me, fb::writ("/data/notes.after"), true, true, 3));
     assert!(fb::data::sync(&mut rt.fs));
     assert_eq!(fb::data::restarts(), 1);
     // An emulator image's probe request (proto.rs PROBE_FAULT) is refused by
@@ -245,22 +245,22 @@ fn a_failed_lookup_is_an_error_and_not_a_missing_file() {
     let (mut rt, b) = fb::phone(vec![notes()]);
     let me = rt.who(0, "/data/notes");
     for (path, bytes) in [("/data/notes.list", &b"all of them"[..]), ("/data/notes.other", b"1")] {
-        assert!(rt.fs.create_as(&me, path, true, true, 1) && rt.fs.write_as(&me, path, 0, false, bytes, 1).is_ok());
+        assert!(rt.fs.create_as(&me, fb::writ(path), true, true, 1) && rt.fs.write_as(&me, fb::writ(path), 0, false, bytes, 1).is_ok());
     }
-    assert!(rt.fs.mkdir_as(&me, "/data/notes.d").is_ok() && rt.fs.create_as(&me, "/data/notes.d/one", true, true, 1));
+    assert!(rt.fs.mkdir_as(&me, fb::writ("/data/notes.d")).is_ok() && rt.fs.create_as(&me, fb::writ("/data/notes.d/one"), true, true, 1));
     assert!(fb::data::sync(&mut rt.fs));
-    let look = |rt: &fb::Runtime, path: &str| rt.fs.look(&me, path).map(|s| s.size);
+    let look = |rt: &fb::Runtime, path: &str| rt.fs.look(&me, fb::seen(path)).map(|s| s.size);
     // The bridge faults on the lookup, is back at once and goes on writing.
     b.borrow_mut().fault_next = true;
     assert_eq!(look(&rt, "/data/notes.list"), Err(proto::EIO));
     b.borrow_mut().fault_next = true;
-    assert_eq!(rt.fs.names(&me, "/data/notes.d"), Err(proto::EIO));
+    assert_eq!(rt.fs.names(&me, fb::seen("/data/notes.d")), Err(proto::EIO));
     assert!(fb::data::kept());
     assert_eq!((look(&rt, "/data/notes.list"), look(&rt, "/data/notes.none")), (Ok(11), Err(ENOENT)));
-    assert_eq!(rt.fs.names(&me, "/data/notes.d"), Ok(vec![("one".into(), false)]));
+    assert_eq!(rt.fs.names(&me, fb::seen("/data/notes.d")), Ok(vec![("one".into(), false)]));
     // A commit fails, and Storage mounts the volume again: nothing more is
     // kept until the restart, but the files are there.
-    assert!(rt.fs.write_as(&me, "/data/notes.other", 0, false, b"2", 2).is_ok());
+    assert!(rt.fs.write_as(&me, fb::writ("/data/notes.other"), 0, false, b"2", 2).is_ok());
     let disk = crate::storage::disk().expect("a disk");
     disk.fail_at(Some(0));
     assert!(!fb::data::sync(&mut rt.fs));
@@ -270,12 +270,12 @@ fn a_failed_lookup_is_an_error_and_not_a_missing_file() {
     assert_eq!(look(&rt, "/data/notes.list"), Err(proto::EIO));
     assert!(!fb::data::absent(&me, "/data/notes.list"));
     for folder in ["/data", "/data/notes.d"] {
-        assert_eq!(rt.fs.names(&me, folder), Err(proto::EIO), "{folder}");
+        assert_eq!(rt.fs.names(&me, fb::seen(folder)), Err(proto::EIO), "{folder}");
     }
     // Nor is a file taken that would be gone at the restart.
-    assert!(!rt.fs.create_as(&me, "/data/notes.new", true, true, 3));
+    assert!(!rt.fs.create_as(&me, fb::writ("/data/notes.new"), true, true, 3));
     fb::power_cut(&b, &mut rt);
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes.list", 0, 64).as_deref(), Some(&b"all of them"[..]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes.list"), 0, 64).as_deref(), Some(&b"all of them"[..]));
 }
 
 #[test]
@@ -308,15 +308,15 @@ fn how_much_of_data_is_free_is_storages_own_count() {
     let (all, before) = room().expect("the volume is open");
     assert!(all % 4096 == 0 && before < all && all as usize <= crate::storage::SECTORS * 512, "{before} of {all}");
     let me = rt.who(0, "/data/notes");
-    assert!(rt.fs.create_as(&me, "/data/notes", true, true, 5));
-    assert_eq!(rt.fs.write_as(&me, "/data/notes", 0, false, &[7; 60_000], 5).map(|w| w.end), Ok(60_000));
+    assert!(rt.fs.create_as(&me, fb::writ("/data/notes"), true, true, 5));
+    assert_eq!(rt.fs.write_as(&me, fb::writ("/data/notes"), 0, false, &[7; 60_000], 5).map(|w| w.end), Ok(60_000));
     assert!(fb::data::sync(&mut rt.fs));
     let after = room().unwrap();
     assert!(after.0 == all && (60_000..100_000).contains(&(before - after.1)), "{before} -> {}", after.1);
     // Storage mounted the volume again (another epoch): asked again, it says the same.
     fb::power_cut(&b, &mut rt);
     assert_eq!(room(), Some(after));
-    assert_eq!(rt.fs.unlink_as(&rt.who(0, "/data/notes"), "/data/notes", false), Ok(()));
+    assert_eq!(rt.fs.unlink_as(&rt.who(0, "/data/notes"), fb::writ("/data/notes"), false), Ok(()));
     assert!(fb::data::sync(&mut rt.fs));
     assert!(room().unwrap().1 > after.1);
 }
@@ -418,24 +418,24 @@ fn replacements_publish_only_complete_bytes() {
     // Storage shows a replacement under its name when its last piece is
     // there, and takes the pieces only in order.
     assert_eq!(piece("notes", 0, b"abc"), 0);
-    assert_eq!(rt.fs.read_at_as(&me, path, 0, 6).as_deref(), Some(&b"old"[..]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen(path), 0, 6).as_deref(), Some(&b"old"[..]));
     assert_eq!(piece("weather", 3, b"def"), ENOENT);
     assert_eq!(piece("notes", 2, b"def"), proto::EINVAL);
     assert_eq!(piece("notes", 0, b"abc"), 0);
     fb::restart(&b, &mut rt);
-    assert_eq!(rt.fs.read_at_as(&me, path, 0, 6).as_deref(), Some(&b"old"[..]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen(path), 0, 6).as_deref(), Some(&b"old"[..]));
     let payload = vec![7; proto::DATA_MAX + 3];
     assert!(rt.fs.replace("/tmp/new", &payload, 3));
     let other = rt.who(1, path);
-    assert_eq!(rt.fs.rename_as(&other, "/tmp/new", path), Err(ENOENT));
+    assert_eq!(rt.fs.rename_as(&other, fb::writ("/tmp/new"), fb::writ(path)), Err(ENOENT));
     assert_eq!(rt.fs.local().contents("/tmp/new"), Some(payload.as_slice()));
-    assert_eq!(rt.fs.read_at_as(&me, path, 0, 6).as_deref(), Some(&b"old"[..]));
-    rt.fs.rename_as(&me, "/tmp/new", path).unwrap();
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen(path), 0, 6).as_deref(), Some(&b"old"[..]));
+    rt.fs.rename_as(&me, fb::writ("/tmp/new"), fb::writ(path)).unwrap();
     assert!(rt.fs.absent("/tmp/new"));
     fb::restart(&b, &mut rt);
-    assert_eq!(rt.fs.read_at_as(&me, path, 0, payload.len()), Some(payload));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen(path), 0, payload.len()), Some(payload));
     assert!(rt.fs.replace(path, b"", 4));
-    assert_eq!(rt.fs.stat_as(&me, path).unwrap().size, 0);
+    assert_eq!(rt.fs.stat_as(&me, fb::seen(path)).unwrap().size, 0);
     // The runtime's own file is the bridge's to hold, whole or not at all.
     let own = |at: u32, bytes: &[u8]| {
         let paths = proto::Paths { owner: "", origin: 2, manifest: "", path: "/data/.settings", path2: "" };
@@ -456,17 +456,17 @@ fn empty_writes_validate_without_touching_contents_or_metadata() {
         let who = if path == "/data/.settings" { Who::RUNTIME } else { me.clone() };
         assert!(rt.fs.replace(path, &vec![5; size], 1));
         assert!(fb::data::sync(&mut rt.fs));
-        let before = rt.fs.stat_as(&who, path).unwrap();
+        let before = rt.fs.stat_as(&who, fb::seen(path)).unwrap();
         for append in [false, true] {
-            let w = rt.fs.write_as(&who, path, u64::MAX, append, &[], 8).unwrap();
+            let w = rt.fs.write_as(&who, fb::writ(path), u64::MAX, append, &[], 8).unwrap();
             assert_eq!((w.count, w.end), (0, u64::MAX));
         }
-        let after = rt.fs.stat_as(&who, path).unwrap();
+        let after = rt.fs.stat_as(&who, fb::seen(path)).unwrap();
         assert_eq!((after.size, after.mtime), (before.size, before.mtime));
-        assert_eq!(rt.fs.read_at_as(&who, path, 0, size), Some(vec![5; size]));
+        assert_eq!(rt.fs.read_at_as(&who, fb::seen(path), 0, size), Some(vec![5; size]));
     }
-    assert_eq!(rt.fs.write_as(&other, "/data/notes", 0, false, &[], 9), Err(ENOENT));
-    assert_eq!(rt.fs.write_as(&me, "/data/notes.none", 0, false, &[], 9), Err(proto::EIO));
+    assert_eq!(rt.fs.write_as(&other, fb::writ("/data/notes"), 0, false, &[], 9), Err(ENOENT));
+    assert_eq!(rt.fs.write_as(&me, fb::writ("/data/notes.none"), 0, false, &[], 9), Err(proto::EIO));
 }
 
 #[test]
@@ -494,7 +494,7 @@ fn check_quota(extra_blocks: usize) {
     let blocks = le32(port.data(), 16) as usize + extra_blocks;
     let quota = Req { op: QUOTA, epoch, offset: blocks as u64, mode: 8, ..Req::default() };
     assert_eq!(port.call(&quota, b"notes.db", &[]).status, 0);
-    assert_eq!(rt.fs.write_as(&other, path, 0, true, b"x", 2), Err(ENOENT));
+    assert_eq!(rt.fs.write_as(&other, fb::writ(path), 0, true, b"x", 2), Err(ENOENT));
     let accepted = extra_blocks * 4096;
     let end = (original + accepted) as u64;
     // By the path, and by an open file's handle: write() itself says how
@@ -504,16 +504,16 @@ fn check_quota(extra_blocks: usize) {
     let w = fb::data::hwrite(h, 7, true, &vec![9; proto::DATA_MAX + 1], 2).unwrap();
     assert_eq!((w.count, w.end), (accepted, end));
     assert_eq!(fb::data::hwrite(h, w.end, false, b"x", 3), Err(EDQUOT));
-    assert_eq!(rt.fs.write_as(&me, path, w.end, false, b"x", 3), Err(EDQUOT));
+    assert_eq!(rt.fs.write_as(&me, fb::writ(path), w.end, false, b"x", 3), Err(EDQUOT));
     assert_eq!(fb::data::hstat(h).map(|s| s.size), Some(end));
     fb::data::hclose(h);
     fb::restart(&b, &mut rt);
-    assert_eq!(rt.fs.stat_as(&me, path).unwrap().size, end);
-    assert_eq!(rt.fs.read_at_as(&me, path, original as u64 - 1, 2), Some(vec![3, 9]));
-    assert_eq!(rt.fs.read_at_as(&me, path, end - 1, 2), Some(vec![9]));
-    rt.fs.resize_as(&me, path, 11, 4).unwrap();
+    assert_eq!(rt.fs.stat_as(&me, fb::seen(path)).unwrap().size, end);
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen(path), original as u64 - 1, 2), Some(vec![3, 9]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen(path), end - 1, 2), Some(vec![9]));
+    rt.fs.resize_as(&me, fb::writ(path), 11, 4).unwrap();
     fb::restart(&b, &mut rt);
-    assert_eq!(rt.fs.read_at_as(&me, path, 0, 20), Some(vec![3; 11]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen(path), 0, 20), Some(vec![3; 11]));
 }
 
 /// statfs() of /data says what the app itself may still store: it goes down
@@ -528,7 +528,7 @@ fn statfs_says_what_the_app_may_still_store() {
     let start = fb::data::statfs(&me).unwrap();
     assert!(start.free > 0 && start.free < start.blocks / 3, "a quarter of the volume: {start:?}");
     assert!(start.files_free > 0 && start.files_free < start.files);
-    assert_eq!(rt.fs.mkdir_as(&me, "/data/notes.d"), Ok(()));
+    assert_eq!(rt.fs.mkdir_as(&me, fb::writ("/data/notes.d")), Ok(()));
     let path = "/data/notes.d/book.part";
     let bits = proto::OPEN_READ | proto::OPEN_WRITE | proto::OPEN_MAKE;
     let Ok(fb::data::Opened::Stored(h, _)) = fb::data::open(&me, path, bits, 1) else { panic!("open") };
@@ -553,8 +553,8 @@ fn statfs_says_what_the_app_may_still_store() {
     // (The last block may be one that would need a pointer block beside it.)
     assert!(fb::data::statfs(&me).unwrap().free <= 1);
     fb::data::hclose(h);
-    assert_eq!(rt.fs.unlink_as(&me, path, false), Ok(()));
-    assert_eq!(rt.fs.unlink_as(&me, "/data/notes.d", true), Ok(()));
+    assert_eq!(rt.fs.unlink_as(&me, fb::writ(path), false), Ok(()));
+    assert_eq!(rt.fs.unlink_as(&me, fb::writ("/data/notes.d"), true), Ok(()));
     assert_eq!(fb::data::statfs(&me).unwrap(), start, "removed: the room is back");
     // A bridge that faulted answers EIO once, then as before.
     b.borrow_mut().fault_next = true;
@@ -580,21 +580,21 @@ fn fstatfs_of_an_open_file_moved_to_tmp_tells_of_the_volume_it_is_on() {
     let bits = proto::OPEN_READ | proto::OPEN_WRITE | proto::OPEN_MAKE;
     let Ok(fb::data::Opened::Stored(h, _)) = fb::data::open(&me, from, bits, 1) else { panic!("open") };
     assert_eq!(fb::data::hwrite(h, 0, false, &[7; 8192], 1).map(|w| w.end), Ok(8192));
-    let before = rt.fs.space_as(&me, Some(h), from).unwrap();
+    let before = rt.fs.space_as(&me, Some(h), fb::seen(from)).unwrap();
     assert!(before.blocks > 0 && before.free > 0, "{before:?}");
-    assert_eq!(rt.fs.rename_as(&me, from, to), Ok(()));
-    let moved = rt.fs.space_as(&me, Some(h), to).unwrap();
+    assert_eq!(rt.fs.rename_as(&me, fb::writ(from), fb::writ(to)), Ok(()));
+    let moved = rt.fs.space_as(&me, Some(h), fb::seen(to)).unwrap();
     assert_eq!((moved.blocks, moved.free), (before.blocks, before.free), "the open file still holds its blocks");
     // Its writes go to Storage and not to the copy, and the figure follows.
     assert_eq!(fb::data::hwrite(h, 8192, false, &[8; 4 * 4096], 2).map(|w| w.end), Ok(8192 + 4 * 4096));
-    assert_eq!(rt.fs.space_as(&me, Some(h), to).unwrap().free, before.free - 4);
-    assert_eq!(rt.fs.stat_as(&me, to).unwrap().size, 8192);
+    assert_eq!(rt.fs.space_as(&me, Some(h), fb::seen(to)).unwrap().free, before.free - 4);
+    assert_eq!(rt.fs.stat_as(&me, fb::seen(to)).unwrap().size, 8192);
     // By name: /tmp is in memory, /data the app's quota.
-    assert_eq!(rt.fs.space_as(&me, None, to), Ok(fb::fs::Space::default()));
-    assert_eq!(rt.fs.space_as(&me, None, "/data").unwrap().free, before.free - 4);
+    assert_eq!(rt.fs.space_as(&me, None, fb::seen(to)), Ok(fb::fs::Space::default()));
+    assert_eq!(rt.fs.space_as(&me, None, fb::seen("/data")).unwrap().free, before.free - 4);
     // The last close frees it, the two blocks held at `before` included.
     fb::data::hclose(h);
-    assert_eq!(rt.fs.space_as(&me, None, "/data").unwrap().free, before.free + 2);
+    assert_eq!(rt.fs.space_as(&me, None, fb::seen("/data")).unwrap().free, before.free + 2);
 }
 
 /// An app's files are on the volume and nowhere else: the bridge holds
@@ -605,10 +605,10 @@ fn an_apps_files_are_read_and_written_on_the_volume_not_in_the_bridge() {
     let me = rt.who(0, "/data/notes");
     let path = "/data/notes.big";
     let payload: Vec<u8> = (0..80_000usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
-    assert!(rt.fs.create_as(&me, path, true, true, 1));
+    assert!(rt.fs.create_as(&me, fb::writ(path), true, true, 1));
     let mut off = 0u64;
     for chunk in payload.chunks(32 * 1024) {
-        off = rt.fs.write_as(&me, path, off, false, chunk, 1).expect("write").end;
+        off = rt.fs.write_as(&me, fb::writ(path), off, false, chunk, 1).expect("write").end;
     }
     assert_eq!(off, payload.len() as u64);
     let nothing_here = || {
@@ -619,7 +619,7 @@ fn an_apps_files_are_read_and_written_on_the_volume_not_in_the_bridge() {
     let read_all = |rt: &mut fb::Runtime| {
         let mut back = Vec::new();
         while back.len() < payload.len() {
-            let part = rt.fs.read_at_as(&me, path, back.len() as u64, 40_000).expect("read");
+            let part = rt.fs.read_at_as(&me, fb::seen(path), back.len() as u64, 40_000).expect("read");
             assert!(!part.is_empty());
             back.extend_from_slice(&part);
         }
@@ -630,18 +630,18 @@ fn an_apps_files_are_read_and_written_on_the_volume_not_in_the_bridge() {
     assert_eq!(read_all(&mut rt), payload);
     fb::restart(&b, &mut rt);
     nothing_here();
-    assert_eq!(rt.fs.read_at_as(&me, path, 70_000, 32).as_deref(), Some(&payload[70_000..70_032]));
-    assert_eq!(rt.fs.write_as(&me, path, 70_000, false, b"VIOLETOS", 2).map(|w| w.end), Ok(70_008));
-    assert_eq!(rt.fs.read_at_as(&me, path, 70_000, 8).as_deref(), Some(&b"VIOLETOS"[..]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen(path), 70_000, 32).as_deref(), Some(&payload[70_000..70_032]));
+    assert_eq!(rt.fs.write_as(&me, fb::writ(path), 70_000, false, b"VIOLETOS", 2).map(|w| w.end), Ok(70_008));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen(path), 70_000, 8).as_deref(), Some(&b"VIOLETOS"[..]));
     // SQLite opens its database O_RDWR | O_CREAT at every start, and its
     // recovery renames one it cannot read: neither touches the bytes.
-    assert!(rt.fs.create_as(&me, path, true, false, 2));
+    assert!(rt.fs.create_as(&me, fb::writ(path), true, false, 2));
     let broken = "/data/notes.big.broken";
-    assert_eq!(rt.fs.rename_as(&me, path, broken), Ok(()));
-    assert_eq!(rt.fs.rename_as(&me, broken, path), Ok(()));
+    assert_eq!(rt.fs.rename_as(&me, fb::writ(path), fb::writ(broken)), Ok(()));
+    assert_eq!(rt.fs.rename_as(&me, fb::writ(broken), fb::writ(path)), Ok(()));
     fb::restart(&b, &mut rt);
-    assert_eq!(rt.fs.read_at_as(&me, path, 70_000, 8).as_deref(), Some(&b"VIOLETOS"[..]));
-    assert_eq!(rt.fs.read_at_as(&me, path, 0, 70_000).as_deref(), Some(&payload[..70_000]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen(path), 70_000, 8).as_deref(), Some(&b"VIOLETOS"[..]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen(path), 0, 70_000).as_deref(), Some(&payload[..70_000]));
 }
 
 /// An open file is the file, not its name (Storage's handle): it is read
@@ -664,8 +664,8 @@ fn an_open_file_outlives_its_name_and_a_rename_over_it() {
     assert_eq!(open(&rt.who(1, "/data/notes.db"), "/data/notes.db", proto::OPEN_READ), Err(ENOENT));
     assert_eq!(fb::data::hwrite(h, 0, false, b"journal", 1).map(|w| w.end), Ok(7));
     // unlink: the name is gone, the file is not.
-    assert_eq!(rt.fs.unlink_as(&me, "/data/notes.db", false), Ok(()));
-    assert!(rt.fs.stat_as(&me, "/data/notes.db").is_none());
+    assert_eq!(rt.fs.unlink_as(&me, fb::writ("/data/notes.db"), false), Ok(()));
+    assert!(rt.fs.stat_as(&me, fb::seen("/data/notes.db")).is_none());
     assert_eq!(fb::data::hread(h, 0, 64).as_deref(), Ok(&b"journal"[..]));
     assert_eq!(fb::data::hwrite(h, 0, true, b"+more", 2).map(|w| w.end), Ok(12));
     assert_eq!(fb::data::hstat(h).map(|s| s.size), Some(12));
@@ -675,25 +675,25 @@ fn an_open_file_outlives_its_name_and_a_rename_over_it() {
     assert_eq!(fb::data::hread(h, 0, 64).as_deref(), Ok(&b"journal+more"[..]));
     // A rename over an open file (SQLite's journal, an atomic save).
     assert!(rt.fs.replace("/data/notes.tmp", b"saved", 4));
-    assert_eq!(rt.fs.rename_as(&me, "/data/notes.tmp", "/data/notes.db"), Ok(()));
+    assert_eq!(rt.fs.rename_as(&me, fb::writ("/data/notes.tmp"), fb::writ("/data/notes.db")), Ok(()));
     assert_eq!(fb::data::hread(new, 0, 64).as_deref(), Ok(&b"new"[..]));
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes.db", 0, 64).as_deref(), Some(&b"saved"[..]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes.db"), 0, 64).as_deref(), Some(&b"saved"[..]));
     assert_eq!(fb::data::hresize(new, 1, 5), Ok(()));
     assert_eq!(fb::data::hread(new, 0, 64).as_deref(), Ok(&b"n"[..]));
     // The handles are Storage's: a fault in the bridge loses none of them.
     b.borrow_mut().fault_next = true;
-    assert!(rt.fs.stat_as(&me, "/data/notes.db").is_none(), "the call in flight fails");
+    assert!(rt.fs.stat_as(&me, fb::seen("/data/notes.db")).is_none(), "the call in flight fails");
     assert_eq!(fb::data::hread(h, 7, 64).as_deref(), Ok(&b"+more"[..]));
     // The listing shows names only; the last close frees each file.
-    let names: Vec<String> = rt.fs.list_as(&me, "/data").into_iter().map(|(n, _)| n).collect();
+    let names: Vec<String> = rt.fs.list_as(&me, fb::seen("/data")).into_iter().map(|(n, _)| n).collect();
     assert_eq!(names, ["notes.db"]);
     fb::data::hclose(h);
     fb::data::hclose(new);
     assert_eq!(fb::data::hread(h, 0, 1), Err(-9));
     assert!(fb::data::sync(&mut rt.fs));
     fb::power_cut(&b, &mut rt);
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes.db", 0, 64).as_deref(), Some(&b"saved"[..]));
-    assert_eq!(rt.fs.list_as(&Who::RUNTIME, "/data").len(), 1);
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes.db"), 0, 64).as_deref(), Some(&b"saved"[..]));
+    assert_eq!(rt.fs.list_as(&Who::RUNTIME, fb::seen("/data")).len(), 1);
 }
 
 /// The memory of the test's processes, as mapsync.rs sees an app's.
@@ -961,26 +961,26 @@ fn fsync_is_true_after_the_bridge_started_again_and_a_power_cut_shows_it() {
             fb::data::answer(id, 0)
         }).expect("answered"),
     };
-    assert!(rt.fs.create_as(&me, "/data/notes.a", true, true, 1) && rt.fs.write_as(&me, "/data/notes.a", 0, false, b"sent", 1).is_ok());
+    assert!(rt.fs.create_as(&me, fb::writ("/data/notes.a"), true, true, 1) && rt.fs.write_as(&me, fb::writ("/data/notes.a"), 0, false, b"sent", 1).is_ok());
     // The bridge faults with the write on the volume and no commit made.
     b.borrow_mut().fault_next = true;
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes.a", 0, 64), None, "the call in flight fails");
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes.a"), 0, 64), None, "the call in flight fails");
     assert_eq!(fb::data::restarts(), 1);
     assert_eq!(fsync(&mut rt, "/data/notes.a"), 0);
     // (What is written after an fsync and covered by none may be lost or
     // not: Storage commits when it needs the room. Storage's own tests cut
     // the power between the two, services/storage/tests/vfs_tests.rs.)
     fb::power_cut(&b, &mut rt);
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes.a", 0, 64).as_deref(), Some(&b"sent"[..]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes.a"), 0, 64).as_deref(), Some(&b"sent"[..]));
     // The background pass commits without being asked, within its passes.
-    assert!(rt.fs.create_as(&me, "/data/notes.c", true, true, 3) && rt.fs.write_as(&me, "/data/notes.c", 0, false, b"bg", 3).is_ok());
+    assert!(rt.fs.create_as(&me, fb::writ("/data/notes.c"), true, true, 3) && rt.fs.write_as(&me, fb::writ("/data/notes.c"), 0, false, b"bg", 3).is_ok());
     assert!(fb::data::busy(), "the loop comes round for the commit");
     for _ in 0..200 {
         fb::data::flush(&mut rt.fs);
     }
     assert!(!fb::data::busy());
     fb::power_cut(&b, &mut rt);
-    assert_eq!(rt.fs.read_at_as(&me, "/data/notes.c", 0, 64).as_deref(), Some(&b"bg"[..]));
+    assert_eq!(rt.fs.read_at_as(&me, fb::seen("/data/notes.c"), 0, 64).as_deref(), Some(&b"bg"[..]));
 }
 
 #[test]
@@ -1004,17 +1004,17 @@ fn twin_storage_boundary_tracks_home_layout_and_settings() {
     let _ = rt.fs.take_settings_dirty();
 
     // Staging write to /data/home.layout.tmp must NOT mark twin dirty.
-    assert!(rt.fs.create_as(&home, "/data/home.layout.tmp", true, true, 1));
-    assert!(rt.fs.write_as(&home, "/data/home.layout.tmp", 0, false, b"{\"order\":[\"store\"]}", 1).is_ok());
+    assert!(rt.fs.create_as(&home, fb::writ("/data/home.layout.tmp"), true, true, 1));
+    assert!(rt.fs.write_as(&home, fb::writ("/data/home.layout.tmp"), 0, false, b"{\"order\":[\"store\"]}", 1).is_ok());
     assert!(!rt.fs.take_twin_dirty(), "temp staging write must not bump generation");
 
     // Atomic rename to /data/home.layout (how Home saves tile edits/removals) MUST mark twin dirty.
-    assert_eq!(rt.fs.rename_as(&home, "/data/home.layout.tmp", "/data/home.layout"), Ok(()));
+    assert_eq!(rt.fs.rename_as(&home, fb::writ("/data/home.layout.tmp"), fb::writ("/data/home.layout")), Ok(()));
     assert!(rt.fs.take_twin_dirty(), "rename onto /data/home.layout must mark twin dirty");
     assert!(!rt.fs.take_twin_dirty(), "take_twin_dirty must clear the flag");
 
     // Deleting /data/home.layout MUST also mark twin dirty.
-    assert_eq!(rt.fs.unlink_as(&home, "/data/home.layout", false), Ok(()));
+    assert_eq!(rt.fs.unlink_as(&home, fb::writ("/data/home.layout"), false), Ok(()));
     assert!(rt.fs.take_twin_dirty(), "unlink of /data/home.layout must mark twin dirty");
 
     // Replacing /data/.settings marks settings_dirty (not twin_dirty directly).
@@ -1154,8 +1154,8 @@ fn saved_root_listing_stays_sorted_and_scoped_after_repeated_restarts() {
         let mine = rt.who(0, "/data");
         let expected: Vec<_> = (0..24).map(|i| (format!("notes.{i:03}"), false)).collect();
         for _ in 0..12 {
-            assert_eq!(rt.fs.list_as(&mine, "/data"), expected);
-            let all = rt.fs.list_as(&Who::RUNTIME, "/data");
+            assert_eq!(rt.fs.list_as(&mine, fb::seen("/data")), expected);
+            let all = rt.fs.list_as(&Who::RUNTIME, fb::seen("/data"));
             assert_eq!(all.len(), 56);
             assert!(all.windows(2).all(|p| p[0] <= p[1]));
             assert_eq!(bridge.borrow().server.starts, 1, "listing must not restart Files");
@@ -1218,7 +1218,7 @@ fn partial_mapsync_write_preserves_accepted_bytes_across_peer_sync() {
     fb::restart(&b, &mut rt);
 
     let me = rt.who(0, "/data/notes");
-    let stored = rt.fs.read_at_as(&me, "/data/notes.partial", 0, LEN).unwrap();
+    let stored = rt.fs.read_at_as(&me, fb::seen("/data/notes.partial"), 0, LEN).unwrap();
     assert_eq!(stored.len(), LEN);
     assert!(stored[..ACCEPTED].iter().all(|&b| b == 0x22));
     assert!(stored[ACCEPTED..].iter().all(|&b| b == 0x11));

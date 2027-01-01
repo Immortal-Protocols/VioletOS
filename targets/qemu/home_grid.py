@@ -150,7 +150,7 @@ def settings_open(label):
     global _settings_at_bottom
     import time as _t
     # Geometry of the Faceplate Settings root page, in scanout pixels (ROW_MD = 112, GAP = 48, max_scroll = 1200).
-    centers = {"Wi-Fi": 400, "Bluetooth": 512, "Applications": 1008,
+    centers = {"Wi-Fi": 400, "Bluetooth": 512, "Applications": 1008, "Sound and touch": 1616,
                "Memory": 1888, "Phone Link": 2000, "Passcode": 2160, "Date & Time": 2272, "Updates": 2432}
     y = centers[label]
     if y >= 1450:

@@ -818,7 +818,7 @@ mod imp {
                     };
                     let offset = cmd.arg0 as u64;
                     let max_len = if cmd.arg1 == 0 { LARGE_RESP_BYTES } else { (cmd.arg1 as usize).min(LARGE_RESP_BYTES) };
-                    match self.fs.read_at_as(&vfs::Who::RUNTIME, &path, offset, max_len) {
+                    match self.fs.read_at_as(&vfs::Who::RUNTIME, super::super::paths::Seen::own(&path), offset, max_len) {
                         Some(bytes) => {
                             let n = bytes.len() as u32;
                             (0, n, 0, bytes)

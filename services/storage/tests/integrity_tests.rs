@@ -401,21 +401,19 @@ fn no_power_cut_is_taken_for_a_mismatch_not_even_during_recovery() {
     c.commit().unwrap();
     drop(c);
     let s = dev.0.borrow();
-    // Each different image once: many cuts leave the same one.
-    let seen = std::sync::Mutex::new(std::collections::HashSet::new());
-    let fresh = |img: &[u8]| {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        img.hash(&mut h);
-        seen.lock().unwrap().insert(h.finish())
+    // Each different image once: many cuts leave the same one. One that a
+    // recovery left as well is still a first cut, whichever thread is ahead.
+    type Seen = std::sync::Mutex<std::collections::HashSet<u128>>;
+    let (first, second) = <(Seen, Seen)>::default();
+    let fresh = |seen: &Seen, c: &Cut| {
+        let print = c.fingerprint();
+        seen.lock().unwrap().insert(print)
     };
-    let first = std::sync::atomic::AtomicUsize::new(0);
-    sweep_par(&s.base, &s.log, |cut, image| {
-        if !fresh(&image) {
+    sweep_cuts_par(&s.base, &s.log, |cut, left| {
+        if !fresh(&first, &left) {
             return;
         }
-        first.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let d = TestDisk::from_image(image);
+        let d = TestDisk::from_image(left.image());
         d.record();
         let mut c = Client::open(&d).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
         c.put("after", b"the first commit since").unwrap();
@@ -424,14 +422,15 @@ fn no_power_cut_is_taken_for_a_mismatch_not_even_during_recovery() {
         // Cut again at every step of that recovery and of the commit after
         // it, writes torn and out of order as at the first.
         let again = d.0.borrow();
-        sweep(&again.base, &again.log, |at, img| {
-            if fresh(&img) {
-                opens(&img).unwrap_or_else(|e| panic!("cut {cut}, then {at}: {e}"));
+        sweep_cuts(&again.base, &again.log, |at, left| {
+            if fresh(&second, &left) {
+                Client::open(&TestDisk::from_image(left.image())).unwrap_or_else(|e| panic!("cut {cut}, then {at}: {e}"));
             }
         });
     });
-    let (first, all) = (first.into_inner(), seen.into_inner().unwrap().len());
-    assert!(first > 100 && all > 10 * first, "{first} images, {all} with the second cut");
+    let (first, second) = (first.into_inner().unwrap().len(), second.into_inner().unwrap().len());
+    eprintln!("{first} images, {second} after a second cut");
+    assert!(first > 100 && second > 10 * first, "{first} images, {second} after a second cut");
 }
 
 #[test]

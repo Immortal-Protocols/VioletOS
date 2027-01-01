@@ -23,9 +23,19 @@ pub mod mapsync;
 pub mod small;
 #[path = "../../../runtime/open/twin.rs"]
 pub mod twin;
+#[path = "../../../runtime/open/paths.rs"]
+pub mod paths;
 #[path = "../../../runtime/open/vfs.rs"]
 pub mod vfs;
 pub use vfs::{Files, Who};
+/// A path for an app's call as the tests here make it: asked of the bridge
+/// as it is, with no check before (the bridge's own check is what they test).
+pub fn seen(path: &str) -> paths::Seen<'_> {
+    paths::Seen::own(path)
+}
+pub fn writ(path: &str) -> paths::Writ<'_> {
+    paths::Writ::own(path)
+}
 #[path = "../../../runtime/open/entropy.rs"]
 pub mod entropy;
 #[path = "../../../runtime/open/secrets.rs"]

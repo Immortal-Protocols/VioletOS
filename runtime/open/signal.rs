@@ -157,10 +157,12 @@ pub fn disposition(a: &Action, sig: u32) -> Disposition {
     }
 }
 
+/// Signals one queue holds at most (a process's, and each of its threads').
+pub const PENDING_MAX: usize = 64;
 /// Add `info` to a pending queue. Standard signals (below 32) are pending at
-/// most once; real-time ones queue, up to 64 in all. False if dropped.
+/// most once; real-time ones queue, up to `PENDING_MAX` in all. False if dropped.
 pub fn queue(q: &mut Vec<Info>, info: Info) -> bool {
-    if bit(info.signo) == 0 || (info.signo < 32 && q.iter().any(|p| p.signo == info.signo)) || q.len() >= 64 {
+    if bit(info.signo) == 0 || (info.signo < 32 && q.iter().any(|p| p.signo == info.signo)) || q.len() >= PENDING_MAX {
         return false;
     }
     q.push(info);
@@ -541,9 +543,11 @@ impl Timer {
 pub fn soonest(timers: &[Timer], now: u64) -> Option<u64> {
     timers.iter().filter(|t| t.at != 0).map(|t| t.at.max(now + TIMER_MIN)).min()
 }
+/// Timers a process may have: its ids are 0 up to this.
+pub const TIMERS_MAX: usize = 32;
 /// The smallest free timer id.
 pub fn free_id(timers: &[Timer]) -> Option<u32> {
-    (0..32u32).find(|id| !timers.iter().any(|t| t.id == *id))
+    (0..TIMERS_MAX as u32).find(|id| !timers.iter().any(|t| t.id == *id))
 }
 
 // ---- children and exit status ----

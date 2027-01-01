@@ -1,6 +1,6 @@
 //! A foreground location client. Radio runs asynchronously so modem discovery
 //! or a concurrent Wi-Fi association cannot block touch processing.
-use super::sys;
+use super::services::{self, Service};
 use crate::protocol::*;
 use alloc::{format, string::String};
 
@@ -24,7 +24,7 @@ impl Location {
     }
 
     fn submit(&mut self, epoch: u32) -> bool {
-        let r = Message::new(GET, LOCATION_FIX, epoch).call(sys::SLOT_RUNTIME);
+        let r = services::call(Service::Runtime, Message::new(GET, LOCATION_FIX, epoch));
         if r.op == OK {
             self.ticket = Some((r.value, epoch));
             true
@@ -40,7 +40,7 @@ impl Location {
             self.cancel();
         }
         if let Some((ticket, epoch)) = self.ticket {
-            let reply = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
+            let reply = services::call(Service::Runtime, Message::new(POLL, 0, ticket));
             if reply.op == BUSY {
                 return;
             }

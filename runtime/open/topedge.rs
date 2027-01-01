@@ -413,9 +413,8 @@ impl Runtime {
     }
 
     /// `top …` (sysui.rs `may` says who may give which).
-    pub fn top_command(&mut self, i: usize, line: &str) -> String {
-        let mut words = line.split_whitespace();
-        words.next();
+    pub fn top_command(&mut self, i: usize, cmd: &super::super::sysui::Command, _: &super::super::sysui::Permit) -> String {
+        let (line, mut words) = (cmd.line, cmd.words());
         let pid = self.apps[i].as_ref().map_or(0, |a| a.pid);
         let rest = |verb: &str| line.trim_start().strip_prefix("top").map_or("", str::trim_start).strip_prefix(verb).unwrap_or("").trim();
         match words.next() {

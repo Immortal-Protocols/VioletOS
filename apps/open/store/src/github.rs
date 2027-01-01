@@ -3,11 +3,13 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub mod versions;
 pub mod index;
 mod single_app;
+mod queue;
+mod network;
 
 pub const SEARCH_URL: &str =
     "https://api.github.com/search/repositories?q=topic:violetos&sort=stars&order=desc&per_page=100";
@@ -1209,15 +1211,16 @@ pub fn save_cache(repos: &[RemoteRepo]) {
 
 // ---------------------------------------------------------------- HTTPS requests & install
 
-fn http_get_follow(url: &str, initial_headers: &[(&str, &str)]) -> Result<violet::http::Response, String> {
+fn http_get_follow(url: &str, initial_headers: &'static [(&'static str, &'static str)]) -> Result<violet::http::Response, String> {
+    let start = Instant::now();
     let mut cur = url.to_string();
     for hop in 0..MAX_REDIRECTS {
-        let headers: &[(&str, &str)] = if hop > 0 && cur.contains("release-assets.githubusercontent.com") {
+        let headers: &'static [(&'static str, &'static str)] = if hop > 0 && cur.contains("release-assets.githubusercontent.com") {
             &[("User-Agent", "VioletOS")]
         } else {
             initial_headers
         };
-        let resp = violet::http::get(&cur, headers).map_err(|e| format!("Network error: {e}"))?;
+        let resp = network::get(&cur, headers, network::REQUEST.saturating_sub(start.elapsed())).map_err(network::error)?;
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp.header("location") {
                 if loc.starts_with("https://") {
@@ -1234,13 +1237,8 @@ fn http_get_follow(url: &str, initial_headers: &[(&str, &str)]) -> Result<violet
 
 /// A release's file, telling how much of it is here as it comes.
 fn download(url: &str, most: usize, progress: &impl Fn(InstallStage)) -> Result<Vec<u8>, String> {
-    let (status, length, mut stream) = violet::http::get_stream_follow(
-        url,
-        &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")],
-        &[("User-Agent", "VioletOS")],
-        MAX_REDIRECTS,
-    )
-    .map_err(|e| format!("Network error: {e}"))?;
+    let (status, length, mut stream) = network::stream(url, &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")])
+        .map_err(network::error)?;
     if status != 200 {
         return Err(format!("Download returned HTTP {status}"));
     }
@@ -1251,6 +1249,7 @@ fn download(url: &str, most: usize, progress: &impl Fn(InstallStage)) -> Result<
             Ok(0) => break,
             Ok(n) => body.extend_from_slice(&part[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(network::TIMEOUT.into()),
             Err(e) => return Err(format!("Download interrupted: {e}")),
         }
         if body.len() > most {
@@ -1304,7 +1303,8 @@ fn ensure_install_consent() -> Result<(), String> {
     if cfg!(not(target_env = "musl")) {
         return Ok(());
     }
-    for _ in 0..300 {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
         let reply = violet::sys("consent install-apps");
         match reply.as_str() {
             "allow" | "" => return Ok(()),
@@ -1335,18 +1335,18 @@ pub fn format_install_error(raw: &str) -> String {
     }
 }
 
-fn resolve_default_branch(repo: &str, known_branch: Option<&str>) -> String {
+fn resolve_default_branch(repo: &str, known_branch: Option<&str>) -> Result<String, String> {
     if let Some(branch) = known_branch.map(str::trim).filter(|b| !b.is_empty()) {
-        return branch.to_string();
+        return Ok(branch.to_string());
     }
     let url = format!("https://api.github.com/repos/{repo}");
-    if let Ok(resp) = http_get_follow(
+    if let Some(resp) = network::optional(http_get_follow(
         &url,
         &[
             ("User-Agent", "VioletOS"),
             ("Accept", "application/vnd.github+json"),
         ],
-    ) {
+    ))? {
         if resp.status == 200 {
             if let Ok(val) = json::parse(&resp.body) {
                 if let Some(branch) = val
@@ -1355,31 +1355,30 @@ fn resolve_default_branch(repo: &str, known_branch: Option<&str>) -> String {
                     .map(str::trim)
                     .filter(|b| !b.is_empty())
                 {
-                    return branch.to_string();
+                    return Ok(branch.to_string());
                 }
             }
         }
     }
-    "main".to_string()
+    Ok("main".to_string())
 }
 
-fn fetch_raw_text(repo: &str, branch: &str, file: &str) -> Option<String> {
+fn fetch_raw_text(repo: &str, branch: &str, file: &str) -> Result<Option<String>, String> {
     let url = format!("https://raw.githubusercontent.com/{repo}/{branch}/{file}");
-    let resp = http_get_follow(&url, &[("User-Agent", "VioletOS")]).ok()?;
+    let Some(resp) = network::optional(http_get_follow(&url, &[("User-Agent", "VioletOS")]))? else { return Ok(None) };
     if resp.status != 200 {
-        return None;
+        return Ok(None);
     }
-    let text = String::from_utf8(resp.body).ok()?;
+    let Ok(text) = String::from_utf8(resp.body) else { return Ok(None) };
     if text.trim_start().starts_with('<') {
-        return None;
+        return Ok(None);
     }
-    Some(text)
+    Ok(Some(text))
 }
 
 enum PreparedPayload {
     Ready { bytes: Vec<u8>, title: String, commit: Option<String> },
     NoRelease,
-    Error(String),
 }
 
 fn try_python_fallback(
@@ -1387,29 +1386,30 @@ fn try_python_fallback(
     known_branch: Option<&str>,
     initial_title: &str,
     progress: &impl Fn(InstallStage),
-) -> PreparedPayload {
-    let branch = resolve_default_branch(repo, known_branch);
-    let commit = versions::resolve_ref(repo, "heads", &branch).ok();
-    let Some(source) = commit.as_deref() else { return PreparedPayload::NoRelease; };
+) -> Result<PreparedPayload, String> {
+    let branch = resolve_default_branch(repo, known_branch)?;
+    let commit = network::optional(versions::resolve_ref(repo, "heads", &branch))?;
+    let Some(source) = commit.as_deref() else { return Ok(PreparedPayload::NoRelease); };
     let main_url = format!("https://raw.githubusercontent.com/{repo}/{source}/main.py");
     progress(InstallStage::Downloading(0));
     let py_resp = match http_get_follow(&main_url, &[("User-Agent", "VioletOS")]) {
         Ok(r) => r,
-        Err(_) => return PreparedPayload::NoRelease,
+        Err(e) if e == network::TIMEOUT => return Err(e),
+        Err(_) => return Ok(PreparedPayload::NoRelease),
     };
     if py_resp.status != 200 || prepare_python_program(&py_resp.body, None).is_none() {
-        return PreparedPayload::NoRelease;
+        return Ok(PreparedPayload::NoRelease);
     }
     let mut title = initial_title.to_string();
-    if let Some(app_txt) = fetch_raw_text(repo, source, "app.txt") {
+    if let Some(app_txt) = fetch_raw_text(repo, source, "app.txt")? {
         if let Some(line) = app_txt.lines().map(str::trim).find(|l| !l.is_empty()) {
             title = clean_title(line, &title);
         }
     }
-    let manifest_txt = fetch_raw_text(repo, source, "manifest.txt");
+    let manifest_txt = fetch_raw_text(repo, source, "manifest.txt")?;
     match prepare_python_program(&py_resp.body, manifest_txt.as_deref()) {
-        Some(bytes) => PreparedPayload::Ready { bytes, title, commit },
-        None => PreparedPayload::Error("Python app exceeds 8 MiB limit".into()),
+        Some(bytes) => Ok(PreparedPayload::Ready { bytes, title, commit }),
+        None => Err("Python app exceeds 8 MiB limit".into()),
     }
 }
 
@@ -1422,6 +1422,7 @@ fn read_chunk_exact_or_eof<R: Read>(reader: &mut R, buf: &mut Vec<u8>, cap: usiz
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(network::TIMEOUT.into()),
             Err(e) => return Err(format!("Download interrupted: {e}")),
         }
     }
@@ -1547,15 +1548,20 @@ fn stream_vbdl_with_ops<R: Read>(
             origin.owner, origin.repo, original.unwrap_or(&sha256)),
     };
     let mut reply = sys_cmd(&command);
+    let mut waiting = false;
     if reply.trim() == "error install approval pending" {
-        for _ in 0..475 {
+        waiting = true;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(118_750) {
             std::thread::sleep(Duration::from_millis(250));
             reply = sys_cmd(&command);
             if !matches!(reply.trim(), "error busy" | "error not allowed" | "error install approval pending") { break; }
         }
     }
     if protected.is_some() && reply.trim() == "error credential migration pending" {
-        for _ in 0..480 {
+        waiting = true;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(120) {
             std::thread::sleep(std::time::Duration::from_millis(250));
             reply = sys_cmd(&format!("install-app .protected-confirm {pkg_id}"));
             // Display may still own the screen. A denial/cancellation is final.
@@ -1567,7 +1573,12 @@ fn stream_vbdl_with_ops<R: Read>(
         Ok((sha256, u64::from(offset)))
     } else {
         let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
-        let error = format_install_error(&reply);
+        let error = if waiting && matches!(reply.trim(),
+            "error busy" | "error not allowed" | "error install approval pending" |
+            "error credential migration pending" | "error protected release needs the trusted Store in front")
+        {
+            "Approval timed out. Check My Apps and try again.".into()
+        } else { format_install_error(&reply) };
         // Runtime can return these verdicts only before committing this attempt.
         // Keep the receipt pending after an ambiguous failure or a lost reply.
         if matches!(reply.trim(),
@@ -1580,10 +1591,6 @@ fn stream_vbdl_with_ops<R: Read>(
         Err(error)
     }
 }
-
-// APPSTORE's staging chunk path is shared by installs, so serialize the actual
-// install/update/remove operations. Catalogue and version lookups remain asynchronous.
-static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn is_installed(pkg: &str) -> bool {
     violet::sys("installed").lines().any(|line| line.split('\t').next() == Some(pkg))
@@ -1600,7 +1607,6 @@ fn install_or_update_from_github(
     preview: Option<&index::Preview>,
     progress: impl Fn(InstallStage),
 ) -> InstallOutcome {
-    let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let failed = |message: String| InstallOutcome::Error { key: key.to_string(), message };
     let Some(repo) = normalize_repo(repo) else { return failed("Enter a GitHub owner and repository".into()); };
     let repo_name = repo.split('/').nth(1).unwrap_or(&repo);
@@ -1611,6 +1617,10 @@ fn install_or_update_from_github(
         .or_else(|| derive_pkg_id(&repo, repo_name)) else { return failed("Invalid application name".into()); };
     let default_title = preferred_title.map(|t| clean_title(t, &pkg_id))
         .unwrap_or_else(|| derive_title(repo_name, &pkg_id));
+    let mut job = match queue::INSTALLS.start(&pkg_id, queue::WAIT) {
+        Ok(job) => job,
+        Err(e) => return failed(e),
+    };
     let existing = is_installed(&pkg_id);
     let prior_fresh_only = versions::protected_update(&pkg_id);
     if let Err(err) = versions::guard_update(existing || replace, prior_fresh_only, false) {
@@ -1672,7 +1682,10 @@ fn install_or_update_from_github(
             .filter(|r| r.repo == repo && !matches!(r.version.as_str(), "Source" | "Release"))
             .map(|r| r.version.as_str());
         match select_release_asset(&resp.body, &pkg_id, TargetArch::current(), existing || replace, installed_tag, |asset| {
-            let commit = asset.tag.as_deref().and_then(|tag| versions::resolve_ref(&repo, "tags", tag).ok());
+            let commit = match asset.tag.as_deref() {
+                Some(tag) => network::optional(versions::resolve_ref(&repo, "tags", tag))?,
+                None => None,
+            };
             let policy = release_policy(asset, commit.as_deref())?;
             Ok((commit, policy))
         }) {
@@ -1730,16 +1743,12 @@ fn install_or_update_from_github(
                 if let Err(e) = versions::persist_update_guard(&pkg_id) { return failed(e); }
             }
             progress(InstallStage::Downloading(0));
-            let (status, content_len, mut stream) = match violet::http::get_stream_follow(
-                &asset.url,
-                &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")],
-                &[("User-Agent", "VioletOS")], MAX_REDIRECTS,
-            ) {
+            let (status, content_len, mut stream) = match network::stream(&asset.url, &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")]) {
                 Ok(r) => r,
-                Err(e) => return failed(format!("Network error: {e}")),
+                Err(e) => return failed(network::error(e)),
             };
             if status != 200 { return failed(format!("Download returned HTTP {status}")); }
-            install_stream(&mut stream, content_len, Some(asset), origin, None, protected.as_deref(), &pkg_id, &title, replace, &progress, &before_commit)
+            install_stream(&mut job, &mut stream, content_len, Some(asset), origin, None, protected.as_deref(), &pkg_id, &title, replace, &progress, &before_commit)
         }
         _ => {
             let payload = match asset {
@@ -1754,20 +1763,20 @@ fn install_or_update_from_github(
                     body
                 }
                 None => match try_python_fallback(&repo, preferred_branch, &title, &progress) {
-                    PreparedPayload::Ready { bytes, title: name, commit: source } => {
+                    Ok(PreparedPayload::Ready { bytes, title: name, commit: source }) => {
                         title = name;
                         commit = source;
                         bytes
                     }
-                    PreparedPayload::NoRelease => return InstallOutcome::NoRelease {
+                    Ok(PreparedPayload::NoRelease) => return InstallOutcome::NoRelease {
                         key: key.to_string(), repo, reason: "No release binary yet".into(),
                     },
-                    PreparedPayload::Error(message) => return failed(message),
+                    Err(message) => return failed(message),
                 },
             };
             progress(InstallStage::Installing);
             if asset.is_none() && versions::publisher(&repo) != Ok(origin) { return failed("Source repository changed".into()); }
-            install_payload(origin, &pkg_id, &title, &payload, replace, fresh_only, &before_commit)
+            install_payload(&mut job, origin, &pkg_id, &title, &payload, replace, fresh_only, &before_commit)
         }
     };
     match outcome {
@@ -1784,12 +1793,17 @@ fn install_or_update_from_github(
 }
 
 // Native bundles and wrapped downloads use the same staging and commit path.
-fn install_stream(reader: &mut impl Read, size: Option<u64>, asset: Option<&ReleaseAsset>,
+fn install_stream(job: &mut queue::Job<'_>, reader: &mut impl Read, size: Option<u64>, asset: Option<&ReleaseAsset>,
                   origin: versions::Publisher, original: Option<&str>, protected: Option<&str>, pkg_id: &str, title: &str, replace: bool,
                   progress: &impl Fn(InstallStage), before_commit: &impl Fn() -> Result<(), String>) -> Result<(String, u64), String> {
     let result = stream_vbdl_with_ops(
         reader, size, asset, origin, original, protected, pkg_id, title, replace,
-        &mut |chunk| fs::write(BUNDLE_CHUNK_FILE, chunk).map_err(|e| format!("Chunk staging failed: {e}")),
+        &mut |chunk| {
+            // The first chunk has arrived and passed header checks. Hold the
+            // writer through the last chunk, approval, cleanup and receipt.
+            job.begin_write(queue::WAIT)?;
+            fs::write(BUNDLE_CHUNK_FILE, chunk).map_err(|e| format!("Chunk staging failed: {e}"))
+        },
         &mut |cmd| violet::sys(cmd),
         &mut |stage| match stage {
             ReceiptStage::BeforeCommit => before_commit(),
@@ -1797,27 +1811,35 @@ fn install_stream(reader: &mut impl Read, size: Option<u64>, asset: Option<&Rele
         },
         progress,
     );
-    let _ = fs::remove_file(BUNDLE_CHUNK_FILE);
+    if job.writing() {
+        let _ = fs::remove_file(BUNDLE_CHUNK_FILE);
+    }
     result
 }
 
-fn install_payload(origin: versions::Publisher, pkg_id: &str, title: &str, payload: &[u8], replace: bool, fresh_only: bool, before_commit: &impl Fn() -> Result<(), String>) -> Result<(String, u64), String> {
+fn install_payload(job: &mut queue::Job<'_>, origin: versions::Publisher, pkg_id: &str, title: &str, payload: &[u8], replace: bool, fresh_only: bool, before_commit: &impl Fn() -> Result<(), String>) -> Result<(String, u64), String> {
     ensure_install_consent()?;
     if fresh_only { versions::persist_update_guard(pkg_id)?; }
     let digest = sha256_hex(payload);
     let (mut bundle, size) = single_app::stream(pkg_id, payload)?;
-    let result = install_stream(&mut bundle, Some(size), None, origin, Some(&digest), None, pkg_id, title, replace, &|_| {}, before_commit);
+    let result = install_stream(job, &mut bundle, Some(size), None, origin, Some(&digest), None, pkg_id, title, replace, &|_| {}, before_commit);
     // The receipt identifies the original download, not its local container.
     result.map(|_| (digest, payload.len() as u64))
 }
 
 pub fn uninstall_app(key: &str, pkg_id: &str) -> InstallOutcome {
-    let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut job = match queue::INSTALLS.start(pkg_id, queue::WAIT) {
+        Ok(job) => job,
+        Err(message) => return InstallOutcome::Error { key: key.to_string(), message },
+    };
     if let Err(message) = ensure_install_consent() {
         return InstallOutcome::Error {
             key: key.to_string(),
             message,
         };
+    }
+    if let Err(message) = job.begin_write(queue::WAIT) {
+        return InstallOutcome::Error { key: key.to_string(), message };
     }
     let result = violet::sys(&format!("install-app .remove {pkg_id} undo"));
     if matches!(result.trim(), "ok" | "ok undo") {
@@ -1837,18 +1859,20 @@ pub fn uninstall_app(key: &str, pkg_id: &str) -> InstallOutcome {
     }
 }
 
-/// The application that was deleted last comes back as it was, with what is known of where it came from. False: it is too late.
-pub fn take_back(pkg_id: &str, receipt: Option<&versions::Receipt>) -> bool {
-    let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+/// None: another worker is busy. The UI can retry without blocking the
+/// event loop or telling the user their Undo has already expired.
+pub fn take_back(pkg_id: &str, receipt: Option<&versions::Receipt>) -> Option<bool> {
+    let mut job = queue::INSTALLS.start(pkg_id, Duration::ZERO).ok()?;
+    job.begin_write(Duration::ZERO).ok()?;
     let answer = violet::sys(&format!("install-app .undo {pkg_id}"));
     println!("store: take {pkg_id} back -> {}", answer.trim());
     if answer.trim() != "ok" {
-        return false;
+        return Some(false);
     }
     if let Some(receipt) = receipt {
         versions::save_receipt(pkg_id, receipt);
     }
-    true
+    Some(true)
 }
 
 pub fn spawn_versions(tx: Sender<WorkerMsg>, key: String, repo: String, pkg: String, selected: Option<(index::Preview, String)>) {
@@ -2240,6 +2264,84 @@ mod tests {
         assert_eq!(asset.size, 26_100_000);
         // On armv7, aarch64 assets are skipped, and >512 MiB asset is also rejected.
         assert!(pick_release_asset(releases, "ladybird", TargetArch::Armv7).unwrap().is_none());
+    }
+
+    #[test]
+    fn install_queue_releases_on_denial_and_keeps_unrelated_checks_independent() {
+        let queue = queue::Queue::new();
+        // One app is still resolving its release. A second app can stage,
+        // cancel at approval, then retry while that first check is pending.
+        let checking = queue.start("alpha", Duration::ZERO).unwrap();
+        assert!(queue.start("alpha", Duration::ZERO).is_err());
+        let bundle = make_vbdl_header_blob(BUNDLE_CHUNK_BYTES + 123);
+        let mut commands = Vec::new();
+        let mut install = |pkg: &str, verdict: &str| {
+            let mut job = queue.start(pkg, Duration::ZERO)?;
+            stream_vbdl_with_ops(
+                &mut bundle.as_slice(), Some(bundle.len() as u64), None, TEST_PUBLISHER,
+                None, None, pkg, "Example", true,
+                &mut |_| job.begin_write(Duration::ZERO),
+                &mut |cmd| {
+                    commands.push(cmd.to_string());
+                    if cmd.starts_with("install-app .github-end ") { verdict.into() } else { "ok".into() }
+                },
+                &mut |_| Ok(()), &|_| {},
+            )
+        };
+        assert!(install("bravo", "error install approval denied").is_err());
+        assert_eq!(install("bravo", "ok").unwrap().1, bundle.len() as u64);
+        assert_eq!(install("charlie", "ok").unwrap().1, bundle.len() as u64);
+        assert_eq!(commands[3], "install-app .bundle-abort bravo");
+        assert!(commands[4].starts_with("install-app .bundle-chunk bravo 0 "));
+        assert_eq!(commands.iter().filter(|c| c.contains(".bundle-abort")).count(), 1);
+        drop(checking);
+        assert!(queue.start("alpha", Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn install_queue_interrupted_download_aborts_before_next_writer() {
+        struct Offline;
+        impl Read for Offline {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::TimedOut.into())
+            }
+        }
+        let queue = queue::Queue::new();
+        let bundle = make_vbdl_header_blob(BUNDLE_CHUNK_BYTES + 123);
+        let mut next = queue.start("bravo", Duration::ZERO).unwrap();
+        let mut aborted = false;
+        {
+            let mut job = queue.start("alpha", Duration::ZERO).unwrap();
+            let result = stream_vbdl_with_ops(
+                &mut bundle[..BUNDLE_CHUNK_BYTES].chain(Offline), Some(bundle.len() as u64),
+                None, TEST_PUBLISHER, None, None, "alpha", "Example", false,
+                &mut |_| job.begin_write(Duration::ZERO),
+                &mut |cmd| {
+                    assert!(next.begin_write(Duration::ZERO).is_err());
+                    aborted = cmd == "install-app .bundle-abort alpha";
+                    "ok".into()
+                },
+                &mut |_| panic!("no receipt before transfer completes"), &|_| {},
+            );
+            assert_eq!(result.unwrap_err(), network::TIMEOUT);
+            assert!(aborted);
+        }
+        next.begin_write(Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn install_queue_timeout_does_not_release_the_active_writer() {
+        let queue = queue::Queue::new();
+        let mut active = queue.start("alpha", Duration::ZERO).unwrap();
+        active.begin_write(Duration::ZERO).unwrap();
+        {
+            let mut waiting = queue.start("bravo", Duration::ZERO).unwrap();
+            assert!(waiting.begin_write(Duration::ZERO).is_err());
+        }
+        let mut next = queue.start("charlie", Duration::ZERO).unwrap();
+        assert!(next.begin_write(Duration::ZERO).is_err());
+        drop(active);
+        next.begin_write(Duration::ZERO).unwrap();
     }
 
     #[test]

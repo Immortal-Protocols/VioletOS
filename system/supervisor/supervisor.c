@@ -781,7 +781,10 @@ static void prepare_process(unsigned id) {
     // Display overlay painting and Files' directory merge/sort need more
     // than two pages. Files' main/file frames alone use about 5 KiB; keep
     // room for bounded sorting recursion and a guard page below the stack.
-    for (unsigned i = 1; i <= 4; i++)
+    // Display 32 KiB: the passcode's Argon2id holds three 1 KiB blocks on
+    // the stack while it runs (crypt/argon2.rs `step`), under the server's
+    // own frames.
+    for (unsigned i = 1; i <= (id == DISPLAY ? 8u : 4u); i++)
       private_page(p, stack_top(id) - i * PAGE, 0, 0, false);
   } else {
     private_page(p, stack_top(id) - 2 * PAGE, 0, 0, false);
@@ -1487,6 +1490,17 @@ static seL4_CPtr spare_ram_in(unsigned type, unsigned bits, bool shared) {
 static seL4_CPtr spare_ram(unsigned type, unsigned bits) {
   return spare_ram_in(type, bits, true);
 }
+// Argon2id's memory for the passcode (services/storage/crypt/kdf.rs
+// BUILD_MIB; services/display/process.rs KDF_MEMORY; mapped where Display is
+// set up): 16 MiB, AArch64 only (the 32-bit kernels' RAM has no 16 MiB to
+// spare, and their Display sets PBKDF2 as before), mapped read-write and
+// never executable into Display and nothing else, from the kernel's RAM,
+// which the kernel zeroes as it makes the frames.
+// Display fills it to check a passcode and zeroes it after. A board that
+// cannot spare it stops here: Display without it could neither set a
+// passcode nor check one, and a phone that does not boot falls back to its
+// other slot, where one that boots locked would not.
+enum { DISPLAY_KDF_VA = 0x10000000, DISPLAY_KDF_BITS = 21, DISPLAY_KDF_BYTES = 16u << 20 };
 #ifdef VIOLET_MOTO
 #if VM_AARCH64
 // 1 MiB is no frame size on AArch64: a section is 256 pages in consecutive
@@ -2698,7 +2712,8 @@ static void wire(void) {
     }
   }
   // Display is the compositor and the trusted UI (system/compositor): it
-  // samples Touch itself (it routes every touch before the Open Runtime sees
+  // stretches the passcode with Argon2id over memory of its own
+  // (display_kdf_memory), samples Touch itself (it routes every touch before the Open Runtime sees
   // one), checks the passcode with Storage's key block through a page only
   // the two share (Storage at 0x0d320000, Display at 0x09810000), and cleans
   // its cached scanout (its own VSpace, on AArch32). It runs when called, on
@@ -2716,6 +2731,14 @@ static void wire(void) {
       map_shared(window, &procs[STORAGE].task, 0x0d320000, seL4_AllRights);
       map_shared(window, d, 0x09810000, seL4_AllRights);
     }
+#if VM_AARCH64
+    // (in numbers, as tools/cap_verify reads them: DISPLAY_KDF_VA, 16 MiB in 2 MiB pages)
+    _Static_assert(DISPLAY_KDF_VA == 0x10000000 && DISPLAY_KDF_BYTES == 0x01000000 && DISPLAY_KDF_BITS == 21, "as below");
+    for (unsigned off = 0; off < 0x01000000; off += 0x00200000) {
+      seL4_CPtr kdf_frame = create(ram, seL4_ARM_LargePageObject);
+      map_shared(kdf_frame, d, 0x10000000 + off, seL4_AllRights);
+    }
+#endif
     check(seL4_TCB_SetPriority(d->thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
     seL4_CPtr note = create(ram, seL4_NotificationObject);
     if (!seL4_TCB_BindNotification(d->thread, note)) display_note = note;
