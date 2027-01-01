@@ -576,6 +576,77 @@ class ConductorTests(unittest.TestCase):
         self.assertTrue(h.wait(lambda: len(holder["client"].submitted()) >= 3))
         self.assertFalse(h.speaker.paused or h.speaker.ducked)
 
+    def test_mute_never_leaves_a_barge_paused_player_paused(self):
+        # Muted, no turn_end comes to resume the player a barge paused: the coach would stay silent, audible
+        # and busy (nudges held) for the whole mute and after it.
+        backend, holder = bridge([[("say", "A long welcome that keeps going.")], [("say", "Okay.")]])
+        h = Harness(self, backend, play_s=2.0)
+        h.live.start()
+        self.assertTrue(h.wait(lambda: h.speaker.audible))
+        h.live.on_listen(speech_start())
+        self.assertTrue(h.wait(lambda: h.speaker.paused, timeout=2))
+        h.live.command("app_session_mute", {"id": 7, "on": True})
+        self.assertTrue(h.wait(lambda: h.live.muted))
+        self.assertTrue(h.wait(lambda: not (h.speaker.paused or h.speaker.ducked)))
+        self.assertTrue(h.speaker.audible)  # the coach goes on
+        self.assertFalse(h.speaker.utterances[0].interrupted)
+        self.assertTrue(h.wait(lambda: h.of("state")[-1]["phase"] == "muted"))
+
+    def test_a_stopped_provider_reopens_the_session(self):
+        # The bridge stays up but the Codex process behind live-N stopped: every later turn would fail.
+        backend, holder = bridge([[("say", "Hi.")], [("say", "Back again.")]])
+        h = Harness(self, backend).started(self)
+        client = holder["client"]
+        name = client.opened()[0][0]
+        client._event(name, event="failure", stopped=True, message="Codex process stopped")
+        self.assertTrue(h.wait(lambda: len(client.opened()) == 2))
+        new, opened = client.opened()[1]
+        self.assertNotEqual(new, name)
+        self.assertIn("Hi.", opened["instructions"])  # the conversation so far
+        h.live.on_listen(heard("are you there"))
+        self.assertTrue(h.wait(lambda: "Back again." in h.coach_finals()), h.events)
+        self.assertEqual([s for op, s, _ in client.requests if op == "submit"][-1], new)
+        self.assertTrue(h.wait(lambda: ("close", name) in [(op, s) for op, s, _ in client.requests]))
+        self.assertEqual(h.of("error"), [])
+
+    def test_a_cancel_racing_the_first_words_stops_their_utterance(self):
+        # _speak passed its cancelled check, then a barge ran before the utterance existed: the orphan would play
+        # after the barge and hold every later utterance behind it.
+        backend, holder = bridge([[("say", "Hi.")]])
+        h = Harness(self, backend).started(self)
+        gate, make = threading.Event(), h.speaker.utterance
+
+        def slow(*a, **k):
+            gate.wait(2)
+            return make(*a, **k)
+        h.speaker.utterance = slow
+        turn = live._Turn(99, "user", "x", "x")
+        with h.live._lock:
+            h.live._turn = turn
+        speak = threading.Thread(target=h.live._speak, args=(turn, "Sure, "))
+        speak.start()
+        time.sleep(0.05)
+        cancel = threading.Thread(target=h.live._cancel, args=(turn, "barge"))
+        cancel.start()
+        time.sleep(0.1)
+        gate.set()
+        speak.join(2)
+        cancel.join(3)
+        self.assertEqual(h.speaker.utterances[-1].text, "Sure, ")
+        self.assertTrue(h.speaker.utterances[-1].interrupted)
+
+    def test_a_requeued_nudge_never_returns_after_a_cancel_or_a_newer_one(self):
+        backend, _ = bridge([[("say", "Hi.")]])
+        h = Harness(self, backend)
+        h.live.nudge("Rest is over.", key="rest")
+        h.live.nudge("Timer at 10 s.", key="timer")
+        h.live.nudge("Plain.")
+        taken, h.live._nudges = h.live._nudges, []  # dispatched to a turn that is then cut before it is heard
+        h.live.cancel_nudge("rest")
+        h.live.nudge("Timer at 5 s.", key="timer")
+        h.live._requeue_nudges(taken)
+        self.assertEqual([n.text for n in h.live._nudges], ["Plain.", "Timer at 5 s."])
+
     def test_handoff_opens_a_new_thread_with_the_conversation(self):
         backend, holder = bridge([[("say", "Let's plan.")], [("say", "Handing you over."), ("tool", "handoff_agent", {"agent": "live"})],
                                   [("say", "Coach here, first set.")]])
@@ -803,6 +874,21 @@ class InklingTests(unittest.TestCase):
         roles = [(m["role"], m["content"]) for m in server.streamed()[2]["messages"]]
         self.assertIn(("user", "tell me about squats"), roles)
         self.assertEqual(roles[-1], ("user", "never mind"))
+
+    def test_a_barge_after_the_reply_was_generated_keeps_the_turn_once(self):
+        server, h = self.make(["Hi.", "A long answer about squats and depth.", "Okay."])
+        h.speaker.play_while_streaming = True
+        h.started(self)
+        h.speaker.play_s = 2.0
+        h.live.say("tell me about squats")
+        self.assertTrue(h.wait(lambda: (t := h.live._turn) is not None and t.generated and h.speaker.audible))
+        h.live.say("never mind")
+        self.assertTrue(h.wait(lambda: len(server.streamed()) == 3))
+        msgs = [(m["role"], m["content"]) for m in server.streamed()[2]["messages"]]
+        self.assertEqual(sum(1 for r, c in msgs if r == "user" and c.endswith("tell me about squats")), 1, msgs)
+        self.assertEqual([c for r, c in msgs if r == "assistant" and "squats" in c],
+                         ["A long answer about squats and depth. —"])
+        self.assertEqual(msgs[-1], ("user", "never mind"))
 
 
 # ----------------------------------------------------------------- the voice server's routing

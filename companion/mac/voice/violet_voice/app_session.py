@@ -472,6 +472,16 @@ class BridgeBackend(_Backend):
         if kind == "tool_cancelled":
             self.c._on_call_cancelled(str(e.get("callId")))
             return
+        if kind == "failure" and e.get("stopped"):
+            # The provider's process behind this session stopped: the session is dead, so a new one takes the
+            # conversation so far (open() closes this one), as after a bridge_failure.
+            with self.lock:
+                if e.get("session") != self.session or (e.get("threadId") and self.thread
+                                                        and e["threadId"] != self.thread):
+                    return
+                turn, self.turn, self.turn_id = self.turn, None, None
+            self.c._on_backend_lost(turn)
+            return
         with self.lock:
             if e.get("session") != self.session or (e.get("threadId") and self.thread and e["threadId"] != self.thread):
                 return
@@ -577,6 +587,7 @@ class InklingBackend(_StepRunner):
         super().__init__()
         self.chat = chat
         self.known: dict[str, Tool] = {}
+        self.recorded: set[int] = set()  # turns run_turn kept in the history
 
     def open(self, instructions, tools, history):
         self.tools = {t.name: t for t in tools}
@@ -622,15 +633,27 @@ class InklingBackend(_StepRunner):
                     return
                 reply = reply or not answers[-1][1].startswith(NO_REPLY)
             if not answers or not reply:
-                self.chat.record(*extra)
-                return
+                return self._record(turn, extra)
             extra.append({"role": "user", "content": TOOL_RESULTS + "\n" + "\n".join(f"{n}: {out}" for n, out in answers)})
-        self.chat.record(*extra)
+        self._record(turn, extra)
+
+    def _record(self, turn, extra):
+        with self.lock:  # against cut(): a turn is kept once, as written or as heard
+            if turn.cancelled:
+                return
+            self.chat.record(*extra)
+            self.recorded.add(turn.rid)
 
     def cut(self, turn, heard):
-        """The cut-off turn goes into Inkling's history as it was heard (nothing of it was kept yet)."""
-        self.chat.record({"role": "user", "content": turn.submitted_text},
-                         {"role": "assistant", "content": (heard.strip() + " —") if heard.strip() else "(cut off)"})
+        """The cut-off turn goes into Inkling's history as it was heard. A turn that was kept already (it had
+        finished generating while it still played) has its last reply replaced with what was heard."""
+        said = (heard.strip() + " —") if heard.strip() else "(cut off)"
+        with self.lock:
+            if turn.rid in self.recorded:
+                self.recorded.discard(turn.rid)
+                self.chat.replace_last("assistant", said)
+            else:
+                self.chat.record({"role": "user", "content": turn.submitted_text}, {"role": "assistant", "content": said})
         return None
 
 
@@ -699,6 +722,7 @@ class _Nudge:
     key: str | None
     expires: float
     urgent: bool
+    seq: int = 0
 
 
 # ----------------------------------------------------------------- the conductor
@@ -729,6 +753,8 @@ class AppSessionConductor:
         self._rids = itertools.count(1)
         self._turn: _Turn | None = None  # the running model turn, or the last one while it is still heard
         self._nudges: list[_Nudge] = []
+        self._nudge_seq = itertools.count(1)
+        self._nudge_cancelled: dict[str, int] = {}  # key -> the seq at its last cancel_nudge
         self._notes: list[str] = []
         self._calls: dict[str, tuple[_Turn, _Call]] = {}
         self._events: queue.Queue = queue.Queue()
@@ -805,11 +831,14 @@ class AppSessionConductor:
             self.ended.set()
             turn, self._turn = self._turn, None
             self._nudges.clear()
+            u = None
+            if turn is not None and not turn.finished:
+                turn.cancelled = True
+                u = turn.utterance
         self._thinking_off()
         if turn is not None and not turn.finished:
-            turn.cancelled = True
-            if turn.utterance is not None:
-                turn.utterance.cancel()
+            if u is not None:
+                u.cancel()
             threading.Thread(target=self._quiet, args=(self.backend.interrupt, turn), daemon=True).start()
         if self.speaker is not None and getattr(self.speaker, "audible", False):
             self.speaker.stop()
@@ -878,8 +907,9 @@ class AppSessionConductor:
             return
         if not reply:  # told, not answered: it goes with the next message
             return self.context(text, event=True)
-        n = _Nudge(text.strip(), reply, key, time.monotonic() + max(1, int(expires_ms)) / 1000, urgent)
         with self._lock:
+            n = _Nudge(text.strip(), reply, key, time.monotonic() + max(1, int(expires_ms)) / 1000, urgent,
+                       next(self._nudge_seq))
             if key:
                 self._nudges = [x for x in self._nudges if x.key != key]
             self._nudges.append(n)
@@ -887,6 +917,16 @@ class AppSessionConductor:
     def cancel_nudge(self, key: str) -> None:
         with self._lock:
             self._nudges = [x for x in self._nudges if x.key != key]
+            self._nudge_cancelled[key] = next(self._nudge_seq)
+
+    def _requeue_nudges(self, nudges: list[_Nudge]) -> None:
+        """Nudges taken for a turn that was never heard wait for the next quiet moment, unless they expired, a
+        newer nudge with the same key replaced them, or the app cancelled their key since."""
+        with self._lock:
+            now = time.monotonic()
+            waiting = {x.key for x in self._nudges if x.key}
+            self._nudges[:0] = [n for n in nudges if n.expires > now and not (
+                n.key and (n.key in waiting or self._nudge_cancelled.get(n.key, 0) > n.seq))]
 
     def context(self, text: str, event: bool = False) -> None:
         if text.strip():
@@ -902,7 +942,13 @@ class AppSessionConductor:
                                           if on else "The user turned their microphone back on."))
         if on:
             with self._barge_lock:
-                self._user_speaking = False
+                self._user_speaking = self._suspect = self._owner_confirmed = False
+                self._speech_seq += 1  # a barge timer still pending does nothing
+            # Muted, the listener's turn_end that would resume a barge-paused player never comes: the coach goes on.
+            if self.speaker is not None and (getattr(self.speaker, "paused", False)
+                                             or getattr(self.speaker, "ducked", False)):
+                self.speaker.resume()
+                self.speaker.unduck()
         self._set_phase(None)
 
     def interrupt(self) -> None:
@@ -930,7 +976,8 @@ class AppSessionConductor:
             turn = self._turn
         if turn is not None and not turn.generated:
             # The handoff call (or the reply that made it) ends here; what it said so far is still spoken.
-            turn.cancelled = True
+            with self._lock:
+                turn.cancelled = True
             for call in turn.pending_calls:
                 call.answered = True
             self._thinking_off()
@@ -1120,26 +1167,26 @@ class AppSessionConductor:
         model); words the user said that were never answered go with the next message."""
         if turn.finished:
             return
-        turn.cancelled = True
+        with self._lock:  # against _speak and _tick: nothing starts speech or the thinking sound after this
+            turn.cancelled = True
+            u = turn.utterance
         self._thinking_off()
         for call in turn.pending_calls:
             call.answered = True
         heard = ""
-        if turn.utterance is not None:
-            turn.utterance.cancel()
+        if u is not None:
+            u.cancel()
             if self.speaker is not None:
                 self.speaker.stop()
-            turn.utterance.done.wait(1.0)
-            heard = turn.utterance.heard().strip()
+            u.done.wait(1.0)
+            heard = u.heard().strip()
         elif self.speaker is not None and getattr(self.speaker, "audible", False):
             self.speaker.stop()
         if not turn.generated:
             self._quiet(self.backend.interrupt, turn)
         note = None
         if keep_words and turn.kind == "nudge" and not heard:
-            with self._lock:  # never heard: the app's nudges wait for the next quiet moment
-                now = time.monotonic()
-                self._nudges[:0] = [n for n in turn.nudges if n.expires > now]
+            self._requeue_nudges(turn.nudges)  # never heard: the app's nudges wait for the next quiet moment
         elif keep_words:
             note = self.backend.cut(turn, heard)
         if note:
@@ -1173,12 +1220,17 @@ class AppSessionConductor:
         if turn.first_text is None:
             turn.first_text = now
         self._thinking_off()
-        if turn.utterance is None and self.speaker is not None:
-            kwargs = {"voice": self.voice} if self.voice else {}
-            turn.utterance = self.speaker.utterance(turn.rid, turn.speech_end or turn.submitted, origin="app", **kwargs)
-        turn.text += text
-        if turn.utterance is not None:
-            turn.utterance.add(text)
+        with self._lock:  # a cancel either sees this utterance (and stops it) or comes first (and none is made)
+            if turn.cancelled:
+                return
+            if turn.utterance is None and self.speaker is not None:
+                kwargs = {"voice": self.voice} if self.voice else {}
+                turn.utterance = self.speaker.utterance(turn.rid, turn.speech_end or turn.submitted, origin="app",
+                                                        **kwargs)
+            u = turn.utterance
+            turn.text += text
+        if u is not None:
+            u.add(text)
         if now - turn.partial_at >= PARTIAL_EVERY_S:
             turn.partial_at = now
             self.emit("coach", text=turn.text.strip(), final=False, heard=False)
@@ -1322,11 +1374,12 @@ class AppSessionConductor:
             late = [(t, c) for t, c in self._calls.values() if not c.answered and c.deadline and now >= c.deadline]
         for t, c in late:
             self.tool_result(c.id, TIMED_OUT, True)
-        if turn is not None and not turn.finished and not turn.cancelled:
-            pending = turn.pending_calls
-            if pending and not self._thinking and now - min(c.started for c in pending) >= THINKING_AFTER_S \
-                    and not (self.speaker and self.speaker.audible):
-                self._thinking_on()
+        with self._lock:  # against _cancel: a cancelled turn never turns the thinking sound on
+            if turn is not None and not turn.finished and not turn.cancelled:
+                pending = turn.pending_calls
+                if pending and not self._thinking and now - min(c.started for c in pending) >= THINKING_AFTER_S \
+                        and not (self.speaker and self.speaker.audible):
+                    self._thinking_on()
         self._dispatch_nudges(now)
         self._set_phase(None)
 
@@ -1348,7 +1401,7 @@ class AppSessionConductor:
                 current = self._turn
                 if current is not None and not current.finished and not urgent:
                     # a turn began after these were taken: they wait for the next quiet moment
-                    self._nudges[:0] = [n for n in nudges if n.expires > time.monotonic()]
+                    self._requeue_nudges(nudges)
                     return
             if current is not None and not current.finished:
                 self._cancel(current, "urgent nudge")
