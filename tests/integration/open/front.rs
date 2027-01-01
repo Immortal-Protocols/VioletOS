@@ -103,11 +103,18 @@ impl Runtime {
         Ok(path)
     }
     fn new_fd(&mut self, i: usize, f: File) -> i32 {
+        self.install_ref(i, f, 0)
+    }
+    /// syscall.rs `install_ref`: the number is the shipped limits.rs `fd_number`'s.
+    fn install_ref(&mut self, i: usize, f: File, from: usize) -> i32 {
         let fds = &mut self.apps[i].as_mut().unwrap().fds;
-        let n = fds.iter().position(|f| f.is_none()).unwrap_or_else(|| {
+        let n = match super::limits::fd_number(fds, from) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        while fds.len() <= n {
             fds.push(None);
-            fds.len() - 1
-        });
+        }
         fds[n] = Some(f);
         n as i32
     }
@@ -233,6 +240,16 @@ impl Runtime {
                     }
                     Some(_) => 0,
                     None => EBADF,
+                }
+            }
+            // dup, and fcntl F_DUPFD and F_DUPFD_CLOEXEC (syscall.rs `fcntl`; no other command here)
+            41 | 55 => {
+                let Some(Some(f)) = self.apps[i].as_ref().unwrap().fds.get(a[0] as usize).cloned() else { return EBADF };
+                match (n, a[1]) {
+                    (41, _) => self.install_ref(i, f, 0),
+                    (_, 0 | 1030) if a[2] as usize >= super::limits::FDS => EINVAL,
+                    (_, 0 | 1030) => self.install_ref(i, f, a[2] as usize),
+                    _ => EINVAL,
                 }
             }
             3 => self.read(i, a[0] as i32, a[1], a[2]),

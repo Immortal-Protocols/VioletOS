@@ -288,18 +288,9 @@ impl Runtime {
             app.space.write_u32(&mut self.k, &mut self.pool, len_ptr, n as u32);
         }
     }
-    /// A new descriptor for `file` (at most 1024, as `install` keeps).
+    /// A new descriptor for `file` (at most 1024, as `install_ref` keeps).
     fn add_fd(&mut self, i: usize, file: OpenFile) -> i32 {
-        let app = self.apps[i].as_mut().unwrap();
-        let pos = app.fds.iter().position(|f| f.is_none()).unwrap_or(app.fds.len());
-        if pos >= super::limits::FDS {
-            return EMFILE;
-        }
-        if pos == app.fds.len() {
-            app.fds.push(None);
-        }
-        app.fds[pos] = Some(alloc::rc::Rc::new(core::cell::RefCell::new(file)));
-        pos as i32
+        self.install_ref(i, alloc::rc::Rc::new(core::cell::RefCell::new(file)), 0)
     }
 
     fn socket(&mut self, i: usize, domain: u32, kind: u32) -> i32 {
