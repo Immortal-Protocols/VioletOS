@@ -3,14 +3,16 @@
 //!
 //! The phone advertises the bitchat service and serves its characteristic
 //! (ble.rs); peers connect, subscribe and exchange signed packets (proto.rs).
-//! Only the public "mesh" channel is supported: no private messages yet, and
-//! no relaying (this phone is a leaf of the mesh).
+//! The public "mesh" channel, and private messages to a peer in range
+//! (`/m @nick text`), end-to-end encrypted with Noise XX as the bitchat apps
+//! do it (noise.rs). No relaying: this phone is a leaf of the mesh.
 //!
 //! (9 Dec) In Studio, the phone's design, it is Messages (studio.rs, after faceplate
 //! os/apps/messages.js): the phones near as the page's figure, the public channel as bubbles,
 //! the system's keyboard; the classic look keeps the page it had.
 mod ble;
 mod keyboard;
+mod noise;
 mod proto;
 mod studio;
 
@@ -52,6 +54,8 @@ struct Line {
     from: String,
     text: String,
     mine: bool,
+    /// A private message's ID (noise.rs): ours, to mark it delivered, or theirs.
+    private: Option<String>,
     /// When it was said (seconds since 1970, on the network's clock).
     at: i64,
 }
@@ -101,9 +105,16 @@ struct App {
     send_down: bool,
     laid: studio::Laid,
     /// Which lines, how many near and which quiet line `laid` was laid out for.
-    laid_for: Option<(usize, usize, Option<String>)>,
+    laid_for: Option<(usize, usize, usize, Option<String>)>,
     /// The city whose clock writes the times (the shared setting time.city).
     city: usize,
+    /// Noise sessions with peers, for private messages (from `begin`).
+    sessions: Option<noise::Sessions>,
+    /// Changes to lines already shown (a private message marked delivered).
+    edits: usize,
+    /// The host tests: every frame sent, link or not.
+    #[cfg(test)]
+    sent: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -117,6 +128,29 @@ const COMPOSER: Rect = Rect::new(28, 1520, 552, 1584);
 const SEND: Rect = Rect::new(568, 1520, 692, 1584);
 const TYPING_COMPOSER: Rect = Rect::new(28, 950, 552, 1014);
 const TYPING_SEND: Rect = Rect::new(568, 950, 692, 1014);
+
+/// 32 fresh random bytes: an ephemeral key for a handshake.
+fn fresh() -> [u8; 32] {
+    let mut b = [0u8; 32];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut b);
+    }
+    // Never a key from an unfilled buffer: mix the clock in and hash.
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(&b);
+    ctx.update(&now_ms().to_le_bytes());
+    ctx.update(&format!("{:?}", Instant::now()).into_bytes());
+    ctx.finish().as_ref().try_into().unwrap()
+}
+
+/// A private message's ID: a random UUID, as the apps write them.
+fn message_id() -> String {
+    let mut b: [u8; 16] = fresh()[..16].try_into().unwrap();
+    b[6] = b[6] & 0x0f | 0x40;
+    b[8] = b[8] & 0x3f | 0x80;
+    let h = proto::hex(&b).to_uppercase();
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -153,6 +187,10 @@ impl App {
             laid: studio::Laid::default(),
             laid_for: None,
             city,
+            sessions: None,
+            edits: 0,
+            #[cfg(test)]
+            sent: Vec::new(),
         }
     }
 
@@ -217,10 +255,21 @@ impl App {
                 }
             }
         }
+        self.host.tick(Instant::now());
         if self.me.is_some() && self.last_announce.elapsed() >= ANNOUNCE_EVERY {
             self.announce_to(None);
         }
-        self.peers.retain(|_, p| p.seen.elapsed() < Duration::from_secs(90));
+        let gone: Vec<[u8; 8]> = self.peers.iter().filter(|(_, p)| p.seen.elapsed() >= Duration::from_secs(90)).map(|(k, _)| *k).collect();
+        for id in gone {
+            self.peers.remove(&id);
+            if let Some(s) = self.sessions.as_mut() {
+                s.forget(&id);
+            }
+        }
+        if let Some(s) = self.sessions.as_mut() {
+            let out = s.expire(Instant::now());
+            self.noise_out(out);
+        }
     }
 
     fn begin(&mut self) {
@@ -237,7 +286,9 @@ impl App {
             ctx.update(&seed);
             ctx.finish().as_ref().try_into().unwrap()
         };
-        let address: [u8; 6] = d(b"address")[..6].try_into().unwrap();
+        // The key the phone's private Bluetooth addresses are made with (ble.rs):
+        // a new one each start, and never given to anyone.
+        let irk: [u8; 16] = d(b"irk")[..16].try_into().unwrap();
         let (signing, noise, nickname) = load().unwrap_or_else(|| {
             let (s, n) = (d(b"signing"), d(b"noise"));
             let nick = format!("violet{}", &proto::hex(&d(b"nick")[..2]));
@@ -246,9 +297,10 @@ impl App {
         });
         let me = proto::Identity::new(&signing, &noise);
         println!("bitchat: I am {} ({})", nickname, proto::hex(&me.id));
+        self.sessions = Some(noise::Sessions::new(&noise, me.id));
         self.me = Some(me);
         self.nickname = nickname;
-        self.host.advertise(address);
+        self.host.advertise(irk);
     }
 
     fn announce_to(&mut self, link: Option<u16>) {
@@ -258,9 +310,12 @@ impl App {
         self.send(&p, link);
     }
 
-    /// Sends a packet to one link, or to every subscribed link.
+    /// Sends a packet to one link, or to every subscribed link. Noise packets
+    /// go padded to their block size, as the bitchat apps send them.
     fn send(&mut self, p: &proto::Packet, only: Option<u16>) {
-        let frame = p.encode();
+        let frame = if matches!(p.kind, proto::NOISE_HANDSHAKE | proto::NOISE_ENCRYPTED) { proto::pad(p.encode()) } else { p.encode() };
+        #[cfg(test)]
+        self.sent.push(frame.clone());
         for (h, limit) in self.host.subscribed() {
             if only.is_some_and(|o| o != h) {
                 continue;
@@ -331,7 +386,7 @@ impl App {
                 println!("bitchat: {} is {from}{}", a.nickname, if new { " (new)" } else { "" });
                 if new {
                     let at = self.seconds();
-                    self.lines.push(Line { from: String::new(), text: format!("{} joined", a.nickname), mine: false, at });
+                    self.lines.push(Line { from: String::new(), text: format!("{} joined", a.nickname), mine: false, private: None, at });
                 }
                 self.peers.insert(p.sender, Peer { nickname: a.nickname, signing_key: a.signing_key, seen: Instant::now() });
                 if new {
@@ -352,7 +407,7 @@ impl App {
                 println!("bitchat: <{}> {}", peer.nickname, text);
                 let from = peer.nickname.clone();
                 let at = self.seconds();
-                self.lines.push(Line { from, text, mine: false, at });
+                self.lines.push(Line { from, text, mine: false, private: None, at });
             }
             proto::LEAVE => {
                 if let Some(peer) = self.peers.get(&p.sender) {
@@ -360,12 +415,117 @@ impl App {
                         let name = peer.nickname.clone();
                         self.peers.remove(&p.sender);
                         let at = self.seconds();
-                        self.lines.push(Line { from: String::new(), text: format!("{name} left"), mine: false, at });
+                        self.lines.push(Line { from: String::new(), text: format!("{name} left"), mine: false, private: None, at });
+                        if let Some(s) = self.sessions.as_mut() {
+                            s.forget(&p.sender);
+                        }
                     }
                 }
             }
-            proto::REQUEST_SYNC | proto::NOISE_HANDSHAKE | proto::NOISE_ENCRYPTED => {}
+            proto::NOISE_HANDSHAKE | proto::NOISE_ENCRYPTED => {
+                let Some(me) = &self.me else { return };
+                if p.recipient != Some(me.id) {
+                    return; // someone else's (this phone does not relay)
+                }
+                let Some(sessions) = self.sessions.as_mut() else { return };
+                let out = if p.kind == proto::NOISE_HANDSHAKE {
+                    sessions.handshake(p.sender, &p.payload, &fresh(), Instant::now())
+                } else {
+                    match sessions.decrypt(p.sender, &p.payload) {
+                        Some(Ok(payload)) => vec![noise::Out::Received(p.sender, payload)],
+                        Some(Err(e)) => {
+                            println!("bitchat: a private packet from {from} was refused ({e:?})");
+                            Vec::new()
+                        }
+                        // No session (this app restarted, or the peer's timed out): start one,
+                        // as the bitchat apps do.
+                        None => sessions.start(p.sender, &fresh(), Instant::now()),
+                    }
+                };
+                self.noise_out(out);
+            }
+            proto::REQUEST_SYNC => {}
             k => println!("bitchat: ignoring packet type {k:#04x} from {from}"),
+        }
+    }
+
+    /// The peer a nickname (with or without its @) names, if exactly one near does.
+    fn peer_named(&self, name: &str) -> Option<[u8; 8]> {
+        let name = name.trim_start_matches('@');
+        let mut found = self.peers.iter().filter(|(_, p)| p.nickname.eq_ignore_ascii_case(name)).map(|(id, _)| *id);
+        let one = found.next()?;
+        found.next().is_none().then_some(one)
+    }
+
+    /// `/m @nick text` (or `/msg`): a private message, encrypted for that peer alone.
+    fn say_privately(&mut self, command: &str) {
+        let mut w = command.splitn(3, ' ');
+        let (_, name, text) = (w.next(), w.next().unwrap_or(""), w.next().unwrap_or("").trim());
+        let at = self.seconds();
+        let Some(peer) = self.peer_named(name).filter(|_| !text.is_empty()) else {
+            let why = if text.is_empty() { "Write /m @nickname and your message".to_string() } else { format!("No one near is called {}", name.trim_start_matches('@')) };
+            self.lines.push(Line { from: String::new(), text: why, mine: false, private: None, at });
+            return;
+        };
+        let id = message_id();
+        let (Some(sessions), Some(plain)) = (self.sessions.as_mut(), noise::private_message(&id, text)) else { return };
+        let out = sessions.send(peer, plain, &fresh(), Instant::now());
+        self.noise_out(out);
+        let nick = self.peers.get(&peer).map_or(String::new(), |p| p.nickname.clone());
+        println!("bitchat: <{}> (to {nick}, private) {} bytes", self.nickname, text.len());
+        self.lines.push(Line { from: self.nickname.clone(), text: format!("to {nick}: {text}"), mine: true, private: Some(id), at });
+    }
+
+    /// What the Noise sessions said to send or show.
+    fn noise_out(&mut self, out: Vec<noise::Out>) {
+        let Some(me) = self.me.as_ref().map(|m| m.id) else { return };
+        for o in out {
+            let clock = self.clock();
+            let packet = |kind: u8, peer: [u8; 8], payload: Vec<u8>| {
+                let mut p = proto::Packet::new(kind, me, clock, payload);
+                p.recipient = Some(peer);
+                p
+            };
+            match o {
+                noise::Out::Handshake(peer, m) => {
+                    let p = packet(proto::NOISE_HANDSHAKE, peer, m);
+                    self.send(&p, None);
+                }
+                noise::Out::Encrypted(peer, c) => {
+                    let p = packet(proto::NOISE_ENCRYPTED, peer, c);
+                    self.send(&p, None);
+                }
+                noise::Out::Opened(peer) => println!("bitchat: private session with {} open", proto::hex(&peer)),
+                noise::Out::Failed(peer, lost) => {
+                    let nick = self.peers.get(&peer).map_or(proto::hex(&peer), |p| p.nickname.clone());
+                    println!("bitchat: no private session with {nick}");
+                    if !lost.is_empty() {
+                        let at = self.seconds();
+                        self.lines.push(Line { from: String::new(), text: format!("Could not reach {nick} privately"), mine: false, private: None, at });
+                    }
+                }
+                noise::Out::Received(peer, noise::Payload::Message { id, text }) => {
+                    let Some(nick) = self.peers.get(&peer).map(|p| p.nickname.clone()) else {
+                        println!("bitchat: a private message from {}, who has not announced", proto::hex(&peer));
+                        continue;
+                    };
+                    println!("bitchat: <{nick}> (private) {} bytes", text.len());
+                    let at = self.seconds();
+                    self.lines.push(Line { from: format!("{nick} (private)"), text, mine: false, private: Some(id.clone()), at });
+                    // It arrived: say so, as the apps do (no read receipts: when it is read is not theirs).
+                    if let Some(s) = self.sessions.as_mut() {
+                        let more = s.send(peer, noise::receipt(noise::DELIVERED, &id), &fresh(), Instant::now());
+                        self.noise_out(more);
+                    }
+                }
+                noise::Out::Received(_, noise::Payload::Delivered(id)) => {
+                    if let Some(l) = self.lines.iter_mut().find(|l| l.mine && l.private.as_deref() == Some(&id) && !l.text.ends_with(" (delivered)")) {
+                        l.text.push_str(" (delivered)");
+                        self.edits += 1;
+                    }
+                }
+                noise::Out::Received(_, noise::Payload::Read(_) | noise::Payload::Other(_)) => {}
+            }
         }
     }
 
@@ -374,12 +534,18 @@ impl App {
         if text.is_empty() {
             return;
         }
+        if text.starts_with("/m ") || text.starts_with("/msg ") {
+            self.say_privately(&text);
+            self.text.clear();
+            self.pinned = true;
+            return;
+        }
         let Some(me) = &self.me else { return };
         let p = me.message(&text, self.clock());
         self.send(&p, None);
         println!("bitchat: <{}> {}", self.nickname, text);
         let at = self.seconds();
-        self.lines.push(Line { from: self.nickname.clone(), text, mine: true, at });
+        self.lines.push(Line { from: self.nickname.clone(), text, mine: true, private: None, at });
         self.text.clear();
         // what you said is seen: the page goes to its end
         self.pinned = true;
@@ -478,7 +644,7 @@ impl App {
     /// the page at its end while it stands there.
     fn relayout(&mut self, t: &Typography) {
         let quiet = self.quiet();
-        let key = Some((self.lines.len(), self.peers.len(), quiet.clone()));
+        let key = Some((self.lines.len(), self.edits, self.peers.len(), quiet.clone()));
         if key != self.laid_for {
             let city = self.city;
             let clock = move |at: i64| match violet::time::local(violet::time::zone(city), at) {
@@ -780,7 +946,7 @@ fn fixture(app: &mut App, text: &str) {
             ["said", who, at, words] => {
                 let mine = *who == "me";
                 let from = if mine { app.nickname.clone() } else { who.to_string() };
-                app.lines.push(Line { from, text: words.to_string(), mine, at: at.parse().unwrap_or(0) });
+                app.lines.push(Line { from, text: words.to_string(), mine, private: None, at: at.parse().unwrap_or(0) });
             }
             _ => {}
         }
@@ -980,6 +1146,110 @@ mod tests {
         // A later peer does not move it.
         app.packet(1, &peer.announce("ann", now_ms() + hour).encode());
         assert_eq!(app.offset, 0);
+    }
+
+    /// Two phones running this app, each with its keys and Noise sessions, that have heard
+    /// each other's announce.
+    fn two() -> (App, App) {
+        let mk = |sign: u8, noise: u8, nick: &str| {
+            let mut app = App::new(false, 0);
+            let me = proto::Identity::new(&[sign; 32], &[noise; 32]);
+            app.sessions = Some(noise::Sessions::new(&[noise; 32], me.id));
+            app.me = Some(me);
+            app.nickname = nick.into();
+            app.host.ready = true;
+            app
+        };
+        let (mut a, mut b) = (mk(1, 2, "ann"), mk(3, 4, "bob"));
+        let (ann, bob) = (a.me.as_ref().unwrap().announce("ann", now_ms()), b.me.as_ref().unwrap().announce("bob", now_ms()));
+        a.packet(1, &bob.encode());
+        b.packet(1, &ann.encode());
+        a.sent.clear();
+        b.sent.clear();
+        (a, b)
+    }
+    /// Carries what each sent to the other until neither has more; every frame carried.
+    fn shuttle(a: &mut App, b: &mut App) -> Vec<Vec<u8>> {
+        let mut all = Vec::new();
+        for _ in 0..8 {
+            let (to_b, to_a) = (std::mem::take(&mut a.sent), std::mem::take(&mut b.sent));
+            if to_a.is_empty() && to_b.is_empty() {
+                break;
+            }
+            for f in &to_b {
+                b.packet(1, f);
+            }
+            for f in &to_a {
+                a.packet(1, f);
+            }
+            all.extend(to_a);
+            all.extend(to_b);
+        }
+        all
+    }
+
+    #[test]
+    fn a_private_message_arrives_encrypted_and_comes_back_delivered() {
+        let (mut a, mut b) = two();
+        a.text = "/m @Bob meet at the north gate".into();
+        a.say();
+        assert!(a.text.is_empty());
+        let frames = shuttle(&mut a, &mut b);
+        let got: Vec<_> = b.lines.iter().filter(|l| l.private.is_some()).collect();
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].from.as_str(), got[0].text.as_str()), ("ann (private)", "meet at the north gate"));
+        let mine = a.lines.iter().find(|l| l.mine).unwrap();
+        assert_eq!(mine.text, "to bob: meet at the north gate (delivered)");
+        // Only handshakes and ciphertext went over the air: padded, addressed to the peer, never the words.
+        assert!(frames.iter().all(|f| !f.windows(10).any(|w| w == b"north gate")));
+        for f in &frames {
+            let p = proto::decode(f).unwrap();
+            assert!(matches!(p.kind, proto::NOISE_HANDSHAKE | proto::NOISE_ENCRYPTED), "{:#x}", p.kind);
+            assert!(p.recipient.is_some() && p.signature.is_none());
+            assert!([256, 512, 1024, 2048].contains(&f.len()), "padded: {}", f.len());
+        }
+        assert_eq!(frames.len(), 5, "three handshake messages, the message, its receipt");
+        // A second message uses the open session: one packet there, one receipt back.
+        b.text = "/msg ann on my way".into();
+        b.say();
+        assert_eq!(shuttle(&mut a, &mut b).len(), 2);
+        assert!(a.lines.iter().any(|l| l.text == "on my way" && l.from == "bob (private)"));
+        assert!(b.lines.iter().any(|l| l.text == "to ann: on my way (delivered)"));
+    }
+
+    #[test]
+    fn a_private_message_to_no_one_near_says_so_and_sends_nothing() {
+        let (mut a, _b) = two();
+        a.text = "/m @carol hello".into();
+        a.say();
+        assert!(a.sent.is_empty());
+        assert_eq!(a.lines.last().unwrap().text, "No one near is called carol");
+        a.text = "/m @bob".into();
+        a.say();
+        assert!(a.sent.is_empty());
+    }
+
+    #[test]
+    fn a_private_packet_for_someone_else_or_from_an_unknown_peer_is_not_shown() {
+        let (mut a, mut b) = two();
+        // carol (not announced to b) opens a session with b and sends a message.
+        let mut c = App::new(false, 0);
+        let me = proto::Identity::new(&[5; 32], &[6; 32]);
+        c.sessions = Some(noise::Sessions::new(&[6; 32], me.id));
+        c.me = Some(me);
+        c.nickname = "carol".into();
+        c.peers.insert(b.me.as_ref().unwrap().id, Peer { nickname: "bob".into(), signing_key: b.me.as_ref().unwrap().signing_public(), seen: Instant::now() });
+        c.text = "/m bob psst".into();
+        c.say();
+        shuttle(&mut c, &mut b);
+        assert!(b.lines.iter().all(|l| l.private.is_none()), "shown only from a peer that announced");
+        // And a's packets to b, seen by a third phone, are not its to read.
+        a.text = "/m bob hi".into();
+        a.say();
+        for f in std::mem::take(&mut a.sent) {
+            c.packet(1, &f);
+        }
+        assert!(c.lines.iter().all(|l| l.mine || l.private.is_none()) && c.sent.is_empty());
     }
 
     /// The program asks no server for anything, so it is not given the network.
