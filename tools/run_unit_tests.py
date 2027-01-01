@@ -1909,6 +1909,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("AppBundleDeliveryHost", [va / "AppBundleDelivery.swift", ts / "AppBundleDeliveryHost.swift"], REPO / "build/tests/companion-store/app-bundle-delivery", 8),
         ("AppDirectoryHost", [va / "AppDirectory.swift", ts / "AppDirectoryHost.swift"], REPO / "build/tests/companion-store/app-directory", 10),
         ("AppSpeechHost", [va / "AppSpeech.swift", ts / "AppSpeechHost.swift"], REPO / "build/tests/companion-app-speech/host", 10),
+        ("AppSessionHost", [va / "AppSession.swift", ts / "AppSessionHost.swift"], REPO / "build/tests/companion-app-session/host", 10),
         ("HostedDirectoryHost", [va / "AppDirectory.swift", ts / "HostedDirectoryHost.swift"], REPO / "build/tests/companion-store/hosted-directory", 10),
         ("MultiPhoneRoutingHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneLink.swift", va / "Direct.swift", va / "Relay.swift", ts / "MultiPhoneRoutingHost.swift"], REPO / "build/tests/companion-store/routing", 8),
         ("PairingCameraHost", [va / "Secure.swift", va / "PairingCamera.swift", ts / "PairingCameraHost.swift"], REPO / "build/tests/companion-pairing-camera/host", 8),

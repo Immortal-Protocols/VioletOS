@@ -85,6 +85,8 @@ final class VoiceAgent: VoiceBackend {
     var onRenderClip: (Int, Int, Data) -> Void = { _, _, _ in }
     /// The end of an app's render: its token and the `render_end` event.
     var onRenderEnd: (Int, [String: Any]) -> Void = { _, _ in }
+    /// An app session's event (AppSession.swift): `app_session_ready`, `_state`, `_user`, `_coach`, `_tool`, `_error`, `_ended`.
+    var onAppSession: ([String: Any]) -> Void = { _ in }
     var onCall: (Int, String, [String: Any]) -> Void = { _, _, _ in }
     var onPhoneBuild: ((Int, String, Int, String?) -> Void)?
     var onBuild: (Int, String) -> Void = { _, _ in }
@@ -350,6 +352,12 @@ final class VoiceAgent: VoiceBackend {
     /// Render an app's lines in Violet's voice, without the model (app_speech.py).
     func render(_ token: Int, lines: [String]) { command(["cmd": "render", "id": token, "lines": lines]) }
     func cancelRender(_ token: Int) { command(["cmd": "render_cancel", "id": token]) }
+    /// An `app_session_*` command for an app's live session (app_session.py); false when the server is not ready.
+    func appSession(_ c: [String: Any]) -> Bool {
+        guard ready, input != nil else { return false }
+        command(c)
+        return true
+    }
 
     private func received(_ d: Data) {
         buffer.append(d)
@@ -480,6 +488,8 @@ final class VoiceAgent: VoiceBackend {
             onBuildUpdate(e["task"] as? Int ?? 0, e["instruction"] as? String ?? "")
         case "build_cancel":
             onBuildCancel(e["task"] as? Int ?? 0)
+        case let ev? where ev.hasPrefix("app_session_"):
+            onAppSession(e)
         default:
             break
         }

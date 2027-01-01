@@ -227,6 +227,7 @@ class TaskAnnouncement:
 
 class CodexConductor:
     model_per_turn = False  # ChatGPT answers every turn on the owner's choice (VioletConductor)
+    held = False  # a phone app's live session has the microphone and speaker (app_session.py)
     barge_pause_s = 0.2  # speech this long pauses a ducked reply
     suspect_barge_s = 1.0  # speech under Violet's own voice barges in after this long with no words to judge
 
@@ -415,7 +416,18 @@ class CodexConductor:
                 if self.speaker:
                     self.speaker.stop()
 
+    def hold(self, on: bool) -> None:
+        """While an app's live session is up: no announcements, no idle journal work, and typed turns answer in
+        text only. Queued announcements are spoken after it."""
+        self.held = bool(on)
+        if self.held:
+            s = self.sessions.get('conversation')
+            if s is not None and (s.busy or (s.utterance and not s.utterance.done.is_set())):
+                self._background(self._interrupt_reply, 'app session')
+
     def _should_speak(self, origin: str) -> bool:
+        if self.held:
+            return False
         if origin == 'mac_text':
             with self._lock:
                 return self.speak_mac_replies
@@ -814,6 +826,9 @@ class CodexConductor:
                 try:
                     event = self._events.get(timeout=0.05)
                 except queue.Empty:
+                    if self.held:  # an app's live session: announcements and journal work wait for its end
+                        self._activity_heartbeat()
+                        continue
                     self._announce()
                     if self.life is not None:
                         conversation = self.sessions['conversation']

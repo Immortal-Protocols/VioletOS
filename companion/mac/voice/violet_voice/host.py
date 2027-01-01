@@ -42,6 +42,11 @@ sys.path.insert(0, str(MAC_ROOT))
 from violet_voice import frames  # noqa: E402
 
 QUIET = {"vad", "level", "stats"}
+# The listener's and speaker's own events carry an app session's words and its activity: while a session is live
+# they stay here (the session reports through app_session_* events), so the Mac neither logs nor shows them as
+# Violet's.
+SESSION_QUIET = {"speech_start", "speech_pause", "speech_resume", "partial", "tentative", "turn_end", "noise",
+                 "assistant_say", "assistant_audio_start", "self_echo_dropped", "echo_telemetry", "barge"}
 
 
 class Bridge:
@@ -211,6 +216,11 @@ class VoiceServer:
         self.account_since = account_since
         self._chat_lock = threading.Lock()
         self._chat_route = None
+        # A phone app's live session (app_session.py): it has the listener while it is up.
+        self.app_session = None
+        self._app_lock = threading.RLock()
+        self._held_conversation = None  # a chat switch that came during a session, applied after it
+        self.audio_route = None  # the phone's output as it last reported it: "speaker" or "headphones"
 
     def set_chat_model(self, model, effort=None, seq=None) -> None:
         """The owner's cloud model and level. Each turn takes the choice in force when it is accepted.
@@ -236,6 +246,10 @@ class VoiceServer:
         # "private": for the model on this Mac only; ChatGPT never gets it (it was said under another account)
         history = [{"user": row["user"], "text": row["text"], **({"private": True} if row.get("private") is True else {})}
                    for row in lines if row["text"].strip()]
+        with self._app_lock:
+            if self.app_session is not None:  # a reset now would cut the session off: after it
+                self._held_conversation = history
+                return
         with self._conversation_lock:
             if self.conductor is not None and self._conductor_started:
                 was_ready = self.ready
@@ -432,10 +446,77 @@ class VoiceServer:
         else:
             self.app_speech.render(rid, lines)
 
+    # ------------------------------------------------------------- phone apps' live sessions
+    def app_session_command(self, cmd: str, c: dict) -> None:
+        """An ``app_session_*`` command (docs/app-sessions.md section 3). Never blocks the frame reader."""
+        sid = c.get("id")
+        with self._app_lock:
+            current = self.app_session
+        if cmd == "app_session_start":
+            return self._start_app_session(sid, str(c.get("app") or "app"), c.get("session"))
+        if current is not None and current.id == sid:
+            current.command(cmd, c)
+
+    def _start_app_session(self, sid, app, session) -> None:
+        from violet_voice.app_session import AppSessionConductor, make_backend, parse_session
+
+        def refuse(code, message):
+            frames.event(ev="app_session_error", id=sid, code=code, message=message)
+            frames.event(ev="app_session_ended", id=sid, reason="error")
+        if not self.ready or self.speaker is None or self.listener is None:
+            return refuse("no_live", "Violet's voice is still starting on the Mac.")
+        try:
+            config = parse_session(session)
+        except (ValueError, TypeError):
+            return refuse("invalid", "The session could not be read.")
+        data = self.profile / "app-sessions"
+        try:
+            backend = make_backend(self.assistant, nano_port=self.nano_port, data_dir=data,
+                                   log=lambda line: print(line, flush=True))
+        except ValueError:
+            return refuse("no_live", "Live sessions are not available with the Mac's current model.")
+        with self._app_lock:
+            old = self.app_session
+            self.app_session = None
+        if old is not None:  # one session per phone: a new start replaces it
+            old.end("replaced")
+        live = AppSessionConductor(
+            sid, app, config, backend, speaker=self.speaker, listener=self.listener,
+            emit=lambda ev, **fields: frames.event(ev=ev, **fields), data_dir=data, route=self.audio_route,
+            on_end=self._app_session_ended, log=lambda line: print(line, flush=True))
+        with self._app_lock:
+            self.app_session = live
+        if self.conductor is not None and hasattr(self.conductor, "hold"):
+            self.conductor.hold(True)
+        print(f"[violet] app session for {app} on {backend.name}", flush=True)
+        live.start()
+        live.set_online(self.transport.online)
+
+    def bus_out(self, msg: dict) -> None:
+        """A bus event for Violet Agent, unless it is noise or an app session's."""
+        kind = msg.get("kind")
+        if kind in QUIET or (self.app_session is not None and kind in SESSION_QUIET):
+            return
+        frames.event(ev="bus", msg=msg)
+
+    def _app_session_ended(self, live) -> None:
+        with self._app_lock:
+            if self.app_session is not live:
+                return
+            self.app_session = None
+            held, self._held_conversation = self._held_conversation, None
+        if self.conductor is not None and hasattr(self.conductor, "hold"):
+            self.conductor.hold(False)
+        if held is not None:
+            threading.Thread(target=self.set_conversation, args=(held,), daemon=True).start()
+
     def shutdown(self) -> None:
         if self._stopping.is_set():
             return
         self._stopping.set()
+        if self.app_session is not None:
+            with contextlib.suppress(Exception):
+                self.app_session.end("error")
         for obj, method in (
             (self.app_speech, "stop"),
             (self.listener, "stop"),
@@ -470,9 +551,16 @@ class VoiceServer:
                     self.listener.stop()
                     # End a speech-start/duck that did not reach an endpoint.
                     from violet_voice.listener import ListenEvent
-                    self.conductor.on_listen(ListenEvent("noise"))
+                    self._on_listen(ListenEvent("noise"))
+            live = self.app_session
+            if live is not None:
+                live.set_online(online)
 
     def _on_listen(self, ev) -> None:
+        live = self.app_session
+        if live is not None:  # an app's live session has the microphone
+            live.on_listen(ev)
+            return
         route = self.chat_route()  # at the end of speech, not after a chat switch this may wait for
         with self._conversation_lock:
             if self.ready and self.conductor is not None:
@@ -483,6 +571,13 @@ class VoiceServer:
             self.conductor.on_phone(what, info or {})
 
     def playback_report(self, msg: dict) -> None:
+        if msg.get("type") == "route":  # where the phone plays speech: stricter listening on the loudspeaker
+            output = msg.get("output")
+            self.audio_route = output if output in ("speaker", "headphones") else None
+            live = self.app_session
+            if live is not None:
+                live.set_route(self.audio_route)
+            return
         if msg.get("type") != "voice_selection":
             self.transport.report(msg)
             return
@@ -593,7 +688,7 @@ def main() -> int:
         require_conversation=a.conversation_context_required,
         account_since=a.account_since,
     )
-    server.bus.subscribe(lambda msg: msg.get("kind") in QUIET or frames.event(ev="bus", msg=msg))
+    server.bus.subscribe(server.bus_out)
 
     def handle_signal(_signum, _frame):
         stop_event.set()
@@ -659,6 +754,11 @@ def main() -> int:
                 server.render(c.get("id"), c.get("lines"))
             elif cmd == "render_cancel" and server.app_speech is not None:
                 server.app_speech.cancel(c.get("id"))
+            elif isinstance(cmd, str) and cmd.startswith("app_session_"):
+                try:
+                    server.app_session_command(cmd, c)
+                except Exception:
+                    traceback.print_exc()
         stop_event.set()
 
     pending = queue.Queue()

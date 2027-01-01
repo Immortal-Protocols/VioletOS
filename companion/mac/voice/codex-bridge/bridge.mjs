@@ -9,6 +9,11 @@ const BRIDGE_PROVIDER = process.env.VIOLET_BRIDGE_PROVIDER || 'codex';
 const Provider = BRIDGE_PROVIDER === 'antigravity' ? Antigravity : (BRIDGE_PROVIDER === 'claude' ? Claude : Codex);
 const PROVIDER_LABEL = BRIDGE_PROVIDER === 'antigravity' ? 'Antigravity' : (BRIDGE_PROVIDER === 'claude' ? 'Claude Code' : 'Codex');
 
+// A phone app's live session (voice/violet_voice/app_session.py): its own tools, no web search.
+const isLive = session => /^live-\d+$/.test(session);
+const LIVE_EFFORTS = ['low', 'medium', 'high'];
+const unknownTool = name => `Unknown tool '${name}' was called. This tool is not available.`;
+
 const sessions = new Map();
 const calls = new Map();
 let nextCall = 0;
@@ -44,7 +49,9 @@ async function handle(m) {
     const character = m.purpose === 'character_life';
     if (research && (!Array.isArray(m.tools) || m.tools.length)) throw Error('Research cannot have phone tools');
     const registeredTools = new Set((m.tools || []).map(tool => tool.name));
-    const toolTimeoutMs = 60000;
+    // A live session's calls wait on the app, which the Mac answers for after 5 s; the Mac says how long here.
+    const toolTimeoutMs = isLive(m.session) && Number.isFinite(m.toolTimeoutMs)
+      ? Math.min(Math.max(Math.round(m.toolTimeoutMs), 1000), 600000) : 60000;
     const publish = event => {
       if (sessions.get(m.session) === c) send({ session: m.session, threadId: c.thread, ...event });
     };
@@ -60,7 +67,8 @@ async function handle(m) {
         if (!registeredTools.has(params.tool)) {
           return Promise.resolve({
             success: false,
-            contentItems: [{ type: 'inputText', text: JSON.stringify({ status: 'error', reason: 'unknown_tool' }) }],
+            contentItems: [{ type: 'inputText', text: isLive(m.session) ? unknownTool(params.tool)
+              : JSON.stringify({ status: 'error', reason: 'unknown_tool' }) }],
           });
         }
         return new Promise(resolve => {
@@ -156,7 +164,10 @@ async function handle(m) {
   const c = sessions.get(m.session);
   if (!c) throw Error('Unknown session');
   if (m.op === 'submit' && c.runtime.modelPerTurn) return c.submit(m.text, m.route ?? null);
-  if (m.op === 'submit') return c.submit(m.text, { model: c.selectedModel, effort: 'medium', serviceTier: c.serviceTier });
+  if (m.op === 'submit') {
+    const effort = isLive(m.session) && LIVE_EFFORTS.includes(m.effort) ? m.effort : 'medium';
+    return c.submit(m.text, { model: c.selectedModel, effort, serviceTier: c.serviceTier });
+  }
   if (m.op === 'interrupt') {
     cancelCalls(m.session);
     return c.interruptForModelSwitch();

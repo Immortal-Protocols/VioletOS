@@ -481,7 +481,7 @@ final class AgentModel: ObservableObject {
     var canCompose: Bool { backendKind != .bro && voiceReady && voiceModelsDownloaded }
     @Published private(set) var workspacePreparing = true
     @Published private(set) var workspaceReady = false
-    @Published private(set) var voiceReady = false { didSet { if voiceReady != oldValue { appSpeechChanged() } } }
+    @Published private(set) var voiceReady = false { didSet { if voiceReady != oldValue { appSpeechChanged(); appSession.refresh() } } }
     var workspaceFailed: Bool { !workspaceReady && !workspacePreparing }
     var workspaceCanRetry: Bool { workspaceFailed }
     var voiceCanStart: Bool {
@@ -533,7 +533,13 @@ final class AgentModel: ObservableObject {
     @Published var directPath: String?
     @Published var lastTiming: String?
     @Published var agentName = "Violet"
-    @Published var backendKind: AgentBackendKind = .local
+    @Published var backendKind: AgentBackendKind = .local {
+        didSet {
+            guard backendKind != oldValue else { return }
+            appSession.end(reason: "error", code: "failed", message: "The Mac's model changed.")
+            appSession.refresh()
+        }
+    }
 
     @Published var locomoStatus = "Downloads Locomo Music and prepares its local models."
     private static let locomoFeatureEnabled = ProcessInfo.processInfo.arguments.contains("--enable-locomo")
@@ -645,6 +651,7 @@ final class AgentModel: ObservableObject {
             if !newValue, let key = phone?.key { appModel.drop(phone: key) }
             appModelChanged()
             appSpeechChanged()
+            appSession.refresh()
         }
     }
     private var appModelAvailable: Bool { appModelEnabled && appModel.available }
@@ -678,6 +685,22 @@ final class AgentModel: ObservableObject {
         guard online, appSpeechTold != available else { return }
         appSpeechTold = available
         link.send(["t": "tts_available", "enabled": available])
+    }
+    /// Phone apps' live sessions (AppSession.swift), held by this phone's voice server.
+    private lazy var appSession: AppSessionService = {
+        let s = AppSessionService()
+        s.send = { [weak self] in self?.link.send($0) }
+        s.command = { [weak self] in (self?.agent as? VoiceAgent)?.appSession($0) ?? false }
+        s.allowed = { [weak self] in self?.appModelEnabled ?? false }
+        s.hostable = { [weak self] in self?.appSessionHostable ?? false }
+        s.online = { [weak self] in self?.online ?? false }
+        s.log = { [weak self] in self?.log($0) }
+        s.observeSystem()
+        return s
+    }()
+    /// The voice server is ready and the backend can hold an app's session: Codex, Claude Code or Inkling.
+    private var appSessionHostable: Bool {
+        speechEnabled && voiceReady && agent is VoiceAgent && [.local, .codex, .claude].contains(backendKind)
     }
     @Published private(set) var appModelState = "Waiting for the builder's model…"
     private let codexHome: URL
@@ -1774,6 +1797,7 @@ final class AgentModel: ObservableObject {
         if let voice = target as? VoiceAgent {
             voice.onRenderClip = { token, index, pcm in current()?.appSpeech.clip(token: token, index: index, pcm: pcm) }
             voice.onRenderEnd = { token, e in current()?.appSpeech.ended(token: token, e) }
+            voice.onAppSession = { e in current()?.appSession.event(e) }
             voice.onDiagnostic = { [weak self] detail in self?.log("\(label): \(detail)") }
             voice.onStateChange = { [weak self, weak voice] in
                 guard let self, let voice, self.agent === voice else { return }
@@ -4267,6 +4291,7 @@ final class AgentModel: ObservableObject {
                 phoneMulaw = false
                 appSpeech.stop()
                 appSpeechTold = nil
+                appSession.offline()
                 if let key = phone?.key {
                     appModel.drop(phone: key)
                     if phone?.relay != PhoneLink.emulatorRelay {
@@ -4280,7 +4305,8 @@ final class AgentModel: ObservableObject {
                 let locomoActive = Self.locomoFeatureEnabled && self.phone?.relay != PhoneLink.emulatorRelay && locomoApp != nil
                 var hello: [String: Any] = ["t": "hello", "name": Host.current().localizedName ?? "Mac",
                                             "agent_name": agentName, "voice_ack": true, "shield": true, "locomo": locomoActive, "typed_status": true,
-                                            "llm": appModelAvailable, "tts": appSpeechAvailable, "chats": PhoneChats.version]
+                                            "llm": appModelAvailable, "tts": appSpeechAvailable, "live": appSession.hello(),
+                                            "chats": PhoneChats.version]
                 appSpeechTold = appSpeechAvailable
                 if locomoActive {
                     hello["locomo_lan"] = LocomoServer.shared.urls
@@ -5176,6 +5202,10 @@ final class AgentModel: ObservableObject {
             }
         case "tts_cancel":
             if let id = o["id"] as? Int { appSpeech.cancel(id: id) }
+        case "live_start", "live_tool_result", "live_nudge", "live_cancel_nudge", "live_context",
+             "live_instructions", "live_mute", "live_interrupt", "live_end":
+            // An app's live session: checked and forwarded to the voice server, never kept in a chat.
+            appSession.receive(o)
         case "locomo_browse":
             receiveLocomoBrowse(o)
         case "locomo_make":
