@@ -3,7 +3,7 @@
 **Status:** Proposed. Nothing here is built.
 **Measured on:** main at 438ff032 (December 30, 2026).
 **Belongs to:** Workstream 3 of the security RFC ([#561](https://github.com/Immortal-Protocols/VioletOS/pull/561)), and it changes the order of work for the runtime split ([#569](https://github.com/Immortal-Protocols/VioletOS/pull/569)).
-**Not done for this document:** no proof was run. Kani was not installed on the machine it was written on, so every "Kani can check this" below is a judgement from reading the code.
+**Proofs run:** the second pull request ran them, on December 31, 2026, with Kani 0.68.0 on a Mac, each proof on its own with the solver stopped at 4 GiB of memory. The 15 harnesses that `tests/formal` already had ran for the first time, and each area of steps 4 to 10 has a file of Kani harnesses, a file of plain tests, or both. What they hold and how to run them is in [rust-formal-proofs.md](rust-formal-proofs.md). What failed is kept, marked, in [tests/formal/KNOWN-FAILURES.md](../tests/formal/KNOWN-FAILURES.md), with what could not be proved as the code is shipped. The design below was written before any of that, so where it says "Kani can check this" it is still a judgement from reading the code. [After the second pull request](#after-the-second-pull-request) says what the runs bore out. The measures under "What is in the way" are as taken on the commit above, before the first pull request.
 
 ## The answer
 
@@ -164,7 +164,7 @@ Six phases, in the order the guarantees need them. Each step is one pull request
 It lands as three stacked pull requests:
 
 1. **Refactors.** Every step's change of shape, with no change in behaviour. Checked by the host tests, the emulator test, and the runtime's size and speed. The typed command table keeps today's rule for a verb it does not list, which is refusal, and gives it a name (`UNLISTED` in `sysui.rs`).
-2. **Proofs, with what they find.** A proof that fails is kept, marked as a known failure with its counterexample.
+2. **Proofs, with what they find.** A proof that fails is kept, marked as a known failure with its counterexample. Done, for what builds on a host as shipped: see [After the second pull request](#after-the-second-pull-request). It changes no shipped source.
 3. **Fixes.** Each turns a known failure into a pass. (Refusing unlisted commands is not among them: #579 did it already.)
 
 ### Phase 1: ground
@@ -235,6 +235,24 @@ Step 7 collides with little and can start as soon as step 3 lands.
 | Phase 4 | G1 for data, G8 whole |
 | Phase 5 | G5, G6, G7, G3, G9 |
 | Phase 6 | The rest of G1, if it was left |
+
+### After the second pull request
+
+The second pull request is proofs only. This is what it delivered against each step's "Done when", and what it did not. The counts, the bounds and the commands are in [rust-formal-proofs.md](rust-formal-proofs.md). Every failure named here has a row in [KNOWN-FAILURES.md](../tests/formal/KNOWN-FAILURES.md).
+
+| Step | Delivered | Not delivered |
+| --- | --- | --- |
+| 1 Run what is written | The 15 harnesses ran for the first time. 8 passed as written. 7 sent the solver past 4 GiB and were made smaller until they passed. None failed on shipped code | `runtime-proofs.yml` does not run them yet. They were run by hand, one at a time. `tests/formal/run.sh` runs them all and checks the marks |
+| 3 Host build | Nothing. It is not part of this pull request | The shipped dispatch is still not built on a host. `syscall.rs`, `sockets.rs`, `device.rs`, `trusted_ui.rs`, `mod.rs` and `guard.rs` are in no proof, and `front.rs` still stands |
+| 4 Parsers and decoders | Kani: `sockaddr`, `cmsg`, `shm_ring`, the decoders of `decode.rs`, the header half of `bundle.rs`, short ELF images, and gzip files of stored blocks. Plain tests over the shipped functions for the rest | Not by Kani, only by enumeration and comparison tests: Huffman blocks in `inflate.rs`, `parse_metadata` and all of `bundle_sealed.rs`, `elf::check`. "A chunk is checked before it is used" is proved for the guard of `check_chunk` only: no harness reaches the hash. Only a 64-bit `usize` was run. Nine decoder harnesses, one ELF harness and four plain tests of `inflate.rs` and `bundle_sealed.rs` are known failures |
+| 5 Commands | `sysui.rs` `may` walked for every listed verb against the installed callers and the plain image app, with Kani for a free caller on fixed commands. An unlisted verb is refused | "A public app gets a permit for no privileged command" fails for `may` alone. The arms in `device.rs` and `power.rs` and the Sentinel refuse those commands today, and none of the three is built here. Exec and fork are proved only as: a caller with no identity is never permitted more than the image app it was |
+| 6 Service calls | `services.rs` table: the App and Jit tiers are allowed nothing, since every row is for the system tier, and the slot numbers match `supervisor.c` | The system tier, the only one a phone runs, may send an operation with no row. That every call goes through the module rests on a text scan |
+| 7 Paths | `manifest.rs`, `paths.rs`, `policy.rs` and the Sentinel's `decide.rs` are the shipped files. No owner gets a token over another owner's `/data` name in anything tested | `Runtime`, `App` and `Store` are stand-ins written in the proof file, so the results are about the rule given an owner and a path, not about how the phone sets them. Kani could not take `normalize` or `path_rule` at any bound, so these are exhaustive plain tests on short paths. A token can still be made without the check from inside `runtime/open`. Program files and plain `/tmp` names are shared, as the channel list says |
+| 8 Channels | The two loopback gates allow a crossing only with the receiver's manifest entry. `kill` and `wait4` stay inside one app for a public sender | That last result holds on a four-process model written in the proof file, with an assumed fork and exec rule. The gates whose names end in `_unchecked` ask nothing. A core app's `kill` and `wait4` cross owners |
+| 9 State machines | Limited to what builds as shipped: the pure rules of `mic_policy.rs`, `Consent` in `sysui.rs`, the power key in `lock.rs`, and `Pass` and `Ui` of Display's `trusted.rs`, walked state by state (`Ui` to a depth) | Owners are still strings and the lock and cover are still globals, so nothing is proved about the callers. Not proved: a snapshot never shows another owner's content, a sensor is off without consent and focus end to end, nothing is reachable while locked from the runtime's side |
+| 10 Limits and cleanup | `limits::take` proved against the table. The `/tmp` quota walked over the shipped `Quota` and `Fs` | `take` has no caller yet. Descriptors, epoll interest and the heap are still without a limit, shown by scans of the source text because their code cannot be built here. The `/tmp` quota has three failures of its own |
+
+So no guarantee is a theorem yet. G4 is the closest: what Kani reaches passes, apart from the known failures. For the others the proofs cover the rule modules, and the glue that calls them is still read, not proved.
 
 Steps 1, 4 and the first half of 2 can start now. Step 3 is a move of code with no change in behaviour, in the file a dozen branches touch: one fast pull request, announced first, on a quiet day.
 
