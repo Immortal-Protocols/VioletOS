@@ -288,6 +288,34 @@ An app from the image is a system app, and its manifest is read from the same im
 
 This belongs to the boot chain and to the security RFC (#561), in three steps of rising cost: the signed boot manifest on the Moto G Play as the Pure has it; a changed-image case in the emulator test and the image bound in the builds people carry; and a locked bootloader ([docs/fogona-bootloader-lock.md](fogona-bootloader-lock.md)), which alone stops someone who can write the whole boot image.
 
+## The glue, and the order of what comes next
+
+Locked in on January 1, 2027, with the decisions above.
+
+The proofs cover the rules and the parsers, about 9,000 of the runtime's 74,000 lines. The glue is what every app request passes through: `mod.rs`, `syscall.rs`, `sockets.rs`, `device.rs`, `trusted_ui.rs`, `guard.rs` and the two files of their types, about 18,000 lines. It runs on every phone on every request. No proof builds it, and the host tests run a stand-in of it (`tests/integration/open/front.rs`), so only the emulator test runs the shipped lines. Nothing shows that the glue always asks a rule, or asks it about the right thing.
+
+Three things are done to it, all three:
+
+1. **Fence it.** A function that does a thing takes a permit that only the rule can make. Each rule and the functions that act on its permit live in one module, so the constructor is private and the compiler refuses glue that acts without asking. Today the constructors are `pub(super)`, which any file of the runtime can call. No cost at run time.
+2. **Build it on the host.** The kernel, app memory and the fixed addresses go behind one narrow edge. The six files join `shipped!` in the order `tests/integration/open/mod.rs` gives (`file.rs`, `state.rs`, `guard.rs`, `sockets.rs`, `syscall.rs`, `trusted_ui.rs`, `device.rs`) and each stand-in is deleted as its file joins.
+3. **Thin it.** What decides moves into rule modules that are proved. For the calls where the security decisions are (open, execve, kill, the setting up of a socket, the `/dev/violet` commands) the handler is split in two: a pure function from the request and the state it needs to a description of what to do, and the code that does it. Not for `read`, `write` and the other hot calls: a description built and then carried out costs time there. The state machines of step 9 are part of this.
+
+The end is not a proved glue. It is rules that are proved, glue that cannot skip a rule, and glue that is tested as the shipped code.
+
+### The order
+
+| Stage | What | Why here |
+| --- | --- | --- |
+| 0 | **Look and measure.** The check named for each decision above. A speed baseline on a phone (`tools/loop_bench.py`, frame times), which none of this work has had | Each decision changes something an app may rely on, and what relies on it is not known. Every later stage is held to the baseline |
+| 1 | **Fences that change no behaviour.** The service table at build time (decision 4). Private permit constructors for paths, commands and channels. The signal and status gates take the owners, with today's rule written down (decision 1) | Cheap, at compile time, and the later stages are built on these modules. Decision 4 also finds every request the table missed |
+| 2 | **Decisions that live in rule modules already built on the host.** Who may serve other apps (decision 3, `loopback.rs`). Program files (decision 5a, the Sentinel's `decide.rs`) | The rule is proved and host-tested as shipped code today, so these need not wait for stage 3. They close the two ways a public app reaches another's data now |
+| 3 | **The glue on the host.** The seven files, one pull request each, no behaviour change | The decisions left are in `syscall.rs` and `mod.rs`. Built before this, each would be written twice, in the phone's code and in the stand-in, and tested only in the copy |
+| 4 | **Decisions that live in the glue.** Descriptors at a launch (decision 2). An app's own `/tmp` and its end (decisions 5b and 6a, together) | Now tested as the shipped code. 5b first makes 6a simple |
+| 5 | **Thin the glue.** The decide and do split for the security calls, and the state machines | Last because it rewrites handlers, which is where behaviour is most likely to change. By now the host tests run the real handlers and would catch it |
+| later | The runtime heap (decision 6b, not decided). The runtime split (#569), which needs stage 1's table. The Agent's own verification | |
+
+Each stage lands as the three pull requests did: refactor, then proofs with what fails kept, then fixes. A known failure whose decision is built loses its mark in that stage.
+
 ## How this fits the runtime split
 
 - **Step 3 before the split's step 2.** The split adds badge checks and three placements to the same glue. Its step 4 wants host tests for "each cell that says no". Those tests should run the shipped dispatch, not a wider `front.rs`.
