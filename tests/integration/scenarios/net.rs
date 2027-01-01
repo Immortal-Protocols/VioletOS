@@ -5,6 +5,7 @@
 //! mid-stream) is `make test-net-lwip`; a real TCP stream through the relay
 //! is `make test-open` (pynet, gonet).
 use crate::kernel::clock;
+use crate::open::channels::{self, Party};
 use crate::open::loopback::{self, Budget, Listener, SERVE_APPS, SERVE_LAN};
 use crate::open::names::{self, Lookup};
 use crate::open::{slots, sockaddr};
@@ -247,7 +248,7 @@ impl Lo {
             return Err(ENETUNREACH); // not this test's: the network, through Radio
         }
         let now = clock::now_ns();
-        let Some(l) = self.listeners.iter_mut().find(|l| l.1 == port && loopback::may_reach_tcp(l.0 == owner, l.2, port, loopback::ladybird(owner, true, None))) else { return Err(ECONNREFUSED) };
+        let Some(l) = self.listeners.iter_mut().find(|l| l.1 == port && channels::loopback_stream(Party { owner, pid: 0 }, Party { owner: &l.0, pid: 0 }, l.2, port, loopback::ladybird(owner, true, None)).is_some()) else { return Err(ECONNREFUSED) };
         let (mine, theirs) = self.budget.open(owner)?;
         l.3.offer(theirs, (sockaddr::LOOPBACK, from), now)?;
         Ok(mine)

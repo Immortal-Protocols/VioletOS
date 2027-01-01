@@ -1,6 +1,7 @@
 /* WCD937x analog register transactions use logical device 1 on TX SoundWire. */
 #pragma once
 #define FG_SWR_TX 0x0a740000u
+#define FG_CODEC_SMIC5_DIV4 (1u << 2) /* codec_ready: Bolero 2.1 headset clock */
 static unsigned wcd_id;
 static int wcd_read(unsigned reg, unsigned *value)
 {

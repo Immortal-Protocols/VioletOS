@@ -51,6 +51,7 @@
 //! scans and runs the WPA2 handshake), so they run as Runtime tickets polled
 //! from here, and other apps keep running meanwhile. Only Settings manages
 //! network profiles. Control Center may request power changes through trusted UI.
+use super::services::{self, Service};
 use super::{request, sys, Files};
 use crate::log;
 use crate::protocol::*;
@@ -345,12 +346,12 @@ fn cell_enable_msg(mode: u8) -> Message {
 
 #[cfg(any(test, not(any(target_arch = "arm", moto_board))))]
 fn request_msg(m: Message) -> Message {
-    let r = m.call(sys::SLOT_RUNTIME);
+    let r = services::call(Service::Runtime, m);
     if r.op != OK {
         return Message::error(r.op);
     }
     loop {
-        let p = Message::new(POLL, 0, r.value).call(sys::SLOT_RUNTIME);
+        let p = services::call(Service::Runtime, Message::new(POLL, 0, r.value));
         if p.op != BUSY {
             return p;
         }
@@ -401,7 +402,7 @@ fn backoff_ns(tries: u32) -> u64 {
 }
 
 fn submit(m: Message) -> Result<u32, u32> {
-    let r = m.call(sys::SLOT_RUNTIME);
+    let r = services::call(Service::Runtime, m);
     if r.op == OK {
         Ok(r.value)
     } else {
@@ -667,14 +668,14 @@ impl Wifi {
                 } else {
                     0
                 };
-                let mut p = Message::new(POLL, key, ticket).call(sys::SLOT_RUNTIME);
+                let mut p = services::call(Service::Runtime, Message::new(POLL, key, ticket));
                 // A credential piece is answered at once unless Radio is busy
                 // (joining or rejoining): wait a little for it, not a loop turn.
                 let mut spins = 0;
                 while p.op == BUSY && matches!(step, Step::Secret | Step::Forget) && spins < 40 {
                     sys::pause();
                     spins += 1;
-                    p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
+                    p = services::call(Service::Runtime, Message::new(POLL, 0, ticket));
                 }
                 if p.op == BUSY {
                     if key == PROFILE && p.arg & PROFILE_SWITCH != 0 { self.observe_profile(&p); }
@@ -1238,7 +1239,7 @@ impl Wifi {
     fn poll_cell(&mut self) -> bool {
         loop {
             if let Some((step, ticket)) = self.cell.job {
-                let p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
+                let p = services::call(Service::Runtime, Message::new(POLL, 0, ticket));
                 if p.op == BUSY {
                     return false;
                 }

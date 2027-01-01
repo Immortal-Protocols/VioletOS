@@ -90,14 +90,17 @@ pub const FSYNC: u32 = 16;
 /// screen. After the random bytes, the passcode secret (32 bytes) or nothing.
 pub const UNLOCK: u32 = 20;
 /// Set, change or remove the passcode (the volume must be open). After the
-/// random bytes: flags (KEY_*), the new passcode's PBKDF2 iterations (u32),
-/// its salt (16), the current secret (32) and the new one (32).
+/// random bytes: flags (KEY_*), the new passcode's cost (u32, kdf.rs
+/// `Cost::code`), its salt (16), the current secret (32) and the new one (32).
 pub const SETPIN: u32 = 21;
 pub const ENTROPY: usize = 96;
 pub const SETPIN_LEN: usize = ENTROPY + 8 + 16 + 64;
 pub const KEY_OLD: u32 = 1;
 pub const KEY_NEW: u32 = 2;
 pub const KEY_ALNUM: u32 = 4;
+/// With KEY_OLD and KEY_NEW: the same passcode, derived anew with Argon2id
+/// (crypt/keys.rs `upgrade_pin`). The random bytes are not used.
+pub const KEY_SAME: u32 = 8;
 
 // ---- the installed apps' directory (mount.rs `apps_tag`) ----
 //

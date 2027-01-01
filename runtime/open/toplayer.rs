@@ -328,7 +328,7 @@ impl News {
     /// A line; what it has not read yet of the same thing is old. (Two notes are two notes.)
     pub fn add(&mut self, line: String) {
         fn head(l: &str) -> &str {
-            let words = if l.starts_with("say ") { 2 } else { 1 };
+            let words = if l.starts_with("say ") || l.starts_with("bye ") { 2 } else { 1 };
             l.match_indices(' ').nth(words - 1).map_or(l, |(i, _)| &l[..i])
         }
         if !line.starts_with("note ") {

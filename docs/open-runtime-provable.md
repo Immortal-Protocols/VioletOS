@@ -1,0 +1,289 @@
+# Open Runtime: a shape that can be proved
+
+**Status:** Proposed. Nothing here is built.
+**Measured on:** main at 438ff032 (December 30, 2026).
+**Belongs to:** Workstream 3 of the security RFC ([#561](https://github.com/Immortal-Protocols/VioletOS/pull/561)), and it changes the order of work for the runtime split ([#569](https://github.com/Immortal-Protocols/VioletOS/pull/569)).
+**Proofs run:** the second pull request ran them, on December 31, 2026, with Kani 0.68.0 on a Mac, each proof on its own with the solver stopped at 4 GiB of memory. The 15 harnesses that `tests/formal` already had ran for the first time, and each area of steps 4 to 10 has a file of Kani harnesses, a file of plain tests, or both. What they hold and how to run them is in [rust-formal-proofs.md](rust-formal-proofs.md). What failed is kept, marked, in [tests/formal/KNOWN-FAILURES.md](../tests/formal/KNOWN-FAILURES.md), with what could not be proved as the code is shipped. The design below was written before any of that, so where it says "Kani can check this" it is still a judgement from reading the code. [After the second pull request](#after-the-second-pull-request) says what the runs bore out. The measures under "What is in the way" are as taken on the commit above, before the first pull request.
+
+## The answer
+
+We should not try to prove the Open Runtime as it stands, and we should not rewrite it. About three quarters of it is already in small modules that build and test on a Mac. The remaining quarter is one object, `Runtime`, whose methods read app memory, decide, and act in the same function. No tool will prove that part, and its tests run against hand-written copies.
+
+The refactor has one aim: **make the part that must be proved small, and make the rest unable to go around it.** It does that in three ways.
+
+1. **Decide, then do.** Each rule becomes a function from plain values to a decision. It reads no clock, no global, no app memory and calls no service.
+2. **One parse.** Bytes and text from an app become a typed value once. The check and the action both take that value.
+3. **Permission is a value.** Only the check can make it, and the function that acts cannot be called without it. A forgotten check is then a compile error, so proving the check covers every caller.
+
+Nine guarantees say what the proofs are for. Eleven steps in six phases follow, ordered by what the guarantees need. The mechanical split of `mod.rs` (step 3) should land before the runtime split's step 2. The split itself is done in the first pull request. Building the dispatch in the host tests follows it, one file at a time.
+
+## Guarantees
+
+Decided on December 31, 2026. These are what the Open Runtime promises about apps, and every proof below serves one of them.
+
+| | Guarantee | Proved through | Steps |
+| --- | --- | --- | --- |
+| G1 | **Data stays with its app.** One app gets another's data only through a listed channel, and each channel is either consented by a system prompt or declared in the manifest. No app changes another's data, memory or execution | P2, P5, and the list of channels | 7, 8, 6, 11 |
+| G2 | **Authority is fixed.** What an app may do is set by its sealed manifest and the user's answers. Nothing the app says raises it: not a command, a path, a name, exec or fork. A public app reaches no privileged call | P3, P5 | 5, 6 |
+| G3 | **Limits hold.** An app gets no more memory, app slots, descriptors or storage than it was given, and cannot use up the runtime's own heap | P7 | 10 |
+| G4 | **No input from an app crashes or stalls the runtime.** Every call gets one answer or one block, in bounded time | P1 | 4 |
+| G5 | **The prompt cannot be faked.** No app draws over a prompt or the top band or answers one, and a grant is recorded only from Display's answer | P4, with Display's own proofs (RFC V3) |9 |
+| G6 | **Sensors follow consent and focus.** Microphone, camera, location and biometrics only after consent and under the foreground rule, and cut off at lock, loss of focus or revocation, open descriptors included | P4 |9 |
+| G7 | **Locked means locked.** While locked, no app gets touches, the screen or unlocked storage, and nothing an app does unlocks | P4 |9 |
+| G8 | **An app runs only the code that was sealed.** No page is writable and executable, JIT only where assigned, bundle chunks are checked before they run, and an app cannot write its own program files | P6, P1, P2 | 4, 7 |
+| G9 | **Nothing survives an app.** When it ends or is removed, its grants, sensor sessions, sockets and shared memory end, and memory is cleared before reuse | P8 | 10 |
+
+Three terms, as decided:
+
+- **A public app** is any app without system privileges. Apps the Agent builds are public.
+- **The Agent is trusted like Home.** It reads other apps' screens and UI trees by design, so it is outside G1 and inside what must be right for G1 to hold. It therefore needs verification of its own, which this document does not plan.
+- **Limits are hard limits, and only where one makes sense.** Memory, app slots, descriptors and storage have them. Processor time and fairness under load do not, and are not claimed.
+
+### The channels of G1
+
+Read from the code on December 31, 2026. An app is its owner (`App::owner`): a process it forks and a program it starts are the same app. The list is the type `Channel` in `channels.rs`, and each entry has a gate there. A gate asks the rule that exists and adds none. Where nothing is asked today the gate allows and its name ends in `_unchecked`.
+
+**A. File names.** The Sentinel decides all of them (`decide.rs` `path_rule`), so their proof names that file and not the runtime.
+
+- `/tmp` names without a leading dot: every app, with no check.
+- `/tmp` dot names: the image apps whose manifest names them under `tmp:` (22 names today). The clipboard is one of them, `/tmp/.clip`, named by five apps. The runtime has no clipboard code.
+- `/data` names an image manifest shares under `data:` (6 names). `/data/.publish-*` is read by the Agent only.
+- Program files under `/apps`, `/bin` and `/lib`: any app reads any app's. The Shield scores it and nothing refuses it.
+- A `/data` file mapped shared by two apps: a write is copied into every mapping. Nothing is asked beyond the open.
+
+**B. Loopback.**
+
+- TCP: the same app, or a receiver whose manifest says `serve: apps`, or Ladybird to one that says `serve: ladybird` (`loopback.rs` `may_reach_tcp`).
+- UDP: the same app, or `serve: apps` (`may_reach`).
+- The Agent's model: `/dev/violet/agent`, with the capability `llm`, to the listener the Agent of the boot image holds on port 1000. No `connect()` reaches that port. Port 7842 is the Agent's page service, which Ladybird reaches through `serve: ladybird`.
+
+**C. Descriptors.**
+
+- `socketpair` is the only local socket. A descriptor of any kind can be sent over one (SCM_RIGHTS) and no owner is checked. The queue does not record who sent it.
+- Pipes, memfd, eventfd and socketpairs cross to another app only by being kept across an `execve` that changes the owner. Only Home, Settings and the Agent can cause that: for every other caller the new program stays the caller's app.
+- A launch starts with no descriptors.
+
+**D. Processes.**
+
+- `kill`: the caller and its descendants (`signal.rs` `may_signal`). A descendant can be another app, after a start by Home, Settings or the Agent.
+- `wait4` and SIGCHLD: the caller's own children.
+- `/proc`: the caller only.
+
+**E. `/dev/violet/sys` commands that carry something between apps.** Each is gated by the command table (step 5).
+
+- The settings store: `get` and `get-prefix` by any app, `set` by those the table names.
+- `notify` by any app, read by Home and by the top edge.
+- What an app tells the top edge (`top say`, `playing`, `live`, `copied`, `answers`, `tell`).
+- app-api: an app with a manifest exposes calls, and the Agent calls the app in front.
+- The UI tree an app wrote, read by the Agent.
+- The screen: `front`, `screenshot`, `picture`, `gesture`, `screen-share`.
+- `open`, `launch`, `open-here`, `home`.
+- Facts about other apps: `running` by any app, and `memory`, `storage`, `consents`, `diary`, `incident`, `log`.
+
+**F. Execution.** No data passes, but one app changes whether another runs.
+
+- The app in front closes one behind it for a slot.
+- Loopback traffic keeps the receiver running.
+- The Shield ends a family of processes.
+- `install`, `uninstall`, `update`, `overlay`.
+
+Checked and found not to be channels: futex (per app), file locks (always granted), SysV shared memory, message queues, ptrace, `process_vm` and pidfd (no such calls), `shm.rs` (host to guest, emulator only).
+
+**Open: not yet ruled out.** Each must be read and either listed or shown closed before G1 is a theorem.
+
+- The bundle page cache shared between apps (`vfs.rs`).
+- Bluetooth clients in `hcimux.rs` and `btlink.rs`.
+- The VPN socket kind: WireGuard sees other apps' packets.
+- GPU contexts, the audio mix, the microphone, and the DNS cache in `names.rs`.
+- `usb_serial.rs` and `credential_runtime.rs`.
+- `app_motion` drawing another app's last frame.
+- `ephemeral_settings` in `device.rs`.
+- The Preview caller of app-api over shared memory.
+- `/tmp` quota charges moving between owners (`tmpquota.rs`).
+- Whether shared mappings and the working directory survive an in-place `execve` that changes the owner.
+- The `/dev/violet/sys` arms not yet read for this list.
+- Who sent a passed descriptor: the queue would have to record it before the gate can take both apps.
+
+Left out on purpose: timing and other side channels, what the services and the kernel must uphold (assumed here, proved elsewhere), and two apps the user gave the same permission.
+
+## What we want to prove
+
+| | Property | Where the rule is today | What stops a proof |
+| --- | --- | --- | --- |
+| P1 | Bytes from an app never make the runtime panic, overflow or read out of bounds | `elf.rs`, `bundle.rs`, `inflate.rs`, `shm_ring.rs`, `cmsg.rs`, `sockaddr.rs`, and decoding written inline in `syscall.rs` and `sockets.rs` | `bundle.rs` mixes its parser with 9 global tables and SHA-256 assembly. The inline decoders are not functions |
+| P2 | Every path an app names is normalised and checked before a file is touched | `fs::normalize`, `manifest.rs` `path_allowed`, Sentinel's `decide.rs` | `syscall.rs` calls the check by hand in 13 places. Nothing forces a 14th |
+| P3 | A `/dev/violet/sys` command runs only for a caller the table allows, and an unknown command is refused | `sysui.rs` `may`, `policy.rs` `sys_cap`, then a 700-line `match` in `device.rs` | The line is split into words three times: by each check and again by the `match`, which adds its own conditions per arm. (`may` already refuses a verb it does not list, since #579) |
+| P4 | No microphone, camera or biometric use without the consent the state machine records; the lock cannot be skipped | `mic_policy.rs`, `sysui.rs` `Consent`, `lock.rs`, `snapshot.rs`, `lifecycle.rs` | They key state on owner strings, and read the clock and Display's page through globals (61 calls to `trusted_ui::covers()`) |
+| P5 | A runtime of one tier sends a service only what the split's badge contract allows that tier | Nowhere. 160 calls to other services across 12 files | No single place the calls pass through |
+| P6 | No page is writable and executable | `vma.rs` | Nothing. Already proved by walking every state ([rust-formal-proofs.md](rust-formal-proofs.md)) |
+| P7 | Each count an app can raise has a limit, checked before the runtime allocates | In the files that keep each count, listed in one table (`limits.rs`): the frame ledger in `procmgr`, `Runtime::app_limit` for app slots, the 1,024 descriptors of `syscall.rs` and `sockets.rs`, the `/tmp` quota in `tmpquota.rs` (18 MiB and 256 entries an app), Storage's `/data` quota, `loopback.rs` `APP_PIPES` and `MAX_PIPES`, the sockets of `slots.rs`, and the counts in `signal.rs`. (`QUOTA_APPS` is not a limit: it is how many apps the socket and name quotas are worked out for) | One count has no limit. Nothing bounds what one app takes of the runtime's heap: the runtime only closes the largest holder when the heap runs low. (Fixed in the third pull request: every descriptor that is added, by `dup`, `F_DUPFD` and SCM_RIGHTS too, is counted against the 1,024, and an epoll instance therefore watches at most 1,024) |
+| P8 | Ending an app releases everything keyed to it | `mod.rs` `reap`, which takes the steps of `limits.rs` `END` in order, with `release_objects` and `contain.rs`. (`manifest.rs` `forget_app` runs when an app is removed and `device.rs` `revoke_mic` when consent is withdrawn: neither is part of ending an app) | The steps are a list, but nothing yet shows that each row of the table is empty after them. Three things stay by design or by omission: the app's `/tmp` files and their quota charge, an ended child's record until its parent waits, and a pipe another process still holds an end of |
+
+P5 is a second line. The services enforce the contract (M3) and `cap_verify` proves the kernel side (V5). The runtime's own table catches a mistake before it becomes a `DENIED` on a phone.
+
+## What is in the way
+
+| Measure | Value |
+| --- | ---: |
+| Rust in `runtime/open`, without tests | 66,108 lines in 112 files |
+| Lines in methods on `Runtime` | 17,272 (26%), in 17 files |
+| Largest of those | `syscall.rs` 4,458, `device.rs` 3,500, `mod.rs` 3,266, `sockets.rs` 1,546 |
+| Fields in `Runtime` / `App` | about 60 / 23 |
+| Files the host tests cannot build | 6: `mod.rs`, `syscall.rs`, `device.rs`, `sockets.rs`, `trusted_ui.rs`, `guard.rs`. (`net.rs` and `data.rs` are built already, for the bridges that run them) |
+| Hand-written stand-ins for them in `tests/integration/open` | 2,886 lines |
+| Clock reads (`sys::now_ns`) | 256, of which 124 are in `syscall.rs`, `device.rs` and `mod.rs` |
+| `unsafe` / `static mut` | 410 / 109 lines, mostly in `scanout.rs`, `sys.rs`, `mod.rs`, `pixels.rs`, `data.rs` |
+| Build conditions on architecture | 198 for AArch64, 32 for ARM |
+| Kani proofs written for Open Runtime code | 4, all on `vma.rs` |
+| Kani proofs in `tests/formal` that have ever been run | 0 of 15. They were only type-checked ([rust-formal-proofs.md](rust-formal-proofs.md)), and `runtime-proofs.yml` runs only `runtime/verify` |
+
+Three things follow from this.
+
+**The stand-ins are the gap.** [tests/integration/open/mod.rs](../tests/integration/open/mod.rs) says so itself: `front.rs` copies the system call dispatch, and "it is the part a host test cannot vouch for". A proof attached to a copy proves the copy.
+
+**`mod.rs` is why the others cannot be built.** I added the unbuilt files to the host test crate as an experiment. It stopped at 530 unresolved names before type checking. Nearly all were the types `mod.rs` defines (`Runtime`, `App`, `Wait`, `Outcome`, `FileRef`, `Gate`) and the kernel calls in `sys.rs`. `mod.rs` held those types in the same file as the boot code, the serve loop and fixed addresses. They are now in `state.rs`, and the open-file types of `device.rs` in `file.rs`.
+
+**The split is needed but is not enough.** `Runtime`, `App`, `Thread` and `Wait` have fields whose types the host's build of the Open Runtime does not have (`device.rs` `Shell` and `Surface`, `net::Net`, `guard.rs` `ScoreLink`, and about ten more). `guard.rs` looked like the cheapest case, since 13 of its 15 uses of `sys` are the clock, but it also needs the shipped `App` and `Runtime` on the host. So the files join the host build in an order, given under step 3.
+
+**Whole-dispatch proofs are out of reach.** `Runtime` holds strings, vectors and shared cells. Kani is bounded and pays heavily for each. So the proofs go on the cores, and the types carry them to the callers.
+
+## Rules for code that is to be proved
+
+- **A core takes values and returns a decision.** The time is an argument. Whether the screen is covered is an argument.
+- **No allocation in a core where a slice or a fixed array will do.** Where a list is needed, give it a stated bound.
+- **No `unsafe`, no `static`, and no build condition except `vma::WIDE`.** Each core is then proved twice, for 32-bit and 64-bit apps, and not once per board.
+- **Checked arithmetic on anything an app supplied.** No `as` that can shorten a number.
+- **Hardware and other services sit behind one module chosen at build time**, the way the host tests already replace `sys` and `pool`. Not a trait object: the runtime has 8 KiB left in its load window on the G Play and 33 KiB on the G Pure (#569), so each step must be checked for size.
+- **Nothing added on a hot path.** A permit is a type with no size. A decision is a small value on the stack, never a list on the heap. A typed command borrows its words from the line. Proof-only code is under `cfg(kani)`. The hot paths are read, write, futex, poll, page faults, touch and presenting a frame.
+- **A proof names the shipped file by `#[path]`** and lists what it assumes, as `runtime/verify/README.md` does.
+
+## Steps
+
+Six phases, in the order the guarantees need them. Each step is one pull request or a short series, and each has a check that says it is done. "Others in it" counts open pull requests that touch the file today: `device.rs` 21, `mod.rs` 12, `syscall.rs` 8, `trusted_ui.rs` 7, `sysui.rs` 4.
+
+It lands as three stacked pull requests:
+
+1. **Refactors.** Every step's change of shape, with no change in behaviour. Checked by the host tests, the emulator test, and the runtime's size and speed. The typed command table keeps today's rule for a verb it does not list, which is refusal, and gives it a name (`UNLISTED` in `sysui.rs`).
+2. **Proofs, with what they find.** A proof that fails is kept, marked as a known failure with its counterexample. Done, for what builds on a host as shipped: see [After the second pull request](#after-the-second-pull-request). It changes no shipped source.
+3. **Fixes.** Each turns a known failure into a pass. (Refusing unlisted commands is not among them: #579 did it already.)
+
+### Phase 1: ground
+
+No guarantee lands here. These make every later proof a proof of the code the phone runs.
+
+| | Step | Done when | Files | Others in it |
+| --- | --- | --- | --- | --- |
+| 1 | **Run what is written.** The 15 `tests/formal` Kani proofs run in `runtime-proofs.yml`, started by changes to the files they cover (RFC V1) | All 15 pass in CI. They have never run, so expect to fix some | Workflow, `tests/formal` | None |
+| 2 | **Pass the time in.** A rule module takes the time as an argument. The glue (methods on `Runtime`) and the hardware edge read the clock at the point they do today and hand it over, one hop | No rule module reads the clock. Code that measures keeps its own read | `hotswap.rs`, `wifi.rs`, `overlay.rs`, `appstore.rs`, and one line at each caller | Few |
+| 3 | **Split `mod.rs`.** Its types go to `state.rs`, a file with no hardware in it, the open-file types of `device.rs` go to `file.rs`, and the error numbers to `errno.rs`, which the host tests build. Boot, the serve loop and fixed addresses stay. The host tests then take the shipped files one at a time, in the order below | The split: done in the first pull request, as pure moves. The host build: `front.rs` is deleted and the host tests pass on the shipped dispatch | `mod.rs`, `device.rs`, `syscall.rs`, `tests/integration/open` | 12 |
+
+The order in which the shipped files can join the host build, with what each replaces and needs:
+
+1. `file.rs` replaces the stand-in `File`. It needs `front.rs` ported to `Kind`, a host `usb_serial::Port`, and `data::hclose` in the host's `data`.
+2. `state.rs` replaces the stand-in `App` and `Runtime`. It needs the types its fields name.
+3. `guard.rs`. The fake `sys` gains `tcb_suspend` and `tcb_resume`.
+4. `sockets.rs`, with the Open Runtime's `net` pointed at the net bridge's.
+5. `syscall.rs`, which deletes `front.rs`. The fake `sys` gains about 25 names.
+6. `trusted_ui.rs`.
+7. `device.rs`, last, after its camera, fingerprint, microphone, PCM and drawing parts are cut out.
+
+### Phase 2: hostile input (G4, and the bundle half of G8)
+
+Runs beside phase 1. It touches nothing the security work is changing.
+
+| | Step | Done when | Files | Others in it |
+| --- | --- | --- | --- | --- |
+| 4 | **Parsers and decoders.** `bundle.rs`'s tables and SHA-256 move to their own files. The decoding written inline in `syscall.rs` and `sockets.rs` (time values, signal actions, poll and epoll records, I/O vectors) becomes functions over `&[u8]` (RFC V4) | Kani shows no panic, overflow or out-of-bounds read in `elf`, `bundle`, `inflate`, `shm_ring`, `cmsg`, `sockaddr` and the decoders, for both app widths, and that a chunk is checked before it is used | `bundle.rs`, a new decode module, small cuts in `syscall.rs` | Few |
+
+### Phase 3: authority (G2)
+
+First of the guarantees about what an app may do, because the checks on a command are spread over three places today (an unlisted command is already refused, since #579) and the runtime split needs its table.
+
+| | Step | Done when | Files | Others in it |
+| --- | --- | --- | --- | --- |
+| 5 | **Commands.** `sysui.rs` parses a `/dev/violet/sys` line into a `Command` once. `may` takes the `Command` and returns a permit. The `match` in `device.rs` takes both. The conditions some arms still check themselves stay there in the refactor and move into `may` with the fixes. A line with no first word is answered `error unknown command`, as before, and an unlisted command is refused (RFC V2, and the default-deny of Workstream 1) | Proved: a public app gets a permit for no privileged command, whatever it writes, and exec and fork never widen what a process holds | `sysui.rs`, `device.rs`, `trusted_ui.rs`, `manifest.rs` | Most. The default-deny change is in already (#579) |
+| 6 | **Service calls.** One module for calls to other services, with the operation as a type and a table of which tier may send it | Proved: a runtime sends only what the split's badge contract allows its tier. No call to a service is made outside the module | 12 files, mostly `memory.rs`, `datalink.rs`, `netlink.rs`, `btremote.rs` | Few |
+
+### Phase 4: separation (G1, and the rest of G8)
+
+Step 7 collides with little and can start as soon as step 3 lands.
+
+| | Step | Done when | Files | Others in it |
+| --- | --- | --- | --- | --- |
+| 7 | **Paths.** `at()` returns a checked path, and the file operations in `vfs.rs` and `fileops.rs` accept only that | Proved: no path reaches another app's files or an app's own program files for writing. No file operation compiles without a checked path | `syscall.rs`, `vfs.rs`, `fileops.rs` | Few |
+| 8 | **Channels.** Write the closed list of ways data passes between apps (the list under Guarantees, the type `Channel` in `channels.rs`). Each gets one gate that takes both apps and returns a permit | The list is in the code as one type. Proved: each gate allows a crossing only with consent or a manifest entry on both sides, or within one app | `loopback.rs`, `shm.rs`, `sockets.rs`, `syscall.rs`, `manifest.rs` | Some |
+
+### Phase 5: state (G5, G6, G7, then G3 and G9)
+
+| | Step | Done when | Files | Others in it |
+| --- | --- | --- | --- | --- |
+| 9 | **State machines.** Owners become small numbers, and the lock and cover state become arguments (RFC V3) | Every state walked, as `scene_proofs.rs` does: no sensor without consent and focus, a grant only from Display's answer, nothing an app sends leaves the locked state | `mic_policy.rs`, `sysui.rs`, `lock.rs`, `snapshot.rs` | Some |
+| 10 | **Limits and cleanup.** One table of what an app can hold (`limits.rs`), with its limit and what releases it. Taking goes through a function that checks the limit, and ending an app walks the list of releases. The first pull request has the table, the list, and `reap` walking it. The places that take still compare for themselves, with the table's numbers | Proved: no count passes its limit, the three without one today included (descriptors by `dup`, `F_DUPFD` and SCM_RIGHTS, epoll interest, the runtime's heap), and after an app ends every row for it is empty or the table says why it is not | `limits.rs`, `mod.rs`, `syscall.rs`, `sockets.rs`, `signal.rs` | Many |
+
+### Phase 6: only if needed
+
+| | Step | Done when | Files | Others in it |
+| --- | --- | --- | --- | --- |
+| 11 | **Break up `Runtime`** into processes, files, screen and policy, so a handler's signature says what it can change | A call from one app cannot borrow another app's state. Do it only if steps 7 and 8 leave the second half of G1 (no app changes another) unproved | The four large files | All |
+
+### What lands when
+
+| After | Guarantees with a proof |
+| --- | --- |
+| Phase 2 | G4. G8's bundle check, with the page rule already proved |
+| Phase 3 | G2 |
+| Phase 4 | G1 for data, G8 whole |
+| Phase 5 | G5, G6, G7, G3, G9 |
+| Phase 6 | The rest of G1, if it was left |
+
+### After the second pull request
+
+The second pull request is proofs only. This is what it delivered against each step's "Done when", and what it did not. The counts, the bounds and the commands are in [rust-formal-proofs.md](rust-formal-proofs.md). Every failure named here has a row in [KNOWN-FAILURES.md](../tests/formal/KNOWN-FAILURES.md).
+
+| Step | Delivered | Not delivered |
+| --- | --- | --- |
+| 1 Run what is written | The 15 harnesses ran for the first time. 8 passed as written. 7 sent the solver past 4 GiB and were made smaller until they passed. None failed on shipped code | `runtime-proofs.yml` does not run them yet. They were run by hand, one at a time. `tests/formal/run.sh` runs them all and checks the marks |
+| 3 Host build | Nothing. It is not part of this pull request | The shipped dispatch is still not built on a host. `syscall.rs`, `sockets.rs`, `device.rs`, `trusted_ui.rs`, `mod.rs` and `guard.rs` are in no proof, and `front.rs` still stands |
+| 4 Parsers and decoders | Kani: `sockaddr`, `cmsg`, `shm_ring`, the decoders of `decode.rs`, the header half of `bundle.rs`, short ELF images, and gzip files of stored blocks. Plain tests over the shipped functions for the rest | Not by Kani, only by enumeration and comparison tests: Huffman blocks in `inflate.rs`, `parse_metadata` and all of `bundle_sealed.rs`, `elf::check`. "A chunk is checked before it is used" is proved for the guard of `check_chunk` only: no harness reaches the hash. Only a 64-bit `usize` was run. Two decoder harnesses (an AArch64 app has no interval timer, a gap) are known failures. One ELF harness and four plain tests of `inflate.rs` and `bundle_sealed.rs` were, and the third pull request fixed them: `gunzip_checked` compares the CRC-32 of the trailer for a package handed to an install with no verified hash (`gunzip` still reads none: a stored package is compared with its directory entry, and the `VGZ1` boot image is a gap left to decide), `Huffman::new` refuses an over-subscribed table, `sealed::widen` and `check` take any 64-bit place, and `mixed_pages` sees the last page. Where `decode.rs` differs from Linux on purpose, the harnesses state what it does and pass |
+| 5 Commands | `sysui.rs` `may` walked for every listed verb against the installed callers and the plain image app, with Kani for a free caller on fixed commands. An unlisted verb is refused | "A public app gets a permit for no privileged command" failed for `may` alone: the arms in `device.rs` and `power.rs` and the Sentinel refused those commands. Fixed in the third pull request: `may` asks their conditions itself, from facts `Caller` now carries, and every caller reads the line it read before. How `trusted_ui.rs` fills those facts in is read, not proved. Exec and fork are proved only as: a caller with no identity is never permitted more than the image app it was |
+| 6 Service calls | `services.rs` table: the App and Jit tiers are allowed nothing, since every row is for the system tier, and the slot numbers match `supervisor.c` | The system tier, the only one a phone runs, may send an operation with no row. That every call goes through the module rests on a text scan |
+| 7 Paths | `manifest.rs`, `paths.rs`, `policy.rs` and the Sentinel's `decide.rs` are the shipped files. No owner gets a token over another owner's `/data` name in anything tested | `Runtime`, `App` and `Store` are stand-ins written in the proof file, so the results are about the rule given an owner and a path, not about how the phone sets them. Kani could not take `normalize` or `path_rule` at any bound, so these are exhaustive plain tests on short paths. A token can still be made without the check from inside `runtime/open`. Program files and plain `/tmp` names are shared, as the channel list says |
+| 8 Channels | The two loopback gates allow a crossing only with the receiver's manifest entry. `kill` and `wait4` stay inside one app for a public sender | That last result holds on a four-process model written in the proof file, with an assumed fork and exec rule. The gates whose names end in `_unchecked` ask nothing. A core app's `kill` and `wait4` cross owners |
+| 9 State machines | Limited to what builds as shipped: the pure rules of `mic_policy.rs`, `Consent` in `sysui.rs`, the power key in `lock.rs`, and `Pass` and `Ui` of Display's `trusted.rs`, walked state by state (`Ui` to a depth) | Owners are still strings and the lock and cover are still globals, so nothing is proved about the callers. Not proved: a snapshot never shows another owner's content, a sensor is off without consent and focus end to end, nothing is reachable while locked from the runtime's side |
+| 10 Limits and cleanup | `limits::take` proved against the table. The `/tmp` quota walked over the shipped `Quota` and `Fs` | The heap is still without a limit. Fixed in the third pull request: descriptors go through `limits::fd_number`, which asks `take` and is proved, epoll interest is bounded by it, and the three `/tmp` quota failures are gone. That `syscall.rs` adds a descriptor nowhere else is a scan of its text, because it cannot be built here. Every row but descriptors is still compared where it is taken |
+
+So no guarantee is a theorem yet. G4 is the closest: what Kani reaches passes, apart from the known failures. For the others the proofs cover the rule modules, and the glue that calls them is still read, not proved.
+
+Steps 1, 4 and the first half of 2 can start now. Step 3 is a move of code with no change in behaviour, in the file a dozen branches touch: one fast pull request, announced first, on a quiet day.
+
+## How this fits the runtime split
+
+- **Step 3 before the split's step 2.** The split adds badge checks and three placements to the same glue. Its step 4 wants host tests for "each cell that says no". Those tests should run the shipped dispatch, not a wider `front.rs`.
+- **Step 6 before the split's step 3.** "Remove what the contract refuses" then means filling in one table, and the test for each refused cell is a proof over that table.
+- **The 32-bit Pure image keeps one runtime**, so its tier is always the system one. The cores are still proved for both app widths.
+
+## What this does not give
+
+- A proof of the whole runtime. The glue stays trusted. It is held in by types, and by tests that run the real thing once step 3's host build is done.
+- Anything about the `unsafe` at the edge, `sel4.c`, timing, or two cores racing.
+- Anything about the services. Each proof assumes they answer as their contract says.
+- Unbounded proofs. Kani checks up to a stated size. Where a bound is chosen, the proof's notes must say why it is enough.
+
+## Cost and risk
+
+- **Speed.** No step may make the phone slower, and none was measured for this document. Most steps remove work: one parse of a command where there are three, numbers compared where there are strings, one clock read where a call makes several. Three places can cost time and are the ones to watch:
+  - *Step 2.* A caller must read the clock where the rule read it before, so no deadline moves.
+  - *Steps 4, 5 and 7.* A decoder or a check that returns a new `String` or `Vec` where today's code works in place.
+  - *Step 3.* Moving types between files can change what the compiler inlines.
+
+  Each step is measured before and after on both phones with the runtime's own meters: `tools/loop_bench.py` (time per system call and per pass of the serve loop, in a `VIOLET_LOOP_METER=1` image) and the frame figures from `frames.rs`. A step that is slower beyond the noise of two runs does not land.
+- **Image size.** The G Play's 8 KiB is the limit. Compare the runtime package before and after every step.
+- **CI time.** Proofs stay in `runtime-proofs.yml`, on pushes to main, not in `ci.yml`. Each new group gets its own shard with the existing 10 minute limit.
+- **Merge conflicts.** Steps 3 and 5 are the two that can cost other sessions work. Both are named above.
+- **Behaviour.** Step 5 changes no answer. An unlisted command is refused before it and after it (#579), so every command Home, Settings, the Agent and Topedge send is in the table already, and `sysui_host.rs` checks that each command `device.rs` answers has a rule.
+
+## Questions
+
+1. Should the runtime check its own tier before calling a service (step 6), given the services will check the badge anyway?
+2. Is Kani with exhaustive state walks enough, or do we want a tool that proves without bounds for P2 and P3?
+3. (Answered: the default-deny change to `sysui.rs` landed as #579, before step 5.)

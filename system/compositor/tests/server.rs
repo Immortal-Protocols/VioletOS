@@ -3531,11 +3531,13 @@ fn on_the_handset_what_a_release_starts_begins_at_the_lift() {
 
 #[test]
 fn display_leaves_room_for_its_rendering_stack_frames() {
-    // Display lives on the service's guarded stack (supervisor.c).
-    // Keep the object small so nested rendering calls have room.
+    // Display lives on the service's guarded stack (supervisor.c, 32 KiB
+    // since Argon2id's two working blocks: kdf.rs). Keep the object small so
+    // nested rendering calls have room. (3,008 bytes before the passcode's
+    // move to Argon2id added a second derivation's state, trusted.rs `Upgrade`.)
     let size = core::mem::size_of::<Display>();
     eprintln!("Display: {size} bytes");
-    assert!(size < 3 * 1024, "Display takes {size} bytes of its service stack");
+    assert!(size < 3 * 1024 + 256, "Display takes {size} bytes of its service stack");
 }
 
 /// Pictures of the droplet and the agent's edge as Display draws them, for people to look at

@@ -314,8 +314,8 @@ impl Runtime {
     }
 
     /// "power off" and "power reboot" in /dev/violet/sys (Home, Settings and the phone's
-    /// top edge; the policy also asks for the system capability).
-    pub fn power_command(&mut self, i: usize, words: &mut core::str::SplitWhitespace) -> String {
+    /// top edge: sysui.rs `may` asks the same before, from `Caller::power`, and this stays as a second look).
+    pub fn power_command(&mut self, i: usize, words: &mut core::str::SplitWhitespace, _: &super::sysui::Permit) -> String {
         let path = self.apps[i].as_ref().map_or("", |a| a.path.as_str());
         if path != HOME_APP && path != super::wifi::SETTINGS_APP && !self.is_top(i) {
             return String::from("error not allowed\n");

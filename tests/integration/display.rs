@@ -190,9 +190,16 @@ impl server::Board for Board {
         self.fp_orders.push((op, id));
     }
     fn kdf_iterations(&mut self) -> u32 {
-        // The phone times kdf::PROBE iterations on its clock; this clock
-        // stands still, so the key block's least count.
+        // A board that lends no memory (`KDF_MIB` 0, as an earlier build
+        // set passcodes): PBKDF2 at the key block's least count.
         1000
+    }
+    fn kdf_memory(&mut self) -> Option<&'static mut [crate::display::trusted::argon2::Block]> {
+        // The phone's region (kdf::BUILD_MIB), or less, when a scenario
+        // lends it (`lend_kdf`). This clock stands still, so the passes are
+        // the most kdf.rs gives: a scenario lends 1 MiB.
+        let mib = KDF_MIB.with(|m| m.get());
+        (mib > 0).then(|| &mut Box::leak(vec![[0u64; 128]; mib * 1024].into_boxed_slice())[..])
     }
 }
 
@@ -217,6 +224,12 @@ fn font() -> &'static [(u8, [u8; 5])] {
 }
 
 thread_local!(static DISPLAY: RefCell<Option<(server::Display, Board)>> = const { RefCell::new(None) });
+thread_local!(static KDF_MIB: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+/// The memory Display lends Argon2id from its next start on (0: none, and
+/// new passcodes are PBKDF2, as an earlier build set them).
+pub fn lend_kdf(mib: usize) {
+    KDF_MIB.with(|m| m.set(mib));
+}
 
 /// Display starts with the phone (a boot: nothing of the last one is kept),
 /// behind the Open Runtime's capability.

@@ -539,7 +539,16 @@ void fg_codec_identify(void (*log_value)(const char *, unsigned long))
     codec_bus(0x0a730000, 0x0a740000, 0x0a7ec100, log_value);
     volatile struct FgWlanHandoff *h = (void *)(uintptr_t)FG_WLAN_HANDOFF;
     h->codec_ready = codec_detector(); /* bit 0: onboard microphone */
-    if (h->codec_ready && codec_rx_ports()) h->codec_ready |= 2; /* wired route */
+    if (h->codec_ready && codec_rx_ports()) {
+        h->codec_ready |= 2; /* wired route */
+        /* Only the loader maps VA. Read its core ID here, since Bolero 2.2
+         * (02 0e 20) does not use the 2.1 divider for SWR_MIC5. */
+        if ((*word(0x0a7300c0) & 0xff) == 2 && (*word(0x0a7300c4) & 0xff) == 0x0e &&
+            (*word(0x0a7300c8) & 0xff) != 0x20) {
+            codec_update(0x0a730094, 0x80, 0);
+            h->codec_ready |= FG_CODEC_SMIC5_DIV4;
+        }
+    }
     log_value("codec: detector initialized ", h->codec_ready);
     disarm_ap_watchdog();
 }

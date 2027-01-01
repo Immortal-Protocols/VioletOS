@@ -958,6 +958,57 @@ fn a_chunked_file_read_a_little_at_a_time_reads_each_chunk_once() {
     assert!(!sealed::check(b.first_sector, 0, &[0; 65536]));
 }
 
+/// A place no bundle reaches. `widen` gives a span of one chunk that is not
+/// in the bundle, `check` refuses what is read there (it once cut the chunk
+/// number to 32 bits, and took a place 2^48 bytes on for chunk 0), and a read
+/// at an offset whose sum does not fit answers nothing. No sum wraps.
+#[test]
+fn a_place_far_past_a_chunked_bundle_is_refused_and_no_sum_wraps() {
+    use crate::open::bundle::{self, sealed, CHUNK_SHIFT};
+    use crate::open::memory::Source;
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let lib: Vec<u8> = (0..200_000u32).map(|i| (i * 11 + i / 777) as u8).collect();
+    let raw = bundle::encode_with("bin/app", "", &[("bin/app", 0o755, b"\x7fELFapp"), ("lib/big.so", 0o644, &lib)], true).unwrap();
+    let mut cursor = 0usize;
+    store
+        .install_bundle_stream(&mut w.rt.fs, &mut Io, "far", "Far", 0, raw.len() as u32, |dst| {
+            let take = dst.len().min(raw.len() - cursor);
+            dst[..take].copy_from_slice(&raw[cursor..cursor + take]);
+            cursor += take;
+            Ok(take)
+        })
+        .unwrap();
+    let b = *w.rt.fs.bundle_file("/apps/far/lib/big.so").unwrap();
+    let first = b.first_sector;
+    let chunk = 1u64 << CHUNK_SHIFT;
+    let start = u64::from(sealed::meta_info(first).unwrap().1);
+    let total = raw.len() as u64;
+    let one = &raw[start as usize..(start + chunk) as usize];
+    assert!(sealed::check(first, start, one));
+    // Chunk numbers 2^32 and 2^32 - 1, and the last place there is.
+    for far in [start + (chunk << 32), start + (chunk << 32) - chunk, (u64::MAX - start) / chunk * chunk + start] {
+        assert!(!sealed::check(first, far, one), "byte {far} taken for a chunk of the bundle");
+    }
+    // Two chunks from the last chunk number of 32 bits: the second has no number.
+    assert!(!sealed::check(first, start + (chunk << 32) - chunk, &raw[start as usize..(start + 2 * chunk) as usize]));
+    for abs in [total, 1 << 40, u64::MAX - 2 * chunk, u64::MAX - chunk, u64::MAX - 1, u64::MAX] {
+        for len in [0, 1, chunk, u64::MAX] {
+            let (a, z) = sealed::widen(first, abs, len).expect("mounted");
+            assert!(a >= total && z == a + chunk && a % chunk == 0, "widen({abs}, {len}) = ({a}, {z})");
+            assert!(!sealed::check(first, a, one));
+        }
+    }
+    // A length that does not fit, from inside the bundle: to its end.
+    assert_eq!(sealed::widen(first, start, u64::MAX), Some((start, total)));
+    // pagein.rs `span`: the file's place in the bundle plus the offset asked.
+    assert!(b.offset > 0);
+    assert_eq!(Source::Bundle(b).read(u64::MAX, 4096), None);
+    assert_eq!(Source::Bundle(b).read(u64::MAX - u64::from(b.offset) + 1, 4096), None);
+    assert_eq!(appstore::read_bundle_slice(&mut Counted(0), &b, u64::MAX, 4096), Some(Vec::new()), "past the file's end: no bytes");
+    sealed::forget("far");
+}
+
 #[test]
 fn failed_store_replacement_keeps_home_cached_process_and_success_retires_it() {
     let mut w = phone();

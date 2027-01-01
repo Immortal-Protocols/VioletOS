@@ -96,11 +96,24 @@ const KIND_AUDIO: u32 = 1;
 /// Backoff before retrying a refused wake-lock acquisition (e.g. full lock table).
 const POWER_LOCK_RETRY_MS: u32 = 1000;
 
+#[derive(Clone, Copy, PartialEq)]
+struct Jack {
+    plugged: bool,
+    mic: bool,
+}
+
+impl Jack {
+    fn read(input: &board::Inputs) -> Self {
+        Self { plugged: input.headphones, mic: input.headphones && input.headset_mic }
+    }
+}
+
 struct Audio {
     caps: u32,
     level: u32,
-    headphones: bool,
-    jack_raw: bool,
+    route: AudioRoute,
+    jack: Jack,
+    jack_raw: Jack,
     jack_since: u32,
     /// The volume's keys; and how loud what is played is on its way from one step to another.
     keys: keys::Keys,
@@ -137,17 +150,23 @@ struct Audio {
     power_lock_retry: Option<u32>,
 }
 impl Audio {
-    /// Where output goes: the jack decides unless a developer request forced it.
+    /// A USB bench request can still force either sink, even without a plug.
     fn to_headphones(&self) -> bool {
         match self.force {
             1 => false,
             2 => true,
-            _ => self.headphones,
+            _ => self.route.headphones(self.jack.plugged),
         }
+    }
+    fn headset_mic(&self) -> bool {
+        self.route.headset_mic(self.jack.mic)
     }
     fn flags(&self) -> u32 {
         let mut flags = self.caps;
-        if self.headphones { flags |= AUDIO_HEADPHONES; }
+        if self.jack.plugged { flags |= AUDIO_PLUGGED; }
+        if self.jack.mic { flags |= AUDIO_HEADSET_MIC; }
+        if self.headset_mic() { flags |= AUDIO_MIC_WIRED; }
+        if self.to_headphones() { flags |= AUDIO_HEADPHONES; }
         if self.bluetooth { flags |= AUDIO_BLUETOOTH; }
         flags
     }
@@ -156,15 +175,17 @@ impl Audio {
         r.arg = self.flags();
         // (which key is down, and for how long: the top edge's line runs on with it)
         r.tail[0] = self.keys.presses;
+        r.tail[3..5].copy_from_slice(&self.route.bytes());
         if let Some((way, held)) = self.keys.held(unsafe { ticks() }, unsafe { ticks_per_ms }) {
             r.arg |= if way > 0 { AUDIO_KEY_UP } else { AUDIO_KEY_DOWN };
             r.tail[1..3].copy_from_slice(&(held.min(0xffff) as u16).to_le_bytes());
         }
         let mut text = *b"SPEAKER VOLUME 00   ";
-        if self.bluetooth || self.headphones {
+        let private = self.bluetooth || self.to_headphones();
+        if private {
             text = *b"HEADPHONE VOLUME 00 ";
         }
-        let at = if self.bluetooth || self.headphones { 17 } else { 15 };
+        let at = if private { 17 } else { 15 };
         text[at] = b'0' + (self.level / 10) as u8;
         text[at + 1] = b'0' + (self.level % 10) as u8;
         r.put_text(&text);
@@ -202,6 +223,9 @@ impl Audio {
         }
     }
     fn reroute(&mut self) {
+        // The media event reports where sound goes, not just the plug.
+        #[cfg(target_arch = "aarch64")]
+        BT.plug(self.to_headphones());
         if self.bluetooth { return; }
         self.protect.reset();
         if self.output_on {
@@ -314,6 +338,10 @@ impl Audio {
             (GET, VOLUME) => self.volume(),
             (EXECUTE, VOLUME) => {
                 match m.value {
+                    VOLUME_ROUTE => {
+                        let Some(route) = AudioRoute::from_wire(m.arg) else { return Message::error(INVALID) };
+                        self.change_route(route, self.jack);
+                    }
                     VOLUME_UP => self.set_level(self.level + 1),
                     VOLUME_DOWN => self.set_level(self.level.saturating_sub(1)),
                     v if v <= VOLUME_MAX => self.set_level(v),
@@ -365,6 +393,34 @@ impl Audio {
         }
         r
     }
+    /// Changing either picker must leave the other stream alone. In particular
+    /// don't call set_mic(MIC_RECORD) again: it would erase the clip so far.
+    fn change_route(&mut self, route: AudioRoute, jack: Jack) {
+        let (was_wired, was_headset) = (self.to_headphones(), self.headset_mic());
+        self.route = route;
+        self.jack = jack;
+        if was_wired != self.to_headphones() {
+            self.reroute();
+        }
+        if self.mic_mode != MIC_OFF && was_headset != self.headset_mic() {
+            board::mic_stop();
+            if !self.start_capture() {
+                self.mic_mode = MIC_OFF;
+                self.sync_power_lock();
+            }
+        }
+    }
+    fn start_capture(&mut self) -> bool {
+        self.meter.reset();
+        self.settle = SETTLE_SAMPLES;
+        if self.headset_mic() {
+            if board::mic_start(true) { return true; }
+            // It can disappear between detection and setup. Keep the user's
+            // choice but report and use the phone mic until it returns.
+            self.jack.mic = false;
+        }
+        board::mic_start(false)
+    }
     fn set_mic(&mut self, mode: u32) -> Message {
         match mode {
             MIC_OFF => {
@@ -378,12 +434,8 @@ impl Audio {
                 if self.caps & AUDIO_MIC == 0 {
                     return Message::error(OFFLINE);
                 }
-                if self.mic_mode == MIC_OFF {
-                    self.meter.reset();
-                    if !board::mic_start() {
-                        return Message::error(OFFLINE);
-                    }
-                    self.settle = SETTLE_SAMPLES;
+                if self.mic_mode == MIC_OFF && !self.start_capture() {
+                    return Message::error(OFFLINE);
                 }
                 if mode == MIC_RECORD {
                     // The new recording overwrites the old one.
@@ -446,17 +498,15 @@ impl Audio {
         if steps != 0 {
             self.set_level(self.level.saturating_add_signed(steps));
         }
-        if input.headphones != self.jack_raw {
-            self.jack_raw = input.headphones;
+        let jack = Jack::read(&input);
+        if jack != self.jack_raw {
+            self.jack_raw = jack;
             self.jack_since = now;
         }
-        if self.jack_raw != self.headphones
+        if self.jack_raw != self.jack
             && now.wrapping_sub(self.jack_since) >= JACK_DEBOUNCE_MS * ms
         {
-            self.headphones = self.jack_raw;
-            #[cfg(target_arch = "aarch64")]
-            BT.plug(self.headphones);
-            self.reroute();
+            self.change_route(self.route, jack);
         }
     }
     /// Play queued PCM while no built-in sound is playing. Volume and routing
@@ -657,8 +707,9 @@ pub fn run() -> ! {
     let mut audio = Audio {
         caps,
         level: board::INITIAL_VOLUME,
-        headphones: input.headphones,
-        jack_raw: input.headphones,
+        route: AudioRoute::default(),
+        jack: Jack::read(&input),
+        jack_raw: Jack::read(&input),
         jack_since: 0,
         keys: keys::Keys::at(input.up, input.down),
         loud: keys::Loud::default(),
@@ -692,10 +743,10 @@ pub fn run() -> ! {
     #[cfg(target_arch = "aarch64")]
     {
         BT.publish(audio.level, board::GAIN[audio.level as usize]);
-        BT.plug(audio.headphones);
+        BT.plug(audio.to_headphones());
     }
     stream::set(0, stream::MAGIC);
-    board::set_volume(audio.level, audio.headphones);
+    board::set_volume(audio.level, audio.to_headphones());
     board::publish(audio.level, audio.flags(), 0, 0);
     loop {
         #[cfg(target_arch = "aarch64")]

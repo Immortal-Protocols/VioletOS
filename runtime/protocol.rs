@@ -475,9 +475,42 @@ pub const VOLUME_MAX: u32 = 15;
 /// EXECUTE VOLUME values beside an absolute level 0..=VOLUME_MAX.
 pub const VOLUME_UP: u32 = 0x100;
 pub const VOLUME_DOWN: u32 = 0x101;
+/// Change the local routes without changing volume. arg carries the two IDs
+/// in AudioRoute::bytes order. GET VOLUME returns the choices in tail[3..5].
+pub const VOLUME_ROUTE: u32 = 0x102;
+
+/// Stable IDs for the two independent choices: 0 automatic, 1 built-in,
+/// 2 wired. The trailing two wire bytes are reserved. Never save a fallback
+/// over a choice: the user may plug the same accessory back in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioRoute {
+    pub input: u8,
+    pub output: u8,
+}
+impl AudioRoute {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let &[input @ 0..=2, output @ 0..=2] = bytes else { return None };
+        Some(Self { input, output })
+    }
+    pub fn bytes(self) -> [u8; 2] {
+        [self.input, self.output]
+    }
+    pub fn wire(self) -> u32 {
+        u16::from_le_bytes(self.bytes()) as u32
+    }
+    pub fn from_wire(arg: u32) -> Option<Self> {
+        Self::decode(&u16::try_from(arg).ok()?.to_le_bytes())
+    }
+    pub fn headset_mic(self, available: bool) -> bool {
+        self.input == 2 && available
+    }
+    pub fn headphones(self, plugged: bool) -> bool {
+        self.output != 1 && plugged
+    }
+}
 /// VOLUME replies: value is the level, arg carries these flags. tail[0] counts the presses of the hardware volume keys (at either end of the scale too), tail[1..3] says for how long the one that is
 /// down has been (milliseconds, little endian): services/audio/keys.rs.
-pub const AUDIO_HEADPHONES: u32 = 1 << 0; // A plug is in the jack; output follows it.
+pub const AUDIO_HEADPHONES: u32 = 1 << 0; // Local output goes to wired headphones.
 pub const AUDIO_SPEAKER_OUT: u32 = 1 << 1; // The speaker path is available.
 pub const AUDIO_HEADPHONE_OUT: u32 = 1 << 2; // The headphone path is available.
 pub const AUDIO_BUTTONS: u32 = 1 << 3; // Hardware volume buttons are being read.
@@ -489,6 +522,9 @@ pub const PCM_DROP_TO: usize = 13;
 pub const PCM_DROP_GENERATION: usize = 14;
 pub const AUDIO_KEY_UP: u32 = 1 << 7; // The key for louder is down.
 pub const AUDIO_KEY_DOWN: u32 = 1 << 8; // The key for quieter is down.
+pub const AUDIO_PLUGGED: u32 = 1 << 9; // A plug is in the jack, even with speaker selected.
+pub const AUDIO_HEADSET_MIC: u32 = 1 << 10; // A wired microphone is available.
+pub const AUDIO_MIC_WIRED: u32 = 1 << 11; // The effective microphone is the wired one.
 /// PLAYBACK: EXECUTE value is a sound (SOUND_STOP stops). For SOUND_TONE, arg is
 /// frequency in hertz in the low 16 bits and duration in milliseconds in the high 16.
 /// Replies carry the sound now playing in value (0 when idle) and, in arg, the
@@ -665,7 +701,7 @@ pub fn unpack_touch_times(n: usize, key: u32, arg: u32, tail4_8: &[u8], now_us: 
 pub const REPORT_CANCELLED: u8 = 0x40;
 /// Settings asked to set (value 1) or turn off (0) the passcode: data[0..16]
 /// a salt for it, data[16..32] the key block's wrapping salt (random bytes:
-/// Display has no generator). Reply arg: the PBKDF2 iterations a new one gets.
+/// Display has no generator). Reply arg: the cost a new one gets (kdf.rs `Cost::code`: Argon2id).
 pub const SCREEN_PASSCODE: u32 = 0x5c04;
 /// A prompt for the app in front: value the capability (one bit, 0 to
 /// withdraw), arg its pid, data[0..24] its title, tail[0] 1 if installed.
