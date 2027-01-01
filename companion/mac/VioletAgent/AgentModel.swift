@@ -748,6 +748,35 @@ final class AgentModel: ObservableObject {
     /// The phone takes the whole list of builds and answers for it (`builds`); an older one takes one at a time.
     private var phoneTakesBuilds = false
     private var phoneHello = false
+    private var offeredGameKey: String?
+    private var gameKeyAttempts = 0
+    private var gameKeyReceived = false
+    private var nextGameKeyCheck: TimeInterval = 0
+
+    // Only the compiler owns the private key. A game built after pairing
+    // should become eligible for approval without reconnecting the phone.
+    private func offerGameKey() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard online, now >= nextGameKeyCheck else { return }
+        nextGameKeyCheck = now + 10
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Violet Agent/GameSigning/compiler.x963")
+        guard let meta = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey]),
+              meta.isRegularFile == true, meta.isSymbolicLink != true, meta.fileSize == 65,
+              let point = try? Data(contentsOf: url),
+              (try? P256.Signing.PublicKey(x963Representation: point)) != nil else { return }
+        let hex = point.map { String(format: "%02x", $0) }.joined()
+        if hex != offeredGameKey {
+            offeredGameKey = hex
+            gameKeyAttempts = 0
+            gameKeyReceived = false
+        }
+        // The phone may still be committing the pairing. Older versions
+        // ignore this message, so bound retries to this connection.
+        guard !gameKeyReceived, gameKeyAttempts < 3 else { return }
+        gameKeyAttempts += 1
+        link.send(["t": "game_key", "point": hex])
+    }
     private var helloWatch = HelloWatch()
     @Published private(set) var phoneHelloDone = false
     private(set) var storeTarget: StoreTarget?
@@ -4072,6 +4101,7 @@ final class AgentModel: ObservableObject {
 
     @discardableResult
     func tick() -> Bool {
+        offerGameKey()
         if missionStoreUnreadable { restoreMissionBuilds() }
         if missionsUnsaved { saveMissions() }
         let changedBro = (backendKind == .bro) ? reconcileBroAvailability() : false
@@ -4249,6 +4279,9 @@ final class AgentModel: ObservableObject {
                     hello["locomo_token"] = locomoToken
                 }
                 link.send(hello)
+                offeredGameKey = nil
+                nextGameKeyCheck = 0
+                offerGameKey()
                 sendChatModels(force: true)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                     self?.refreshPhoneApps()
@@ -4968,6 +5001,8 @@ final class AgentModel: ObservableObject {
                     self?.link.send(payload, bulk: bulk)
                 }
             }
+        case "game_key_received":
+            if let point = o["point"] as? String, point == offeredGameKey { gameKeyReceived = true }
         case "publisher_proof":
             guard online, let peer = phone?.key, let id = o["id"] as? String else { return }
             MainActor.assumeIsolated { publisher.receive(peer: peer, id: id, proof: o["proof"] as? String) }
@@ -5324,22 +5359,49 @@ final class AgentModel: ObservableObject {
         worker.chatAction(action, arguments: arguments, reply: reply)
     }
 
+    @MainActor private func retryableOffers(for peer: String) -> [[String: String]] {
+        guard peer == host.physicalPhone?.key, !host.chatStore.accountSwitchPending,
+              host.chatStore.persistenceError == nil, let chat = host.chatStore.current else { return [] }
+        let installed = Set(phoneApps.map(\.name))
+        return chat.cards.compactMap { card in
+            guard card.handset == .sent, !installed.contains(card.name),
+                  let offer = host.promotionService.pendingAppOffer(package: card.name, phone: peer, chat: chat),
+                  offer.chatOffer?.card == card.id else { return nil }
+            return ["name": card.name, "title": offer.title]
+        }
+    }
+
     @MainActor private func reinstallSavedApp(_ package: String, answer: @escaping ([String: Any]) -> Void) async {
         guard let key = phone?.key, key == host.physicalPhone?.key, online,
-              let draft = host.promotionService.activePromotion(kind: .app, targetName: package),
-              draft.state == .failed, draft.targetPhoneKey == key, let path = draft.artifactPath else {
-            return answer(["ok": false, "reason": "No failed saved update for this app and phone."])
+              let draft = host.promotionService.latestPromotion(kind: .app, targetName: package),
+              draft.state == .failed || draft.state == .dismissed,
+              draft.targetName == package, draft.targetPhoneKey == key, let path = draft.artifactPath else {
+            return answer(["ok": false, "reason": "No saved delivery to retry for this app and phone."])
         }
         do {
+            guard await refreshInventory(for: key) else { throw BuildCardHistory.Failure.staleBuild }
             let manifest = try await host.phoneTwinSync.voiceManifest(phoneKey: key)
             let entries = manifest.apps.filter { $0.safeAppName == package }
-            guard entries.count == 1, let entry = entries.first, online, phone?.key == key,
-                  host.physicalPhone?.key == key, phoneApps.contains(where: { $0.name == package && !$0.builtIn }),
-                  building == nil, host.promotionService.activePromotion(kind: .app, targetName: package)?.id == draft.id,
-                  host.promotionService.promotion(id: draft.id)?.state == .failed else { throw BuildCardHistory.Failure.staleBuild }
-            let file = URL(fileURLWithPath: path)
+            guard online, phone?.key == key, host.physicalPhone?.key == key, building == nil,
+                  host.promotionService.latestPromotion(kind: .app, targetName: package) == draft
+            else { throw BuildCardHistory.Failure.staleBuild }
             let history = BuildCardHistory(support: host.support, workspace: AgentIsolation.macBuildsDirectory(support: host.support),
                                            gitExecutable: BuildCardHistory.bundledGit())
+            if entries.isEmpty && !phoneApps.contains(where: { $0.name == package }) {
+                guard !host.chatStore.accountSwitchPending, host.chatStore.persistenceError == nil,
+                      let chat = host.chatStore.current else { throw BuildCardHistory.Failure.staleBuild }
+                let next = try host.promotionService.retryFirstOffer(draft, phone: key, chat: chat,
+                                                                    history: history, support: host.support)
+                host.promoteDraftToPhysicalPhone(id: next.id, forceApprovalCard: true) { ok, text in
+                    if !ok { self.host.promotionService.markFailed(id: next.id, error: text) }
+                    answer(["ok": ok, "installed": false, "reason": text])
+                }
+                return
+            }
+            guard draft.state == .failed, entries.count == 1, let entry = entries.first,
+                  phoneApps.contains(where: { $0.name == package && !$0.builtIn })
+            else { throw BuildCardHistory.Failure.staleBuild }
+            let file = URL(fileURLWithPath: path)
             let data = try Data(contentsOf: file)
             let receipt = try history.retryReceipt(package: package, phone: key, installedDigest: entry.sha256, bytes: data)
             let source = PreviewToolBuild(buildID: receipt.buildID, projectID: receipt.projectID, package: package,
@@ -5356,7 +5418,7 @@ final class AgentModel: ObservableObject {
                 answer(["ok": ok, "installed": ok, "name": package, "reason": detail])
             }
         } catch {
-            answer(["ok": false, "reason": "Could not verify the installed app and saved update. " + error.localizedDescription])
+            answer(["ok": false, "reason": "Could not verify the saved delivery for this phone. " + error.localizedDescription])
         }
     }
 
@@ -5534,7 +5596,8 @@ final class AgentModel: ObservableObject {
                 answer(["ok": true, "apps": apps.map { app -> [String: Any] in
                     ["name": app.name, "title": app.builtIn ? PhoneAppCatalog.displayLabel(for: app) : app.title,
                      "builtIn": app.builtIn, "kilobytes": (app.bytes ?? 0) / 1024]
-                }, "free_kilobytes": (self.phoneAppsFreeBytes ?? 0) / 1024,
+                }, "retryable_offers": self.retryableOffers(for: peer),
+                   "free_kilobytes": (self.phoneAppsFreeBytes ?? 0) / 1024,
                    "python_installed": self.phoneAppsPythonInstalled ?? false])
             }
         case "reinstall_app":

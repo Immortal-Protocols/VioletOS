@@ -488,3 +488,47 @@ fn agent_waits_for_home_to_present_before_warming_voice() {
     w.open_app("calc");
     assert_eq!(w.app(agent).sys("front home-ready"), "pending");
 }
+
+#[cfg(fogona_vulkan)]
+#[test]
+fn developer_games_require_the_confirmed_mac_key_and_pairing() {
+    let (mut w, agent) = phone();
+    let id = write_pairing(&mut w, agent, 'a', '1');
+    let settings = w.open_app("settings");
+    w.present(settings, GREEN);
+    let first = format!("game-trust offer {id} 04{}", "ac".repeat(64));
+    let second = format!("game-trust offer {id} 04{}", "bd".repeat(64));
+    assert_eq!(w.app(settings).sys(&first), "error not allowed");
+    assert_eq!(w.app(agent).sys(&first), "ok");
+    let status = w.app(settings).sys("game-trust status");
+    assert!(status.starts_with("offer "), "{status}");
+    let allow = format!("game-trust allow {}", &status[6..]);
+    assert_eq!(w.app(agent).sys(&allow), "error not allowed");
+    assert_eq!(w.app(agent).sys(&second), "ok");
+    assert_eq!(w.app(settings).sys(&allow), "error changed");
+    assert_eq!(w.app(agent).sys(&first), "ok");
+    assert_eq!(w.app(settings).sys(&allow), "ok");
+    assert_eq!(w.app(settings).sys("game-trust status"), "on");
+    assert_eq!(w.app(agent).read_file("/data/.game-key"), Err(ENOENT));
+    let mut w = w.reboot();
+    let agent = w.start("/apps/agent", None).unwrap();
+    let settings = w.open_app("settings");
+    w.present(settings, GREEN);
+    assert_eq!(w.app(settings).sys("game-trust status"), "on");
+    assert_eq!(w.app(agent).sys(&first), "ok");
+    assert_eq!(w.app(settings).sys("game-trust off"), "ok");
+    assert_eq!(w.app(settings).sys("game-trust status"), status);
+    assert_eq!(w.app(settings).sys(&allow), "ok");
+    assert_eq!(w.app(agent).sys("game-trust forget"), "ok");
+    assert_eq!(w.app(settings).sys("game-trust status"), "unavailable");
+    assert_eq!(w.app(agent).sys(&first), "ok");
+    assert_eq!(w.app(settings).sys(&allow), "ok");
+    assert_eq!(w.app(agent).sys(&second), "ok");
+    assert_ne!(w.app(settings).sys("game-trust status"), "on");
+    assert_eq!(w.app(agent).sys(&first), "ok");
+    assert_eq!(w.app(settings).sys(&allow), "ok");
+    write_pairing(&mut w, agent, 'a', '2');
+    assert_eq!(w.app(settings).sys("game-trust status"), "unavailable");
+    assert_eq!(w.app(agent).sys(&first), "error key");
+    assert_eq!(w.app(settings).sys(&allow), "error changed");
+}

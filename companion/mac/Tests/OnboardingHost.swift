@@ -44,6 +44,8 @@ struct OnboardingHost {
         check(OnboardingLaunch.decide(record: nil, signals: nobody, arguments: ["app", "--preview", "home"], fresh: false) == .skip, "previews skip setup")
         check(OnboardingLaunch.decide(record: nil, signals: nobody, arguments: ["app", "--preview-only"], fresh: false) == .skip, "live Preview-only launch skips setup")
         check(OnboardingLaunch.previewOnly(["app", "--preview-only"]), "Preview-only requests hidden chat")
+        check(OnboardingLaunch.allowsSpeechRecovery(["app", "--emulator"]), "live Preview still serves phone voice")
+        check(!OnboardingLaunch.allowsSpeechRecovery(["app", "--emulator", "--headless"]), "scripted Preview stays offline")
         check(!OnboardingLaunch.previewOnly(["app", "--emulator"]), "ordinary emulator launches retain their layout")
         check(OnboardingLaunch.decide(record: done, signals: ExistingSignals(savedPhones: 2), arguments: [], fresh: true) == .show, "the fixture shows it whatever is on disk")
         check(OnboardingRecord.existingUser.path == nil && OnboardingRecord.existingUser.done, "an existing user has nothing chosen and nothing gated")
@@ -447,10 +449,40 @@ struct OnboardingHost {
             try Data().write(to: env.appendingPathComponent(ModelAssetRemover.speechMarker))
             check(!SpeechInstalled.here(environment: env, repo: realRepo, env: ["HF_HUB_CACHE": hub.path]),
                   "marker there, shared speech weights deleted: Speech not installed, Install offered")
+            // A fresh checkout no longer has the old build/voice-env. The profile and shared cache survived.
+            let log = support.appendingPathComponent("model-setup.log")
+            func restore(_ record: OnboardingRecord, overrides: [String: String] = [:]) -> Bool {
+                record.shouldRestoreCheckoutSpeech(profile: support, repo: realRepo,
+                    env: overrides.merging(["HF_HUB_CACHE": hub.path]) { value, _ in value })
+            }
+            let success = "Violet voice environment ready: /old checkout/build/voice-env"
+            try Data(success.utf8).write(to: log)
+            check(!restore(legacy), "no automatic legacy install with missing speech weights")
             for download in try SpeechModelDownloads.load(SpeechModelDownloads.listFile(repo: realRepo)) {
                 try fm.createDirectory(at: hub.appendingPathComponent(download.cacheFolderName).appendingPathComponent("snapshots/abc"),
                                        withIntermediateDirectories: true)
             }
+            check(restore(legacy), "recover this profile's successful checkout install")
+            check(!restore(legacy, overrides: ["VOICE_ENV": "/custom"]), "keep explicit speech override")
+            check(!restore(cloud) && !restore(voiceOff), "leave explicit setup choices alone")
+            var migrated = legacy
+            migrated.requestedLocal([.speechStack], tooSmall: true)
+            check(migrated.path == nil && LocalWait.resumeUnits(record: migrated, snapshot: snapshot(.idle)) == [.speechStack],
+                  "recover speech alone and keep the previous chat backend")
+            check(LocalWait.resumes(record: migrated, snapshot: snapshot(.idle), support: .needsMemory(haveGB: 16), fixture: false),
+                  "a missing environment resumes even below the Inkling memory floor")
+            check(!LocalWait.resumes(record: migrated, snapshot: snapshot(.ready), support: .supported, fixture: false),
+                  "no reinstall once ready")
+            migrated.localPaused = true
+            check(!LocalWait.resumes(record: migrated, snapshot: snapshot(.idle), support: .supported, fixture: false),
+                  "cancelling a speech-only install sticks")
+            var removed = legacy
+            removed.voice = false
+            check(!restore(removed), "a prior install never overrides removal")
+            try Data((success + "\nsetup failed").utf8).write(to: log)
+            check(!restore(legacy), "failed setup and shared weights do not opt in a profile")
+            try fm.removeItem(at: log)
+            check(!restore(legacy), "the cache alone does not establish prior use")
             check(SpeechInstalled.here(environment: env, repo: realRepo, env: ["HF_HUB_CACHE": hub.path]),
                   "marker and every speech weight cached: Speech installed")
             SpeechInstalled.forgetIfWeightsMissing(environment: env, loadError: "Cannot find an appropriate cached snapshot folder (HF_HUB_OFFLINE)")

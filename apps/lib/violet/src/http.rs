@@ -257,10 +257,32 @@ pub fn get_stream_follow(
     redirect_headers: &[(&str, &str)],
     max_redirects: usize,
 ) -> io::Result<(u16, Option<u64>, Box<dyn Read + Send>)> {
+    stream_follow(url, initial_headers, redirect_headers, max_redirects, None)
+}
+
+/// As get_stream_follow, with cooperative cancellation below TLS across
+/// redirects and while reading the response body. DNS/connect may finish first.
+pub fn get_stream_follow_cancellable(
+    url: &str,
+    initial_headers: &[(&str, &str)],
+    redirect_headers: &[(&str, &str)],
+    max_redirects: usize,
+    token: &Transfer,
+) -> io::Result<(u16, Option<u64>, Box<dyn Read + Send>)> {
+    stream_follow(url, initial_headers, redirect_headers, max_redirects, Some(token))
+}
+
+fn stream_follow(
+    url: &str,
+    initial_headers: &[(&str, &str)],
+    redirect_headers: &[(&str, &str)],
+    max_redirects: usize,
+    token: Option<&Transfer>,
+) -> io::Result<(u16, Option<u64>, Box<dyn Read + Send>)> {
     let mut cur = url.to_string();
     for hop in 0..=max_redirects {
         let headers = if hop == 0 { initial_headers } else { redirect_headers };
-        let (status, content_length, location, reader) = open_stream_once(&cur, headers, None)?;
+        let (status, content_length, location, reader) = open_stream_controlled(&cur, headers, None, &Uncontrolled, token)?;
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = location {
                 if hop == max_redirects {
@@ -296,18 +318,24 @@ pub fn stream_controlled(method: &str, url: &str, headers: &[(&str, &str)], body
         "POST" => Some(body),
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported streaming method")),
     };
-    let (status, _, _, reader) = open_stream_controlled(url, headers, body, control)?;
+    let (status, _, _, reader) = open_stream_controlled(url, headers, body, control, None)?;
     Ok((status, reader))
 }
 fn open_stream_once(url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> io::Result<(u16, Option<u64>, Option<String>, Box<dyn Read + Send>)> {
-    open_stream_controlled(url, headers, body, &Uncontrolled)
+    open_stream_controlled(url, headers, body, &Uncontrolled, None)
 }
-fn open_stream_controlled(url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, control: &dyn RequestControl) -> io::Result<(u16, Option<u64>, Option<String>, Box<dyn Read + Send>)> {
+fn open_stream_controlled(url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, control: &dyn RequestControl, token: Option<&Transfer>) -> io::Result<(u16, Option<u64>, Option<String>, Box<dyn Read + Send>)> {
     if has_ctrl(url) || headers.iter().any(|(k, v)| has_ctrl(k) || has_ctrl(v)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "control character in request"));
     }
     let (host, path) = split(url)?;
+    if let Some(t) = token { t.check()?; }
     let mut conn = connect_controlled(host, control)?;
+    if let Some(t) = token {
+        t.check()?;
+        conn.get_mut().sock.0.set_nonblocking(true)?;
+        conn.get_mut().sock.1 = Some(t.clone());
+    }
     let method = if body.is_some() { "POST" } else { "GET" };
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept-Encoding: identity\r\n");
     for (k, v) in headers {
@@ -808,11 +836,20 @@ mod tests {
 
     #[test]
     fn cancellation_closes_a_stalled_tls_exchange() {
+        check_cancel(|url, token| get_cancellable(&url, &[], 1024, &token).map(|_| ()));
+    }
+
+    #[test]
+    fn cancellation_closes_a_stalled_streaming_get() {
+        check_cancel(|url, token| get_stream_follow_cancellable(&url, &[], &[], 5, &token).map(|_| ()));
+    }
+
+    fn check_cancel(get: impl FnOnce(String, Transfer) -> io::Result<()> + Send + 'static) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("https://{}/tile", listener.local_addr().unwrap());
         let token = Transfer::default();
         let request = token.clone();
-        let task = std::thread::spawn(move || get_cancellable(&url, &[], 1024, &request));
+        let task = std::thread::spawn(move || get(url, request));
         let (mut peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut buf = [0; 4096];

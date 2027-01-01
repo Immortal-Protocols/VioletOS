@@ -158,7 +158,7 @@ final class Onboarding: ObservableObject {
 
     /// The user cancelled the local install: a launch does not take it up again.
     func pausedLocal() {
-        guard record.done, record.path?.wantsLocal == true else { return }
+        guard record.done, record.path?.wantsLocal == true || record.voice == true else { return }
         change { $0.localPaused = true }
     }
 
