@@ -256,6 +256,38 @@ So no guarantee is a theorem yet. G4 is the closest: what Kani reaches passes, a
 
 Steps 1, 4 and the first half of 2 can start now. Step 3 is a move of code with no change in behaviour, in the file a dozen branches touch: one fast pull request, announced first, on a quiet day.
 
+## Decisions on the gaps
+
+The proofs left places where the runtime has no rule (the GAP rows of [tests/formal/KNOWN-FAILURES.md](../tests/formal/KNOWN-FAILURES.md)). These were decided on January 1, 2027. None is built yet. Each names what to check first, because what relies on today's behaviour has not been looked at.
+
+The principle behind them: the Open Runtime keeps apps apart. Where Linux would let two apps reach each other and VioletOS has not asked the user, VioletOS refuses. A core app (Home, Settings, the Agent) that launches an app is the one party with exceptions, and each exception is explicit.
+
+| # | Gap | Decision | Check before building |
+| --- | --- | --- | --- |
+| 1 | `kill` and `wait4` ask only about descent, so a core app reaches the app its child became | A signal or an exit status stays inside one app, except from the core app that launched the process. No behaviour changes. The gates take the two owners and that fact, so the proof is about shipped code and not a model | Nothing |
+| 2 | `execve` into another app keeps every descriptor that is not marked close-on-exec | On an `execve` that changes the owner, the runtime closes everything except standard input, output and error and what the launcher marked to keep. The mark is VioletOS's own (Linux has none), set by the launcher for each descriptor, and cleared in the launched app. An `execve` inside one app is as on Linux | What Home and the Agent hand to a launched app today without a mark |
+| 3 | Any app's manifest may say `serve: apps`, so two public apps can open a socket between them with nobody asked | Only an image app may serve other apps. A public app's `serve: apps` is ignored. It may still serve its own processes and, with `serve: lan`, the network | Which shipped and store apps say `serve: apps` |
+| 3 | A descriptor of any kind is passed over a socket pair | No new rule. A descriptor passes only over a socket pair, and a pair reaches another app only by decision 2's keep mark. The queue records the sender's app, for the proof and for logs | Nothing |
+| 4 | The service table does not bound what the phone sends | The table binds at build time. A request is a constant of a type only `services.rs` can make, and the entry that takes raw numbers is removed, so an unlisted request does not compile. No lookup at run time. A request whose operation is computed gets an explicit conversion over its few cases where it is made | How many requests compute their operation |
+| 5a | Any app reads any app's program files | An app reads its own program files, the system's shared parts (`/bin`, `/lib`), and the packages of a shared list. The image and the store say what is on that list; an app's manifest cannot. An app the Agent built is never on it. Listing `/apps` shows an app itself and the shared packages | How Python and other runtimes reach the phone, so the list starts complete |
+| 5b | A `/tmp` name without a leading dot is every app's | Each app has its own `/tmp`: the same name in two apps is two files, and a listing shows an app its own. The reserved dot names stay, as the one way image apps share on purpose | What hands a file from app to app by a plain `/tmp` name today: the Agent, share and open-with, the browser's downloads |
+| 6a | An app's `/tmp` files and their charge stay when it ends | They are deleted, and the charge released, when the app's last process ends. Reserved dot names are left alone | Whether a shipped app resumes from `/tmp` after the system closed it |
+| 6b | Nothing adds up one app's share of the runtime heap | Not decided. The large holders are each limited for an app already (pipe bytes 1 MiB, `/tmp` 18 MiB, and fixed counts). The open choice is a count for each app kept by the allocator, with an app over its share closed, or the sum of the limits that exist | The heap's size on each phone, and what the heaviest apps hold |
+| 7 | The unpacked boot image is compared with nothing on the Moto G Play | Not the Open Runtime's to fix. See below | |
+
+### The boot image (decision 7)
+
+Traced by reading `main` on January 1, 2027; nothing was built or run.
+
+- **Moto G Play.** No signature is checked at boot. With the image inside the loader there is no digest at all; with it as the ramdisk the loader compares a SHA-256 that nothing signs.
+- **Moto G Pure, AArch64.** A release build's signed boot manifest holds the image's SHA-256 and a changed image is refused before the kernel starts. A developer build does not bind the image unless `VIOLET_BOOT_BIND_APPS=1`.
+- **Emulator.** The default build does not bind the image, and `test_system.py` changes a kernel byte and a root task byte but has no case for a changed image.
+- **Updates.** An update's signature covers the whole slot, image included, before the slot may boot. Nothing checks it again at each boot.
+
+An app from the image is a system app, and its manifest is read from the same image. So a changed image gives itself what is kept for Home, Settings and the Agent. A digest inside the image does not help: whoever changes the image changes the digest. The runtime already takes a SHA-256 of the image at every boot (`mod.rs` `base_os_digest`), so a compare costs nothing once a signed value exists to compare with.
+
+This belongs to the boot chain and to the security RFC (#561), in three steps of rising cost: the signed boot manifest on the Moto G Play as the Pure has it; a changed-image case in the emulator test and the image bound in the builds people carry; and a locked bootloader ([docs/fogona-bootloader-lock.md](fogona-bootloader-lock.md)), which alone stops someone who can write the whole boot image.
+
 ## How this fits the runtime split
 
 - **Step 3 before the split's step 2.** The split adds badge checks and three placements to the same glue. Its step 4 wants host tests for "each cell that says no". Those tests should run the shipped dispatch, not a wider `front.rs`.
