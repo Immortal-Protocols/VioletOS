@@ -10,7 +10,9 @@
 //! let cfg = SessionConfig { system: "You are a strength coach.".into(), kickoff: "Greet the user.".into(),
 //!                           persona: "coach".into(), ..SessionConfig::default() };
 //! let s = Session::start(&cfg)?;
-//! while let Some(e) = s.wait(std::time::Duration::from_secs(1)) {
+//! // `recv` waits for the next event; None only once the session is over. (`wait` also
+//! // returns None when its timeout passes: use it in a loop that does other work too.)
+//! while let Some(e) = s.recv() {
 //!     match e {
 //!         Event::Tool { id, .. } => s.tool_result(&id, "done", true),
 //!         Event::Ended { .. } => break,
@@ -282,9 +284,16 @@ impl Session {
         self.events.try_recv().ok()
     }
 
-    /// The next event, waiting at most `timeout`.
+    /// The next event, waiting at most `timeout`. None when the timeout passes with no event
+    /// (a pause in the conversation: the session goes on) and once the session is over.
     pub fn wait(&self, timeout: Duration) -> Option<Event> {
         self.events.recv_timeout(timeout).ok()
+    }
+
+    /// The next event, waiting for it. None only once the session is over (after its
+    /// `Event::Ended`).
+    pub fn recv(&self) -> Option<Event> {
+        self.events.recv().ok()
     }
 
     /// The answer to `Event::Tool` `id`. `reply`: the coach speaks next; false: silently.
@@ -639,6 +648,22 @@ mod tests {
         let s = Session::over(Cursor::new(Vec::new()), Vec::new(), &SessionConfig::default()).unwrap();
         assert!(matches!(s.wait(Duration::from_secs(2)), Some(Event::Error(e)) if e.code == "offline"));
         assert!(matches!(s.wait(Duration::from_secs(2)), Some(Event::Ended { reason }) if reason == "error"));
+    }
+
+    #[test]
+    fn a_pause_is_not_the_end_and_recv_waits_for_the_next_event() {
+        use std::os::unix::net::UnixStream;
+        let (agent, mut app_side) = UnixStream::pair().unwrap();
+        let s = Session::over(agent, Vec::new(), &SessionConfig::default()).unwrap();
+        assert!(s.wait(Duration::from_millis(50)).is_none(), "a timeout: the session goes on");
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            app_side.write_all(&frame(br#"{"t":"ended","reason":"end"}"#)).unwrap();
+            app_side
+        });
+        assert!(matches!(s.recv(), Some(Event::Ended { reason }) if reason == "end"));
+        assert!(s.recv().is_none(), "nothing after the end");
+        drop(later.join());
     }
 
     /// A writer the test can read back.

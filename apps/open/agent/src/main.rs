@@ -1201,7 +1201,11 @@ impl Agent {
     }
 
     fn allow_incoming_speech(&self) -> bool {
-        self.app_call.is_some() || !self.speech_origin_mac || self.speak_mac_replies
+        // (an app's session plays its coach, except over a phone call)
+        if self.app_call.is_some() {
+            return !self.live.in_call();
+        }
+        !self.speech_origin_mac || self.speak_mac_replies
     }
 
     fn read_auto_apps(&mut self) -> bool {
@@ -1311,8 +1315,8 @@ impl Agent {
                 self.pump_live();
             }
             "live_ready" | "live_state" | "live_user" | "live_coach" | "live_tool" | "live_error" | "live_ended" => {
-                // The coach's phase shows on this Agent's own screen too.
-                if v["t"] == "live_state" && self.app_call.is_some() {
+                // The coach's phase shows on this Agent's own screen too (the session's now only).
+                if self.live.from_mac(&v) && v["t"] == "live_state" && self.app_call.is_some() {
                     self.activity = match v["phase"].as_str() {
                         Some("thinking") => Activity::Thinking,
                         Some("speaking") => Activity::Speaking,
@@ -1320,7 +1324,6 @@ impl Agent {
                     };
                     self.dirty = true;
                 }
-                self.live.from_mac(&v);
                 self.pump_live();
             }
             "voice_status" => {
@@ -1929,7 +1932,8 @@ impl Agent {
 
     /// Background calls need Mac readiness. Composer dictation uses its own handshake.
     fn update_mic(&mut self) {
-        let call = !self.muted && self.awaiting_voice.is_none();
+        // (an app's session waiting to start again on the Mac keeps it closed until `Resume`)
+        let call = !self.muted && self.awaiting_voice.is_none() && !(self.app_call.is_some() && self.live.waiting());
         let dictation = self.focused && self.composer.dictation.as_ref().is_some_and(|d| d.ready);
         let on = self.session.is_some() && (call || dictation);
         self.listening.store(on, Ordering::Relaxed);
@@ -4941,6 +4945,61 @@ pub(crate) mod tests {
         assert_ne!(sent[0]["id"], first);
         a.on_json(json!({"t": "voice_status", "request": a.voice_request, "ready": true}));
         assert!(a.listening.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn after_a_new_handshake_the_microphone_waits_for_the_app_session_to_start_again() {
+        let (mut a, rx, _mac_s, mac, room, _) = connected_agent();
+        a.live = crate::app_session::tests::hub(&[]);
+        a.peer_up = true;
+        a.on_json(json!({"t": "hello", "voice_ack": true, "live": true, "resume": true}));
+        let (_conn, _app) = a.live.test_open("trainer");
+        a.pump_live();
+        a.on_json(json!({"t": "voice_status", "request": a.voice_request, "ready": true}));
+        assert!(a.listening.load(Ordering::Relaxed));
+        // The Mac side restarts: a fresh secure HELLO, before the Mac's `hello` record.
+        while rx.try_recv().is_ok() {}
+        a.offer_hello();
+        let hp = secure::parse_hello(&rx.try_recv().unwrap(), &room).unwrap();
+        let answer = secure::answer(&mac, secure::MAC, secure::SESSION, &room, None, &hp.x);
+        let message = answer.message.clone();
+        let mut mac_s = secure::complete(answer, &hp, secure::MAC, &room, &a.me.public(), &mac.public()).unwrap();
+        a.on_hello(&message);
+        assert!(a.session.is_some() && a.app_call.is_some());
+        assert!(!a.listening.load(Ordering::Relaxed), "no words to the coach go into Violet's own conversation");
+        drain_json(&rx, &mut mac_s);
+        a.on_json(json!({"t": "hello", "voice_ack": true, "live": true}));
+        assert_eq!(kinds(&drain_json(&rx, &mut mac_s)), ["live_start", "mic"]);
+        assert!(!a.listening.load(Ordering::Relaxed));
+        a.on_json(json!({"t": "voice_status", "request": a.voice_request, "ready": true}));
+        assert!(a.listening.load(Ordering::Relaxed), "open again once the session is back");
+    }
+
+    #[test]
+    fn an_earlier_starts_phase_does_not_change_the_screen() {
+        let (mut a, rx, mut mac) = live_agent();
+        let (_conn, _app) = a.live.test_open("trainer");
+        a.pump_live();
+        let id = drain_json(&rx, &mut mac)[0]["id"].as_u64().unwrap();
+        a.on_json(json!({"t": "live_state", "id": id + 5, "phase": "speaking"}));
+        assert!(a.activity != Activity::Speaking, "a stale record is dropped");
+        a.on_json(json!({"t": "live_state", "id": id, "phase": "speaking"}));
+        assert!(a.activity == Activity::Speaking);
+    }
+
+    #[test]
+    fn a_phone_call_silences_the_coach_on_the_phone() {
+        let (mut a, rx, mut mac) = live_agent();
+        let (conn, _app) = a.live.test_open("trainer");
+        a.pump_live();
+        drain_json(&rx, &mut mac);
+        assert!(a.allow_incoming_speech());
+        a.live.test_call(conn, true);
+        a.pump_live();
+        assert!(!a.allow_incoming_speech(), "no coach speech over the call");
+        a.live.test_call(conn, false);
+        a.pump_live();
+        assert!(a.allow_incoming_speech());
     }
 
     #[test]

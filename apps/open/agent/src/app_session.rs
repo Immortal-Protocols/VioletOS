@@ -83,13 +83,16 @@ struct Live {
     /// As the app started it, and its latest `instructions`.
     session: Value,
     instructions: Option<Value>,
-    /// The app's `context` notes since, and the final turns since (user's, and the coach's as heard).
+    /// The app's `context` notes since, and the final turns since (user's, and the coach's as
+    /// heard): the newest of each, as much as a rejoin can carry (`keep_newest`).
     notes: Vec<String>,
     said: Vec<Value>,
     lost: bool,
     muted: bool,
     /// Muted for a phone call, and since when.
     call: Option<Instant>,
+    /// The app's nudges held during a phone call, and when each came: they go after it.
+    held: Vec<(Value, Instant)>,
     heard: Instant,
     /// Tool calls the app has yet to answer, and when each went to it.
     tools: Vec<(String, Instant)>,
@@ -213,8 +216,20 @@ impl Hub {
         let (id, lost) = (l.id, l.lost);
         if !lost {
             s.to_mac.push(json!({"t": "live_mute", "id": id, "on": on}));
-            s.poke();
         }
+        s.release_held(Instant::now());
+        s.poke();
+    }
+
+    /// The session is lost and waits for the Mac: the microphone stays closed meanwhile (its
+    /// words would go to Violet's own conversation there).
+    pub fn waiting(&self) -> bool {
+        self.lock().live.as_ref().is_some_and(|l| l.lost)
+    }
+
+    /// A phone call holds the session: the coach's speech is not played.
+    pub fn in_call(&self) -> bool {
+        self.lock().live.as_ref().is_some_and(|l| l.call.is_some())
     }
 
     /// The person spoke over the coach on the phone (a tap): the Mac stops it too.
@@ -226,12 +241,13 @@ impl Hub {
         s.poke();
     }
 
-    /// A `live_*` record from the Mac, for the app.
-    pub fn from_mac(&self, v: &Value) {
+    /// A `live_*` record from the Mac, for the app: false when it is not the session's now
+    /// (an earlier start's, or one from before the link went), and was dropped.
+    pub fn from_mac(&self, v: &Value) -> bool {
         let mut s = self.lock();
-        let Some(l) = s.live.as_mut() else { return };
+        let Some(l) = s.live.as_mut() else { return false };
         if v["id"].as_u64() != Some(l.id as u64) || l.lost {
-            return; // an earlier start's, or one from before the link went
+            return false;
         }
         let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
         let out = match v["t"].as_str().unwrap_or("") {
@@ -241,6 +257,7 @@ impl Hub {
                 let fin = v["final"] != false;
                 if fin && !text("text").trim().is_empty() {
                     l.said.push(json!({"who": "user", "text": text("text")}));
+                    keep_newest(&mut l.said);
                 }
                 json!({"t": "user", "text": text("text"), "final": fin})
             }
@@ -248,6 +265,7 @@ impl Hub {
                 let fin = v["final"] != false;
                 if fin && !text("text").trim().is_empty() {
                     l.said.push(json!({"who": "coach", "text": text("text")}));
+                    keep_newest(&mut l.said);
                 }
                 json!({"t": "coach", "text": text("text"), "final": fin, "heard": v["heard"] != false})
             }
@@ -264,11 +282,12 @@ impl Hub {
                 let reason = Some(text("reason")).filter(|r| !r.is_empty()).unwrap_or_else(|| "error".into());
                 s.end_with(None, &reason, false);
                 s.poke();
-                return;
+                return true;
             }
-            _ => return,
+            _ => return true,
         };
         let _ = l.out.send(out);
+        true
     }
 
     /// Why `app` may not start a session now, as the app's error code and words.
@@ -321,7 +340,7 @@ impl Hub {
         s.controls.push(Control::Begin(app.to_string()));
         s.live = Some(Live {
             conn, out, app: app.to_string(), id, session, instructions: None, notes: Vec::new(), said: Vec::new(),
-            lost: false, muted: false, call: None, heard: Instant::now(), tools: Vec::new(), missed: 0,
+            lost: false, muted: false, call: None, held: Vec::new(), heard: Instant::now(), tools: Vec::new(), missed: 0,
         });
         s.poke();
         conn
@@ -337,6 +356,12 @@ impl Hub {
     #[cfg(test)]
     pub(crate) fn test_from_app(&self, conn: u64, v: Value) {
         self.from_app(conn, v.to_string().as_bytes());
+    }
+
+    /// For the Agent's tests: the runtime says a phone call is on (or over).
+    #[cfg(test)]
+    pub(crate) fn test_call(&self, conn: u64, on: bool) {
+        self.tick(conn, Instant::now(), Some(on));
     }
 
     /// The app's connection closed: the session ends with it.
@@ -379,15 +404,23 @@ impl Hub {
                 if let Some(key) = v["key"].as_str() {
                     m["key"] = json!(key);
                 }
+                if l.call.is_some() {
+                    // Held until the call is over; a newer one with its key takes its place.
+                    l.held.retain(|(h, _)| m["key"].is_null() || h["key"] != m["key"]);
+                    l.held.push((m, Instant::now()));
+                    return;
+                }
                 up(&mut s, m);
             }
             "cancel_nudge" => {
                 let key = v["key"].as_str().unwrap_or("").to_string();
+                l.held.retain(|(h, _)| h["key"] != json!(key));
                 up(&mut s, json!({"t": "live_cancel_nudge", "id": id, "key": key}));
             }
             "context" => {
                 let Some(text) = v["text"].as_str() else { return bad(l, "A context note needs text.") };
                 l.notes.push(text.to_string());
+                keep_newest(&mut l.notes);
                 up(&mut s, json!({"t": "live_context", "id": id, "text": text}));
             }
             "instructions" => {
@@ -411,6 +444,7 @@ impl Hub {
                 l.call = None;
                 s.controls.push(Control::Mute(on));
                 up(&mut s, json!({"t": "live_mute", "id": id, "on": on}));
+                s.release_held(Instant::now());
             }
             "interrupt" => {
                 s.controls.push(Control::Interrupt);
@@ -463,6 +497,7 @@ impl Hub {
                     s.to_mac.push(json!({"t": "live_nudge", "id": id, "text": format!("The phone call is over. The user was away for {away}."),
                         "reply": true, "key": "phone_call", "expires_ms": 60000, "urgent": false}));
                 }
+                s.release_held(now);
                 s.poke();
             }
             _ => {}
@@ -490,6 +525,23 @@ impl State {
             self.to_mac.push(json!({"t": "live_end", "id": l.id}));
         }
         self.controls.push(Control::End);
+    }
+
+    /// The nudges held for a phone call go to the Mac now, each with the time it has left;
+    /// those that expired meanwhile, or any while the link is lost, are dropped.
+    fn release_held(&mut self, now: Instant) {
+        let Some(l) = self.live.as_mut() else { return };
+        let (id, lost) = (l.id, l.lost);
+        for (mut m, at) in std::mem::take(&mut l.held) {
+            let waited = now.saturating_duration_since(at).as_millis() as u64;
+            let left = m["expires_ms"].as_u64().unwrap_or(0).saturating_sub(waited);
+            if lost || left == 0 {
+                continue;
+            }
+            m["id"] = json!(id);
+            m["expires_ms"] = json!(left);
+            self.to_mac.push(m);
+        }
     }
 
     /// Start the lost session again on a Mac that is back.
@@ -538,7 +590,8 @@ fn phone_call(sys: &Sys) -> Option<bool> {
 }
 
 /// The session as it stands now, to start again: the latest prompt and tools, the notes and
-/// the turns since, `resume: true`; the oldest turns go first if it grew past the limit.
+/// the turns since, `resume: true`. Past the limit, the oldest of the notes or the turns
+/// (whichever takes more room) go first.
 fn resumed(l: &Live) -> Value {
     let mut s = l.session.clone();
     if let Some(i) = &l.instructions {
@@ -548,19 +601,53 @@ fn resumed(l: &Live) -> Value {
             }
         }
     }
-    let base: Vec<Value> = s["history"].as_array().cloned().unwrap_or_default();
-    if let Some(c) = s["context"].as_array_mut() {
-        c.extend(l.notes.iter().map(|n| json!(n)));
-    }
+    let history: Vec<Value> = s["history"].as_array().cloned().unwrap_or_default().into_iter().chain(l.said.iter().cloned()).collect();
+    let context = s["context"].as_array().cloned();
+    let notes: Vec<Value> = l.notes.iter().map(|n| json!(n)).collect();
     s["resume"] = json!(true);
-    let mut history: Vec<Value> = base.into_iter().chain(l.said.iter().cloned()).collect();
+    let (mut h, mut n) = (&history[..], &notes[..]);
     loop {
-        s["history"] = json!(history);
-        if s.to_string().len() <= MAX_SESSION || history.is_empty() {
+        s["history"] = json!(h);
+        if let Some(c) = &context {
+            s["context"] = json!(c.iter().chain(n).collect::<Vec<_>>());
+        }
+        if s.to_string().len() <= MAX_SESSION || (h.is_empty() && n.is_empty()) {
             return s;
         }
-        let drop = (history.len() / 8).max(1);
-        history.drain(..drop);
+        let size = |x: &[Value]| x.iter().map(|v| v.to_string().len()).sum::<usize>();
+        if !h.is_empty() && (n.is_empty() || size(h) >= size(n)) {
+            h = &h[(h.len() / 8).max(1)..];
+        } else {
+            n = &n[(n.len() / 8).max(1)..];
+        }
+    }
+}
+
+/// Keep only the newest of `list` that a rejoin's 256 KiB could carry.
+fn keep_newest<T: Bytes>(list: &mut Vec<T>) {
+    let mut total: usize = list.iter().map(Bytes::bytes).sum();
+    let mut drop = 0;
+    while total > MAX_SESSION && drop < list.len() {
+        total -= list[drop].bytes();
+        drop += 1;
+    }
+    list.drain(..drop);
+}
+
+/// Roughly the room an entry takes in a rejoin's session.
+trait Bytes {
+    fn bytes(&self) -> usize;
+}
+
+impl Bytes for String {
+    fn bytes(&self) -> usize {
+        self.len() + 3
+    }
+}
+
+impl Bytes for Value {
+    fn bytes(&self) -> usize {
+        self["text"].as_str().map_or(0, str::len) + 24
     }
 }
 
@@ -1077,11 +1164,72 @@ pub(crate) mod tests {
         let (out, _rx) = mpsc::channel();
         let said: Vec<Value> = (0..400).map(|i| json!({"who": "user", "text": format!("{i} {}", "w".repeat(1000))})).collect();
         let l = Live { conn: 1, out, app: "t".into(), id: 1, session: start("Go")["session"].clone(), instructions: None, notes: vec![],
-            said, lost: true, muted: false, call: None, heard: Instant::now(), tools: vec![], missed: 0 };
+            said, lost: true, muted: false, call: None, held: vec![], heard: Instant::now(), tools: vec![], missed: 0 };
         let s = resumed(&l);
         assert!(s.to_string().len() <= MAX_SESSION);
         let h = s["history"].as_array().unwrap();
         assert!(h.last().unwrap()["text"].as_str().unwrap().starts_with("399 "), "the newest turns stay");
+    }
+
+    #[test]
+    fn the_notes_and_turns_kept_for_a_rejoin_stay_bounded_and_keep_the_newest_of_both() {
+        let h = hub(&[]);
+        online(&h);
+        let (out, _rx) = mpsc::channel();
+        // A large start: a rejoin with every note would not fit, even with no history at all.
+        let mut session = start("Go")["session"].clone();
+        session["system"] = json!("s".repeat(200 << 10));
+        let conn = h.begin("trainer", session, out);
+        let id = h.take().0[0]["id"].as_u64().unwrap();
+        for i in 0..200 {
+            h.from_app(conn, json!({"t": "context", "text": format!("note {i} {}", "n".repeat(4000))}).to_string().as_bytes());
+            h.from_mac(&json!({"t": "live_user", "id": id, "text": format!("turn {i} {}", "u".repeat(1000)), "final": true}));
+        }
+        {
+            let st = h.lock();
+            let l = st.live.as_ref().unwrap();
+            assert!(l.notes.iter().map(String::len).sum::<usize>() <= MAX_SESSION, "the notes kept are bounded");
+            assert!(l.said.iter().map(|v| v["text"].as_str().unwrap().len()).sum::<usize>() <= MAX_SESSION, "the turns too");
+        }
+        h.take();
+        h.lost();
+        h.hello(true);
+        let s = &h.take().0[0]["session"];
+        assert!(s.to_string().len() <= MAX_SESSION, "the rejoin fits");
+        let (context, history) = (s["context"].as_array().unwrap(), s["history"].as_array().unwrap());
+        assert_eq!(context[0], "User memory:\nnone", "the app's own context stays");
+        assert!(context.last().unwrap().as_str().unwrap().starts_with("note 199 "), "the newest note stays");
+        assert!(history.last().unwrap()["text"].as_str().unwrap().starts_with("turn 199 "), "the newest turn stays");
+    }
+
+    #[test]
+    fn a_phone_call_holds_the_apps_nudges_until_it_is_over() {
+        let h = hub(&[]);
+        online(&h);
+        let (out, _rx) = mpsc::channel();
+        let conn = h.begin("trainer", json!({}), out);
+        let id = h.take().0[0]["id"].clone();
+        let now = Instant::now();
+        assert!(h.tick(conn, now, Some(true)));
+        assert!(h.in_call());
+        h.take();
+        h.from_app(conn, br#"{"t":"nudge","text":"Rest is over","key":"rest","urgent":true}"#);
+        h.from_app(conn, br#"{"t":"nudge","text":"Rest is over now","key":"rest"}"#);
+        h.from_app(conn, br#"{"t":"nudge","text":"Gone","key":"gone"}"#);
+        h.from_app(conn, br#"{"t":"cancel_nudge","key":"gone"}"#);
+        h.from_app(conn, br#"{"t":"nudge","text":"Brief","expires_ms":1}"#);
+        let (m, _) = h.take();
+        assert_eq!(m, vec![json!({"t": "live_cancel_nudge", "id": id, "key": "gone"})], "no nudge reaches the Mac during the call");
+        h.lock().live.as_mut().unwrap().heard = Instant::now() + Duration::from_secs(1);
+        assert!(h.tick(conn, Instant::now() + Duration::from_secs(1), Some(false)));
+        assert!(!h.in_call());
+        let (m, _) = h.take();
+        let nudges: Vec<&str> = m.iter().filter(|v| v["t"] == "live_nudge").map(|v| v["text"].as_str().unwrap()).collect();
+        assert_eq!(nudges.len(), 2, "{m:?}");
+        assert!(nudges[0].starts_with("The phone call is over."));
+        assert_eq!(nudges[1], "Rest is over now", "the newest with its key; a cancelled or expired one does not go");
+        let held = m.iter().find(|v| v["text"] == "Rest is over now").unwrap();
+        assert!(held["id"] == id && held["expires_ms"].as_u64().unwrap() < 60000);
     }
 
     #[test]

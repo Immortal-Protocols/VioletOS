@@ -73,10 +73,14 @@ What the Agent does ([app_session.rs](../apps/open/agent/src/app_session.rs)):
 - A phone call mutes the microphone, stops the coach and adds the note "The user is on a phone
   call; the microphone is off until it ends." After it the microphone opens again and the coach
   gets the nudge "The phone call is over. The user was away for N minutes." (key `phone_call`).
-  A mute the user set is left as it is.
+  During the call the app's nudges wait (a newer one with the same key replaces one; a
+  `cancel_nudge` drops one) and go after that nudge with the time they have left, and the
+  phone plays none of the coach's speech. A mute the user set is left as it is.
 - Each start on the Mac has a new `id`, a rejoin too; records with an older `id` are dropped.
   A rejoin's `session` also carries the `context` notes sent since; its history drops its
-  oldest turns if it would pass 256 KiB; `live_mute` follows when muted.
+  oldest turns and notes (whichever takes more room) if it would pass 256 KiB; the Agent keeps
+  only as many of them as 256 KiB holds. `live_mute` follows when muted. Until the rejoin's
+  `Resume` the microphone stays closed, also across a new secure session with the Mac.
 
 ### One conversation at a time
 
@@ -97,7 +101,8 @@ At the end Violet's state comes back: her call goes on, muted or not as it was, 
 before the session; otherwise the call ends. In On-phone mode, and when the Mac's voice is not
 ready, the session ends with `no_live`; when the microphone is taken away, with `mic_denied`.
 
-In Rust: `violet::agent::Session` (`start`, `poll`, `wait`, `tool_result`, `nudge`,
+In Rust: `violet::agent::Session` (`start`, `poll`, `wait` (None on its timeout too), `recv`
+(None only once the session is over), `tool_result`, `nudge`,
 `cancel_nudge`, `context`, `instructions`, `mute`, `interrupt`, `end`; `Event`, `Phase`; a
 heartbeat every 4 s), in [session.rs](../apps/lib/violet/src/session.rs).
 
@@ -154,7 +159,10 @@ server routes the listener to the app session's conductor, not Violet's conversa
     "Reply to the user now based on the tool's output and the previous user message."
   - Backends: Codex (a `live-N` session, dynamic tools; handoff opens a new thread with the
     history replayed; `reply:false` drops what the model says after the tool), Claude Code (same
-    rules, tools through the loopback MCP server), Inkling (action lines).
+    rules, tools through the loopback MCP server), Inkling (action lines). When the bridge stops,
+    or the provider's process behind `live-N` stops (`failure` with `stopped`), the running turn
+    fails and a new `live-N` session takes the conversation so far.
+  - A mute lets a coach that a barge-in ducked or paused go on: nothing stays paused while muted.
   - Speak what is buffered before a tool call; a thinking sound from 1 s into a tool call.
   - Session voice without changing Violet's saved voice.
   - A per-turn latency record (end of speech, commit, first text, first audio sent, and the names
@@ -186,6 +194,8 @@ server routes the listener to the app session's conductor, not Violet's conversa
   toggles mute, double press turns the screen off and keeps the session, long press unchanged.
 - An Agent wake lock held for a live session is exempt from the 30-minute screen-off bound
   ([services/power/policy.rs](../services/power/policy.rs)).
+- The session's app keeps running with the screen off or behind another app, as if it held a
+  sound open, even with only `llm mic` (runtime/open/lifecycle.rs `carries_session`).
 - The top edge shows a session tile naming the app, with Mute and End.
 - In On-phone mode a session is refused with `no_live`.
 - A phone call mutes the microphone and holds the coach; the session stays up.
@@ -204,7 +214,8 @@ server routes the listener to the app session's conductor, not Violet's conversa
   `agent.cmd …:mute`, which the Agent takes as a toggle (the runtime's header shows the toggled
   state at once; the Agent's report, acknowledging the token, settles it). A double press blanks
   the screen and keeps the call, also under the lock and with the key's Violet shortcut off; a
-  press with the screen off only wakes it; a long press is unchanged. Lock or sleep never writes
+  press with the screen off only wakes it, and a second press within the double-press window
+  (280 ms after it comes up) blanks the screen again, never mutes; a long press is unchanged. Lock or sleep never writes
   `…:end` for this route (only `ptt` and `phone-live` end with the screen).
 - The runtime says the session tile itself, under the top-edge key `session`, while
   `agent.session` names an app and the call is on: `{"c":TITLE,"l":"Live"|"Muted","mu":bool,
@@ -217,3 +228,6 @@ server routes the listener to the app session's conductor, not Violet's conversa
   pid in `arg`; `-` sends `4<<4`) that the Agent's wake lock carries a live session: it has no
   30-minute screen-off bound and may be taken again with the screen off (a rejoin). The
   ten-minute lapse still holds. The exemption ends with `-`, or when the Agent exits.
+- While `agent.session` names an app, that app has a reason to run behind (lifecycle.rs
+  `carries_session`): it is never frozen with the screen off, so its heartbeats and timers go on.
+  The reason ends with `-`; when the Agent exits the runtime sets `agent.session` to `-` itself.
