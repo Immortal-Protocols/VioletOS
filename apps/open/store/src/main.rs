@@ -682,6 +682,7 @@ struct Deleted {
     key: String,
     title: String,
     undo: bool,
+    undo_requested: bool,
     receipt: Option<github::versions::Receipt>,
 }
 
@@ -978,7 +979,7 @@ impl Store {
     }
     fn gone(&self, key: &str, pkg_id: &str, undo: bool, receipt: Option<github::versions::Receipt>) -> Deleted {
         let title = self.entries.iter().find(|e| e.key == key).map_or_else(|| pkg_id.to_string(), |e| e.title.clone());
-        Deleted { title, id: pkg_id.into(), key: key.into(), undo, receipt }
+        Deleted { title, id: pkg_id.into(), key: key.into(), undo, undo_requested: false, receipt }
     }
     /// What the installer did is on the phone, or gone from it. (Read apart, the phone has said so already.)
     fn seen_again(&mut self) {

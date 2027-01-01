@@ -712,7 +712,7 @@ fn commit_receipt(path: &Path, pending: &Path, receipt: &Receipt) -> bool {
 }
 
 pub fn change_updates(pkg: &str, digest: &str, updates: Updates) -> Option<()> {
-    let _guard = INSTALL_LOCK.try_lock().ok()?;
+    let _guard = queue::INSTALLS.start(pkg, Duration::ZERO).ok()?;
     let mut receipt = load_receipt(pkg).filter(|r| r.verified && r.digest == digest)?;
     receipt.updates = Some(updates);
     let encoded = encode_receipt(&receipt);
