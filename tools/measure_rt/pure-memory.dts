@@ -1,0 +1,17 @@
+/* Runtime-overhead measurement kernel (tools/measure_rt, docs/open-runtime-instances.md):
+ * the emulator's memory map with the Moto G Pure's kernel memory. QEMU's own
+ * 16 + 13 + 21 MiB and the 128 MiB shared untyped at 0x70000000 (the Pure's
+ * shared one is 128 MiB at 0x80000000), plus 96 MiB at 0x60000000 (the
+ * emulator's second pool piece, unused with a phone's pool), which the
+ * kernel splits into a 64 MiB untyped (the apps' kernel memory,
+ * OPEN_KERNEL_BITS) and a 32 MiB one (the process manager's 2^20-slot
+ * CSpace), as moto64-memory.dts's 224 MiB at 0x80000000 is split on the phone.
+ * 274 MiB in all, as on the Pure. The 2 GiB app pool is QEMU RAM at
+ * 0x80000000-0xffffffff, outside this map (a device untyped, as on the phone). */
+&{/memory} {
+    reg = <0x0 0x40000000 0x0 0x01000000
+           0x0 0x41300000 0x0 0x00d00000
+           0x0 0x42700000 0x0 0x01500000
+           0x0 0x60000000 0x0 0x06000000
+           0x0 0x70000000 0x0 0x08000000>;
+};

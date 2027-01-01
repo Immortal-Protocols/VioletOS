@@ -71,6 +71,10 @@ pub struct Server {
     /// Maximum prepared surfaces retained in `surface_pool` (scaled by RAM).
     pub surface_pool_max: usize,
     load: Option<Load>,
+    /// Measurement images (cfg measure_rt): several runtimes may each be part
+    /// way through a load; the others' wait here (`switch_load`).
+    #[cfg(measure_rt)]
+    parked: Vec<Load>,
     /// Each slot's space is new (NEW) and no program was loaded into it
     /// yet: LOAD is taken only then, so a running app never gets code or a
     /// layout from it, and the trampoline region only after it.
@@ -120,6 +124,8 @@ impl Server {
             surface_pool: Vec::new(),
             surface_pool_max,
             load: None,
+            #[cfg(measure_rt)]
+            parked: Vec::new(),
             loadable: alloc::vec![false; n],
             app_cap: (app_pages - app_pages / 8) as u32,
             shm: Small::new(),
@@ -388,6 +394,8 @@ impl Server {
     }
 
     fn drop_slot(&mut self, j: usize) {
+        #[cfg(measure_rt)]
+        self.parked.retain(|l| l.slot != j);
         if self.load.as_ref().is_some_and(|l| l.slot == j) {
             self.load = None;
         }
@@ -568,7 +576,22 @@ impl Server {
         r
     }
 
+    /// Measurement images: slot `j`'s load in front, another runtime's parked.
+    #[cfg(measure_rt)]
+    fn switch_load(&mut self, j: usize) {
+        if self.load.as_ref().is_some_and(|l| l.slot == j) {
+            return;
+        }
+        let next = self.parked.iter().position(|l| l.slot == j).map(|i| self.parked.swap_remove(i));
+        if let Some(current) = self.load.take() {
+            self.parked.push(current);
+        }
+        self.load = next;
+    }
+
     fn load(&mut self, j: usize, step: u32, arg: u32, w: [u64; 4], window: &mut [u8]) -> Message {
+        #[cfg(measure_rt)]
+        self.switch_load(j);
         let refused = |code: u32| Message::new(EINVAL as u32, 0, code);
         // Into a new space only (NEW, nothing loaded or added since): a
         // running app's regions and layout are never the loader's to change.

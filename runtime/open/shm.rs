@@ -34,36 +34,61 @@ mod imp {
     const H2G_CMD_RING_VA: usize = 0x0954_0000;
     const H2G_BULK_RING_VA: usize = 0x0955_0000;
 
+    /// Measurement images (cfg measure_rt): the ring is runtime 0's alone;
+    /// in another runtime every access reads 0 and writes nothing.
+    #[cfg(measure_rt)]
+    static OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    #[cfg(measure_rt)]
+    pub fn disable() {
+        OFF.store(true, Ordering::Relaxed);
+    }
+    #[inline(always)]
+    fn off() -> bool {
+        #[cfg(measure_rt)]
+        return OFF.load(Ordering::Relaxed);
+        #[allow(unreachable_code)]
+        false
+    }
     #[inline(always)]
     fn ro_u16(addr: usize) -> u16 {
+        if off() { return 0; }
         unsafe { (addr as *const u16).read_volatile() }
     }
     #[inline(always)]
     fn ro_u32(addr: usize) -> u32 {
+        if off() { return 0; }
         unsafe { (addr as *const u32).read_volatile() }
     }
     #[inline(always)]
     fn ro_u64(addr: usize) -> u64 {
+        if off() { return 0; }
         unsafe { (addr as *const u64).read_volatile() }
     }
     #[inline(always)]
     fn rw_u32(addr: usize) -> u32 {
+        if off() { return 0; }
         unsafe { (addr as *const u32).read_volatile() }
     }
     #[inline(always)]
     fn rw_u64(addr: usize) -> u64 {
+        if off() { return 0; }
         unsafe { (addr as *const u64).read_volatile() }
     }
     #[inline(always)]
     fn rw_w32(addr: usize, val: u32) {
+        if off() { return; }
         unsafe { (addr as *mut u32).write_volatile(val) }
     }
     #[inline(always)]
     fn rw_w64(addr: usize, val: u64) {
+        if off() { return; }
         unsafe { (addr as *mut u64).write_volatile(val) }
     }
 
     fn zero_pages(base: usize, bytes: usize) {
+        if off() {
+            return;
+        }
         let mut off = 0usize;
         while off < bytes {
             unsafe { ((base + off) as *mut u64).write_volatile(0) };
@@ -1117,3 +1142,5 @@ mod imp {
 }
 
 pub use imp::{early_init, write_log, Shm};
+#[cfg(all(measure_rt, qemu_board, target_arch = "aarch64"))]
+pub use imp::disable;

@@ -110,7 +110,14 @@ pub struct Boot {
 /// The first request: the process manager maps this process's heap (the
 /// first pool pages, at POOL_VA) and says how many app slots it made.
 pub fn boot() -> Result<Boot, i32> {
-    let r = call(request(BOOT, 0, 0, 0, &[]));
+    let mut r = call(request(BOOT, 0, 0, 0, &[]));
+    // Measurement images: a runtime started beside runtime 0 asks again
+    // until runtime 0 has had the pool cut (system/procmgr/process.rs clients).
+    #[cfg(measure_rt)]
+    while r.op == EBUSY as u32 {
+        super::sys::yield_now();
+        r = call(request(BOOT, 0, 0, 0, &[]));
+    }
     status(&r)?;
     let w = words(&r);
     Ok(Boot { slots: r.value as usize, heap_pages: w[0] as usize, app_pages: w[1] as usize, total: w[2] as usize })
@@ -121,6 +128,14 @@ pub fn image(pages: usize) -> Option<usize> {
     let r = call(request(IMAGE, 0, pages as u32, 0, &[]));
     status(&r).ok()?;
     Some(words(&r)[0] as usize)
+}
+/// Measurement images: a free app slot of the set every runtime shares
+/// (system/procmgr/process.rs `clients`); its number is the app's index here.
+#[cfg(measure_rt)]
+pub fn claim() -> Option<usize> {
+    let r = call(request(CLAIM, 0, 0, 0, &[]));
+    status(&r).ok()?;
+    Some(r.value as usize)
 }
 /// Boot is over: the image's pages are taken for good and apps' can map.
 pub fn seal() {

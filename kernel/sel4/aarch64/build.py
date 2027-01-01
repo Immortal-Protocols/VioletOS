@@ -113,6 +113,10 @@ def prepare(src, base=None):
     parent.update(plat / "config.cmake", (HERE / "config.cmake").read_bytes())
     for name in ("kernel-overlay.dts", "moto-radio-memory.dts", "moto64-memory.dts", "qemu64-memory.dts"):
         parent.update(plat / name, (BOARD / name).read_bytes())
+    # Runtime-overhead measurement images only (tools/measure_rt): the
+    # emulator's kernel with a phone's kernel memory. Not a shipped kernel.
+    if measure_dts():
+        parent.update(plat / "qemu64-memory.dts", measure_dts().read_bytes())
     parent.update(plat / "factory-base.dts", base if base is not None else (BOARD / "qemu.dts").read_bytes())
     constants = Path("sel4/plat/api/constants.h")
     headers = src / "libsel4/sel4_plat_include"
@@ -156,6 +160,11 @@ def handset_base(stock, device_tree):
     sys.exit("Kernel delta check failed: kernel/sel4/aarch64/delta.json pins no factory boot image")
 
 
+def measure_dts():
+    path = os.environ.get("VIOLET_MEASURE_MEMORY_DTS", "")
+    return Path(path) if path and os.environ.get("VIOLET_MEASURE_RT") == "1" else None
+
+
 def enforce_tree(src, archive, derived=None):
     manifest = load()
     if hashlib.sha256(archive.read_bytes()).hexdigest() != manifest["upstream"]["sha256"]:
@@ -168,6 +177,8 @@ def enforce_tree(src, archive, derived=None):
         os.environ.clear()
         os.environ.update(saved)
     errors = source_errors(manifest) + delta.tree_errors(manifest, delta.archive_hashes(archive), delta.tree_hashes(src), expected)
+    if measure_dts():
+        errors = [e for e in errors if "qemu64-memory.dts" not in e]
     if errors:
         sys.exit("Kernel delta check failed (kernel/sel4/aarch64/delta.json):\n  " + "\n  ".join(errors)
                  + f"\n  (a stale tree? delete {src} and build again)")
@@ -236,6 +247,8 @@ def _kernel_cas_key(manifest, parent, target, stock, clang_bin, py):
     ]
     for p in board_files:
         parts.append(f"{p.name}:{cas.sha256_file(p)}")
+    if measure_dts():
+        parts.append(f"measure:{cas.sha256_file(measure_dts())}")
     for rel, digest in sorted(manifest["sources"].items()):
         parts.append(f"{rel}:{digest}:{cas.sha256_file(ROOT / rel)}")
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()[:20], archive

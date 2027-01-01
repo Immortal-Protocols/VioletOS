@@ -138,6 +138,9 @@ pub mod errno;
 pub mod syscall;
 pub mod sys;
 pub mod wifi;
+/// Measurement images: several of this runtime at once (measure.rs).
+#[cfg(measure_rt)]
+pub mod measure;
 pub mod powerctl;
 pub mod sntp;
 pub mod timesync;
@@ -211,11 +214,22 @@ impl Log {
             Self::page().add(1).write_volatile(0);
             Self::page().write_volatile(0x474f4c4f); // "OLOG"
         }
+        // (Measurement images: the emulator's shared ring is runtime 0's alone.)
+        #[cfg(all(measure_rt, qemu_board, target_arch = "aarch64"))]
+        if !measure::primary() {
+            shm::disable();
+            return;
+        }
         shm::early_init();
     }
     /// One line of the log (the `log!` macro), with its prefix.
     #[inline(never)]
     pub fn line(args: core::fmt::Arguments) {
+        #[cfg(measure_rt)]
+        if !measure::primary() {
+            Self::write(alloc::format!("[open {}] {}\n", measure::instance(), args).as_bytes());
+            return;
+        }
         Self::write(alloc::format!("[open] {}\n", args).as_bytes());
     }
     /// Append to the ring: word 0 magic, word 1 bytes written in total, data from byte 8.
@@ -229,6 +243,10 @@ impl Log {
             }
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             Self::page().add(1).write_volatile(head.wrapping_add(bytes.len() as u32));
+        }
+        #[cfg(measure_rt)]
+        if !measure::primary() {
+            return;
         }
         shm::write_log(bytes);
     }
@@ -324,6 +342,19 @@ fn key_settle() {
     unsafe { KEY_ANSWER = Some(p) };
 }
 
+/// Measurement images: a launch from `warm_tick` (Home's cache behind it).
+#[cfg(measure_rt)]
+static WARMING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Runtime 0, or an image that runs one runtime (measure.rs).
+#[allow(dead_code)]
+fn measure_primary() -> bool {
+    #[cfg(measure_rt)]
+    return measure::primary();
+    #[allow(unreachable_code)]
+    true
+}
+
 fn badge(app: usize, thread: usize) -> u32 {
     sender::fault_badge(app, thread)
 }
@@ -349,6 +380,8 @@ impl Runtime {
         // report to is the supervisor's, in SLOT_FAULT_EP.
         let boot = memory::boot().map_err(|e| { log!("no process manager (error {})", e); e })?;
         unsafe { heap::HEAP.add(sys::POOL_VA, boot.heap_pages * sys::PAGE) };
+        #[cfg(measure_rt)]
+        measure::state(2, sys::now_ns());
         let mut pool = Pool { total: boot.total, app_pages: boot.app_pages };
         log!("memory: the process manager holds the pool ({} MiB for apps, {} app slots); this process sees its heap and the screen surfaces only", boot.app_pages / sys::MIB_PAGES, boot.slots);
         #[cfg(target_arch = "aarch64")]
@@ -358,7 +391,7 @@ impl Runtime {
         // on a request, the supervisor starts it alone again, this call gets
         // EIO and the next is answered (services/net/process.rs).
         #[cfg(all(target_arch = "aarch64", net_fault_probe))]
-        {
+        if cfg!(not(measure_rt)) || measure_primary() {
             let before = supervisor_word(0);
             let (got, online) = net::probe_fault();
             if got == -5 && online == 3 {
@@ -374,7 +407,7 @@ impl Runtime {
         // Emulator test images only (cfg bt_fault_probe): the same for the
         // Bluetooth service (services/bluetooth/process.rs).
         #[cfg(all(target_arch = "aarch64", bt_fault_probe))]
-        {
+        if cfg!(not(measure_rt)) || measure_primary() {
             let before = supervisor_word(0);
             let (got, answered) = btlink::probe_fault();
             if got == -5 && answered {
@@ -463,10 +496,14 @@ impl Runtime {
         // A passcode locks the phone before anything is shown, and /data and
         // the installed apps stay closed until it is typed (`open_data`).
         let mut entropy = sys::entropy_boot();
+        #[cfg(measure_rt)]
+        measure::seeded(sys::now_ns());
         // This boot's open of the volume (with its random bytes: a first boot
         // makes it here), then Display, which owns the passcode, reads the
         // key block too and locks if one is set (trusted_ui.rs).
-        let _ = data::unlock(&mut entropy);
+        if measure_primary() {
+            let _ = data::unlock(&mut entropy);
+        }
         // What the bridge and Runtime answer, not what they should: the
         // bridge's start count (0 if it never answered the unlock), and
         // Runtime's answer to this process for Storage's lane and its
@@ -484,13 +521,17 @@ impl Runtime {
         scanout::ask();
         device::fill(0, 0, device::WIDTH, device::HEIGHT, 0xfff6_f5f1);
         trusted_ui::boot();
+        #[cfg(measure_rt)]
+        if !measure::primary() {
+            trusted_ui::measure_open();
+        }
         let store = if trusted_ui::opened() {
             data::load(&mut fs);
             // Emulator test images only (cfg files_fault_probe): the file
             // bridge faults on a request, the supervisor starts it alone
             // again, this call gets EIO and /data is read into it again.
             #[cfg(all(target_arch = "aarch64", files_fault_probe))]
-            {
+            if cfg!(not(measure_rt)) || measure_primary() {
                 let before = supervisor_word(0);
                 let got = data::probe_fault();
                 if got == -5 && data::kept() && data::restarts() == 1 {
@@ -695,7 +736,12 @@ impl Runtime {
             entries.contains(p) && !running.iter().any(|r| r == p) && !self.warm_failed.contains(p) && !gpu::has_failed(&p["/apps/".len()..])
         });
         let Some(path) = next else { return };
-        match self.launch(&path, &[], None) {
+        #[cfg(measure_rt)]
+        WARMING.store(true, core::sync::atomic::Ordering::Relaxed);
+        let launched = self.launch(&path, &[], None);
+        #[cfg(measure_rt)]
+        WARMING.store(false, core::sync::atomic::Ordering::Relaxed);
+        match launched {
             Ok(i) => {
                 if let Some(app) = self.apps[i].as_mut() {
                     app.warm = true;
@@ -826,6 +872,31 @@ impl Runtime {
 
     /// Start a program from the file system. Scripts name their interpreter
     /// on a "#!" line; a ".py" file without one runs under /bin/python3.
+    /// A free app slot below `limit`. Measurement images (cfg measure_rt):
+    /// the process manager's slots are one set for every runtime, so it is
+    /// claimed there and its number is the index.
+    pub(super) fn free_index(&mut self, limit: usize, caller: Option<usize>) -> Option<usize> {
+        #[cfg(measure_rt)]
+        {
+            // Every slot some runtime's: this runtime closes one of its own
+            // cached apps, as it would with its own table full (it cannot
+            // close another runtime's).
+            loop {
+                if let Some(j) = memory::claim() {
+                    return (j < limit && self.apps[j].is_none()).then_some(j);
+                }
+                // Warming an app behind Home never closes another for its slot:
+                // with the slots shared, that closes and warms for ever.
+                if WARMING.load(core::sync::atomic::Ordering::Relaxed) || !self.reclaim_for_slot(caller) {
+                    return None;
+                }
+            }
+        }
+        #[cfg(not(measure_rt))]
+        let _ = caller;
+        #[allow(unreachable_code)]
+        self.apps[..limit].iter().position(|a| a.is_none())
+    }
     pub fn launch(&mut self, path: &str, args: &[String], caller: Option<usize>) -> Result<usize, String> {
         self.launch_with_preset(path, args, caller, None, None)
     }
@@ -1000,7 +1071,7 @@ impl Runtime {
         let limit = self.app_limit.min(self.untypeds.len());
         while self.pool.available() < RESERVE_PAGES && self.reclaim(caller) {}
         while self.apps[..limit].iter().all(Option::is_some) && self.reclaim_for_slot(caller) {}
-        let index = self.apps[..limit].iter().position(|a| a.is_none()).ok_or("too many apps running")?;
+        let index = self.free_index(limit, caller).ok_or("too many apps running")?;
         // AT_RANDOM and a random address-space layout; without a seeded
         // generator nothing starts, rather than start predictably.
         let mut drawn = [0u8; 40];
@@ -2535,6 +2606,10 @@ impl Runtime {
     /// is a single volatile `u32` load.
     #[cfg(all(qemu_board, target_arch = "aarch64"))]
     pub fn poll_resume_info(&mut self) {
+        // (Measurement images: the emulator's USB window is runtime 0's alone.)
+        if !measure_primary() {
+            return;
+        }
         let base = resume::RSM1_VA as *const u32;
         let magic = unsafe { base.read_volatile() };
         if magic != resume::RSM1_MAGIC {
@@ -2573,6 +2648,17 @@ impl Runtime {
     }
 
     fn poll_runtime(&mut self) {
+        // Measurement images: a runtime beside runtime 0 asks Runtime nothing
+        // (the focus, the lock and the USB and emulator windows are runtime
+        // 0's); it keeps /data written back and is always in front of itself.
+        #[cfg(measure_rt)]
+        if !measure::primary() {
+            if trusted_ui::opened() && !self.saving_waits() && (data::busy() || data::waiting() || data::wanted()) {
+                data::flush(&mut self.fs);
+            }
+            self.focused = true;
+            return;
+        }
         self.app_api_refresh();
         self.poll_resume_info();
         let w = sys::now_ns();
@@ -2994,7 +3080,9 @@ impl Runtime {
     }
 
     fn run(&mut self) -> ! {
-        self.shm_init();
+        if measure_primary() {
+            self.shm_init();
+        }
         // Since when the loop has had calls to serve on every pass (cores.rs).
         let mut busy_since = 0u64;
         loop {
@@ -3024,6 +3112,8 @@ impl Runtime {
                     break;
                 }
                 if r.badge & sys::NOTIFY_BADGES != 0 {
+                    #[cfg(measure_rt)]
+                    measure::woke();
                     if r.badge & sys::TIMER_BADGE != 0 {
                         sys::timer_disarm(); // an expiry that came while we worked
                     }
@@ -3064,6 +3154,8 @@ impl Runtime {
                 };
                 let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
                 memory::new_call();
+                #[cfg(measure_rt)]
+                measure::served();
                 self.handle_fault(r);
                 contain::STATE.done();
                 let dt = sys::now_ns().wrapping_sub(t);
@@ -3131,9 +3223,16 @@ impl Runtime {
                 self.stats.slowest_poll = self.stats.slowest_poll.max(took);
                 self.meter.slowest_poll_ns = self.meter.slowest_poll_ns.max(took);
             }
+            #[cfg(measure_rt)]
+            self.measure_tick(now);
             self.power_tick(now);
             self.fp_tick();
             self.drain_touch();
+            #[cfg(measure_rt)]
+            if measure_primary() {
+                self.shm_poll();
+            }
+            #[cfg(not(measure_rt))]
             self.shm_poll();
             // The band, prompts, the passcode pad and the lock screen.
             self.ui_tick(now);
@@ -3720,6 +3819,8 @@ fn halt() -> ! {
 }
 
 pub fn run() -> ! {
+    #[cfg(measure_rt)]
+    measure::entered(sys::now_ns());
     // The first start, or the supervisor's restart after a fault in this
     // process, with memory as the fault left it (contain.rs).
     match contain::STATE.enter() {
@@ -3737,6 +3838,18 @@ pub fn run() -> ! {
         }
     }
     let rt = boot();
+    #[cfg(measure_rt)]
+    {
+        measure::state(3, sys::now_ns());
+        if !measure::starts_home() {
+            // Its apps come from the harness (measure.rs); Home is runtime 0's.
+            rt.home_tried = true;
+        }
+        if !measure::primary() {
+            contain::STATE.settle(rt as *mut Runtime as usize);
+            rt.run()
+        }
+    }
     if trusted_ui::opened() {
         rt.overlay_load();
         rt.twin_load();
@@ -3770,6 +3883,15 @@ fn boot() -> &'static mut Runtime {
     rt.camera = inventory.op == OK && inventory.value & (1 << CAMERA_COMPONENT) != 0;
     rt.store.camera_mapped = rt.camera;
     rt.fp = inventory.op == OK && inventory.value & (1 << 30) != 0;
+    // Measurement images: Audio's, Camera's and the fingerprint reader's
+    // pages are runtime 0's alone (system/supervisor/measure_rt.h).
+    #[cfg(measure_rt)]
+    if !measure::primary() {
+        rt.audio = false;
+        rt.camera = false;
+        rt.store.camera_mapped = false;
+        rt.fp = false;
+    }
     if gpu::probe() {
         log!("gpu: /dev/dri/renderD128 ready");
     }

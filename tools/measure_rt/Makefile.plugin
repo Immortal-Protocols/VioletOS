@@ -1,0 +1,6 @@
+# The measurement plugin (insn_plugin.c): make -f tools/measure_rt/Makefile.plugin
+QEMU_PREFIX ?= $(shell brew --prefix qemu)
+GLIB_CFLAGS := $(shell pkg-config --cflags glib-2.0)
+build/measure_rt/libinsn_plugin.dylib: tools/measure_rt/insn_plugin.c
+	mkdir -p $(dir $@)
+	cc -O2 -shared -fPIC -Wall -I$(QEMU_PREFIX)/include $(GLIB_CFLAGS) -undefined dynamic_lookup -o $@ $<

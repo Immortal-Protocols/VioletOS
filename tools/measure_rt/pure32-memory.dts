@@ -1,0 +1,17 @@
+/* Runtime-overhead measurement kernel (tools/measure_rt), the Moto G Pure
+ * profile with 32 app slots instead of 12 (VIOLET_MEASURE_SLOTS=32): the
+ * Pure's kernel memory (pure-memory.dts) and the 72 MiB that 20 more 4 MiB
+ * app slices and their view tables take (32 + 16 + 16 + 8 MiB, separate
+ * untypeds as the Moto G Play has them). On the phone that memory would have
+ * to leave the 2 GiB pool for the kernel's map. 346 MiB in all. */
+&{/memory} {
+    reg = <0x0 0x40000000 0x0 0x01000000
+           0x0 0x41300000 0x0 0x00d00000
+           0x0 0x42700000 0x0 0x01500000
+           0x0 0x60000000 0x0 0x06000000
+           0x0 0x68000000 0x0 0x02000000
+           0x0 0x6c000000 0x0 0x01000000
+           0x0 0x6e000000 0x0 0x01000000
+           0x0 0x6f800000 0x0 0x00800000
+           0x0 0x70000000 0x0 0x08000000>;
+};

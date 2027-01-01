@@ -64,7 +64,11 @@ def boot_devices(image, arch):
                "-device", f"loader,addr={plan['entry']:#x},cpu-num=0"]
     return [spec["binary"], "-machine", spec["machine"], "-cpu", board["cpu"]], devices
 
-RAM_SIZE = 1024**3
+# Guest RAM: 1 GiB. Runtime-overhead measurement images (tools/measure_rt)
+# set VIOLET_QEMU_RAM_GIB=4 for a phone's 2 GiB pool at 0x80000000, and
+# VIOLET_QEMU_EXTRA (a JSON list) for more QEMU options (icount, a plugin, loaders).
+RAM_GIB = int(os.environ.get("VIOLET_QEMU_RAM_GIB", "1"))
+RAM_SIZE = RAM_GIB * 1024**3
 # The emulator's Wi-Fi: two open networks and a WPA2 one (password "violet-home").
 DEFAULT_NETWORKS = ["VIOLET LAB", "GUEST WIFI", {"name": "VIOLET HOME", "password": "violet-home"}]
 
@@ -140,7 +144,7 @@ def machine(image=None, watchdog=False, scenario=0, disk=None, catalogs=(None,No
     # The cores the image's kernel is built for, exactly: its boot core waits
     # for every one (qemu64.json "cores"; the 32-bit image has one unless VIOLET_CORES says).
     cores = os.environ.get("VIOLET_CORES") or (str(json.loads((Path(image)/"qemu64.json").read_text()).get("cores", 1)) if arch == "aarch64" else "1")
-    cmd = emulator + ["-accel", chosen_accel, "-m", "1G", "-smp", cores, "-display", "none",
+    cmd = emulator + ["-accel", chosen_accel, "-m", f"{RAM_GIB}G", "-smp", cores, "-display", "none",
            "-monitor", "none", "-global","virtio-mmio.force-legacy=false",
            "-netdev","user,id=wifi,restrict=on","-device",
            f"virtio-net-device,netdev={network},bus=virtio-mmio-bus.8,mac=52:54:00:56:00:01", "-no-reboot"]
@@ -227,6 +231,7 @@ def machine(image=None, watchdog=False, scenario=0, disk=None, catalogs=(None,No
         for offset in range(0, len(payload), 4):
             value = int.from_bytes(payload[offset:offset + 4], "little")
             cmd += ["-device", f"loader,addr={0x49001400 + offset},data={value},data-len=4"]
+    cmd += json.loads(os.environ.get("VIOLET_QEMU_EXTRA", "[]"))
     # 0x49005000: the frame doorbell's parameter word, explicitly 0 (this QEMU has no
     # second UART; only the Mac app arms it: docs/design/doorbell-frame-signaling.md).
     for address, value in [("0x49001000",1),("0x49002000",85),("0x49000000", int(watchdog)), ("0x49000010", scenario),
@@ -268,7 +273,7 @@ def _run_session(IMAGE, tmp, ram, disk, catalogs, viewer, watchdog, accel):
 
     with endpoint_peer() as peer:
         cmd = machine(watchdog=watchdog, disk=disk, catalogs=catalogs, peer=peer, accel=accel) + [
-            "-object", f"memory-backend-file,id=ram,size=1G,mem-path={ram},share=on",
+            "-object", f"memory-backend-file,id=ram,size={RAM_GIB}G,mem-path={ram},share=on",
             "-machine", "memory-backend=ram", "-serial", "stdio",
             "-qmp", f"unix:{monitor_path},server=on,wait=off",
         ]

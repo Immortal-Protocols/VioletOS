@@ -1,0 +1,22 @@
+/* Runtime-overhead measurement kernel (tools/measure_rt, docs/open-runtime-instances.md):
+ * the emulator's memory map with the Moto G Play's kernel memory as the
+ * supervisor uses it (targets/moto-g-play-2024/board.dts): a 64 MiB shared
+ * untyped (0x70000000), and apart from it a 64 MiB untyped for the apps'
+ * kernel memory, 32 MiB for the process manager's CSpace, 32 + 16 + 16 MiB
+ * for the extra app slices (32 slots of 4 MiB) and 8 MiB for its view tables,
+ * each its own region so the kernel keeps them as separate untypeds, in
+ * 0x60000000-0x70000000 (the emulator's second pool piece, unused here;
+ * the kernel took no RAM above 4 GiB when it was put there).
+ * 282 MiB in all with QEMU's 50 MiB low regions (the phone: 256 MiB, of
+ * which its low 64 MiB region holds the kernel and the boot objects). */
+&{/memory} {
+    reg = <0x0 0x40000000 0x0 0x01000000
+           0x0 0x41300000 0x0 0x00d00000
+           0x0 0x42700000 0x0 0x01500000
+           0x0 0x60000000 0x0 0x06000000
+           0x0 0x68000000 0x0 0x02000000
+           0x0 0x6c000000 0x0 0x01000000
+           0x0 0x6e000000 0x0 0x01000000
+           0x0 0x6f800000 0x0 0x00800000
+           0x0 0x70000000 0x0 0x04000000>;
+};

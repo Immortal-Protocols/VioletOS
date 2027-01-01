@@ -60,9 +60,18 @@ static void check_at(int error, unsigned line) {
 #else
 static void check(int error) { if(error) stop(); }
 #endif
+#if VIOLET_MEASURE_RT
+// Measurement images (system/supervisor/measure_rt.h): what is made while
+// an extra Open Runtime is built, counted by kind.
+static unsigned mrt_counting, mrt_kind;
+static void mrt_count(unsigned type,unsigned bits);
+#endif
 static seL4_CPtr allocate(seL4_CPtr source,unsigned type,unsigned bits) {
     if(next_slot>=boot->empty.end) stop();
     check(seL4_Untyped_Retype(source,type,bits,seL4_CapInitThreadCNode,0,0,next_slot,1));
+#if VIOLET_MEASURE_RT
+    mrt_count(type,bits);
+#endif
     return next_slot++;
 }
 static seL4_CPtr create(seL4_CPtr source,unsigned type) { return allocate(source,type,0); }

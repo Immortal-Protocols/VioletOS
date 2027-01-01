@@ -96,9 +96,20 @@ pub fn run() -> ! {
     let mut out: Vec<u8> = Vec::with_capacity(WINDOW);
     loop {
         let (caller, m) = Message::receive(SERVER);
+        // Measurement images (docs/open-runtime-instances.md): runtime c > 0
+        // calls with badge 0x100 + c, with request and reply windows of its own.
+        #[cfg(measure_rt)]
+        let (request_va, reply_va) = if caller > 0x100 && caller < 0x110 {
+            let c = (caller - 0x100) as usize;
+            (0x0c00_0000 + c * 0x2_0000, 0x0c01_0000 + c * 0x2_0000)
+        } else {
+            (REQUEST, REPLY)
+        };
+        #[cfg(not(measure_rt))]
+        let (request_va, reply_va) = (REQUEST, REPLY);
         // Only the Open Runtime holds this endpoint; anything else that wakes
         // the receive (a notification, were one ever bound) is nobody to answer.
-        if caller != OPEN_RUNTIME {
+        if caller != OPEN_RUNTIME && !(cfg!(measure_rt) && caller > 0x100 && caller < 0x110) {
             continue;
         }
         let len = m.arg as usize;
@@ -115,10 +126,10 @@ pub fn run() -> ! {
             }
         }
         frame.clear();
-        frame.extend_from_slice(unsafe { core::slice::from_raw_parts(REQUEST as *const u8, len) });
+        frame.extend_from_slice(unsafe { core::slice::from_raw_parts(request_va as *const u8, len) });
         let crc = u32::from_le_bytes([m.data[0], m.data[1], m.data[2], m.data[3]]);
         let words = engine.serve(m.value, crc, &frame, &mut out, &mut scoring);
-        unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), REPLY as *mut u8, out.len()) };
+        unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), reply_va as *mut u8, out.len()) };
         reply(words);
     }
 }

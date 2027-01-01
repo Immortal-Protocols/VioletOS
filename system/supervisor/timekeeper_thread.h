@@ -112,7 +112,7 @@ static void tk_main(void) {
     extern unsigned fogona_resting(void);
     tk_rest(&tk, 1u << AUDIO | 1u << LAUNCHER | 1u << CAMERA, fogona_resting() ? TK_REST_MS * tk_per_ms : 0);
 #endif
-    unsigned fire = tk_scan(&tk, now, badge & ((1u << TK_CLIENTS) - 1), &next);
+    tk_mask fire = tk_scan(&tk, now, badge & (((tk_mask)1 << TK_CLIENTS) - 1), &next);
     for (unsigned i = 0; fire; i++, fire >>= 1)
       if ((fire & 1) && tk_notify[i]) tk_signal(tk_notify[i]);
     // The timer is level-triggered: move it on before taking the interrupt again.
@@ -154,7 +154,7 @@ static bool tk_guard_run(void) {
   return !seL4_TCB_WriteRegisters(tk_guard, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
 }
 static seL4_CPtr tk_make(unsigned type);
-static seL4_CPtr tk_mint(seL4_CPtr source, seL4_CapRights_t rights, unsigned badge);
+static seL4_CPtr tk_mint(seL4_CPtr source, seL4_CapRights_t rights, seL4_Word badge);
 // The guard's thread, at the priority apps run at. False: no guard, and so
 // no timekeeper (a timer any app can stop must not be the one every
 // process waits on).
@@ -186,7 +186,7 @@ static seL4_CPtr tk_make(unsigned type) {
   if (seL4_Untyped_Retype(ram, type, 0, seL4_CapInitThreadCNode, 0, 0, next_slot, 1)) return 0;
   return next_slot++;
 }
-static seL4_CPtr tk_mint(seL4_CPtr source, seL4_CapRights_t rights, unsigned badge) {
+static seL4_CPtr tk_mint(seL4_CPtr source, seL4_CapRights_t rights, seL4_Word badge) {
   if (boot->empty.end - next_slot <= TK_SLOT_RESERVE) return 0;
   if (seL4_CNode_Mint(seL4_CapInitThreadCNode, next_slot, SEL4_DEPTH, seL4_CapInitThreadCNode, source, SEL4_DEPTH, rights, badge))
     return 0;
@@ -234,7 +234,7 @@ static bool tk_attach_client(unsigned id, unsigned client, seL4_CPtr notify) {
     if (id == POWER && seL4_TCB_BindNotification(t->thread, own)) return false;
   }
   if (seL4_CNode_Mint(t->caps, TK_KICK_SLOT, bits, seL4_CapInitThreadCNode, tk_ntfn, SEL4_DEPTH,
-                      seL4_CapRights_new(0, 0, 0, 1), 1u << client))
+                      seL4_CapRights_new(0, 0, 0, 1), (tk_mask)1 << client))
     return false;
   tk_notify[client] = notify;
   tk.c[client].page = (struct tk_page *)(uintptr_t)va;

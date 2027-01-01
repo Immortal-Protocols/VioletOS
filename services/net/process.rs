@@ -77,6 +77,14 @@ pub fn run() -> ! {
     let mut server = if warm { server::Server::after_fault() } else { server::Server::new() };
     loop {
         let (badge, m) = Message::receive(SLOT_SERVER);
+        // Measurement images: runtime c > 0, badge 0x100 + c, its own window.
+        #[cfg(measure_rt)]
+        if badge > 0x100 && badge < 0x110 {
+            let c = (badge - 0x100) as usize;
+            let w = unsafe { core::slice::from_raw_parts_mut((0x0c00_0000 + c * 0x2_0000) as *mut u8, proto::WINDOW) };
+            server.handle(&m, w).reply();
+            continue;
+        }
         if badge != OPEN_RUNTIME {
             continue;
         }
