@@ -1190,7 +1190,7 @@ fn github_binding_survives_reboot_and_only_the_exact_manifest_change_can_commit(
     use appstore::{Origin, REVIEW_PENDING};
     fn push(w: &mut World, store: &mut Store, data: &[u8], owner: u64, repo: u64) -> Result<(), &'static str> {
         store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", 0, data, 1)?;
-        store.finish_github(&mut w.rt.fs, &mut Io, "demo", data.len() as u32, sha256(data), owner, repo, sha256(data), 1)
+        store.finish_github(&mut w.rt.fs, &mut Io, "demo", data.len() as u32, sha256(data), owner, repo, sha256(data), [0; 32], 1)
     }
     let mut w = phone();
     let old = bundle::encode("bin/demo", "caps: net", &[("bin/demo", 0o755, b"old")]).unwrap();
@@ -1230,6 +1230,91 @@ fn github_binding_survives_reboot_and_only_the_exact_manifest_change_can_commit(
     assert_eq!(app(&w, "demo"), Some(b"old".to_vec()));
 }
 
+// Only the ECDSA edge is a fake: a key byte followed by the first eight
+// bytes of the signed message. tools/test_store_sign.py checks real
+// P-256 signatures from the publisher tool against the same message.
+fn developer_sign(key: u8, repo: u64, artifact: &[u8; 32]) -> ([u8; 65], Vec<u8>) {
+    let mut public = [key; 65];
+    public[0] = 4;
+    let mut sig = vec![key];
+    sig.extend_from_slice(&appstore::developer_message(repo, artifact)[..8]);
+    (public, sig)
+}
+
+fn developer(key: &[u8; 65], sig: &[u8], repo: u64, artifact: &[u8; 32]) -> Result<[u8; 32], &'static str> {
+    appstore::developer_key(key, sig, repo, artifact, |k, h, s| s.len() == 9 && s[0] == k[1] && s[1..] == h[..8])
+}
+
+#[test]
+fn a_signed_store_app_updates_only_under_its_developer_key_across_a_reboot() {
+    use crate::open::{bundle, sha256};
+    fn push(w: &mut World, store: &mut Store, data: &[u8], key: Option<u8>) -> Result<(), &'static str> {
+        let digest = sha256(data);
+        let dev = match key {
+            Some(k) => { let (public, sig) = developer_sign(k, 34, &digest); developer(&public, &sig, 34, &digest)? }
+            None => [0; 32],
+        };
+        store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", 0, data, 1)?;
+        store.finish_github(&mut w.rt.fs, &mut Io, "demo", data.len() as u32, digest, 12, 34, digest, dev, 1)
+    }
+    let v1 = bundle::encode("bin/demo", "caps: net", &[("bin/demo", 0o755, b"one")]).unwrap();
+    let v2 = bundle::encode("bin/demo", "caps: net", &[("bin/demo", 0o755, b"two")]).unwrap();
+    let v3 = bundle::encode("bin/demo", "caps: net", &[("bin/demo", 0o755, b"three")]).unwrap();
+
+    // A signature is checked against the repository and the exact file.
+    let (public, sig) = developer_sign(7, 34, &sha256(&v1));
+    assert_eq!(developer(&public, &sig, 35, &sha256(&v1)), Err("invalid developer signature"));
+    assert_eq!(developer(&public, &sig, 34, &sha256(&v2)), Err("invalid developer signature"));
+    assert_eq!(developer(&[7; 65], &sig, 34, &sha256(&v1)), Err("invalid developer signature"));
+
+    // First install records the key; it survives a restart.
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    initial_store_verdicts(&mut store);
+    push(&mut w, &mut store, &v1, Some(7)).unwrap();
+    let (public, _) = developer_sign(7, 0, &[0; 32]);
+    assert_eq!(store.entries[0].developer, sha256(&public));
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 2);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    assert!(store.writable());
+    assert_eq!(store.entries[0].developer, sha256(&public));
+
+    // Unsigned and other-key updates are refused and keep the installed copy.
+    assert_eq!(push(&mut w, &mut store, &v2, None), Err("update is not signed by the app's developer"));
+    assert_eq!(push(&mut w, &mut store, &v2, Some(9)), Err("different developer key, remove first"));
+    assert_eq!(app(&w, "demo"), Some(b"one".to_vec()));
+    push(&mut w, &mut store, &v2, Some(7)).unwrap();
+    assert_eq!(app(&w, "demo"), Some(b"two".to_vec()));
+
+    // A new key takes the name only after the app is removed.
+    store.remove(&mut w.rt.fs, &mut Io, "demo").unwrap();
+    push(&mut w, &mut store, &v3, Some(9)).unwrap();
+    let (other, _) = developer_sign(9, 0, &[0; 32]);
+    assert_eq!(store.entries[0].developer, sha256(&other));
+}
+
+#[test]
+fn an_unsigned_store_app_may_become_signed_and_then_stays_signed() {
+    use crate::open::{bundle, sha256};
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    initial_store_verdicts(&mut store);
+    let put = |w: &mut World, store: &mut Store, body: &[u8], key: Option<u8>| {
+        let data = bundle::encode("bin/demo", "", &[("bin/demo", 0o755, body)]).unwrap();
+        let digest = sha256(&data);
+        let dev = key.map_or([0; 32], |k| { let (p, s) = developer_sign(k, 34, &digest); developer(&p, &s, 34, &digest).unwrap() });
+        store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", 0, &data, 1).unwrap();
+        store.finish_github(&mut w.rt.fs, &mut Io, "demo", data.len() as u32, digest, 12, 34, digest, dev, 1)
+    };
+    put(&mut w, &mut store, b"a", None).unwrap();
+    put(&mut w, &mut store, b"b", None).unwrap();
+    assert_eq!(store.entries[0].developer, [0; 32]);
+    put(&mut w, &mut store, b"c", Some(5)).unwrap();
+    assert_ne!(store.entries[0].developer, [0; 32]);
+    assert_eq!(put(&mut w, &mut store, b"d", None), Err("update is not signed by the app's developer"));
+}
+
 #[test]
 fn local_origin_survives_restart_and_usb_cannot_skip_growth_approval() {
     use crate::open::{bundle, sha256};
@@ -1244,7 +1329,7 @@ fn local_origin_survives_restart_and_usb_cannot_skip_growth_approval() {
     let raw = bundle::encode("bin/demo", "caps: camera", &[("bin/demo", 0o755, b"local2")]).unwrap();
     let size = raw.len() as u32;
     store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", 0, &raw, 0).unwrap();
-    assert_eq!(store.finish_github(&mut w.rt.fs, &mut Io, "demo", size, sha256(&raw), 1, 2, sha256(&raw), 0),
+    assert_eq!(store.finish_github(&mut w.rt.fs, &mut Io, "demo", size, sha256(&raw), 1, 2, sha256(&raw), [0; 32], 0),
         Err("different install origin, remove first"));
     store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", 0, &raw, 0).unwrap();
     assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", size, &[], 0), Err(appstore::REVIEW_PENDING));
@@ -1290,7 +1375,7 @@ fn offline_revocations_survive_replay_failed_persistence_and_a_reboot_without_st
     assert_eq!(store.install_bytes(&mut w.rt.fs, &mut Io, "demo", "Demo", 1, &mut raw.clone()), Err("release revoked"));
     let other = bundled(b"another");
     store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", 0, &other, 0).unwrap();
-    assert_eq!(store.finish_github(&mut w.rt.fs, &mut Io, "demo", other.len() as u32, sha256(&other), 42, 7, sha256(&other), 0), Err("release revoked"));
+    assert_eq!(store.finish_github(&mut w.rt.fs, &mut Io, "demo", other.len() as u32, sha256(&other), 42, 7, sha256(&other), [0; 32], 0), Err("release revoked"));
     store.accept_verdicts(&mut Io, &verdicts(3, true), b"signed", check).unwrap();
     store.install_bytes(&mut w.rt.fs, &mut Io, "demo", "Demo", 1, &mut other.clone()).unwrap();
 }

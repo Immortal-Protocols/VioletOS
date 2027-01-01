@@ -32,6 +32,49 @@ impl Origin {
 
 pub const REVIEW_PENDING: &str = "install approval pending";
 
+/// Domain separator of a developer release signature (docs/store-releases.md).
+pub const DEVELOPER_MAGIC: &[u8; 8] = b"VDEVSIG1";
+
+/// The SHA-256 a developer's P-256 key signs: the magic, GitHub's numeric
+/// repository ID and the release file's published SHA-256. Binding the
+/// repository keeps one app's signed file from becoming another app's.
+pub fn developer_message(repo: u64, artifact: &[u8; 32]) -> [u8; 32] {
+    let mut m = [0u8; 48];
+    m[..8].copy_from_slice(DEVELOPER_MAGIC);
+    m[8..16].copy_from_slice(&repo.to_le_bytes());
+    m[16..].copy_from_slice(artifact);
+    super::super::sha256(&m)
+}
+
+/// Check a developer signature (uncompressed P-256 key, DER ECDSA
+/// signature) and return the key's fingerprint, SHA-256 of its 65 bytes.
+/// `verify` is the ECDSA check; the host tests replace it.
+pub fn developer_key(
+    key: &[u8; 65],
+    sig: &[u8],
+    repo: u64,
+    artifact: &[u8; 32],
+    verify: impl FnOnce(&[u8; 65], &[u8; 32], &[u8]) -> bool,
+) -> Result<[u8; 32], &'static str> {
+    if key[0] != 4 || sig.is_empty() || sig.len() > 72 || !verify(key, &developer_message(repo, artifact), sig) {
+        return Err("invalid developer signature");
+    }
+    Ok(super::super::sha256(key))
+}
+
+/// Trust on first use. The first signed install records its key; every
+/// later update must carry a valid signature by the same key. An unsigned
+/// app may become signed. Changing keys means removing the app first.
+pub(super) fn check_developer(old: [u8; 32], new: [u8; 32]) -> Result<(), &'static str> {
+    if old == [0; 32] || old == new {
+        Ok(())
+    } else if new == [0; 32] {
+        Err("update is not signed by the app's developer")
+    } else {
+        Err("different developer key, remove first")
+    }
+}
+
 /// Never serialized. A retry must present the same artifact, verified bundle,
 /// title and origin against the same sealed directory. A Display answer is
 /// consumed once, including if the subsequent commit fails.
@@ -127,6 +170,7 @@ impl Store {
             return Ok(());
         };
         old.origin.check_update(e.origin)?;
+        check_developer(old.developer, e.developer)?;
         // Protected upgrades already require the stronger trusted migration
         // question, with the same manifest delta. Packages have no app data.
         if e.protected.is_some() || e.package {
@@ -201,6 +245,7 @@ impl Store {
         owner: u64,
         repo: u64,
         artifact: [u8; 32],
+        developer: [u8; 32],
         time: u32,
     ) -> Result<(), &'static str> {
         if owner == 0 || repo == 0 || artifact == [0; 32] {
@@ -215,7 +260,7 @@ impl Store {
             &[],
             time,
             Some(expected),
-            super::BundleSource::Github { owner, repo, artifact },
+            super::BundleSource::Github { owner, repo, artifact, developer },
         )
         .map(|_| ())
     }

@@ -4465,10 +4465,7 @@ impl Runtime {
             (d.len() <= super::appstore::MAX_VERDICTS).then(|| d.to_vec())
         }).flatten().ok_or("missing verdicts")?;
         self.store.accept_verdicts(&mut super::data::AppWindow, &bytes, &signature, |body, sig| {
-            unsafe extern "C" {
-                fn sentinel_p256_verify(key: *const u8, hash: *const u8, sig: *const u8, sig_len: usize) -> i32;
-            }
-            unsafe { sentinel_p256_verify(key.as_ptr(), super::sha256(body).as_ptr(), sig.as_ptr(), sig.len()) == 1 }
+            p256_verify(&key, &super::sha256(body), sig)
         })
     }
 
@@ -4519,12 +4516,14 @@ impl Runtime {
                 let (Some(name), Some(len), Some(digest), Some(publisher), Some(repository), Some(release),
                      Some(version), Some(commit), Some(slots)) = (words.next(), words.next(), words.next(), words.next(), words.next(),
                         words.next(), words.next(), words.next(), words.next()) else { return Err("bad arguments"); };
-                if words.next().is_some() || !self.can_install_name(name) { return Err("invalid app details"); }
+                if !self.can_install_name(name) { return Err("invalid app details"); }
                 let total_len = len.parse::<u32>().map_err(|_| "invalid length")?;
                 let digest = super::appstore::parse_hex32(digest).ok_or("bad download digest")?;
                 let provenance = super::appstore::Provenance::parse(publisher, repository, release, version, commit, digest, slots)
                     .ok_or("invalid protected release details")?;
-                let candidate = self.store.prepare_release(self.fs.local(), &mut super::data::AppWindow, name, total_len, provenance)?;
+                let (new, developer) = install_flags(words, provenance.repository, &digest)?;
+                if new { return Err("bad arguments"); }
+                let candidate = self.store.prepare_release(self.fs.local(), &mut super::data::AppWindow, name, total_len, provenance, developer)?;
                 self.protected_release_consent(i, &candidate)?;
                 self.reap_protected_owner(name);
                 self.store.commit_release(self.fs.local_mut(), &mut super::data::AppWindow, candidate, now)?;
@@ -4549,10 +4548,11 @@ impl Runtime {
                     (words.next(), words.next(), words.next(), words.next(), words.next(), words.next())
                     else { return Err("bad arguments"); };
                 self.check_install_name(name, super::appstore::NEW_NAME)?;
-                match (words.next(), words.next()) {
-                    (Some("new"), None) if self.store.entries.iter().any(|e| e.name == name) => return Err("remove existing version first"),
-                    (Some("new") | None, None) => {}
-                    _ => return Err("bad arguments"),
+                let repo = repo.parse().map_err(|_| "invalid repository")?;
+                let asset = super::appstore::parse_hex32(asset).ok_or("bad asset digest")?;
+                let (new, developer) = install_flags(words, repo, &asset)?;
+                if new && self.store.entries.iter().any(|e| e.name == name) {
+                    return Err("remove existing version first");
                 }
                 if self.store.review.as_ref().is_some_and(|r| r.name == name && r.answer.is_none()) {
                     return Err(super::appstore::REVIEW_PENDING);
@@ -4560,8 +4560,7 @@ impl Runtime {
                 self.store.finish_github(self.fs.local_mut(), &mut super::data::AppWindow, name,
                     len.parse().map_err(|_| "invalid length")?,
                     super::appstore::parse_hex32(hash).ok_or("bad bundle digest")?,
-                    owner.parse().map_err(|_| "invalid publisher")?, repo.parse().map_err(|_| "invalid repository")?,
-                    super::appstore::parse_hex32(asset).ok_or("bad asset digest")?, now)?;
+                    owner.parse().map_err(|_| "invalid publisher")?, repo, asset, developer, now)?;
                 self.finish_app_change(name, false);
                 Ok(())
             }
@@ -4608,4 +4607,31 @@ impl Runtime {
             }
         }
     }
+}
+
+fn p256_verify(key: &[u8; 65], hash: &[u8; 32], sig: &[u8]) -> bool {
+    unsafe extern "C" {
+        fn sentinel_p256_verify(key: *const u8, hash: *const u8, sig: *const u8, sig_len: usize) -> i32;
+    }
+    unsafe { sentinel_p256_verify(key.as_ptr(), hash.as_ptr(), sig.as_ptr(), sig.len()) == 1 }
+}
+
+/// Trailing words of a GitHub install: `new` (create only) and
+/// `signed KEY SIG`, the developer's release signature from the Store.
+/// Returns the verified key's fingerprint, or zeros when unsigned.
+fn install_flags(words: &mut core::str::SplitWhitespace<'_>, repo: u64, artifact: &[u8; 32]) -> Result<(bool, [u8; 32]), &'static str> {
+    let (mut new, mut developer) = (false, None);
+    while let Some(word) = words.next() {
+        match word {
+            "new" if !new => new = true,
+            "signed" if developer.is_none() => {
+                let key = words.next().and_then(super::overlay::decode_hex_65).ok_or("invalid developer key")?;
+                let sig = words.next().filter(|s| s.len() <= 144).and_then(super::overlay::decode_hex)
+                    .ok_or("invalid developer signature")?;
+                developer = Some(super::appstore::developer_key(&key, &sig, repo, artifact, p256_verify)?);
+            }
+            _ => return Err("bad arguments"),
+        }
+    }
+    Ok((new, developer.unwrap_or([0; 32])))
 }

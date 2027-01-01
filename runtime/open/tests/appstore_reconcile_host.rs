@@ -373,7 +373,7 @@ fn preview_refuses_a_github_bound_app_before_upload() {
     // Store binds the name after BEGIN but before the first Preview chunk.
     store.push_bundle_chunk(&mut fs, &mut medium, "notes", "Notes", 0, &payload, 1).unwrap();
     let digest = sha256(&payload);
-    store.finish_github(&mut fs, &mut medium, "notes", len, digest, 12, 34, digest, 1).unwrap();
+    store.finish_github(&mut fs, &mut medium, "notes", len, digest, 12, 34, digest, [0; 32], 1).unwrap();
     let reason = "different install origin, remove first";
     assert_eq!(store.push_preview_bundle(&mut fs, &mut medium, "notes", "Notes", 0, &payload, 2, None, len), Err(reason));
     assert_eq!(store.preflight_bundle(&fs, "notes", len), Err(appstore::InstallError::Invalid(reason)));
@@ -550,7 +550,7 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     let body = b"VVT1\x01\0\0\0\0\0\0\0\0\0\0\0";
     store.accept_verdicts(&mut medium, body, b"fixture", |bytes, sig| bytes == body && sig == b"fixture").unwrap();
     let (p1, len1, d1) = stage(&mut store, &mut fs, &mut medium, 1);
-    let initial = store.prepare_release(&fs, &mut medium, "chat", len1, p1).unwrap();
+    let initial = store.prepare_release(&fs, &mut medium, "chat", len1, p1, [0; 32]).unwrap();
     assert!(!initial.requires_migration_approval());
     store.commit_release(&mut fs, &mut medium, initial, 1).unwrap();
     assert_eq!(store.previous_credential("chat", &d1, "account"), None);
@@ -594,14 +594,14 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     assert!(store.writable());
     assert!(store.is_protected("chat"));
     let (p2, len2, d2) = stage(&mut store, &mut fs, &mut medium, 2);
-    let prepared = store.prepare_release(&fs, &mut medium, "chat", len2, p2.clone()).unwrap();
+    let prepared = store.prepare_release(&fs, &mut medium, "chat", len2, p2.clone(), [0; 32]).unwrap();
     assert!(prepared.requires_migration_approval());
     let (p3, len3, _) = stage(&mut store, &mut fs, &mut medium, 3);
     assert!(store.commit_release(&mut fs, &mut medium, prepared, 2).is_err());
-    assert!(store.prepare_release(&fs, &mut medium, "chat", len3, appstore::Provenance { repository: 456, ..p3.clone() }).is_err());
+    assert!(store.prepare_release(&fs, &mut medium, "chat", len3, appstore::Provenance { repository: 456, ..p3.clone() }, [0; 32]).is_err());
     assert!(store.push_bundle_finish_verified(&mut fs, &mut medium, "chat", len3, p3.artifact, 3).is_err());
     let (p2, len2, _) = stage(&mut store, &mut fs, &mut medium, 2);
-    let prepared = store.prepare_release(&fs, &mut medium, "chat", len2, p2.clone()).unwrap();
+    let prepared = store.prepare_release(&fs, &mut medium, "chat", len2, p2.clone(), [0; 32]).unwrap();
     medium.write_budget = Some(2); // New metadata and hash table durable, cut before directory.
     assert!(store.commit_release(&mut fs, &mut medium, prepared, 2).is_err());
     medium.write_budget = None;
@@ -609,7 +609,7 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     let mut store = appstore::Store::load(&mut fs, &mut medium);
     assert_eq!(store.entries[0].protected.as_ref().unwrap().executable, d1);
     let (p2, len2, _) = stage(&mut store, &mut fs, &mut medium, 2);
-    let prepared = store.prepare_release(&fs, &mut medium, "chat", len2, p2.clone()).unwrap();
+    let prepared = store.prepare_release(&fs, &mut medium, "chat", len2, p2.clone(), [0; 32]).unwrap();
     medium.refuse_check = true; // New directory durable, anchor check response lost.
     store.commit_release(&mut fs, &mut medium, prepared, 2).unwrap();
     medium.refuse_check = false;
@@ -629,9 +629,9 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     assert_eq!(store.previous_credential("chat", &d2, "account"), None);
     assert_eq!(store.previous_credential("chat", &d2, "messages"), Some(d1));
     let (p3, len3, _) = stage(&mut store, &mut fs, &mut medium, 3);
-    assert!(store.prepare_release(&fs, &mut medium, "chat", len3, p3.clone()).is_err());
+    assert!(store.prepare_release(&fs, &mut medium, "chat", len3, p3.clone(), [0; 32]).is_err());
     assert!(store.acknowledge_credential(&mut medium, "chat", &d2, "messages"));
-    assert!(store.prepare_release(&fs, &mut medium, "chat", len3, p3).is_ok());
+    assert!(store.prepare_release(&fs, &mut medium, "chat", len3, p3, [0; 32]).is_ok());
     store.abort_bundle_upload("chat");
     assert!(store.remove(&mut fs, &mut medium, "chat").is_err());
     let overlay = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"chat\tChat\n", 0o100644),
@@ -1166,4 +1166,37 @@ fn store_checks_requirements_before_replacing_an_app() {
     let raw = bundle::encode("bin/demo", "caps: camera\nmin-api: 1", &[("bin/demo", 0o755, b"new")]).unwrap();
     store.push_bundle_chunk(&mut fs, &mut medium, "demo", "Demo", 0, &raw, 1).unwrap();
     assert_eq!(store.push_bundle_finish_verified(&mut fs, &mut medium, "demo", raw.len() as u32, sha256(&raw), 1), Err("install approval pending"));
+}
+
+#[test]
+fn a_signed_protected_release_keeps_its_developer_key_through_restart_and_migration() {
+    let mut medium = HostMedium::new(4096);
+    let image = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"", 0o100644)]);
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    let body = b"VVT1\x01\0\0\0\0\0\0\0\0\0\0\0";
+    store.accept_verdicts(&mut medium, body, b"fixture", |bytes, sig| bytes == body && sig == b"fixture").unwrap();
+    let stage = |store: &mut appstore::Store, fs: &mut fs::Fs, medium: &mut HostMedium, version: u32| {
+        let bundle = bundle::encode_with("bin/chat", "caps: net\n", &[("bin/chat", 0o755, &[version as u8; 512])], true).unwrap();
+        assert_eq!(store.push_bundle_chunk(fs, medium, "chat", "Chat", 0, &bundle, 0), Ok(false));
+        (appstore::Provenance { publisher: 456, repository: 123, release: version.into(), version: [0, 0, version],
+            commit: [version as u8; 20], artifact: sha256(&bundle), slots: vec!["account".into()] }, bundle.len() as u32)
+    };
+    let (key, other) = ([7u8; 32], [9u8; 32]);
+    let (p1, len1) = stage(&mut store, &mut fs, &mut medium, 1);
+    let first = store.prepare_release(&fs, &mut medium, "chat", len1, p1, key).unwrap();
+    store.commit_release(&mut fs, &mut medium, first, 1).unwrap();
+    // The fingerprint sits in VPR3 beside the VCR1 record and survives a restart.
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    assert!(store.writable());
+    assert_eq!(store.entries.iter().find(|e| e.name == "chat").unwrap().developer, key);
+    let (p2, len2) = stage(&mut store, &mut fs, &mut medium, 2);
+    assert_eq!(store.prepare_release(&fs, &mut medium, "chat", len2, p2.clone(), [0; 32]).err(),
+        Some("update is not signed by the app's developer"));
+    assert_eq!(store.prepare_release(&fs, &mut medium, "chat", len2, p2.clone(), other).err(),
+        Some("different developer key, remove first"));
+    let next = store.prepare_release(&fs, &mut medium, "chat", len2, p2, key).unwrap();
+    store.commit_release(&mut fs, &mut medium, next, 2).unwrap();
+    assert_eq!(store.entries.iter().find(|e| e.name == "chat").unwrap().developer, key);
 }

@@ -55,7 +55,7 @@ mod install_compatibility;
 mod verdict;
 use verdict::Verdicts;
 pub const MAX_VERDICTS: usize = verdict::MAX;
-pub use install_review::{Origin, Review, REVIEW_PENDING};
+pub use install_review::{developer_key, developer_message, Origin, Review, REVIEW_PENDING};
 
 pub const WINDOW_SECTORS: u32 = 128;
 const DIR_SECTORS: u32 = 4;
@@ -135,6 +135,9 @@ pub struct Entry {
     /// The app's manifest (policy.rs `envelope` or bundle manifest); empty if none.
     pub manifest: String,
     pub protected: Option<Release>,
+    /// SHA-256 of the developer's P-256 release key, recorded by the first
+    /// signed install (zeros: unsigned). GitHub origins only.
+    pub developer: [u8; 32],
 }
 
 // Store and USB send chunks before the final origin is known. Only Preview
@@ -142,7 +145,7 @@ pub struct Entry {
 enum BundleSource {
     Local,
     Preview { len: u32 },
-    Github { owner: u64, repo: u64, artifact: [u8; 32] },
+    Github { owner: u64, repo: u64, artifact: [u8; 32], developer: [u8; 32] },
 }
 
 /// In-flight incremental upload of a VBDL1 bundle (64 KiB chunks from USB/IPC).
@@ -212,6 +215,7 @@ pub struct PreparedRelease {
     total_len: u32,
     predecessor: Option<Release>,
     next: Release,
+    developer: [u8; 32],
     pub additions: String,
 }
 
@@ -440,12 +444,25 @@ fn protection_data(entries: &[Entry], verdicts: &[u8]) -> Vec<u8> {
     out.extend_from_slice(b"VGZ1");
     out.extend_from_slice(&(PROTECTION_MARKER.len() as u32).to_le_bytes());
     out.extend_from_slice(PROTECTION_MARKER);
-    if verdicts.is_empty() {
+    // VPR3 adds developer key fingerprints. It is written only once an app
+    // is signed, so an earlier Runtime then refuses writes, never drops a key.
+    let signed = || entries.iter().filter(|e| e.developer != [0; 32] && matches!(e.origin, Origin::Github { .. }));
+    let keys = signed().count();
+    if verdicts.is_empty() && keys == 0 {
         out.extend_from_slice(PROTECTION_MAGIC);
     } else {
-        out.extend_from_slice(b"VPR2");
+        out.extend_from_slice(if keys == 0 { b"VPR2" } else { b"VPR3" });
         out.extend_from_slice(&(verdicts.len() as u32).to_le_bytes());
         out.extend_from_slice(verdicts);
+        if keys != 0 {
+            out.extend_from_slice(&(keys as u32).to_le_bytes());
+            for e in signed() {
+                let at = out.len();
+                out.resize(at + 24, 0);
+                out[at..at + e.name.len()].copy_from_slice(e.name.as_bytes());
+                out.extend_from_slice(&e.developer);
+            }
+        }
     }
     for e in entries {
         if let Origin::Github { owner, repo } = e.origin {
@@ -476,19 +493,28 @@ fn restore_protection(m: &mut dyn Medium, entries: &mut [Entry], tagged: bool, s
     let sectors = meta.len.div_ceil(512);
     let mut data = Vec::new();
     if !tagged || meta.first < FIRST_DATA || meta.first.saturating_add(sectors) > size
-        || (meta.len as usize) < start || (meta.len as usize) > start + ENTRIES * PROTECTION_RECORD + 4 + verdict::MAX
+        || (meta.len as usize) < start || (meta.len as usize) > start + ENTRIES * (PROTECTION_RECORD + 56) + 8 + verdict::MAX
         || !m.read(meta.first, sectors, &mut data) || data.len() < meta.len as usize { return false; }
     data.truncate(meta.len as usize);
     if super::sha256(&data) != meta.hash || &data[..4] != b"VGZ1"
         || word(&data, 4) as usize != PROTECTION_MARKER.len()
         || &data[8..start - 4] != PROTECTION_MARKER { return false; }
-    let records = if &data[start - 4..start] == b"VPR2" && data.len() >= start + 4 {
+    let mut keys: &[u8] = &[];
+    let magic = &data[start - 4..start];
+    let records = if (magic == b"VPR2" || magic == b"VPR3") && data.len() >= start + 4 {
         let len = word(&data, start) as usize;
         if len > verdict::MAX || data.len() < start + 4 + len { return false; }
         let bytes = &data[start+4..start+4+len];
-        if Verdicts::parse(bytes).is_none() { return false; }
+        if (magic == b"VPR2" || len != 0) && Verdicts::parse(bytes).is_none() { return false; }
         verdicts.extend_from_slice(bytes);
-        &data[start+4+len..]
+        let mut rest = &data[start+4+len..];
+        if magic == b"VPR3" {
+            let count = if rest.len() >= 4 { word(rest, 0) as usize } else { 0 };
+            if count == 0 || count > ENTRIES || rest.len() < 4 + count * 56 { return false; }
+            keys = &rest[4..4 + count * 56];
+            rest = &rest[4 + count * 56..];
+        }
+        rest
     } else if &data[start - 4..start] == PROTECTION_MAGIC && data.len() > start {
         &data[start..]
     } else { return false };
@@ -510,6 +536,12 @@ fn restore_protection(m: &mut dyn Medium, entries: &mut [Entry], tagged: bool, s
             e.artifact = release.provenance.artifact;
             e.protected = Some(release);
         }
+    }
+    for row in keys.chunks_exact(56) {
+        let name = text(&row[..24]);
+        let Some(e) = entries.iter_mut().find(|e| e.name == name && matches!(e.origin, Origin::Github { .. })) else { return false; };
+        if e.developer != [0; 32] || row[24..] == [0; 32] { return false; }
+        e.developer.copy_from_slice(&row[24..]);
     }
     true
 }
@@ -1330,7 +1362,7 @@ impl Store {
             Some(_) if data.len() >= seal_end => super::sha256(&data[..seal_end]),
             _ => whole,
         };
-        let entry = Entry { name: String::from(name), title, first, len: bytes as u32, crc, time, hash, package, bundle, entrypoint, manifest, protected: None, origin: Origin::Local, artifact: whole };
+        let entry = Entry { name: String::from(name), title, first, len: bytes as u32, crc, time, hash, package, bundle, entrypoint, manifest, protected: None, origin: Origin::Local, artifact: whole, developer: [0; 32] };
         self.upsert_entry(m, entry, whole)?;
         self.drop_pending(name);
         if let Some(meta) = bundle_meta {
@@ -1406,7 +1438,7 @@ impl Store {
         if !m.flush() {
             return Err("write failed");
         }
-        self.finish_bundle_install(fs, m, name, clean_title(title), first, total_len, !crc, time, sha.clone().finish(), &meta_prefix, None, Origin::Local, sha.finish())?;
+        self.finish_bundle_install(fs, m, name, clean_title(title), first, total_len, !crc, time, sha.clone().finish(), &meta_prefix, None, Origin::Local, sha.finish(), [0; 32])?;
         Ok(total_len as usize)
     }
 
@@ -1446,7 +1478,7 @@ impl Store {
     /// presenting the protected-release prompt. The uploader's claimed program
     /// digest is never trusted. The caller supplies only audited provenance.
     pub fn prepare_release(&self, fs: &Fs, m: &mut dyn Medium, name: &str, total_len: u32,
-                           provenance: Provenance) -> Result<PreparedRelease, &'static str> {
+                           provenance: Provenance, developer: [u8; 32]) -> Result<PreparedRelease, &'static str> {
         if self.write_blocked { return Err("app directory unavailable or incompatible; retry after restart"); }
         let u = self.upload.as_ref().ok_or("no active bundle upload")?;
         if u.preview || !provenance.valid() || u.name != name || u.written != u.total_len
@@ -1478,7 +1510,10 @@ impl Store {
         }
         let (digest, _) = hash_extent(m, start, executable.len).ok_or("cannot measure executable")?;
         let predecessor = match self.entries.iter().find(|e| e.name == name) {
-            Some(entry) => Some(entry.protected.clone().ok_or("existing install lacks protected provenance")?),
+            Some(entry) => {
+                install_review::check_developer(entry.developer, developer)?;
+                Some(entry.protected.clone().ok_or("existing install lacks protected provenance")?)
+            }
             None => None,
         };
         let next = match &predecessor {
@@ -1486,7 +1521,7 @@ impl Store {
             None => Release::initial(provenance, digest),
         }.ok_or("protected release did not advance")?;
         Ok(PreparedRelease { name: name.into(), generation: self.generation, first: u.first,
-                             total_len, predecessor, next, additions: self.additions(name, &meta.manifest) })
+                             total_len, predecessor, next, developer, additions: self.additions(name, &meta.manifest) })
     }
 
     /// Called only by the trusted-provenance installer after the bound user
@@ -1494,11 +1529,12 @@ impl Store {
     /// changed while the prompt was open. All state is committed together.
     pub fn commit_release(&mut self, fs: &mut Fs, m: &mut dyn Medium,
                           prepared: PreparedRelease, time: u32) -> Result<(), &'static str> {
-        let current = self.prepare_release(fs, m, &prepared.name, prepared.total_len, prepared.next.provenance.clone())?;
+        let current = self.prepare_release(fs, m, &prepared.name, prepared.total_len, prepared.next.provenance.clone(), prepared.developer)?;
         if current != prepared { return Err("protected release changed"); }
         let u = self.upload.take().ok_or("no active bundle upload")?;
         self.finish_bundle_install(fs, m, &u.name, u.title, u.first, u.total_len,
-            !u.crc, time, u.sha.finish(), &u.meta_prefix, Some(prepared.next.clone()), Origin::from_release(&prepared.next), prepared.next.provenance.artifact)
+            !u.crc, time, u.sha.finish(), &u.meta_prefix, Some(prepared.next.clone()), Origin::from_release(&prepared.next), prepared.next.provenance.artifact,
+            prepared.developer)
     }
 
     pub fn permits_credential(&self, owner: &str, executable: &[u8; 32], slot: &str) -> bool {
@@ -1583,12 +1619,12 @@ impl Store {
                 return Err("download changed");
             }
             let u = self.upload.take().unwrap();
-            let (origin, artifact) = match source {
-                BundleSource::Github { owner, repo, artifact } => (Origin::Github { owner, repo }, artifact),
-                BundleSource::Local | BundleSource::Preview { .. } => (Origin::Local, whole),
+            let (origin, artifact, developer) = match source {
+                BundleSource::Github { owner, repo, artifact, developer } => (Origin::Github { owner, repo }, artifact, developer),
+                BundleSource::Local | BundleSource::Preview { .. } => (Origin::Local, whole, [0; 32]),
             };
             let result = self.finish_bundle_install(fs, m, &u.name, u.title.clone(), u.first, u.total_len, !u.crc,
-                time, whole, &u.meta_prefix, None, origin, artifact);
+                time, whole, &u.meta_prefix, None, origin, artifact, developer);
             if result == Err(REVIEW_PENDING) { self.upload = Some(u); }
             result?;
             return Ok(true);
@@ -1836,6 +1872,7 @@ impl Store {
         protected: Option<Release>,
         origin: Origin,
         artifact: [u8; 32],
+        developer: [u8; 32],
     ) -> Result<(), &'static str> {
         let meta = super::bundle::parse_metadata(meta_prefix)?;
         if origin != Origin::Local && Self::support_bundle_name(name) { return Err("reserved system name"); }
@@ -1866,7 +1903,7 @@ impl Store {
             bundle: true,
             entrypoint: meta.entrypoint.clone(),
             manifest: meta.manifest.clone(),
-            protected, origin, artifact,
+            protected, origin, artifact, developer,
         };
         self.upsert_entry(m, entry, whole)?;
         self.drop_pending(name);
