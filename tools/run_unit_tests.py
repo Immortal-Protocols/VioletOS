@@ -2001,7 +2001,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
             "AgentIsolation", "BuildPlace", "UnifiedChatStore", "ChatDatabase", "TaskLifecycle",
             "AppLanguagePolicy", "BuildCardSource", "ProjectCatalog", "ProjectHistory", "ProjectCoordinator",
             "ProjectSourceRestore", "ProjectFileWriter", "BuildCardHistory", "MacLocalChat",
-            "PreviewToolBuildRecovery", "PromotionService")), ts / "PreviewToolBuildRecoveryHost.swift"],
+            "PreviewToolBuildRecovery", "PromotionService", "SavedAppRetry")), ts / "PreviewToolBuildRecoveryHost.swift"],
         REPO / "build/tests/companion-app-model/preview-recovery", priority=8)
     add_swift_test(
         dag, cas, "EmulatorFramebufferHost",

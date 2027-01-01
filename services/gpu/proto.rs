@@ -32,6 +32,10 @@ pub const OP_3D_GET_STATS: u32 = 0x2a;
 pub const OP_VK_PLAY: u32 = 0x2b;
 #[cfg(fogona_vulkan)]
 pub const OP_VK_LOAD_PROGRAM: u32 = 0x2c;
+/// Open Runtime only. Stage one approved P-256 point for the immediately
+/// following load on this client and target. Never an application ioctl.
+#[cfg(fogona_vulkan)]
+pub const OP_VK_PAIR_KEY: u32 = 0x31;
 #[cfg(fogona_vulkan)]
 pub const OP_VK_MESH_DATA: u32 = 0x2d;
 /// Collect a mesh draw submitted with `VK_PLAY_ASYNC` (Open Runtime only).

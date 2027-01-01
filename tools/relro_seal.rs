@@ -111,6 +111,65 @@ mod start64 {
     static SEAL: unsafe extern "C" fn() = seal;
 }
 
+// `violet_start`: the entry of the apps linked with `--pack-dyn-relocs=relr` (tools/build_initfs.py
+// `cargo_build_env`). It adds the load address to the pointers in DT_RELR, as musl 1.2.4 and later do in
+// rcrt1.o, then goes on to musl's own `_start`, which applies DT_RELA and knows nothing of DT_RELR in the
+// 1.2.3 the apps' Rust brings. Only x1 to x8 are used and the stack is untouched. .dynamic is still
+// writable here: the seal below comes later.
+//
+// The table: an even word is the address of a pointer; an odd one is a bitmap of the 63 words after the
+// last one covered. (An image starts at address 0, so `__ehdr_start` is the load address.)
+#[cfg(all(target_os = "linux", target_arch = "aarch64", target_pointer_width = "64"))]
+core::arch::global_asm!(
+    ".section .text.violet_start,\"ax\",%progbits",
+    ".hidden _DYNAMIC",
+    ".hidden __ehdr_start",
+    ".global violet_start",
+    ".type violet_start,%function",
+    "violet_start:",
+    "adrp x1, _DYNAMIC",
+    "add x1, x1, :lo12:_DYNAMIC",
+    "adrp x2, __ehdr_start",
+    "add x2, x2, :lo12:__ehdr_start",
+    "mov x3, #0",
+    "mov x4, #0",
+    "1: ldp x5, x6, [x1], #16",
+    "cbz x5, 2f",
+    "cmp x5, #36", // DT_RELR
+    "csel x3, x6, x3, eq",
+    "cmp x5, #35", // DT_RELRSZ
+    "b.ne 1b",
+    "mov x4, x6",
+    "str xzr, [x1, #-8]", // done here: a newer rcrt1.o finds nothing left to do
+    "b 1b",
+    "2: add x3, x3, x2",
+    "add x4, x4, x3",
+    "mov x6, x2",
+    "3: cmp x3, x4",
+    "b.hs 7f",
+    "ldr x5, [x3], #8",
+    "tbnz x5, #0, 4f",
+    "add x6, x2, x5",
+    "ldr x7, [x6]",
+    "add x7, x7, x2",
+    "str x7, [x6], #8",
+    "b 3b",
+    "4: mov x8, x6",
+    "5: lsr x5, x5, #1",
+    "cbz x5, 6f",
+    "tbz x5, #0, 8f",
+    "ldr x7, [x8]",
+    "add x7, x7, x2",
+    "str x7, [x8]",
+    "8: add x8, x8, #8",
+    "b 5b",
+    "6: add x6, x6, #504",
+    "b 3b",
+    "7: b _start",
+    ".size violet_start, . - violet_start",
+    ".previous",
+);
+
 #[cfg(all(target_os = "linux", target_arch = "arm"))]
 mod start {
     extern "C" {

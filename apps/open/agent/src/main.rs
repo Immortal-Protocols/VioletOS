@@ -1292,6 +1292,15 @@ impl Agent {
         let t = v["t"].as_str().unwrap_or("");
         let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
         match t {
+            "game_key" if self.session.is_some() => {
+                if let (Some(pair), Some(point)) = (self.saved.screenshot_pairing(), v["point"].as_str()) {
+                    if point.len() == 130 && point.starts_with("04") && point.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        if violet::sys(&format!("game-trust offer {pair} {point}")) == "ok" {
+                            self.send_json(json!({"t": "game_key_received", "point": point}));
+                        }
+                    }
+                }
+            }
             "publisher_proof_request" if self.session.is_some() => {
                 if let Some(id) = v["id"].as_str().filter(|id| id.len() == 36) {
                     self.send_json(json!({"t":"publisher_proof","id":id,"proof":publisher::proof(&v)}));
@@ -1886,6 +1895,7 @@ impl Agent {
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         let _ = violet::sys("app-api disconnect");
         violet::sys("screen-access forget");
+        violet::sys("game-trust forget");
         self.invitation = None;
         self.composer = faceplate::Composer::new();
         self.forget_mac_offers();

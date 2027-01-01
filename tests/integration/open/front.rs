@@ -1096,6 +1096,8 @@ impl Runtime {
                 }
                 self.sys_ui_tree()
             }
+            #[cfg(fogona_vulkan)]
+            "game-trust" => self.game_trust_command(words),
             "screen-access" => {
                 let app = self.apps[i].as_ref().unwrap();
                 let image = !app.new_hash && !self.fs.from_layer(&app.path);

@@ -35,6 +35,8 @@ mod usb_serial;
 #[cfg(usb_coherent_shot)]
 mod usb_shot_frame;
 pub mod gpu;
+#[cfg(fogona_vulkan)]
+mod game_trust;
 /// Open apps' PCM streams mixed into Audio's ring.
 pub mod pcmmix;
 pub mod flip;
@@ -575,6 +577,8 @@ impl Runtime {
             usb_install_ns: 0,
             tx_stats: (0..net::SLOTS).map(|_| None).collect(),
             last_sentinel: 0,
+            #[cfg(fogona_vulkan)]
+            game_trust: game_trust::Trust::default(),
             screen_access: snapshot::ScreenAccess::default(),
             app_api: app_api::Api::default(),
             agent_paired_cache: core::cell::Cell::new(None),
@@ -2889,6 +2893,11 @@ impl Runtime {
                 app_motion::report_time(prev, now, k, n).max(last_t)
             };
             last_t = t_ns;
+            #[cfg(fogona_vulkan)]
+            if down {
+                self.game_trust.local_touch = self.foreground.and_then(|i| self.apps[i].as_ref())
+                    .filter(|a| a.path == wifi::SETTINGS_APP).map(|a| (a.pid, now));
+            }
             self.touch_with_slot(x, y, down, slot, mt.is_none(), t_ns);
         }
         if let Some((slots, m)) = mt {

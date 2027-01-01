@@ -74,6 +74,20 @@ extension PreviewToolBuild {
         return id
     }
 
+    // Persisted timestamps can round on a SQLite round trip. Retry and
+    // confirmation must both match the original waiting task and its build.
+    static func waitingForOffer(_ key: PromotionService.InstallEvidence.Identity, card value: ChatFile.Card,
+                                artifactPath: String) -> Bool {
+        guard value.id == key.card, value.name == key.package, !value.system, value.handset == .sent,
+              let path = value.built,
+              URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path == artifactPath,
+              let tasks = value.tasks,
+              let task = tasks.first(where: { $0.kind == .install && $0.target == key.phone }) else { return false }
+        return task.attemptID == key.attempt && task.status == .waiting && task.owner == key.owner &&
+            task.projectID == key.project && task.revision == key.revision && task.dependency != nil &&
+            (task.dependencyAttemptID ?? task.attemptID) == key.card && task.canStart(after: tasks)
+    }
+
     /// A sent card is neither a failed transfer nor an installation. Require
     /// the exact staged attempt, its checked dependency and the current receipt.
     static func recordAcceptedOffer(_ confirmation: PromotionService.AppInstallConfirmation,
@@ -82,19 +96,9 @@ extension PreviewToolBuild {
         guard let key = confirmation.chatOffer, key.owner == current.id,
               key.phone == confirmation.phoneKey, !["", "unknown", "preview"].contains(key.phone),
               key.package == confirmation.name else { return false }
-        // Persisted timestamps can round on a SQLite round trip. Compare the
-        // attempt identities and dependencies of both copies, not timestamps.
-        func waiting(_ value: ChatFile.Card) -> Bool {
-            guard value.id == key.card, value.name == key.package, !value.system, value.handset == .sent,
-                  let path = value.built,
-                  URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path == confirmation.artifactPath,
-                  let tasks = value.tasks,
-                  let task = tasks.first(where: { $0.kind == .install && $0.target == key.phone }) else { return false }
-            return task.attemptID == key.attempt && task.status == .waiting && task.owner == key.owner &&
-                task.projectID == key.project && task.revision == key.revision && task.dependency != nil &&
-                (task.dependencyAttemptID ?? task.attemptID) == key.card && task.canStart(after: tasks)
-        }
-        guard waiting(card), let saved = current.cards.first(where: { $0.id == key.card }), waiting(saved),
+        guard waitingForOffer(key, card: card, artifactPath: confirmation.artifactPath),
+              let saved = current.cards.first(where: { $0.id == key.card }),
+              waitingForOffer(key, card: saved, artifactPath: confirmation.artifactPath),
               let id = UUID(uuidString: key.card),
               let (receipt, project) = history.verifiedReceipt(id: id, support: support, package: key.package),
               receipt.projectID.uuidString == key.project, receipt.checkpoint == key.revision,

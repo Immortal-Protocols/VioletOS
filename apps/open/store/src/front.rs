@@ -1908,21 +1908,23 @@ impl<'a> Front<'a> {
     }
     /// Undo was touched at the top edge: the application is back, with all that was saved in it. True when it is.
     fn taken_back(&mut self) -> bool {
-        let Some(gone) = self.store.deleted.as_ref().filter(|d| d.undo) else { return false };
+        let Some(gone) = self.store.deleted.as_mut().filter(|d| d.undo) else { return false };
         if self.asked_back.elapsed() < Duration::from_millis(200) {
             return false;
         }
         self.asked_back = Instant::now();
-        let said = top::answers();
-        if !said.iter().any(|(key, what)| ask::is_undo(key, what)) {
-            // (pushed up, or over: nobody wants it back)
-            if !said.is_empty() {
-                self.store.deleted = None;
+        if !gone.undo_requested {
+            let said = top::answers();
+            if !said.iter().any(|(key, what)| ask::is_undo(key, what)) {
+                if !said.is_empty() {
+                    self.store.deleted = None;
+                }
+                return false;
             }
-            return false;
+            gone.undo_requested = true;
         }
-        let (id, title) = (gone.id.clone(), gone.title.clone());
-        if crate::github::take_back(&id, gone.receipt.as_ref()) { ask::is_back(&id, &title) } else { ask::too_late() }
+        let Some(restored) = crate::github::take_back(&gone.id, gone.receipt.as_ref()) else { return false };
+        if restored { ask::is_back(&gone.id, &gone.title) } else { ask::too_late() }
         self.store.deleted = None;
         self.closes = None;
         self.store.enter();
@@ -2116,8 +2118,12 @@ fn word_of(el: &El) -> Option<&'static str> {
 pub fn in_short(why: &str) -> &'static str {
     let why = why.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| why.contains(w));
-    if has(&["permission"]) {
+    if has(&["install timed out", "approval timed out", "approval expired", "install permission timed out"]) {
+        "Timed out, retry"
+    } else if has(&["permission"]) {
         "Not allowed"
+    } else if has(&["another install is still in progress"]) {
+        "Install busy, try again"
     } else if has(&["rate limit"]) {
         "Too many downloads, try later"
     } else if has(&["no app storage", "too many", "no space"]) {

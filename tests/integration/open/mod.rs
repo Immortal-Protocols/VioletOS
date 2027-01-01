@@ -348,6 +348,8 @@ pub struct Runtime {
     /// Radio's socket slots and the resolver's table (net.rs keeps them on the phone).
     pub slots: slots::Table,
     pub names: names::Names,
+    #[cfg(fogona_vulkan)]
+    pub(crate) game_trust: game_trust::Trust,
     pub screen_access: snapshot::ScreenAccess,
     pub pipes: loopback::Budget,
     /// device.rs `Shell::places`, and topedge.rs's `said`.
@@ -491,3 +493,7 @@ fn protected_data_erase_requires_durable_sync_and_preserves_other_names() {
         assert_eq!(world.rt.fs.contents(name), Some(&b"fixture"[..]));
     }
 }
+
+#[cfg(fogona_vulkan)]
+#[path = "../../../runtime/open/game_trust.rs"]
+pub mod game_trust;

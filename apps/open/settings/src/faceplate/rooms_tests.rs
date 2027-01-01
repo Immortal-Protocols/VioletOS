@@ -1107,3 +1107,23 @@ fn night_light_from_display() {
     }
     look::wear(look::Settings::default());
 }
+
+#[test]
+fn developer_games_ask_before_enabling_and_revoke_immediately() {
+    let _held = look::hold_worn();
+    calm(false);
+    let token = "ab".repeat(32);
+    let mut st = Status { game_trust: format!("offer {token}"), ..full() };
+    let row = |a: &Act| matches!(a, Act::GameTrust(_));
+    for yes in [false, true] {
+        let mut rooms = at("mac", &st);
+        assert_eq!(tap(&mut rooms, &st, row), None);
+        rest(&mut rooms, &st);
+        assert!(rooms.dialog.is_some());
+        assert_eq!(answer(&mut rooms, &st, yes), yes.then(|| Action::GameTrust(Some(token.clone()))));
+    }
+    st.game_trust = "on".into();
+    let mut rooms = at("mac", &st);
+    assert_eq!(tap(&mut rooms, &st, row), Some(Action::GameTrust(None)));
+    look::wear(look::Settings::default());
+}

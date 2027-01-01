@@ -27,12 +27,25 @@ jobs:
       - id: diff
         name: Compare the proposed merge with its base
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
         run: |
+          # The event base can predate the merge GitHub generated. Depth 2
+          # includes the merge's actual base (first parent) and PR head.
+          parents=$(git rev-list --parents -n 1 HEAD)
+          read -r merge base head extra <<< "$parents"
+          if [[ "$merge" != "$GITHUB_SHA" || -z "$base" || -z "$head" ||
+                "$head" != "$PR_HEAD_SHA" || -n "$extra" ]]; then
+            echo "::error::Expected the workflow merge commit with the PR head as its second parent."
+            exit 1
+          fi
+          git cat-file -e "$base^{commit}"
+          git cat-file -e "$head^{commit}"
+
           # Compare both sides of renames, including moves out of scope.
           # Use local Git so the API's changed-file limit cannot truncate the list.
           rc=0
-          git diff --quiet --no-renames "$BASE_SHA" HEAD -- \
+          git diff --quiet --no-renames "$base" "$merge" -- \
             runtime/ tests/formal/ image/packages/build.py \
             system/compositor/{gate,scene,trusted}.rs \
             system/procmgr/{frames,proto}.rs system/sentinel/{common,decide}.rs \
