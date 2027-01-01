@@ -76,6 +76,35 @@ gh release create v1.0.0 --verify-tag --repo OWNER/REPO \
   --notes "Built with VioletOS $(git rev-parse HEAD)"
 ```
 
+### Sign your releases
+
+**Sign each release file with your own key, so only you can publish updates
+of your app.** Without a signature, whoever controls your GitHub account or
+repository can push an update. With one, a phone that installed a signed
+release refuses any later release that is unsigned or signed by another key.
+
+Make one key per app and keep it off GitHub, for example in your password
+manager. Losing it means users must remove and reinstall the app (and lose
+its data) to take releases signed with a new key.
+
+```sh
+python3 tools/store_sign.py keygen ~/.violet/demo-release.pem
+python3 tools/store_sign.py sign ~/.violet/demo-release.pem \
+  ../demo-release/demo-violet-aarch64.elf --repo OWNER/REPO
+```
+
+`sign` writes `demo-violet-aarch64.elf.vsig` beside the file. Upload it in
+the same release, with the same name plus `.vsig`, for every release file
+(ELF or VBDL) you publish. Signing leaves the release file unchanged, so a
+Docker-reproduced release still matches byte for byte. Check a download with
+`python3 tools/store_sign.py verify FILE --repo OWNER/REPO`.
+
+The key is ECDSA P-256. The signature covers
+SHA-256(`VDEVSIG1` ‖ GitHub's numeric repository ID, 8 bytes little-endian ‖
+SHA-256 of the file), so it cannot be moved to another repository or file.
+`FILE.vsig` is one line: `VDEVSIG1`, the 65-byte uncompressed public key and
+the DER signature, in lowercase hex, separated by spaces.
+
 ### Independently reproduce a release
 
 Read the release `violet-build.json` fingerprint, then check out the matching
@@ -247,6 +276,25 @@ the last installation performed by Store. The Store makes a GitHub release and
 source association visible. This is integrity and provenance metadata from the
 publisher, rather than a proof that a compiled binary was reproducibly built from
 its tagged source or independently reviewed.
+
+### Developer signatures
+
+The Store passes a release's `FILE.vsig` to the Open Runtime, which checks
+the signature against the repository ID and the file's published SHA-256.
+The first signed install records the key's fingerprint with the app's
+GitHub origin. After that, every update, including protected credential
+releases, must be signed by the same key. An unsigned update or one signed
+by another key is refused with the installed copy and its data kept. To
+change keys, remove the app first. An unsigned app can become signed by
+any update; from then on it stays signed. Unsigned apps install and update
+as before. A `.vsig` that is present but unusable stops the install rather
+than falling back to unsigned.
+
+The fingerprints are stored in the protected release records as a `VPR3`
+section, written only once an app is signed. An older Runtime that meets it
+refuses app writes instead of silently forgetting a key, as it does for
+other records it cannot read. USB, Agent and Preview installs have a local
+origin and no developer signature.
 
 ## Apps that require a fresh install
 
