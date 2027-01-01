@@ -2565,7 +2565,7 @@ impl Runtime {
         let mut words = cmd.words();
         if cmd.verb == "twin-apps" && words.next() == Some("read") {
             // (a gap: this one answer is not asked of `ui_may`, as every `twin-apps` in `system` is; the capability and the image's installer are all it asks)
-            if self.sys_refused(i, &cmd).is_some() || !self.is_image_installer(i) {
+            if self.sys_refused(i, &cmd).is_err() || !self.is_image_installer(i) {
                 return b"ERR\n".to_vec();
             }
             let (Some(name), Some(off_s), Some(len_s), None) = (words.next(), words.next(), words.next(), words.next()) else {
@@ -2603,11 +2603,12 @@ impl Runtime {
         // The line's words, split here and nowhere after: the rules and the arms below read the same ones (sysui.rs `Command`).
         let Some(cmd) = super::sysui::Command::parse(line) else { return String::from(super::sysui::NO_WORD) };
         // The capability each command needs (policy.rs `sys_cap`).
-        if let Some(refused) = self.sys_refused(i, &cmd) {
-            return refused;
-        }
+        let sys = match self.sys_refused(i, &cmd) {
+            Ok(sys) => sys,
+            Err(refused) => return refused,
+        };
         // Who may give it, in front or not, locked or not (trusted_ui.rs, sysui.rs `may`).
-        let permit = match self.ui_may(i, &cmd) {
+        let permit = match self.ui_may(i, &cmd, sys) {
             Ok(permit) => permit,
             Err(refused) => return String::from(refused),
         };
@@ -2972,15 +2973,12 @@ impl Runtime {
             }
             // My Violet, on the page of an app somebody put here: how much that keeps in its files. (For the same ones as the next, and for the same reason.)
             #[cfg(not(small_catalog))]
-            Some("storage") if words.clone().count() == 1 => self.sys_keeps(i, words.next().unwrap_or("")),
+            Some("storage") if words.clone().count() == 1 => self.sys_keeps(words.next().unwrap_or(""), &permit),
             // Settings › Storage: how much there is and how much of it is free, in bytes. The installed apps have a place of
             // their own, everything the apps keep is in /data, and the system has its two slots. Not every app's to ask: what
-            // is free now says what the others write.
+            // is free now says what the others write: who holds `system` or `phone-data` (sysui.rs `may`, which gave the permit).
             #[cfg(not(small_catalog))]
             Some("storage") if words.next().is_none() => {
-                if !self.holds(i, Cap::System) && !self.holds(i, Cap::PhoneData) {
-                    return String::from("error not allowed (needs phone-data)\n");
-                }
                 let ((apps, apps_free), Some((files, files_free))) = (self.store.room(), super::data::room()) else {
                     return String::from("error unavailable\n");
                 };
@@ -4296,13 +4294,11 @@ impl Runtime {
         })
     }
     /// "storage NAME": how much an app that somebody put here keeps in its
-    /// files, in bytes (manifest.rs `keeps`).
+    /// files, in bytes (manifest.rs `keeps`). For who holds `system` or
+    /// `phone-data`: sysui.rs `may` asked, and the permit is its yes.
     #[cfg(not(small_catalog))]
     #[inline(never)]
-    fn sys_keeps(&self, i: usize, name: &str) -> String {
-        if !self.holds(i, Cap::System) && !self.holds(i, Cap::PhoneData) {
-            return String::from("error not allowed (needs phone-data)\n");
-        }
+    fn sys_keeps(&self, name: &str, _: &super::sysui::Permit) -> String {
         if !self.store.entries.iter().any(|e| e.name == name && !e.package) {
             return String::from("error no such app\n");
         }

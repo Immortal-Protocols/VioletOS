@@ -12,42 +12,108 @@
 //!    different style (explicit code words, a bit position, no shared code).
 //!    Where the strict decoder accepts, the shipped one must give the same
 //!    bytes. Where it finds an error every inflater refuses, the shipped one
-//!    must refuse. Where a Huffman table is not a complete prefix code the
-//!    stream is invalid and the shipped answer is only held to the safety
-//!    properties.
+//!    must refuse. Where a Huffman table asks for more code words than a
+//!    prefix code has (over-subscribed), the shipped one must refuse, as
+//!    zlib does. Where a table leaves code words unused, or a block names
+//!    more symbols than RFC 1951 defines, the stream is invalid and the
+//!    shipped answer is only held to the safety properties.
+//!    `gunzip_checked` also checks the CRC-32 of the trailer. A stream
+//!    the strict decoder accepts is accepted by it when the file records
+//!    the CRC-32 of its bytes, and is otherwise refused as a CRC mismatch
+//!    with those same bytes decoded.
+//!    `gunzip` reads no CRC-32. Every call here runs both (`run`): `gunzip`
+//!    accepts what `gunzip_checked` accepts and what it refuses for the
+//!    CRC-32 alone, with the same bytes, and refuses the rest as it does.
 //! 3. Enumerated: every single bit flip, byte value and truncation of two
 //!    real streams (one fixed, one dynamic, made by zlib level 9), every
 //!    length code against every distance code through an encoder written
 //!    here, and every FLAGS byte of the gzip header.
 //!
-//! Safety properties checked on every call: an accepted input returns the
-//! size of the trailer, that size fits the buffer, and no byte past it is
-//! written.
+//! Safety properties checked on every call, of both functions: an accepted
+//! input returns the size of the trailer, that size fits the buffer, and no
+//! byte past it is written. Of `gunzip_checked` also: the accepted bytes
+//! have the CRC-32 of the trailer.
 
 use std::sync::OnceLock;
-use violetos_formal::inflate::{gunzip, gzip_size};
+use violetos_formal::inflate::{gunzip, gunzip_checked, gzip_size};
 
 const MARK: u8 = 0xa5;
 
-/// Run the shipped decoder on `file` with a buffer of `cap` bytes and check
-/// the safety properties. Returns the decoded bytes.
-fn shipped(file: &[u8], cap: usize) -> Result<Vec<u8>, &'static str> {
+/// Run the shipped decoders on `file` with a buffer of `cap` bytes and check
+/// the safety properties. Returns the answer of `gunzip_checked` and the
+/// buffer as it left it (a refusal leaves what was decoded before it).
+/// `gunzip`, which reads no CRC-32, is run beside it on a buffer of its own
+/// and held to the same answer and the same bytes, except that it accepts
+/// what `gunzip_checked` refuses for the CRC-32 alone.
+fn run(file: &[u8], cap: usize) -> (Result<usize, &'static str>, Vec<u8>) {
     // Four spare marked bytes follow the buffer handed over.
     let mut dest = vec![MARK; cap + 4];
-    let n = gunzip(file, &mut dest[..cap])?;
-    assert_eq!(Some(n), gzip_size(file), "accepted size is the trailer's");
-    assert!(n <= cap, "accepted size fits the buffer");
-    assert!(dest[n..].iter().all(|&b| b == MARK), "nothing is written past the size");
-    dest.truncate(n);
+    let r = gunzip_checked(file, &mut dest[..cap]);
+    assert!(dest[cap..].iter().all(|&b| b == MARK), "nothing is written past the buffer");
+    if let Ok(n) = r {
+        assert_eq!(Some(n), gzip_size(file), "accepted size is the trailer's");
+        assert!(n <= cap, "accepted size fits the buffer");
+        assert!(dest[n..].iter().all(|&b| b == MARK), "nothing is written past the size");
+        assert_eq!(crc32(&dest[..n]), crc_field(file), "accepted bytes have the trailer's CRC-32");
+    }
+    let mut plain = vec![MARK; cap + 4];
+    let unchecked = gunzip(file, &mut plain[..cap]);
+    assert_eq!(plain, dest, "gunzip and gunzip_checked leave the same bytes, file {:02x?}", file);
+    if r == Err("gzip CRC mismatch") {
+        // The only difference: the size is the trailer's and the CRC-32 is not, and gunzip takes the file.
+        let n = unchecked.expect("gunzip reads no CRC-32");
+        assert_eq!(Some(n), gzip_size(file), "accepted size is the trailer's");
+        assert!(n <= cap, "accepted size fits the buffer");
+        assert!(plain[n..].iter().all(|&b| b == MARK), "nothing is written past the size");
+        assert_ne!(crc32(&plain[..n]), crc_field(file), "refused for the CRC-32 with the CRC-32 right");
+    } else {
+        assert_eq!(unchecked, r, "gunzip answers as gunzip_checked, file {:02x?}", file);
+    }
+    (r, dest)
+}
+
+/// The same, as the decoded bytes of an accepted file.
+fn shipped(file: &[u8], cap: usize) -> Result<Vec<u8>, &'static str> {
+    let (r, mut dest) = run(file, cap);
+    dest.truncate(r?);
     Ok(dest)
 }
 
-/// A gzip file with no optional fields around a DEFLATE body.
+/// CRC-32 of RFC 1952, a bit at a time. The shipped one goes four bits at a
+/// time through a table.
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in data {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// The CRC-32 a file of 18 bytes or more records.
+fn crc_field(file: &[u8]) -> u32 {
+    u32::from_le_bytes(file[file.len() - 8..file.len() - 4].try_into().unwrap())
+}
+
+/// A gzip file with no optional fields around a DEFLATE body, with a CRC
+/// field of zero. Few bodies decode to bytes whose CRC-32 is zero (no bytes
+/// do), so this is for bodies tried blind: `compare` knows what to expect.
 fn gz(body: &[u8], size: u32) -> Vec<u8> {
     let mut f = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
     f.extend_from_slice(body);
     f.extend_from_slice(&[0; 4]);
     f.extend_from_slice(&size.to_le_bytes());
+    f
+}
+
+/// A gzip file with no optional fields around a DEFLATE body that decodes to
+/// `plain`, with the CRC-32 and the size of `plain`.
+fn gz_of(body: &[u8], plain: &[u8]) -> Vec<u8> {
+    let mut f = gz(body, plain.len() as u32);
+    let at = f.len() - 8;
+    f[at..at + 4].copy_from_slice(&crc32(plain).to_le_bytes());
     f
 }
 
@@ -59,9 +125,12 @@ fn gz(body: &[u8], size: u32) -> Vec<u8> {
 enum Bad {
     /// An error every inflater reports.
     Hard,
-    /// A Huffman table that is not a complete prefix code, or more symbols
-    /// than RFC 1951 defines. The stream is invalid. zlib refuses it.
+    /// A Huffman table with code words left unused, or more symbols than
+    /// RFC 1951 defines. The stream is invalid. zlib refuses it.
     Loose,
+    /// A Huffman table that asks for more code words than there are, so it
+    /// is not a prefix code. zlib refuses it, and so must the shipped file.
+    Over,
 }
 
 const LEN_BASE: [usize; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
@@ -232,7 +301,7 @@ fn reference(data: &[u8], cap: usize) -> Result<Vec<u8>, Bad> {
                 }
                 let cl = Code::new(&cl);
                 if cl.shape != Shape::Complete {
-                    return Err(Bad::Loose);
+                    return Err(if cl.shape == Shape::Over { Bad::Over } else { Bad::Loose });
                 }
                 let mut lengths: Vec<u8> = Vec::new();
                 while lengths.len() < hlit + hdist {
@@ -249,6 +318,9 @@ fn reference(data: &[u8], cap: usize) -> Result<Vec<u8>, Bad> {
                 }
                 let lit = Code::new(&lengths[..hlit]);
                 let dist = Code::new(&lengths[hlit..]);
+                if lit.shape == Shape::Over || dist.shape == Shape::Over {
+                    return Err(Bad::Over);
+                }
                 if lit.shape != Shape::Complete || !dist.dist_ok() {
                     return Err(Bad::Loose);
                 }
@@ -267,6 +339,10 @@ struct Tally {
     runs: u64,
     accepted: u64,
     refused: u64,
+    /// Decoded as the reference does, and refused for the CRC-32 alone.
+    wrong_crc: u64,
+    /// Refused for an over-subscribed table.
+    over: u64,
     loose: u64,
     loose_accepted: u64,
 }
@@ -275,6 +351,8 @@ impl Tally {
         self.runs += o.runs;
         self.accepted += o.accepted;
         self.refused += o.refused;
+        self.wrong_crc += o.wrong_crc;
+        self.over += o.over;
         self.loose += o.loose;
         self.loose_accepted += o.loose_accepted;
     }
@@ -284,12 +362,20 @@ impl Tally {
 /// shipped one to the strict one.
 fn compare(file: &[u8], cap: usize, t: &mut Tally) {
     let size = gzip_size(file).unwrap();
-    let got = shipped(file, cap);
+    let (answer, dest) = run(file, cap);
+    let got = answer.map(|n| &dest[..n]);
     t.runs += 1;
     match reference(&file[10..], cap) {
-        Ok(out) if out.len() == size => {
-            assert_eq!(got.as_deref(), Ok(&out[..]), "valid stream, file {:02x?}", file);
+        Ok(out) if out.len() == size && crc32(&out) == crc_field(file) => {
+            assert_eq!(got, Ok(&out[..]), "valid stream, file {:02x?}", file);
             t.accepted += 1;
+        }
+        Ok(out) if out.len() == size => {
+            // Decoded whole and alike (a refusal leaves the bytes), then
+            // refused because the file records another CRC-32.
+            assert_eq!(got, Err("gzip CRC mismatch"), "wrong CRC, file {:02x?}", file);
+            assert_eq!(&dest[..size], &out[..], "wrong CRC, file {:02x?}", file);
+            t.wrong_crc += 1;
         }
         Ok(out) => {
             assert!(got.is_err(), "decodes to {} bytes, trailer says {}, file {:02x?}", out.len(), size, file);
@@ -298,6 +384,10 @@ fn compare(file: &[u8], cap: usize, t: &mut Tally) {
         Err(Bad::Hard) => {
             assert!(got.is_err(), "invalid stream accepted, file {:02x?}", file);
             t.refused += 1;
+        }
+        Err(Bad::Over) => {
+            assert!(got.is_err(), "over-subscribed table accepted, file {:02x?}", file);
+            t.over += 1;
         }
         Err(Bad::Loose) => {
             t.loose += 1;
@@ -344,7 +434,9 @@ fn all_bodies(n: usize, sizes: &[u32]) -> Tally {
 
 /// Every body of 0, 1 and 2 bytes with trailer sizes 0 to 4. The zero CRC
 /// field after the body reads as more DEFLATE bits, so short bodies do reach
-/// complete blocks.
+/// complete blocks. Zero is the CRC-32 of no bytes, so a body that decodes
+/// to nothing is accepted, and one that decodes to bytes is refused for its
+/// CRC-32 once it has decoded as the reference says.
 #[test]
 fn inflate_every_body_up_to_two_bytes_agrees_with_the_reference() {
     let mut t = Tally::default();
@@ -353,7 +445,7 @@ fn inflate_every_body_up_to_two_bytes_agrees_with_the_reference() {
     }
     println!("bodies of 0..=2 bytes: {:?}", t);
     assert_eq!(t.runs, (1 + 256 + 65536) * 5);
-    assert!(t.accepted > 0 && t.refused > 0);
+    assert!(t.accepted > 0 && t.refused > 0 && t.wrong_crc > 0);
 }
 
 /// Every body of 3 bytes (16,777,216) with trailer sizes 0, 1 and 2.
@@ -362,7 +454,7 @@ fn inflate_every_three_byte_body_agrees_with_the_reference() {
     let t = all_bodies(3, &[0, 1, 2]);
     println!("bodies of 3 bytes: {:?}", t);
     assert_eq!(t.runs, (1 << 24) * 3);
-    assert!(t.accepted > 0 && t.refused > 0);
+    assert!(t.accepted > 0 && t.refused > 0 && t.wrong_crc > 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -434,7 +526,7 @@ fn samples() -> [(&'static str, Vec<u8>, Vec<u8>); 2] {
 fn inflate_real_streams_round_trip() {
     for (name, stream, plain) in samples() {
         assert_eq!(stream[0] & 7, if name == "fixed" { 3 } else { 5 }, "{} block type", name);
-        let file = gz(&stream, plain.len() as u32);
+        let file = gz_of(&stream, &plain);
         assert_eq!(shipped(&file, plain.len()).as_deref(), Ok(&plain[..]), "{}", name);
         assert_eq!(shipped(&file, plain.len() + 9).as_deref(), Ok(&plain[..]), "{}", name);
         assert_eq!(reference(&file[10..], plain.len()).as_deref(), Ok(&plain[..]), "{}", name);
@@ -445,11 +537,13 @@ fn inflate_real_streams_round_trip() {
 }
 
 /// Every single bit flip and every other value of every byte of the body and
-/// trailer of the two real streams.
+/// trailer of the two real streams. A changed file is accepted only if it
+/// still decodes to the same bytes (a change to a bit the stream does not
+/// use): the CRC-32 refuses every change that alters what is decoded.
 #[test]
 fn inflate_every_small_change_to_real_streams_agrees_with_the_reference() {
     for (name, stream, plain) in samples() {
-        let file = gz(&stream, plain.len() as u32);
+        let file = gz_of(&stream, &plain);
         let cap = plain.len() + 64;
         let mut t = Tally::default();
         for at in 10..file.len() {
@@ -457,11 +551,16 @@ fn inflate_every_small_change_to_real_streams_agrees_with_the_reference() {
                 let mut f = file.clone();
                 f[at] ^= v;
                 compare(&f, cap, &mut t);
+                if let Ok(out) = shipped(&f, cap) {
+                    assert_eq!(out, plain, "{} stream, byte {} changed by {:#x}: other bytes accepted", name, at, v);
+                }
             }
         }
         println!("{} stream, byte changes: {:?}", name, t);
         assert_eq!(t.runs, (file.len() as u64 - 10) * 255);
-        assert!(t.refused > 0);
+        assert!(t.refused > 0 && t.wrong_crc > 0);
+        // Each change to the recorded CRC-32 is one of them.
+        assert!(t.wrong_crc >= 4 * 255);
     }
 }
 
@@ -469,7 +568,7 @@ fn inflate_every_small_change_to_real_streams_agrees_with_the_reference() {
 #[test]
 fn inflate_every_truncation_of_real_streams_is_refused() {
     for (name, stream, plain) in samples() {
-        let file = gz(&stream, plain.len() as u32);
+        let file = gz_of(&stream, &plain);
         let mut t = Tally::default();
         for cut in 0..file.len() {
             let f = &file[..cut];
@@ -578,7 +677,7 @@ fn inflate_fixed_literals_round_trip() {
                 w.fixed_symbol(u32::from(b));
             }
             w.fixed_symbol(256);
-            let file = gz(&w.out, len as u32);
+            let file = gz_of(&w.out, &plain);
             assert_eq!(shipped(&file, len).as_deref(), Ok(&plain[..]));
             runs += 1;
         }
@@ -597,7 +696,7 @@ fn inflate_fixed_every_literal_round_trips() {
         w.fixed_symbol(u32::from(b));
     }
     w.fixed_symbol(256);
-    assert_eq!(shipped(&gz(&w.out, 256), 256).as_deref(), Ok(&plain[..]));
+    assert_eq!(shipped(&gz_of(&w.out, &plain), 256).as_deref(), Ok(&plain[..]));
 }
 
 /// Every length code (lowest and highest extra bits) against every distance
@@ -630,7 +729,7 @@ fn inflate_fixed_every_length_and_distance_code_round_trips() {
                     for _ in 0..len {
                         plain.push(plain[plain.len() - back]);
                     }
-                    let file = gz(&w.out, plain.len() as u32);
+                    let file = gz_of(&w.out, &plain);
                     assert_eq!(shipped(&file, plain.len()).as_deref(), Ok(&plain[..]), "len {} back {}", len, back);
                     assert!(shipped(&file, plain.len() - 1).is_err(), "len {} back {}", len, back);
                     runs += 1;
@@ -696,7 +795,7 @@ fn with_flags(flags: u8, extra: &[u8], payload: &[u8]) -> (Vec<u8>, usize) {
     let mut w = Writer::default();
     w.stored(true, payload);
     f.extend_from_slice(&w.out);
-    f.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    f.extend_from_slice(&crc32(payload).to_le_bytes());
     f.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     (f, at)
 }
@@ -753,20 +852,19 @@ fn inflate_gzip_wrong_magic_or_method_is_refused() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. A known fault, kept failing.
+// 5. What a damaged or malformed file gets: a refusal.
 // ---------------------------------------------------------------------------
 
 /// A dynamic block whose literal table gives a one bit code to three symbols
 /// (0, 256 and 257). No prefix code has three words of one bit, so the stream
-/// is invalid, and zlib refuses it ("invalid literal/lengths set"). The
-/// shipped decoder never checks a table: it reads 0 as the literal 0 and 1 as
-/// the end of the block, and accepts two bytes. The 12 byte body is
-/// 0d c0 81 00 00 00 00 00 10 ff d5 20.
-/// The same holds for tables with unused code words and for HLIT above 286
-/// or HDIST above 30; the differential tests above count those as "loose".
-// KNOWN FAILURE: FAULT: Huffman::new accepts an over-subscribed code length table.
+/// is invalid, and zlib refuses it ("invalid literal/lengths set"). So does
+/// the shipped decoder, when it builds the table. Before it checked, it read
+/// 0 as the literal 0 and 1 as the end of the block, and accepted two bytes.
+/// The 12 byte body is 0d c0 81 00 00 00 00 00 10 ff d5 20. The file records
+/// the CRC-32 of those two bytes, so the table is the only thing wrong.
+/// Tables with unused code words, and HLIT above 286 or HDIST above 30, are
+/// still not refused; the differential tests above count those as "loose".
 #[test]
-#[should_panic(expected = "over-subscribed table accepted")]
 fn inflate_dynamic_over_subscribed_table_is_refused() {
     let mut w = Writer::default();
     w.bits(1, 1); // BFINAL
@@ -792,35 +890,74 @@ fn inflate_dynamic_over_subscribed_table_is_refused() {
     w.code(0, 1);
     w.code(0, 1);
     w.code(1, 1);
-    let file = gz(&w.out, 2);
-    assert_eq!(reference(&file[10..], 2), Err(Bad::Loose));
-    println!("body {:02x?}", w.out);
-    assert!(shipped(&file, 2).is_err(), "over-subscribed table accepted");
+    let file = gz_of(&w.out, &[0, 0]);
+    assert_eq!(w.out, [0x0d, 0xc0, 0x81, 0, 0, 0, 0, 0, 0x10, 0xff, 0xd5, 0x20]);
+    assert_eq!(reference(&file[10..], 2), Err(Bad::Over));
+    assert_eq!(shipped(&file, 2), Err("bad Huffman code"), "over-subscribed table accepted");
 }
 
-/// CRC-32 of RFC 1952, a bit at a time.
-fn crc32(data: &[u8]) -> u32 {
-    let mut c = !0u32;
-    for &b in data {
-        c ^= u32::from(b);
-        for _ in 0..8 {
-            c = if c & 1 != 0 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 };
+/// Every table of code lengths 0 to 3 for 2 to 6 symbols, as the distance
+/// table of a dynamic block whose other two tables are complete and which
+/// holds no data: refused exactly when the lengths ask for more code words
+/// than there are (Kraft's sum above one), where the reference says the
+/// same. The literal table and the table of code lengths are built by the
+/// same shipped function, and the differential tests reach those.
+#[test]
+fn inflate_every_small_over_subscribed_table_is_refused() {
+    const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let (mut over, mut sound) = (0, 0);
+    for n in 2..=6usize {
+        for v in 0..4usize.pow(n as u32) {
+            let lens: Vec<u8> = (0..n).map(|i| (v / 4usize.pow(i as u32) % 4) as u8).collect();
+            let kraft: u32 = lens.iter().filter(|&&l| l != 0).map(|&l| 8 >> l).sum();
+            // The code lengths 0 to 6 and 18 (a run of zeros) get three bits
+            // each: a complete code, whose words are 0 to 6, then 7 for 18.
+            let mut w = Writer::default();
+            w.bits(1, 1);
+            w.bits(2, 2);
+            w.bits(0, 5); // HLIT = 257
+            w.bits(n as u32 - 1, 5); // HDIST = n
+            w.bits(15, 4); // HCLEN = 19
+            for &o in &ORDER {
+                w.bits(if o <= 6 || o == 18 { 3 } else { 0 }, 3);
+            }
+            w.code(1, 3); // literal 0: length 1
+            w.code(7, 3);
+            w.bits(138 - 11, 7);
+            w.code(7, 3);
+            w.bits(117 - 11, 7); // literals 1 to 255: unused
+            w.code(1, 3); // 256: length 1
+            for &l in &lens {
+                w.code(u32::from(l), 3); // the distance table under test
+            }
+            w.code(1, 1); // the end of the block
+            let file = gz_of(&w.out, &[]);
+            let r = shipped(&file, 0);
+            if kraft > 8 {
+                assert_eq!(reference(&file[10..], 0), Err(Bad::Over), "lengths {:?}", lens);
+                assert_eq!(r, Err("bad Huffman code"), "distance lengths {:?}", lens);
+                over += 1;
+            } else {
+                assert_eq!(r, Ok(vec![]), "distance lengths {:?}", lens);
+                sound += 1;
+            }
         }
     }
-    !c
+    println!("distance tables: {} over-subscribed, {} not", over, sound);
+    assert!(over > 0 && sound > 0);
 }
 
 /// A gzip file records the CRC-32 of its decoded bytes (RFC 1952, 2.3.1) so a
-/// reader can tell a damaged file. The shipped decoder never reads the field:
-/// a file with one payload byte changed, and so the wrong CRC, is accepted
-/// and the changed bytes are returned. The file here is one stored block of
-/// "violet" with the right CRC, then the same file with 'v' made 'w'.
-/// The byte change test above shows the size of it: 16,026 of 35,700 single
-/// byte changes to a real fixed stream are accepted.
-// KNOWN FAILURE: FAULT: gunzip does not check the CRC-32 of the trailer.
+/// reader can tell a damaged file. `gunzip_checked` compares it, and `gunzip`
+/// does not: it is for bytes compared with something else before, and it
+/// takes each damaged file here as it is. The file is one stored block of
+/// "violet" with the right CRC, then the same file with 'v' made 'w', then
+/// with each bit of the recorded CRC changed. The byte change test above
+/// shows the size of it: `gunzip` accepts 16,026 of 35,700 single byte
+/// changes to a real fixed stream, and `gunzip_checked` only those that
+/// decode to the same bytes.
 #[test]
-#[should_panic(expected = "damaged file accepted")]
-fn inflate_gzip_wrong_crc_is_refused() {
+fn inflate_gunzip_checked_refuses_a_wrong_crc_and_gunzip_reads_none() {
     let plain = b"violet";
     let mut w = Writer::default();
     w.stored(true, plain);
@@ -830,12 +967,26 @@ fn inflate_gzip_wrong_crc_is_refused() {
     file.extend_from_slice(&(plain.len() as u32).to_le_bytes());
     assert_eq!(crc32(b"123456789"), 0xcbf4_3926, "the test's CRC is the standard one");
     assert_eq!(shipped(&file, 6).as_deref(), Ok(&plain[..]));
+    let good = file.clone();
     file[15] = b'w';
-    println!("file {:02x?}", file);
-    assert!(shipped(&file, 6).is_err(), "damaged file accepted");
+    assert_eq!(shipped(&file, 6), Err("gzip CRC mismatch"), "damaged file accepted");
+    let mut out = [0u8; 6];
+    assert_eq!((gunzip(&file, &mut out), &out), (Ok(6), b"wiolet"), "gunzip reads no CRC-32");
+    for bit in 0..32 {
+        let mut f = good.clone();
+        f[21 + bit / 8] ^= 1 << (bit % 8);
+        assert_eq!(shipped(&f, 6), Err("gzip CRC mismatch"), "CRC bit {}", bit);
+        assert_eq!((gunzip(&f, &mut out), &out), (Ok(6), plain), "CRC bit {}", bit);
+    }
+    // The shipped CRC-32 is the standard one, on every length up to 300.
+    let bytes: Vec<u8> = (0..300u32).map(|i| (i * 167 + 13) as u8).collect();
+    for n in 0..=bytes.len() {
+        assert_eq!(violetos_formal::inflate::crc32(&bytes[..n]), crc32(&bytes[..n]), "length {}", n);
+    }
 }
 
-/// What a refusal leaves behind. gunzip decodes straight into the caller's
+/// What a refusal leaves behind. gunzip (and so gunzip_checked, which calls
+/// it: `run` holds the two to the same bytes) decodes straight into the caller's
 /// buffer, so a file refused part-way (here: a good stored block of 3 bytes,
 /// then a reserved block type) leaves the bytes decoded so far in the
 /// buffer. A file refused as "not gzip" leaves it untouched (proved under

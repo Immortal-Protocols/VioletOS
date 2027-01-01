@@ -9,11 +9,14 @@
 //! a fixed generator. Kani proves the layouts the encoders write and the
 //! decoders read (kani_decode_put_*_layout and kani_decode_*_total_*).
 //!
-//! The tests at the end marked KNOWN FAILURE are the concrete counterexamples
-//! of the failing harnesses in src/kani_decode.rs. Each asserts the answer
-//! its harness wants and panics on the shipped code. The class word after
-//! each mark is explained at the top of src/kani_decode.rs: for LINUX the
-//! wanted answer is Linux's, and decode.rs documents its own as intended.
+//! After the round trips come the differences from Linux that decode.rs
+//! keeps on purpose. Each test states what the shipped code answers, with
+//! the concrete case of its harness in src/kani_decode.rs, and passes.
+//!
+//! The two tests at the end marked KNOWN FAILURE are the concrete
+//! counterexamples of the two failing harnesses in src/kani_decode.rs. Each
+//! asserts the answer its harness wants and panics on the shipped code. The
+//! class word after each mark is explained at the top of that file.
 //!
 //! The file is included by path, so its own unit tests run here too.
 
@@ -114,53 +117,116 @@ fn le<const N: usize>(words: [u32; N]) -> [u8; 32] {
     b
 }
 
-// KNOWN FAILURE: LINUX: nanoseconds are not checked; sec 0, nsec 1,000,000,000 is accepted.
+// ---------------------------------------------------------------------------
+// Differences from Linux kept on purpose. decode.rs says at its top that sums
+// and products wrap and that a time an app made absurd stays the app's own
+// trouble. Each test states the shipped answer exactly.
+// ---------------------------------------------------------------------------
+
+/// 18,446,744,074 s is the first whole second whose nanoseconds pass 2^64.
+const WRAPS: u64 = 18_446_744_074;
+
+/// Linux answers EINVAL. Here the nanoseconds are added as written.
 #[test]
-#[should_panic]
-fn timespec32_refuses_a_whole_second_of_nanoseconds() {
-    assert_eq!(decode::timespec(&le([0, 1_000_000_000])[..8], false), None);
+fn timespec32_takes_a_whole_second_of_nanoseconds_as_written() {
+    assert_eq!(decode::timespec(&le([0, 1_000_000_000])[..8], false), Some(NS));
+    assert_eq!(decode::timespec(&le([3, 1_000_000_001])[..8], false), Some(4 * NS + 1));
+    assert_eq!(decode::timespec(&le([0, u32::MAX])[..8], false), Some(u64::from(u32::MAX)));
 }
 
-// KNOWN FAILURE: LINUX: 12 bytes are accepted as a time64 timespec of 16.
+/// Linux reads 16 bytes. Here 12 are enough, and they are the same time as
+/// the whole record.
 #[test]
-#[should_panic]
-fn timespec64_refuses_twelve_bytes() {
-    assert_eq!(decode::timespec(&[0u8; 12], true), None);
+fn timespec64_twelve_bytes_are_enough() {
+    assert_eq!(decode::timespec(&[0u8; 12], true), Some(0));
+    let b = le([3, 0, 500, 0xdead_beef]);
+    for n in 12..=16 {
+        assert_eq!(decode::timespec(&b[..n], true), Some(3 * NS + 500), "{n} bytes");
+    }
+    assert_eq!(decode::timespec(&b[..11], true), None);
 }
 
-// KNOWN FAILURE: LINUX: bytes 12..16 are never read; nsec 0x1_0000_0000 decodes as 0.
+/// Linux answers EINVAL for an AArch64 app. Here bytes 12..16 are never
+/// read, so nanoseconds of 2^32 are nanoseconds of 0.
 #[test]
-#[should_panic]
-fn timespec64_refuses_nanoseconds_of_two_to_the_32() {
-    assert_eq!(decode::timespec(&le([0, 0, 0, 1])[..16], true), None);
+fn timespec64_ignores_the_high_word_of_nanoseconds() {
+    assert_eq!(decode::timespec(&le([0, 0, 0, 1])[..16], true), Some(0));
+    assert_eq!(decode::timespec(&le([2, 0, 7, u32::MAX])[..16], true), Some(2 * NS + 7));
 }
 
-// KNOWN FAILURE: LINUX: the product wraps; sec 18,446,744,074 decodes as 290,448,384 ns.
+/// Linux clamps. Here the result is the wrapping sum: the app's own time
+/// while it fits 64 bits of nanoseconds, and that time modulo 2^64 past it.
 #[test]
-#[should_panic]
-fn timespec64_refuses_seconds_that_wrap() {
-    let mut b = [0u8; 16];
-    b[..8].copy_from_slice(&18_446_744_074u64.to_le_bytes());
-    assert_eq!(decode::timespec(&b, true), None);
+fn timespec64_is_the_wrapping_sum() {
+    let at = |sec: u64, nsec: u32| {
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&sec.to_le_bytes());
+        b[8..12].copy_from_slice(&nsec.to_le_bytes());
+        decode::timespec(&b, true)
+    };
+    // The last second that fits is exact, to the last nanosecond that fits.
+    assert_eq!(at(WRAPS - 1, 0), Some((WRAPS - 1) * NS));
+    assert_eq!(at(WRAPS - 1, 709_551_615), Some(u64::MAX));
+    // One nanosecond more wraps to 0, and the next whole second to 290,448,384 ns.
+    assert_eq!(at(WRAPS - 1, 709_551_616), Some(0));
+    assert_eq!(at(WRAPS, 0), Some(290_448_384));
+    for (sec, nsec) in [(WRAPS, 5), (i64::MAX as u64, u32::MAX), (1 << 40, 999_999_999)] {
+        let sum = u128::from(sec) * u128::from(NS) + u128::from(nsec);
+        assert_eq!(at(sec, nsec), Some(sum as u64), "{sec} s {nsec} ns");
+    }
 }
 
-// KNOWN FAILURE: LINUX: the product wraps; a timeval of 18,446,744,074 s decodes as 290,448,384 ns.
+/// Linux clamps a socket timeout. Here the result is the wrapping sum.
 #[test]
-#[should_panic]
-fn timeval64_refuses_seconds_that_wrap() {
-    let mut b = [0u8; 16];
-    b[..8].copy_from_slice(&18_446_744_074u64.to_le_bytes());
-    assert_eq!(decode::timeval(&b, true), None);
+fn timeval64_is_the_wrapping_sum() {
+    let at = |sec: u64, usec: u64| {
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&sec.to_le_bytes());
+        b[8..].copy_from_slice(&usec.to_le_bytes());
+        decode::timeval(&b, true)
+    };
+    assert_eq!(at(WRAPS - 1, 0), Some((WRAPS - 1) * NS));
+    assert_eq!(at(WRAPS - 1, 709_551), Some((WRAPS - 1) * NS + 709_551_000));
+    assert_eq!(at(WRAPS, 0), Some(290_448_384));
+    for (sec, usec) in [(WRAPS, 5), (i64::MAX as u64, i64::MAX as u64), (1 << 40, 999_999), (0, 1 << 62)] {
+        let sum = u128::from(sec) * u128::from(NS) + u128::from(usec) * 1000;
+        assert_eq!(at(sec, usec), Some(sum as u64), "{sec} s {usec} us");
+    }
 }
 
-// KNOWN FAILURE: LINUX: microseconds are not checked; usec 1,000,000 is accepted.
+/// Linux answers EDOM for a socket timeout. Here the microseconds are added
+/// as written.
 #[test]
-#[should_panic]
-fn timeval32_refuses_a_whole_second_of_microseconds() {
-    assert_eq!(decode::timeval(&le([0, 1_000_000])[..8], false), None);
+fn timeval32_takes_a_whole_second_of_microseconds_as_written() {
+    assert_eq!(decode::timeval(&le([0, 1_000_000])[..8], false), Some(NS));
+    assert_eq!(decode::timeval(&le([3, 1_000_001])[..8], false), Some(4 * NS + 1000));
+    assert_eq!(decode::timeval(&le([0, i32::MAX as u32])[..8], false), Some(i32::MAX as u64 * 1000));
 }
 
-// KNOWN FAILURE: FAULT: read as 4 x 32-bit; an AArch64 {1 s, 0 us, 5 s, 0 us} decodes as (1 s, 0), a disarm.
+// ---------------------------------------------------------------------------
+// stat
+// ---------------------------------------------------------------------------
+
+/// The 512-byte blocks stat answers hold the file, with less than a block to
+/// spare, up to the largest size. The count used to wrap to 0 there.
+#[test]
+fn put_stat_blocks_cover_the_largest_size() {
+    let edges = [0u64, 1, 511, 512, 513, 1 << 32, u64::MAX - 512, u64::MAX - 511, u64::MAX - 510, u64::MAX - 1, u64::MAX];
+    for size in edges.into_iter().chain(values().take(100_000)) {
+        let b = decode::put_stat(0, 0, size, 0);
+        let held = u128::from(u64::from_le_bytes(b[64..72].try_into().unwrap())) * 512;
+        assert!(held >= u128::from(size) && held - u128::from(size) < 512, "{size}");
+    }
+    assert_eq!(decode::put_stat(0, 0, u64::MAX, 0)[64..72], (1u64 << 55).to_le_bytes());
+}
+
+// ---------------------------------------------------------------------------
+// itimerval of an AArch64 app: no decoder exists. No app reaches these two:
+// runtime/arch/enter64.rs answers an AArch64 app's getitimer and setitimer
+// ENOSYS (tests/integration/scenarios/abi.rs pins that).
+// ---------------------------------------------------------------------------
+
+// KNOWN FAILURE: GAP: no AArch64 itimerval decoder exists; an AArch64 {1 s, 0 us, 5 s, 0 us} decodes as (1 s, 0). enter64.rs answers that app's setitimer ENOSYS, so none is reached.
 #[test]
 #[should_panic]
 fn itimerval_reads_the_aarch64_record() {
@@ -169,7 +235,7 @@ fn itimerval_reads_the_aarch64_record() {
     assert_eq!(decode::itimerval(&b), Some((NS, 5 * NS)));
 }
 
-// KNOWN FAILURE: FAULT: bytes 8..16 hold the time left, not the interval's microseconds.
+// KNOWN FAILURE: GAP: no AArch64 itimerval encoder exists; bytes 8..16 hold the time left, not the interval's microseconds. enter64.rs answers that app's getitimer ENOSYS, so none is reached.
 #[test]
 #[should_panic]
 fn put_itimerval_writes_the_aarch64_record() {
@@ -178,29 +244,11 @@ fn put_itimerval_writes_the_aarch64_record() {
     assert_eq!(b[8..16], 500_000u64.to_le_bytes());
 }
 
-// KNOWN FAILURE: LATENT: size + 511 wraps; a size of u64::MAX reports 0 blocks.
+/// What the two marked cases above come back with: the AArch32 record, which
+/// is the only one the decoder has.
 #[test]
-#[should_panic]
-fn put_stat_blocks_cover_the_largest_size() {
-    let b = decode::put_stat(0, 0, u64::MAX, 0);
-    let blocks = u64::from_le_bytes(b[64..72].try_into().unwrap());
-    assert!(u128::from(blocks) * 512 >= u128::from(u64::MAX));
-}
-
-/// The values the failing cases above come back with, pinned so the
-/// counterexamples in the report are the shipped code's real answers.
-#[test]
-fn known_failures_answer_as_reported() {
-    assert_eq!(decode::timespec(&le([0, 1_000_000_000])[..8], false), Some(NS));
-    assert_eq!(decode::timespec(&[0u8; 12], true), Some(0));
-    assert_eq!(decode::timespec(&le([0, 0, 0, 1])[..16], true), Some(0));
-    let mut b = [0u8; 16];
-    b[..8].copy_from_slice(&18_446_744_074u64.to_le_bytes());
-    assert_eq!(decode::timespec(&b, true), Some(290_448_384));
-    assert_eq!(decode::timeval(&b, true), Some(290_448_384));
-    assert_eq!(decode::timeval(&le([0, 1_000_000])[..8], false), Some(NS));
+fn itimerval_is_the_aarch32_record_only() {
     assert_eq!(decode::itimerval(&le([1, 0, 0, 0, 5, 0, 0, 0])), Some((NS, 0)));
     let b = decode::put_itimerval(NS + 500_000_000, 5 * NS);
     assert_eq!(b, le([1, 500_000, 5, 0])[..16]);
-    assert_eq!(decode::put_stat(0, 0, u64::MAX, 0)[64..72], [0u8; 8]);
 }

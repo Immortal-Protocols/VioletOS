@@ -647,25 +647,33 @@ fn check_accepts_only_what_fits_on_a_grid() {
 // ---- mixed_pages on the last page of the 64-bit space ----
 
 // The plain form of the Kani harness
-// kani_elf_mixed_pages_finds_a_shared_last_page, with its counterexample:
-// code and data on the last 4 KiB page of the 64-bit space. The rounded
-// end of each saturates, so each segment's page range comes out empty and
-// the two are not seen to meet. Nothing shipped calls `mixed_pages` (the
-// loader's rule is `region` and vma::mixed, which refuse such a segment as
-// too high), so this is a wrong answer from a helper, not a way in.
-//
-// KNOWN FAILURE: LATENT: mixed_pages misses code and data that share the last 4 KiB page of the 64-bit space (the rounded end saturates).
+// kani_elf_mixed_pages_finds_a_shared_last_page: code and data on the last
+// 4 KiB page of the 64-bit space. The end of each was rounded up in bytes,
+// which saturates there, so each page range came out empty and the two were
+// not seen to meet. It is rounded up in pages now. Nothing shipped calls
+// `mixed_pages` (the loader's rule is `region` and vma::mixed, which refuse
+// such a segment as too high), so it was a wrong answer from a helper.
 #[test]
-#[should_panic(expected = "code and data share the last page")]
 fn mixed_pages_finds_a_shared_last_page() {
+    let plan = |segs: Vec<Seg>| Plan { pie: true, entry: 0, phoff: 64, phentsize: 56, phnum: 2, phdr: None, segs, interp: false };
     let code = Seg { vaddr: 0xffff_ffff_ffff_f000, offset: 0, filesz: 1, memsz: 1, flags: RX };
     let data = Seg { vaddr: 0xffff_ffff_ffff_f800, offset: 0, filesz: 1, memsz: 1, flags: RW };
-    let p = Plan { pie: true, entry: 0, phoff: 64, phentsize: 56, phnum: 2, phdr: None, segs: vec![code, data], interp: false };
-    assert!(p.mixed_pages(), "code and data share the last page");
+    assert!(plan(vec![code, data]).mixed_pages(), "code and data share the last page");
+    // To the very last byte, and a length that runs past it.
+    let data = Seg { vaddr: u64::MAX, offset: 0, filesz: 1, memsz: 1, flags: RW };
+    assert!(plan(vec![code, data]).mixed_pages());
+    let data = Seg { vaddr: 0xffff_ffff_ffff_f800, offset: 0, filesz: 1, memsz: u64::MAX, flags: RW };
+    assert!(plan(vec![code, data]).mixed_pages());
+    // Code on the page below the last, data on the last: not shared.
+    let code = Seg { vaddr: 0xffff_ffff_ffff_e000, offset: 0, filesz: 1, memsz: 0x1000, flags: RX };
+    let data = Seg { vaddr: 0xffff_ffff_ffff_f000, offset: 0, filesz: 1, memsz: 0xfff, flags: RW };
+    assert!(!plan(vec![code, data]).mixed_pages());
+    // Two segments of code there: one protection, so not mixed.
+    let more = Seg { vaddr: 0xffff_ffff_ffff_e800, offset: 0, filesz: 1, memsz: 1, flags: RX };
+    assert!(!plan(vec![code, more]).mixed_pages());
 }
 
-// The same two segments one page lower are seen, so the miss is the last
-// page only.
+// The same two segments one page lower.
 #[test]
 fn mixed_pages_finds_a_shared_page_below_the_last() {
     let code = Seg { vaddr: 0xffff_ffff_ffff_e000, offset: 0, filesz: 1, memsz: 1, flags: RX };

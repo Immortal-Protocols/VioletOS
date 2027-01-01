@@ -553,15 +553,23 @@ fn sys_command_table() {
 
     assert!(may("open", None, &app).is_err());
     assert!(may("launch", None, &app).is_err());
-    assert!(may("open", None, &front).is_ok());
-    assert!(may("open", None, &opener).is_ok());
-    assert!(may("open", None, &Caller { locked: true, ..home }).is_err());
-    // Power off: the app on screen, and not while locked.
-    assert!(may("power", Some("off"), &front).is_ok());
-    assert!(may("power", Some("off"), &app).is_err());
-    assert!(may("power", Some("off"), &Caller { locked: true, ..front }).is_err());
+    // (the Sentinel keeps `open` and `launch` for `system`: `may` goes by its answer, and says what it said)
+    let held = |c: Caller| Caller { sys: true, ..c };
+    assert_eq!((may("open", None, &front), may("launch", None, &front)), (Err("error not allowed (needs system)\n"), Err("error not allowed (needs system)\n")));
+    assert!(may("open", None, &held(front)).is_ok() && may("launch", None, &held(front)).is_ok());
+    assert!(may("open", None, &held(opener)).is_ok());
+    assert!(may("open", None, &held(app)).is_err(), "behind the others, whatever it holds");
+    assert!(may("open", None, &Caller { locked: true, ..held(home) }).is_err());
+    // Power off: Home or Settings on screen (or the top edge), and not while locked.
+    let keys = Caller { power: true, ..front };
+    assert!(may("power", Some("off"), &keys).is_ok());
+    assert_eq!(may("power", Some("off"), &front), Err("error not allowed\n"), "an app in front that is none of them");
+    assert!(may("power", Some("off"), &app).is_err() && may("power", Some("off"), &Caller { front: false, ..keys }).is_err());
+    assert_eq!(may("power", Some("off"), &Caller { locked: true, ..keys }), Err("error locked\n"));
+    assert_eq!(may("power", Some("off"), &Caller { locked: true, ..front }), Err("error locked\n"), "locked is said first, as before");
+    assert!(may("power", Some("reboot"), &Caller { own: own("settings"), power: true, ..app }).is_ok() && may("power", Some("reboot"), &Caller { own: 1, ..app }).is_err());
     assert!(may("power", None, &app).is_err() && may("power", None, &Caller { own: own("myviolet"), ..app }).is_ok(), "plain power (the state): the image's apps");
-    assert!(may("open", None, &Caller { covered: true, ..opener }).is_err());
+    assert!(may("open", None, &Caller { covered: true, ..held(opener) }).is_err());
     // what an application of one's own looks like: for the page a person looks at, on an unlocked phone
     assert!(may("picture", None, &front).is_ok() && may("picture", None, &app).is_err() && may("picture", None, &system).is_err());
     assert!(may("picture", None, &Caller { locked: true, ..front }).is_err() && may("picture", None, &Caller { covered: true, ..front }).is_err());
@@ -634,13 +642,14 @@ fn a_command_without_a_rule_is_refused() {
     let plain = |c: &Caller| words.iter().copied().filter(|w| may(w, None, c).is_ok()).collect::<Vec<_>>();
     assert_eq!(plain(&behind), [
         "api", "app-api", "consent", "device", "get", "get-prefix", "haptic", "log", "memory", "multitouch", "notify", "passcode", "python-fault", "running",
-        "shield-link", "status", "time", "usb", "wakelock", "wifi",
+        "status", "time", "usb", "wakelock", "wifi",
     ]);
     let more: Vec<_> = plain(&front).into_iter().filter(|w| !plain(&behind).contains(w)).collect();
-    // (`install-app`, `location`, `mic`, `sound`, `volume`, `open` and `launch` need a capability besides: decide.rs `sys_cap`)
-    assert_eq!(more, ["apps", "home", "install-app", "launch", "location", "lock", "mic", "open", "open-here", "picture", "set", "sound", "volume"]);
+    // (`install-app`, `location`, `mic`, `sound` and `volume` need a capability besides: decide.rs `sys_cap`. `open`, `launch` and
+    // `shield-link` need `system`, which no app from the Store holds, so `may` gives it none of them)
+    assert_eq!(more, ["apps", "home", "install-app", "location", "lock", "mic", "open-here", "picture", "set", "sound", "volume"]);
     // Nobody at all gives a command that is in no table: not the cable, not Settings.
-    let everything = Caller { front: true, system: true, opener: true, settings: true, home: true, store: true, edge: true, usb: true, own: own("settings"), locked: false, covered: false };
+    let everything = Caller { front: true, system: true, opener: true, settings: true, home: true, store: true, edge: true, usb: true, own: own("settings"), locked: false, covered: false, sys: true, power: true, bare: true, vpn: true, data: true };
     for verb in ["camera", "sudo", "", "Set", "get ", "powers"] {
         assert_eq!(may(verb, None, &everything), Err("error not allowed\n"), "{verb:?}");
         assert_eq!(may(verb, None, &everything), Err(UNLISTED), "{verb:?}");
@@ -940,11 +949,54 @@ fn home_delete_requires_unlocked_foreground_home() {
     assert!(may("uninstall", Some("notes"), &Caller { system: true, ..Default::default() }).is_ok());
     // Undo is touched at the top edge, whatever is in front by then; not on a locked phone.
     let settings = Caller { settings: true, system: true, covered: true, ..Default::default() };
-    for (verb, arg, caller) in [("uninstall", "undo", Caller { front: false, covered: true, ..home }), ("uninstall", "undo", settings), ("install-app", ".undo", Caller::default())] {
+    for (verb, arg, caller) in [("uninstall", "undo", Caller { front: false, covered: true, ..home }), ("uninstall", "undo", settings), ("install-app", ".undo", Caller { own: own("myviolet"), ..Default::default() })] {
         assert!(may(verb, Some(arg), &caller).is_ok());
         assert!(may(verb, Some(arg), &Caller { locked: true, ..caller }).is_err());
     }
     assert!(may("install-app", Some(".remove"), &Caller::default()).is_err());
+    // The words with a dot: My Violet and the installers of the image, as device.rs `sys_remove_app` and `sys_install_app` ask.
+    // Anybody else is refused, and a locked phone is said first.
+    let front = Caller { front: true, ..Default::default() };
+    let mine = Caller { own: own("myviolet"), ..front };
+    let store = Caller { own: own("store"), store: true, ..front };
+    assert_eq!(may("install-app", Some(".undo"), &Caller::default()), Err("error not allowed\n"));
+    assert_eq!(may("install-app", Some(".undo"), &Caller { locked: true, ..Caller::default() }), Err("error locked\n"));
+    for word in [".remove", ".clear", ".undo"] {
+        assert_eq!(may("install-app", Some(word), &front), Err("error not allowed\n"), "{word}");
+        assert!(may("install-app", Some(word), &mine).is_ok() && may("install-app", Some(word), &store).is_ok(), "{word}");
+    }
+    assert!(may("install-app", Some(".bundle-chunk"), &store).is_ok());
+    assert_eq!(may("install-app", Some(".bundle-chunk"), &mine), Err("error not allowed\n"), "My Violet installs nothing");
+    assert!(may("install-app", Some("notes"), &front).is_ok(), "a name with no dot: the capability alone says");
+}
+
+/// What the arms asked after `may`, `may` asks: the App Store's commands are no commands to anyone else, `storage` is for who
+/// holds `system` or `phone-data`, and the tunnel is Settings' and the VPN service's. Each with the answer its arm gave.
+#[test]
+fn the_conditions_of_the_arms_are_asked_by_may() {
+    let image = Caller { own: 1, bare: true, ..Default::default() };
+    let store = Caller { own: own("store"), store: true, bare: true, ..Default::default() };
+    for verb in ["store-fit", "store-status", "store-artifacts", "store-verdicts"] {
+        assert!(may(verb, None, &store).is_ok(), "{verb}");
+        assert_eq!(may(verb, None, &image), Err(NO_WORD), "{verb}");
+        assert_eq!(may(verb, None, &Caller { bare: false, ..store }), Err(NO_WORD), "{verb}: a layer over the image's store");
+        assert_eq!(may(verb, None, &Caller::default()), Err("error not allowed\n"), "{verb}");
+    }
+    assert!(may("store-target", None, &store).is_ok() && may("store-target", None, &Caller { own: own("home"), ..Default::default() }).is_ok());
+    assert_eq!(may("store-target", None, &image), Err(NO_WORD));
+    assert_eq!(may("storage", None, &image), Err("error not allowed (needs phone-data)\n"));
+    assert_eq!(may("storage", Some("notes"), &image), Err("error not allowed (needs phone-data)\n"));
+    assert!(may("storage", None, &Caller { data: true, ..image }).is_ok() && may("storage", Some("notes"), &Caller { data: true, ..image }).is_ok());
+    let more = Command { verb: "storage", arg: Some("notes"), third: Some("more"), line: "storage notes more" };
+    assert_eq!(sysui::may(&more, &Caller { data: true, ..image }).map(|_| ()), Err(NO_WORD));
+    assert_eq!(may("storage", None, &Caller { data: true, ..Default::default() }), Err("error not allowed\n"));
+    let settings = Caller { own: own("settings"), settings: true, system: true, sys: true, ..Default::default() };
+    assert!(may("vpn", Some("status"), &settings).is_ok() && may("vpn", Some("status"), &Caller { sys: true, vpn: true, ..image }).is_ok());
+    assert_eq!(may("vpn", Some("status"), &Caller { sys: true, ..image }), Err("error not allowed\n"));
+    assert_eq!(may("vpn", Some("status"), &Caller { vpn: true, ..image }), Err("error not allowed (needs system)\n"));
+    assert_eq!(may("vpn", Some("status"), &Caller { sys: true, vpn: true, ..Default::default() }), Err("error not allowed\n"));
+    assert_eq!(may("shield-link", None, &Caller::default()), Err("error not allowed (needs system)\n"));
+    assert!(may("shield-link", None, &Caller { sys: true, ..Default::default() }).is_ok());
 }
 
 /// USB access: Settings on screen asks for the question or turns it off, nobody else, and not

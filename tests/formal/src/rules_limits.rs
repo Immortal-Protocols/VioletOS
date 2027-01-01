@@ -162,7 +162,8 @@ mod proofs {
     // usize. Covers: `take` answers Ok exactly when held + want (added
     // without wrapping, in 128 bits) is within a fixed row's number, and
     // the row's own error otherwise. Does not cover: whether the runtime
-    // asks `take` (it does not, see tests/open_limits.rs).
+    // asks `take`. It does for descriptors, through `fd_number` below; the
+    // other rows are compared where they are taken (tests/open_limits.rs).
     #[kani::proof]
     fn kani_limits_take_never_grants_past_cap() {
         let res = any_res();
@@ -178,6 +179,39 @@ mod proofs {
             }
             // A row without a number never refuses.
             (Cap::None | Cap::Rule, r) => assert!(r.is_ok()),
+        }
+    }
+
+    // Bound: a table of 4 numbers, each taken or free, and any start of a
+    // full usize. Covers: the number `fd_number` gives is below FDS, at or
+    // above the start, free or past the table's end, with every number
+    // between the start and it taken; and it refuses, with the Fd row's
+    // error, only a start at or past FDS. Does not cover a table near FDS
+    // long: the plain test `fd_number_never_gives_a_number_past_the_limit`
+    // (tests/open_limits.rs) walks a full one. Nor that the runtime asks
+    // it: syscall.rs does not build here, and a scan of its text stands in.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_limits_fd_number_is_lowest_free() {
+        let taken: [bool; 4] = kani::any();
+        let fds = [taken[0].then_some(()), taken[1].then_some(()), taken[2].then_some(()), taken[3].then_some(())];
+        let from: usize = kani::any();
+        match limits::fd_number(&fds, from) {
+            Ok(n) => {
+                assert!(n < limits::FDS);
+                assert!(n >= from);
+                assert!(n >= fds.len() || !taken[n]);
+                // Past the table's end only when the start is, and then it is the start.
+                assert!(n <= fds.len() || n == from);
+                let k: usize = kani::any();
+                if k >= from && k < n {
+                    assert!(k < fds.len() && taken[k]);
+                }
+            }
+            Err(e) => {
+                assert!(e == TABLE[limits::Res::Fd as usize].errno);
+                assert!(from >= limits::FDS);
+            }
         }
     }
 

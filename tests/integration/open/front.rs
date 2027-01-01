@@ -103,11 +103,18 @@ impl Runtime {
         Ok(path)
     }
     fn new_fd(&mut self, i: usize, f: File) -> i32 {
+        self.install_ref(i, f, 0)
+    }
+    /// syscall.rs `install_ref`: the number is the shipped limits.rs `fd_number`'s.
+    fn install_ref(&mut self, i: usize, f: File, from: usize) -> i32 {
         let fds = &mut self.apps[i].as_mut().unwrap().fds;
-        let n = fds.iter().position(|f| f.is_none()).unwrap_or_else(|| {
+        let n = match super::limits::fd_number(fds, from) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        while fds.len() <= n {
             fds.push(None);
-            fds.len() - 1
-        });
+        }
         fds[n] = Some(f);
         n as i32
     }
@@ -235,6 +242,16 @@ impl Runtime {
                     None => EBADF,
                 }
             }
+            // dup, and fcntl F_DUPFD and F_DUPFD_CLOEXEC (syscall.rs `fcntl`; no other command here)
+            41 | 55 => {
+                let Some(Some(f)) = self.apps[i].as_ref().unwrap().fds.get(a[0] as usize).cloned() else { return EBADF };
+                match (n, a[1]) {
+                    (41, _) => self.install_ref(i, f, 0),
+                    (_, 0 | 1030) if a[2] as usize >= super::limits::FDS => EINVAL,
+                    (_, 0 | 1030) => self.install_ref(i, f, a[2] as usize),
+                    _ => EINVAL,
+                }
+            }
             3 => self.read(i, a[0] as i32, a[1], a[2]),
             4 => self.write(i, a[0] as i32, a[1], a[2]),
             // access, faccessat, stat64, lstat64, fstatat64: seen only if the policy lets it be.
@@ -296,8 +313,10 @@ impl Runtime {
                 if let Some(e) = self.gate_errno(i, &to, AccessMode::Write) { return e; }
                 if let Err(e) = self.change(i, &from).and(self.change(i, &to)) { return e; }
                 if to.starts_with("/tmp/") && !from.starts_with("/tmp/") {
-                    let size = self.fs.stat(&from).map_or(0, |s| s.size);
-                    if let Err(e) = self.tmp_grow(i, &to, size) { return e; }
+                    // syscall.rs `tmp_take`
+                    if let Some(s) = self.fs.stat(&from) {
+                        if let Err(e) = self.tmp.moved_in(&self.fs, &self.apps[i].as_ref().unwrap().owner, &from, &to, s.size) { return e; }
+                    }
                 }
                 match self.fs.rename(&from, &to) {
                     Ok(()) => {
@@ -882,7 +901,7 @@ impl Runtime {
             let image_agent = self.apps[i].as_ref().is_some_and(|a| {
                 !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::INSTALLER
             });
-            if self.sys_refused(i, &cmd).is_some() || !image_agent {
+            if self.sys_refused(i, &cmd).is_err() || !image_agent {
                 return b"ERR\n".to_vec();
             }
             let (Some(name), Some(off_s), Some(len_s), None) = (words.next(), words.next(), words.next(), words.next()) else {
@@ -915,11 +934,12 @@ impl Runtime {
         // device.rs `system`: the line's words, split once.
         let Some(cmd) = super::sysui::Command::parse(line) else { return String::from(super::sysui::NO_WORD) };
         // The capability each command needs (policy.rs `sys_cap`).
-        if let Some(refused) = self.sys_refused(i, &cmd) {
-            return refused;
-        }
+        let sys = match self.sys_refused(i, &cmd) {
+            Ok(sys) => sys,
+            Err(refused) => return refused,
+        };
         // Who may give it, in front or not, locked or not (sysui.rs `may`).
-        if let Err(refused) = self.ui_may(i, &cmd) {
+        if let Err(refused) = self.ui_may(i, &cmd, sys) {
             return String::from(refused);
         }
         let mut words = cmd.words();

@@ -15,17 +15,22 @@
 //! `sigset` and `one_core` loop over the whole slice and have their own
 //! smaller bounds, stated above them.
 //!
+//! Where decode.rs differs from Linux on purpose, a harness states what
+//! the file does, exactly, and passes. decode.rs says at its top that sums
+//! and products wrap and that an absurd time is the app's own trouble, and
+//! its `timespec` says 12 bytes are enough. Those harnesses are named for
+//! what is kept (`..._as_written`, `..._is_the_wrapping_sum`,
+//! `..._are_enough`, `..._ignores_...`) and are listed in KNOWN-FAILURES.md
+//! under "Differences from Linux kept on purpose".
+//!
 //! Harnesses marked KNOWN FAILURE fail on the shipped decoder. The class
 //! word after the mark says what kind each is (the list is in lib.rs).
-//! - LINUX: the harness states what Linux does. decode.rs says at its top
-//!   that sums and products wrap and that an absurd time is the app's own
-//!   trouble, and its `timespec` says 12 bytes are enough. So these are the
-//!   file's stated contract, not coding faults. They stay as a record of
-//!   the difference.
-//! - FAULT: the itimerval layout for AArch64 apps. No conversion is made
-//!   on the way in (syscall.rs `itimer` reads 16 bytes, enter64.rs only
-//!   lists the pointers). They stay until the code is fixed.
-//! - LATENT: put_stat's block count, wrong only for a size no file has.
+//! - GAP: the itimerval layout of an AArch64 app. The decoder has only
+//!   the AArch32 one, and no AArch64 record reaches it: enter64.rs
+//!   `translate` answers getitimer (102) and setitimer (103) ENOSYS, as
+//!   it does every `Layout::Words` call that nothing converts. So an
+//!   AArch64 app has no interval timer. The two harnesses state what a
+//!   decoder for that app must do, and stay until one exists.
 
 /// The shipped decoders (`runtime/open/decode.rs`).
 #[path = "../../../runtime/open/decode.rs"]
@@ -120,8 +125,8 @@ fn kani_decode_timespec32_total_and_exact() {
 }
 
 /// The time64 timespec as shipped: answers exactly when there are 12 bytes,
-/// with the wrapping sum decode.rs documents. This pins what the code does;
-/// the three harnesses after it state what it should do.
+/// with the wrapping sum decode.rs documents. The four harnesses after it
+/// state, one by one, each place where that differs from Linux.
 /// Bound: any prefix of 32 arbitrary bytes.
 #[kani::proof]
 fn kani_decode_timespec64_total_as_shipped() {
@@ -137,60 +142,70 @@ fn kani_decode_timespec64_total_as_shipped() {
     kani::cover!(r.is_none());
 }
 
-/// A timespec whose nanoseconds are a second or more is not a time: Linux
-/// answers EINVAL. The correct decoder refuses it.
-/// Bound: every 8-byte record of the 32-bit form.
-// KNOWN FAILURE: LINUX: nanoseconds are not checked; sec 0, nsec 1,000,000,000 is accepted.
+/// Kept on purpose, where Linux answers EINVAL: nanoseconds of a second or
+/// more are not refused. They are added as written, so the time is the
+/// seconds plus that many nanoseconds, and the sum cannot wrap.
+/// Bound: every 8-byte record of the 32-bit form with such nanoseconds.
 #[kani::proof]
-fn kani_decode_timespec32_refuses_nanoseconds_of_a_second_or_more() {
+fn kani_decode_timespec32_takes_nanoseconds_of_a_second_or_more_as_written() {
     let b: [u8; MAX] = kani::any();
-    let r = decode::timespec(&b[..8], false);
-    if u64::from(w32(&b, 4)) >= NS {
-        assert!(r.is_none());
-    }
+    let nsec = u64::from(w32(&b, 4));
+    kani::assume(nsec >= NS);
+    let sec = (w32(&b, 0) as i32).max(0) as u64;
+    assert_eq!(decode::timespec(&b[..8], false), Some(sec * NS + nsec));
+    kani::cover!(sec == 0 && nsec == NS);
 }
 
-/// The time64 timespec is 16 bytes in both app ABIs (two 64-bit fields). A
-/// record cut short of 16 bytes is not a whole record, so the correct decoder
-/// refuses it. syscall.rs reads only 12 bytes of app memory for it, so the
-/// last four may be unmapped where Linux answers EFAULT.
+/// Kept on purpose, where Linux reads 16 bytes and answers EFAULT if the
+/// last four are unmapped: 12 bytes of a time64 timespec are enough
+/// (syscall.rs reads only 12). A record cut to 12 to 15 bytes is the same
+/// time as the whole 16.
 /// Bound: every prefix of 12 to 15 bytes of 32 arbitrary bytes.
-// KNOWN FAILURE: LINUX: 12 bytes are accepted as a time64 timespec of 16.
 #[kani::proof]
-fn kani_decode_timespec64_wants_all_sixteen_bytes() {
+fn kani_decode_timespec64_twelve_bytes_are_enough() {
     let b: [u8; MAX] = kani::any();
     let n = any_len();
     kani::assume(n >= 12 && n < 16);
-    assert!(decode::timespec(&b[..n], true).is_none());
+    let r = decode::timespec(&b[..n], true);
+    assert!(r.is_some());
+    assert_eq!(r, decode::timespec(&b[..16], true));
 }
 
-/// An AArch64 app's nanoseconds are a 64-bit field. Whatever is accepted has
-/// that whole field below a second, so the high word is zero.
-/// The assume holds the low word below a second, so this harness fails only
-/// for the high word and not for the unchecked low word above.
-/// Bound: every 16-byte record.
-// KNOWN FAILURE: LINUX: bytes 12..16 are never read; nsec 0x1_0000_0000 decodes as 0.
+/// Kept on purpose, where Linux answers EINVAL for an AArch64 app: the high
+/// word of a time64 timespec's nanoseconds (bytes 12..16) is never read, as
+/// Linux does for an AArch32 app that makes the time64 calls. Two records
+/// that differ only there are the same time.
+/// Bound: every pair of 16-byte records that agree in their first 12 bytes.
 #[kani::proof]
-fn kani_decode_timespec64_reads_the_high_word_of_nanoseconds() {
+fn kani_decode_timespec64_ignores_the_high_word_of_nanoseconds() {
     let b: [u8; MAX] = kani::any();
-    kani::assume(u64::from(w32(&b, 8)) < NS);
-    let r = decode::timespec(&b[..16], true);
-    if r.is_some() {
-        assert!(w64(&b, 8) < NS);
-    }
+    let high: [u8; 4] = kani::any();
+    let mut c = b;
+    c[12..16].copy_from_slice(&high);
+    assert_eq!(decode::timespec(&b[..16], true), decode::timespec(&c[..16], true));
+    kani::cover!(w32(&b, 12) != w32(&c, 12));
 }
 
-/// A time the 64 bits of nanoseconds cannot hold is refused, and every other
-/// time is exact: no accepted time is silently smaller than the app's.
+/// Kept on purpose, where Linux clamps a time too large to hold: the result
+/// is the wrapping sum, seconds (below zero counting as zero) times a second
+/// plus the low word of the nanoseconds, modulo 2^64. So it is the app's
+/// own time whenever that fits 64 bits of nanoseconds, and only a time past
+/// 584 years comes out smaller.
 /// Bound: every 16-byte record of the time64 form.
-// KNOWN FAILURE: LINUX: the product wraps; sec 18,446,744,074 decodes as about 0.29 s.
 #[kani::proof]
-fn kani_decode_timespec64_does_not_wrap() {
+fn kani_decode_timespec64_is_the_wrapping_sum() {
     let b: [u8; MAX] = kani::any();
     let r = decode::timespec(&b[..16], true);
     let sec = (w64(&b, 0) as i64).max(0) as u64;
-    let want = sec.checked_mul(NS).and_then(|x| x.checked_add(u64::from(w32(&b, 8))));
-    assert_eq!(r, want);
+    let nsec = u64::from(w32(&b, 8));
+    let sum = u128::from(sec) * u128::from(NS) + u128::from(nsec);
+    assert_eq!(r, Some(sum as u64));
+    // 18,446,744,074 s is the first whole second that wraps: it is 290,448,384 ns.
+    if sec == 18_446_744_074 && nsec == 0 {
+        assert_eq!(r, Some(290_448_384));
+    }
+    kani::cover!(sum > u128::from(u64::MAX));
+    kani::cover!(sum <= u128::from(u64::MAX) && sec > 0);
 }
 
 /// put_timespec with time64 writes 16 bytes, the last four zero, with
@@ -282,31 +297,40 @@ fn kani_decode_timeval64_total_as_shipped() {
     kani::cover!(r.is_none());
 }
 
-/// A 64-bit timeval the nanoseconds cannot hold is refused and every other
-/// one is exact.
+/// Kept on purpose, where Linux clamps a socket timeout too large to hold:
+/// the result is the wrapping sum, seconds times a second plus microseconds
+/// times a thousand (each field below zero counting as zero), modulo 2^64.
+/// So it is the app's own time whenever that fits 64 bits of nanoseconds.
 /// Bound: every 16-byte record.
-// KNOWN FAILURE: LINUX: the products and the sum wrap; a huge SO_RCVTIMEO becomes a short one.
 #[kani::proof]
-fn kani_decode_timeval64_does_not_wrap() {
+fn kani_decode_timeval64_is_the_wrapping_sum() {
     let b: [u8; MAX] = kani::any();
     let r = decode::timeval(&b[..16], true);
     let sec = (w64(&b, 0) as i64).max(0) as u64;
     let usec = (w64(&b, 8) as i64).max(0) as u64;
-    let want = sec.checked_mul(NS).and_then(|x| x.checked_add(usec.checked_mul(1000)?));
-    assert_eq!(r, want);
+    let sum = u128::from(sec) * u128::from(NS) + u128::from(usec) * 1000;
+    assert_eq!(r, Some(sum as u64));
+    // 18,446,744,074 s is the first whole second that wraps: it is 290,448,384 ns.
+    if sec == 18_446_744_074 && usec == 0 {
+        assert_eq!(r, Some(290_448_384));
+    }
+    kani::cover!(sum > u128::from(u64::MAX));
+    kani::cover!(sum <= u128::from(u64::MAX) && sec > 0);
 }
 
-/// A timeval whose microseconds are a second or more is refused (Linux
-/// answers EDOM for SO_RCVTIMEO).
-/// Bound: every 8-byte record of the 32-bit form.
-// KNOWN FAILURE: LINUX: microseconds are not checked; usec 1,000,000 is accepted.
+/// Kept on purpose, where Linux answers EDOM for SO_RCVTIMEO: microseconds
+/// of a second or more are not refused. They are added as written, so the
+/// time is the seconds (below zero counting as zero) plus that many
+/// microseconds, and the sum cannot wrap.
+/// Bound: every 8-byte record of the 32-bit form with such microseconds.
 #[kani::proof]
-fn kani_decode_timeval32_refuses_microseconds_of_a_second_or_more() {
+fn kani_decode_timeval32_takes_microseconds_of_a_second_or_more_as_written() {
     let b: [u8; MAX] = kani::any();
-    let r = decode::timeval(&b[..8], false);
-    if w32(&b, 4) as i32 >= 1_000_000 {
-        assert!(r.is_none());
-    }
+    let usec = w32(&b, 4) as i32;
+    kani::assume(usec >= 1_000_000);
+    let sec = (w32(&b, 0) as i32).max(0) as u64;
+    assert_eq!(decode::timeval(&b[..8], false), Some(sec * NS + usec as u64 * 1000));
+    kani::cover!(sec == 0 && usec == 1_000_000);
 }
 
 /// put_timeval32 writes microseconds below a second, and timeval accepts
@@ -351,13 +375,16 @@ fn kani_decode_itimerval_total_and_exact() {
 
 /// An AArch64 app's struct itimerval is 32 bytes: four 64-bit fields
 /// (interval seconds, interval microseconds, value seconds, value
-/// microseconds). runtime/arch does not convert it, so the decoder gets it as
-/// the app wrote it. The correct decoder answers the app's two times.
-/// The whole 32-byte record is passed, which is more than syscall.rs reads
-/// (16 bytes); the decoder is wrong either way.
+/// microseconds). A decoder for that app answers its two times. There is
+/// none: `itimerval` reads the AArch32 record only. No app reaches this,
+/// because runtime/arch/enter64.rs `translate` answers an AArch64 app's
+/// getitimer and setitimer ENOSYS before the dispatcher (they are
+/// `Layout::Words` in linux.rs and have no arm in `translate`; the host test
+/// tests/integration/scenarios/abi.rs pins it). The harness stays as the
+/// statement of what is missing.
 /// Bound: seconds up to u32::MAX and microseconds below a second, so the
-/// right answer always fits and no other fault is mixed in.
-// KNOWN FAILURE: FAULT: read as 4 x 32-bit; {1 s, 0 us, 5 s, 0 us} decodes as (1 s, 0), a disarm.
+/// right answer always fits and nothing else is mixed in.
+// KNOWN FAILURE: GAP: no AArch64 itimerval decoder exists (read as 4 x 32-bit); enter64.rs answers an AArch64 app's setitimer ENOSYS, so none is reached.
 #[kani::proof]
 fn kani_decode_itimerval_aarch64_layout() {
     let f: [u64; 4] = kani::any();
@@ -373,11 +400,12 @@ fn kani_decode_itimerval_aarch64_layout() {
     assert_eq!(r, Some((f[0] * NS + f[1] * 1000, f[2] * NS + f[3] * 1000)));
 }
 
-/// What getitimer and setitimer's old value write for an AArch64 app must be
-/// the same 64-bit fields: seconds at byte 0, microseconds at byte 8 of the
-/// interval. The encoder writes 16 bytes of 32-bit fields for every app.
+/// What getitimer and setitimer's old value would write for an AArch64 app
+/// is the same 64-bit fields: seconds at byte 0, microseconds at byte 8 of
+/// the interval. The encoder writes the AArch32 record only (16 bytes of
+/// 32-bit fields). No AArch64 app reaches it, for the reason above.
 /// Bound: interval and time left with seconds up to u32::MAX.
-// KNOWN FAILURE: FAULT: bytes 8..16 hold the time left, not the interval's microseconds.
+// KNOWN FAILURE: GAP: no AArch64 itimerval encoder exists (bytes 8..16 hold the time left); enter64.rs answers an AArch64 app's getitimer and setitimer ENOSYS, so none is reached.
 #[kani::proof]
 fn kani_decode_put_itimerval_aarch64_layout() {
     let every: u64 = kani::any();
@@ -561,20 +589,21 @@ fn kani_decode_put_stat_layout() {
     let blocks = u64::from_le_bytes([b[64], b[65], b[66], b[67], b[68], b[69], b[70], b[71]]);
     want[64..72].copy_from_slice(&blocks.to_le_bytes());
     assert!(b == want);
-    // Blocks of 512 bytes, rounded up, while the sum does not wrap.
-    if size <= u64::MAX - 511 {
-        assert!(blocks * 512 >= size && blocks * 512 - size < 512);
-    }
+    // Blocks of 512 bytes, rounded up, for every size.
+    let held = u128::from(blocks) * 512;
+    assert!(held >= u128::from(size) && held - u128::from(size) < 512);
 }
 
 /// The block count stat answers covers the file: a file of `size` bytes
-/// never reports fewer 512-byte blocks than hold it.
+/// never reports fewer 512-byte blocks than hold it, and never a block more
+/// than it needs. The count does not wrap for the largest sizes.
 /// Bound: none on `size`.
-// KNOWN FAILURE: LATENT: size + 511 wraps; a size above u64::MAX - 511 reports 0 blocks.
 #[kani::proof]
 fn kani_decode_put_stat_blocks_cover_the_size() {
     let size: u64 = kani::any();
     let b = decode::put_stat(0, 0, size, 0);
     let blocks = u64::from_le_bytes([b[64], b[65], b[66], b[67], b[68], b[69], b[70], b[71]]);
-    assert!(u128::from(blocks) * 512 >= u128::from(size));
+    let held = u128::from(blocks) * 512;
+    assert!(held >= u128::from(size) && held - u128::from(size) < 512);
+    kani::cover!(size > u64::MAX - 511);
 }

@@ -848,7 +848,8 @@ impl Store {
                 e.hash = super::sha256(&data);
             }
             kept.push(e.clone());
-            match unpack(fs, &data) {
+            // Compared with its directory entry just above: the gzip CRC-32 is not read again.
+            match unpack(fs, &data, false) {
                 Ok(n) => log!("installed apps: package {} ({} files)", e.name, n),
                 Err(why) => {
                     log!("installed apps: package {}: {}", e.name, why);
@@ -1308,7 +1309,8 @@ impl Store {
             // Unpacked first: a package that does not unpack is never stored. One
             // that replaces a package but finds no room to unpack is stored if its
             // gzip is whole; the restart unpacks it into a fresh heap.
-            match unpack(fs, data) {
+            // With no hash checked before, the gzip CRC-32 is all that is compared with these bytes.
+            match unpack(fs, data, verified_hash.is_none()) {
                 Ok(_) => {}
                 Err(NO_MEMORY) if replaces_package && package_whole(data) => after_restart = true,
                 Err(why) => return Err(why),
@@ -2223,7 +2225,8 @@ fn package_whole(data: &[u8]) -> bool {
     })
 }
 
-fn unpack(fs: &mut Fs, data: &[u8]) -> Result<usize, &'static str> {
+/// `checked`: nothing was compared with `data` before, so the CRC-32 of its gzip is (inflate.rs `gunzip_checked`).
+fn unpack(fs: &mut Fs, data: &[u8], checked: bool) -> Result<usize, &'static str> {
     let len = word(data, 4) as usize;
     let packed = data.get(8..8 + len).ok_or("package truncated")?;
     let size = super::inflate::gzip_size(packed).ok_or("package truncated")?;
@@ -2236,7 +2239,7 @@ fn unpack(fs: &mut Fs, data: &[u8]) -> Result<usize, &'static str> {
     let mut dest = Vec::new();
     dest.try_reserve_exact(size).map_err(|_| NO_MEMORY)?;
     dest.resize(size, 0);
-    let n = super::inflate::gunzip(packed, &mut dest)?;
+    let n = if checked { super::inflate::gunzip_checked(packed, &mut dest)? } else { super::inflate::gunzip(packed, &mut dest)? };
     dest.truncate(n);
     let image: &'static [u8] = alloc::boxed::Box::leak(dest.into_boxed_slice());
     match fs.add_archive(image, package_path) {
@@ -2318,7 +2321,7 @@ mod tests {
         let bytes = protection_data(&[], &[]);
         let mut fs = Fs::new(&[]);
         assert!(package_whole(&bytes));
-        assert_eq!(unpack(&mut fs, &bytes), Ok(1));
+        assert_eq!(unpack(&mut fs, &bytes, true), Ok(1));
         assert!(fs.contents("/lib/.violet-protected-releases").is_some());
     }
 

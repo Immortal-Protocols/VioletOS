@@ -9,6 +9,9 @@
 //! A row with `Cap::None` has no limit today: the table says so, and what
 //! the limit should be is still to be decided.
 //!
+//! One limit is asked here: `fd_number` is where a new descriptor goes, for
+//! every call that adds one.
+//!
 //! `END` is the order in which ending an app (mod.rs `reap`) gives things
 //! back, and `end_in_slot!` and `end_taken!` are that order as code.
 //!
@@ -17,7 +20,7 @@
 use super::{errno, lifecycle, names, signal, slots, tmpquota};
 
 /// Descriptors a process may have open: the numbers 0 up to this.
-/// (syscall.rs `install` and dup2, sockets.rs `add_fd`.)
+/// (`fd_number`, which every place that adds one asks, and dup2's target.)
 pub const FDS: usize = 1024;
 /// Descriptors one poll looks at; the rest of a longer list is not read.
 pub const POLL_SET: usize = 1024;
@@ -174,10 +177,10 @@ pub const TABLE: [Row; 22] = [
     // The process manager's ledger, not the runtime's (memory.rs).
     row(Res::Frames, Cap::Rule, Key::Process, errno::ENOMEM, Release::By(End::Objects)),
     row(Res::Thread, Cap::Fixed(THREADS), Key::Process, errno::EAGAIN, Release::By(End::Threads)),
-    // The limit is asked where a descriptor is made (`install`, `add_fd`)
-    // and for dup2's target, which answers EBADF. Not asked today: dup,
-    // fcntl F_DUPFD (the app chooses the lowest number) and a descriptor
-    // received over a socketpair (SCM_RIGHTS).
+    // `fd_number` below, for every descriptor that is added (syscall.rs
+    // `install_ref`: open, socket, pipe, dup, fcntl F_DUPFD, a descriptor
+    // received over a socketpair). dup2's target past it answers EBADF and
+    // F_DUPFD's lowest number past it EINVAL, as on Linux.
     row(Res::Fd, Cap::Fixed(FDS), Key::Process, errno::EMFILE, Release::By(End::Fds)),
     // loopback.rs `reserve_for`: APP_PIPES an app unless it is in front,
     // MAX_PIPES for the phone (ENFILE), with a floor kept for each app.
@@ -203,9 +206,10 @@ pub const TABLE: [Row; 22] = [
     row(Res::ArgBytes, Cap::Fixed(signal::ARG_BYTES), Key::Process, errno::E2BIG, Release::WithCall),
     // A longer list is cut short, without an error.
     row(Res::PollSet, Cap::Fixed(POLL_SET), Key::Process, 0, Release::WithCall),
-    // One entry for each descriptor number, and those have no limit on
-    // the paths the Fd row names.
-    row(Res::EpollEntry, Cap::None, Key::Process, 0, Release::By(End::Fds)),
+    // For each instance. An entry is added for an open descriptor and
+    // there is one for each number (syscall.rs `epoll_ctl`: EBADF, EEXIST),
+    // so the Fd row is this limit too and no call is refused at it.
+    row(Res::EpollEntry, Cap::Fixed(FDS), Key::Process, 0, Release::By(End::Fds)),
     // tmpquota.rs. The files and their charge stay when the app ends.
     row(Res::TmpBytes, Cap::Fixed(tmpquota::BYTES), Key::Owner, tmpquota::EDQUOT, Release::Never),
     row(Res::TmpEntries, Cap::Fixed(tmpquota::ENTRIES), Key::Owner, tmpquota::EDQUOT, Release::Never),
@@ -280,5 +284,20 @@ pub const fn take(res: Res, held: usize, want: usize) -> Result<(), i32> {
     match row.cap {
         Cap::Fixed(n) if held.saturating_add(want) > n => Err(row.errno),
         _ => Ok(()),
+    }
+}
+
+/// The number a new descriptor takes in the table `fds`: the lowest free
+/// one at or above `from`, which may be the table's end or past it (the
+/// caller then makes the table that long). EMFILE if that is not below
+/// `FDS`: nothing is added and the table is not made longer.
+pub fn fd_number<T>(fds: &[Option<T>], from: usize) -> Result<usize, i32> {
+    let mut n = from;
+    while n < fds.len() && fds[n].is_some() {
+        n += 1;
+    }
+    match take(Res::Fd, n, 1) {
+        Ok(()) => Ok(n),
+        Err(e) => Err(e),
     }
 }

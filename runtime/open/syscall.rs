@@ -357,22 +357,7 @@ impl Runtime {
         self.apps[i].as_ref()?.fds.get(fd as usize)?.clone()
     }
     fn install(&mut self, i: usize, f: OpenFile, from: usize) -> i32 {
-        let app = self.apps[i].as_mut().unwrap();
-        let file = Rc::new(RefCell::new(f));
-        for (n, slot) in app.fds.iter_mut().enumerate().skip(from) {
-            if slot.is_none() {
-                *slot = Some(file);
-                return n as i32;
-            }
-        }
-        if app.fds.len() >= super::limits::FDS {
-            return EMFILE;
-        }
-        while app.fds.len() < from {
-            app.fds.push(None);
-        }
-        app.fds.push(Some(file));
-        app.fds.len() as i32 - 1
+        self.install_ref(i, Rc::new(RefCell::new(f)), from)
     }
     /// An absolute path for `path` relative to `dirfd` (or the working directory).
     fn at(&mut self, i: usize, dirfd: i32, path_ptr: Va) -> Result<Resolved, i32> {
@@ -946,13 +931,7 @@ impl Runtime {
             41 | 63 | 358 => {
                 let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
                 if n == 41 {
-                    let app = self.apps[i].as_mut().unwrap();
-                    let pos = app.fds.iter().position(|s| s.is_none()).unwrap_or(app.fds.len());
-                    if pos == app.fds.len() {
-                        app.fds.push(None);
-                    }
-                    app.fds[pos] = Some(f);
-                    return Done(pos as i32);
+                    return Done(self.install_ref(i, f, 0));
                 }
                 let target = a[1] as usize;
                 if target >= super::limits::FDS {
@@ -1091,9 +1070,11 @@ impl Runtime {
                 let (old, new) = match (self.change(i, &from), self.change(i, &to)) { (Ok(f), Ok(t)) => (f, t), (Err(e), _) | (_, Err(e)) => return Done(e) }; // policy
                 let who = self.who(i, if from.starts_with(super::data::DIR) { &from } else { &to });
                 // What comes into /tmp from elsewhere is written there; within it a file only changes its name.
+                // (With no such file nothing is charged, and the rename below answers.)
                 if to.starts_with("/tmp/") && !from.starts_with("/tmp/") {
-                    let size = self.fs.stat_as(&who, old.seen()).map_or(0, |s| s.size);
-                    if let Err(e) = self.tmp_grow(i, &to, size) { return Done(e); }
+                    if let Some(s) = self.fs.stat_as(&who, old.seen()) {
+                        if let Err(e) = self.tmp_take(i, &to, s.size, &from) { return Done(e); }
+                    }
                 }
                 let kept = match self.keep_open(i, new, from == to) {
                     Ok(k) => k,
@@ -2041,6 +2022,8 @@ impl Runtime {
     fn fcntl(&mut self, i: usize, fd: i32, cmd: u32, arg: u32, ptr: Va) -> Outcome {
         let Some(f) = self.file(i, fd) else { return Done(EBADF) };
         match cmd {
+            // F_DUPFD, F_DUPFD_CLOEXEC: a lowest number no descriptor can have is EINVAL.
+            0 | 1030 if arg as usize >= super::limits::FDS => Done(EINVAL),
             0 | 1030 => Done(self.install_ref(i, f, arg as usize)),
             // F_GETFD, F_SETFD: FD_CLOEXEC (closed at execve).
             1 => Done(self.cloexec(i, fd) as i32),
@@ -2083,13 +2066,16 @@ impl Runtime {
             _ => Done(EINVAL),
         }
     }
+    /// The lowest free descriptor number of app `i` at or above `from`, for
+    /// `f`: EMFILE past the limit (limits.rs `fd_number`). Every call that
+    /// adds a descriptor comes here. dup2 names its own number.
     pub(super) fn install_ref(&mut self, i: usize, f: FileRef, from: usize) -> i32 {
         let app = self.apps[i].as_mut().unwrap();
-        while app.fds.len() <= from {
-            app.fds.push(None);
-        }
-        let pos = (from..app.fds.len()).find(|&k| app.fds[k].is_none()).unwrap_or(app.fds.len());
-        if pos == app.fds.len() {
+        let pos = match super::limits::fd_number(&app.fds, from) {
+            Ok(pos) => pos,
+            Err(e) => return e,
+        };
+        while app.fds.len() <= pos {
             app.fds.push(None);
         }
         app.fds[pos] = Some(f);
@@ -2810,11 +2796,20 @@ impl Runtime {
     /// (EDQUOT) past what one app may keep in /tmp (tmpquota.rs), and
     /// (ENOSPC) when a large file would take the heap all apps are served from.
     fn tmp_grow(&mut self, i: usize, path: &str, end: u64) -> Result<(), i32> {
+        self.tmp_take(i, path, end, "")
+    }
+    /// The same, and with `from` not empty: `path` is to be the file `from`,
+    /// of `end` bytes, moved into /tmp from elsewhere.
+    fn tmp_take(&mut self, i: usize, path: &str, end: u64, from: &str) -> Result<(), i32> {
         if !path.starts_with("/tmp/") {
             return Ok(());
         }
         let owner = self.apps[i].as_ref().map_or("", |a| a.owner.as_str());
-        self.tmp.grow(self.fs.local(), owner, path, end)?;
+        if from.is_empty() {
+            self.tmp.grow(self.fs.local(), owner, path, end)?;
+        } else {
+            self.tmp.moved_in(self.fs.local(), owner, from, path, end)?;
+        }
         // (a large file grows by at least 1 MiB at a time: vma.rs `resize_file`)
         let end = end.min(super::vma::FILE_MAX) as usize;
         let held = self.fs.local().held(path);

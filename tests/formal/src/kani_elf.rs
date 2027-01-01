@@ -519,17 +519,22 @@ fn kani_elf_mixed_pages_finds_every_shared_page() {
     }
 }
 
-// Bound: as above, but any segment whose end does not wrap, the last page
-// of the 64-bit space included.
-//
-// KNOWN FAILURE: LATENT: mixed_pages misses code and data that share the last 4 KiB page of the 64-bit space (the rounded end saturates).
+// Bound: exactly 2 free segments, the first ending in the last 4 KiB page of
+// the 64-bit space. The end is rounded up in pages, so it does not saturate
+// there. (It did, and code and data on that page were missed.) With 0 to 3
+// segments and no such constraint the solver passed 4 GiB; the harness above
+// covers three segments everywhere below the last page.
 #[kani::proof]
 #[kani::unwind(5)]
 fn kani_elf_mixed_pages_finds_a_shared_last_page() {
-    let p = any_plan();
+    let (a, b) = (any_seg(), any_seg());
+    kani::assume(matches!(a.vaddr.checked_add(a.memsz), Some(e) if e > u64::MAX - 0xfff));
+    let p = Plan { pie: kani::any(), entry: kani::any(), phoff: kani::any(), phentsize: kani::any(), phnum: kani::any(), phdr: kani::any(), segs: vec![a, b], interp: kani::any() };
     let mixed = p.mixed_pages();
-    if shares_a_page(&p, kani::any(), kani::any(), kani::any(), kani::any(), u64::MAX) {
+    let (x, y): (Va, Va) = (kani::any(), kani::any());
+    if shares_a_page(&p, kani::any(), kani::any(), x, y, u64::MAX) {
         assert!(mixed);
+        kani::cover!(x >> 12 == u64::MAX >> 12); // a shared byte on the last page
     }
 }
 

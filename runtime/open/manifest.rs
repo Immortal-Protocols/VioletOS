@@ -262,14 +262,16 @@ impl Runtime {
         entries.into_iter().filter(|(n, _)| self.path_allowed(i, &alloc::format!("{}/{}", dir, n), false).is_ok()).collect()
     }
 
-    /// A /dev/violet/sys command app `i` may not give, answered.
-    pub fn sys_refused(&mut self, i: usize, cmd: &super::sysui::Command) -> Option<String> {
-        let cap = policy::sys_cap_of(cmd.verb, cmd.arg)?;
+    /// A /dev/violet/sys command app `i` may not give, answered (Err). Ok says whether the command needs `system`
+    /// and the app holds it: sysui.rs `may` goes by that for the commands the Sentinel keeps for `system`, so the
+    /// Sentinel is asked once.
+    pub fn sys_refused(&mut self, i: usize, cmd: &super::sysui::Command) -> Result<bool, String> {
+        let Some(cap) = policy::sys_cap_of(cmd.verb, cmd.arg) else { return Ok(false) };
         // Whoever may join a network (Settings) may see which there are, without the location.
         if cap == Cap::Location && cmd.verb == "wifi" && self.holds(i, Cap::WifiAdmin) {
-            return None;
+            return Ok(false);
         }
-        (!self.may(i, cap)).then(|| alloc::format!("error not allowed (needs {})\n", cap.name()))
+        if self.may(i, cap) { Ok(cap == Cap::System) } else { Err(alloc::format!("error not allowed (needs {})\n", cap.name())) }
     }
 
     /// The user answered a consent prompt for app `owner` (the trusted UI

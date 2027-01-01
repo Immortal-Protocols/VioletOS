@@ -265,14 +265,20 @@ fn clip(s: &str, max: usize) -> &[u8] {
 /// The capability a /dev/violet/sys command needs; None for the commands
 /// every app may use. The Sentinel is shown the command's first two words,
 /// which name it. With no answer the command needs `system`, and the ask for
-/// that is refused too.
+/// that is refused too. A line with no word names no command and needs
+/// `system` as well (the Sentinel's answer for an empty verb).
 pub fn sys_cap(line: &str) -> Option<Cap> {
     let mut w = line.split_whitespace();
-    sys_cap_of(w.next()?, w.next())
+    sys_cap_of(w.next().unwrap_or(""), w.next())
 }
 
 /// `sys_cap` of a command whose words are split already (sysui.rs `Command`).
 pub fn sys_cap_of(verb: &str, arg: Option<&str>) -> Option<Cap> {
+    // A verb of no letters names no command (`Command::parse` gives none). It needs `system` whatever comes after it:
+    // the Sentinel reads the two words as one line, and would take the second for the verb.
+    if verb.is_empty() {
+        return Some(Cap::System);
+    }
     let fields = [clip(verb, 64), clip(arg.unwrap_or(""), 64)];
     match call(OP_SYS, 0, 0, if fields[1].is_empty() { &fields[..1] } else { &fields[..] }) {
         Some((V_ALLOW, cap)) => client::cap_of(cap).unwrap_or(Some(Cap::System)),

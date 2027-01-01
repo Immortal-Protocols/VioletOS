@@ -222,10 +222,7 @@ pub fn resize_file(content: &mut Vec<u8>, end: u64, shrink: bool) -> Result<(), 
     let end = end as usize;
     if end > content.len() {
         if end > content.capacity() {
-            // Grow large files (>64 KiB) in 1 MiB steps instead of doubling (which
-            // asks the 32 MiB files heap for 8 + 16 = 24 MiB on a 9 MiB file).
-            let need = end - content.len();
-            let add = if end > 65536 { need.max(1 << 20) } else { need };
+            let add = grown(content.len(), content.capacity(), end) - content.len();
             content.try_reserve_exact(add).map_err(|_| ENOSPC)?;
         }
         content.resize(end, 0);
@@ -233,6 +230,21 @@ pub fn resize_file(content: &mut Vec<u8>, end: u64, shrink: bool) -> Result<(), 
         content.truncate(end);
     }
     Ok(())
+}
+
+/// The buffer `resize_file` leaves a file with when it makes it `end` bytes
+/// long: the file is `len` long in a buffer of `held`. Large files (past
+/// 64 KiB) grow in 1 MiB steps instead of doubling (which asks the 32 MiB
+/// files heap for 8 + 16 = 24 MiB on a 9 MiB file). The /tmp quota counts
+/// this (tmpquota.rs `grow`), so the two cannot differ.
+pub fn grown(len: usize, held: usize, end: usize) -> usize {
+    if end <= held {
+        held
+    } else if end > 65536 {
+        end.max(len + (1 << 20))
+    } else {
+        end
+    }
 }
 
 pub fn page_down(v: Va) -> Va {

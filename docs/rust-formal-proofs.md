@@ -19,19 +19,19 @@ The counts are taken from the files as they stand. A number in brackets is how m
 | `kani_sockaddr.rs` | `runtime/open/sockaddr.rs` | 7 | none: Kani covers the whole input | |
 | `kani_cmsg.rs` | `runtime/open/cmsg.rs` | 15 | `open_cmsg.rs` | 6 |
 | `kani_shm_ring.rs` | `runtime/open/shm_ring.rs` | 10 | `open_shm_ring.rs` | 6 |
-| `kani_decode.rs` | `runtime/open/decode.rs` | 30 (9) | `open_decode.rs` | 15 (9) |
-| `kani_elf.rs` | `runtime/open/elf.rs` | 16 (1) | `open_elf.rs` | 15 (1) |
-| `kani_inflate.rs` | `runtime/open/inflate.rs` | 6 | `open_inflate.rs` | 15 (2) |
-| `kani_bundle.rs` | `runtime/open/bundle.rs`, and `bundle_sealed.rs` in the plain tests only | 5 | `open_bundle.rs` | 19 (2) |
-| `rules_commands.rs` | `runtime/open/sysui.rs` (`Command::parse`, `may`), `policy.rs` `sys_cap_of` | 5 (2) | `open_commands.rs` | 19 (4) |
+| `kani_decode.rs` | `runtime/open/decode.rs` | 30 (2) | `open_decode.rs` | 15 (2) |
+| `kani_elf.rs` | `runtime/open/elf.rs` | 16 | `open_elf.rs` | 15 |
+| `kani_inflate.rs` | `runtime/open/inflate.rs` | 12 | `open_inflate.rs` | 16 |
+| `kani_bundle.rs` | `runtime/open/bundle.rs`, and `bundle_sealed.rs` in the plain tests only | 5 | `open_bundle.rs` | 19 |
+| `rules_commands.rs` | `runtime/open/sysui.rs` (`Command::parse`, `may`), `policy.rs` `sys_cap_of` | 5 | `open_commands.rs` | 17 |
 | `rules_services.rs` | `runtime/open/services.rs` | 9 (1) | `open_services.rs` | 13 (1) |
 | `rules_paths.rs` | `runtime/open/manifest.rs`, `paths.rs`, `policy.rs`, `fs.rs` `normalize`, the Sentinel's `decide.rs` | 2 | `open_paths.rs` | 16 (2) |
 | `rules_channels.rs` | `runtime/open/channels.rs`, `loopback.rs`, `signal.rs` | 12 (3) | `open_channels.rs` | 10 (2) |
-| `rules_states.rs` | `runtime/open/mic_policy.rs`, `sysui.rs` (`Consent`, `SystemAsk`), `lock.rs`, and `Pass`, `Ui` and `Taps` of `system/compositor/trusted.rs` | 6 | `open_states.rs` | 13 (3) |
-| `rules_limits.rs` | `runtime/open/limits.rs`, `tmpquota.rs`, `signal.rs`, with `fs.rs` and `fileops.rs` under the quota walk | 6 | `open_limits.rs` | 23 (10) |
-| **Total** | | **144 (16)** | | **184 (36)** |
+| `rules_states.rs` | `runtime/open/mic_policy.rs`, `sysui.rs` (`Consent`, `SystemAsk`), `lock.rs`, and `Pass`, `Ui` and `Taps` of `system/compositor/trusted.rs` | 6 | `open_states.rs` | 16 |
+| `rules_limits.rs` | `runtime/open/limits.rs`, `tmpquota.rs`, `signal.rs`, with `fs.rs` and `fileops.rs` under the quota walk | 7 | `open_limits.rs` | 22 (2) |
+| **Total** | | **151 (6)** | | **185 (9)** |
 
-Cargo reports 204 plain tests, not 184: `open_decode.rs` and `open_bundle.rs` include `decode.rs` and `bundle.rs` by `#[path]`, so the 16 and 4 unit tests of those two shipped files run too.
+Cargo reports 205 plain tests, not 185: `open_decode.rs` and `open_bundle.rs` include `decode.rs` and `bundle.rs` by `#[path]`, so the 16 and 4 unit tests of those two shipped files run too.
 
 What each area covers, and for which guarantee:
 
@@ -41,7 +41,7 @@ What each area covers, and for which guarantee:
   - `shm_ring`: every cursor value. Ring contents are free on rings up to 16 bytes and zero at the real sizes.
   - `decode`: every decoder is total on slices up to 32 bytes (12 and 8 for two small records), and the layouts it writes.
   - `elf`: the plans for images of 64, 84, 116, 120, 140, 176 and 202 bytes and every length below the header. `check` is in the plain tests only.
-  - `inflate`: gzip files of up to 24 bytes with stored blocks. Huffman blocks are in the plain tests only: every body of 0 to 3 bytes (50.6 million runs) against a second decoder written from RFC 1951.
+  - `inflate`: gzip files of up to 24 bytes with stored blocks, and that a file of stored blocks is accepted by `gunzip` exactly when its trailer records the length of its bytes, and by `gunzip_checked` exactly when it records the length and the CRC-32. (`gunzip_checked` is called for a package handed to an install with no verified hash. A stored package at boot and the boot image go through `gunzip`.) Huffman blocks are in the plain tests only: every body of 0 to 3 bytes (50.6 million runs) against a second decoder written from RFC 1951, which also says where a table is over-subscribed and must be refused.
   - `bundle`: the header, `chunk_of` and the guard of `check_chunk`. The index walk and all of `bundle_sealed.rs` are in the plain tests only.
 - **Commands (G2).** `may` for every listed verb against every installed caller and the plain image app, and that an unlisted verb is refused. Kani takes fixed command words with a free caller.
 - **Service calls (G2).** The table of `services.rs` against a plain scan of it, the slot numbers against `supervisor.c`, and that a refusal is an error.
@@ -74,16 +74,16 @@ What was run, on a Mac with Kani 0.68.0 and Rust 1.91.1 on December 31, 2026:
 
 - Each Kani harness was run on its own by the session that wrote its file, through a wrapper that stops the solver at 4 GiB, and gave the outcome its mark states. The files were tidied after those runs: class words were added to the marks, and a few harnesses were removed or merged. The one harness written in that tidy, `kani_channels_exec_inherit_refuses_another_owner`, was run and fails as marked. Then `run.sh all` was run over the whole crate, three proofs at a time with the same 4 GiB stop: 144 harnesses, 128 pass and 16 fail as marked. Two harnesses that had passed only before the stop existed (`kani_limits_pending_queue_never_passes_max`, `kani_shm_ring_write_wide_ring_is_memory_safe`) were made smaller first; each states its new bound.
 - Every plain test file passes in a debug build as the files stand: 204 tests, about 3 minutes, of which `open_inflate` takes 78 s, `open_bundle` 37 s and `open_states` 22 s.
-- In a release build, which is what `make test-unit` uses, the twelve new files take about 25 s and all pass but one test. `sealed_widen_does_not_overflow` in `open_bundle.rs` expects the overflow panic of a debug build, and a release build wraps, so the test does not panic and fails. This has to be settled before the proofs merge.
+- In a release build, which is what `make test-unit` uses, the twelve new files take about 25 s and all pass but one test. `sealed_widen_does_not_overflow` in `open_bundle.rs` expected the overflow panic of a debug build, and a release build wraps, so the test did not panic and failed. The third pull request settled it: `widen` no longer overflows, and the test states that in both builds.
 
 ## Known failures
 
 A proof that fails on shipped code is kept. It states what the guarantee needs, so it passes on the day the code is fixed.
 
 - A Kani harness expected to fail has the line `// KNOWN FAILURE: CLASS: text` between the harness before it and its `#[kani::proof]`.
-- A plain test expected to fail has the same line and `#[should_panic(expected = "...")]`. The nine in `open_decode.rs` have no `expected` text: each is a single assert, and `known_failures_answer_as_reported` pins the values.
-- CLASS is FAULT, GAP, GLUE, LATENT or LINUX, defined in `tests/formal/src/lib.rs`. Only FAULT is a bug an app can reach.
-- Where a failure would hide a later change, a second test that passes pins today's answer exactly (for example `public_app_system_commands_may_alone_permits_are_exactly_these`).
+- A plain test expected to fail has the same line and `#[should_panic(expected = "...")]`. The two in `open_decode.rs` have no `expected` text: each is a single assert, and `itimerval_is_the_aarch32_record_only` pins the values.
+- CLASS is FAULT, GAP, GLUE or LATENT, defined in `tests/formal/src/lib.rs`. Only FAULT is a bug an app can reach. A place where shipped code differs from Linux on purpose has no mark: its proof states what the code does and passes (`KNOWN-FAILURES.md`, "Differences from Linux kept on purpose").
+- Where a failure would hide a later change, a second test that passes pins today's answer exactly (for example `itimerval_is_the_aarch32_record_only`). The ones that pinned what `may` alone permitted are gone with their rows: `moved_conditions_answer_as_the_arms_did` now holds `may` to the answers the Sentinel's check and the arms gave.
 - When a fix lands, remove the mark and the `should_panic`. `run.sh` reports a marked harness that passes.
 
 The list, with a counterexample and a line of shipped code for each, is [tests/formal/KNOWN-FAILURES.md](../tests/formal/KNOWN-FAILURES.md).

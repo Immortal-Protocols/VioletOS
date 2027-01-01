@@ -20,13 +20,14 @@
 //! and above a plain test that is `#[should_panic]`. CLASS is one of:
 //! - FAULT: shipped code does something wrong that an app can reach.
 //! - GAP: no rule exists today. A decision is needed, not a bug fix.
-//! - LINUX: differs from Linux, and the shipped file documents it as
-//!   intended.
 //! - LATENT: wrong in the pure module, and not reachable through its
 //!   callers today.
 //! - GLUE: the rule module permits it and other shipped code refuses it
 //!   later, so the rule is in two places.
 //! Only FAULT counts as a bug an app can reach.
+//! A place where shipped code differs from Linux on purpose, and says so,
+//! has no mark: its proof states what the code does and passes
+//! (KNOWN-FAILURES.md, "Differences from Linux kept on purpose").
 
 #![allow(dead_code)]
 

@@ -720,29 +720,68 @@ fn sealed_widen_past_the_end_is_refused_by_check() {
     sealed::forget("sample");
 }
 
-// KNOWN FAILURE: LATENT: sealed::widen adds `abs + len` as u64 without a check, so an offset near the top of u64 overflows.
+/// `sealed::widen` adds a place and a length, and a chunk to the place it
+/// starts at. No place or length makes a sum overflow (the tests are built
+/// with overflow checks, so a sum that did would fail here): a place past the
+/// bundle gives one chunk that is not in it, which `check` refuses.
 #[test]
-#[should_panic(expected = "attempt to add with overflow")]
 fn sealed_widen_does_not_overflow() {
     let raw = encoded(true);
+    let h = parse_header(&raw).unwrap();
+    let start = u64::from(h.payload_start().unwrap());
+    let total = raw.len() as u64;
+    let chunk = u64::from(CHUNK);
     sealed::register("sample", FIRST, &raw);
-    // Every caller today passes a u32 file offset plus an offset it has
-    // bounded, so this is not reached on the phone as the code stands.
-    let _ = sealed::widen(FIRST, u64::MAX, 1);
+    let one = &raw[start as usize..(start + chunk) as usize];
+    let lens = [0, 1, chunk, total, u64::MAX - 1, u64::MAX];
+    for abs in [total, 1 << 32, 1 << 63, u64::MAX - 2 * chunk, u64::MAX - chunk - 1, u64::MAX - chunk, u64::MAX - chunk + 1, u64::MAX - 1, u64::MAX] {
+        for len in lens {
+            let (a, z) = sealed::widen(FIRST, abs, len).expect("mounted");
+            assert!(a >= total && a % chunk == 0 && z == a + chunk, "widen({abs}, {len}) = ({a}, {z})");
+            assert!(!sealed::check(FIRST, a, one), "check at {a}");
+        }
+    }
+    // A length that does not fit, from a place inside: up to the end.
+    for abs in [0, start, start + 1, total - 1] {
+        for len in [u64::MAX - abs - 1, u64::MAX - abs, u64::MAX] {
+            let (a, z) = sealed::widen(FIRST, abs, len).expect("mounted");
+            assert_eq!((a, z), ((abs.max(start)) & !(chunk - 1), total), "widen({abs}, {len})");
+        }
+    }
+    sealed::forget("sample");
 }
 
-// KNOWN FAILURE: LATENT: sealed::check cuts the chunk number to 32 bits, so a place 2^48 bytes past a chunk is checked as that chunk.
+/// `sealed::check` takes the chunk number whole. It once cut it to 32 bits,
+/// so a place 2^48 bytes past chunk 0 was checked as chunk 0.
 #[test]
-#[should_panic(expected = "checked as chunk 0")]
 fn sealed_check_refuses_a_place_past_the_table() {
     let raw = encoded(true);
     let h = parse_header(&raw).unwrap();
     let start = u64::from(h.payload_start().unwrap());
+    let total = raw.len() as u64;
+    let chunk = 1u64 << CHUNK_SHIFT;
     sealed::register("sample", FIRST, &raw);
-    let one = &raw[start as usize..start as usize + (1 << CHUNK_SHIFT)];
+    let one = &raw[start as usize..(start + chunk) as usize];
+    assert!(sealed::check(FIRST, start, one));
     // Chunk number 2^32 is far past the table, but its low 32 bits are 0.
     let far = start + (1u64 << (32 + CHUNK_SHIFT));
     assert!(!sealed::check(FIRST, far, one), "byte {far} checked as chunk 0");
+    // Every chunk's own bytes, offered any number of times 2^32 chunks on.
+    let mut k = 0;
+    while start + (k + 1) * chunk <= total {
+        let bytes = &raw[(start + k * chunk) as usize..(start + (k + 1) * chunk) as usize];
+        assert!(sealed::check(FIRST, start + k * chunk, bytes));
+        for turn in [1u64, 2, 255, (1 << (32 - CHUNK_SHIFT)) - 1] {
+            assert!(!sealed::check(FIRST, start + k * chunk + (turn << (32 + CHUNK_SHIFT)), bytes), "chunk {k}, turn {turn}");
+        }
+        k += 1;
+    }
+    assert!(k > 1);
+    // Two chunks offered at the last chunk number of 32 bits: the second
+    // has no number, and the sum of the two is not left to wrap.
+    let two = &raw[start as usize..(start + 2 * chunk) as usize];
+    assert!(!sealed::check(FIRST, start + (u64::from(u32::MAX) << CHUNK_SHIFT), two));
+    sealed::forget("sample");
 }
 
 /// A bundle that is not chunked, and bytes that are not a bundle, are not

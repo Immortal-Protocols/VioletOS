@@ -39,8 +39,18 @@ const LISTED: &[&str] = &[
     "set", "location", "radios", "top", "incident", "agent-unpair", "screen-share", "usb", "passcode", "shield-link",
 ];
 
-/// The answers `may` gives when it refuses.
-const REFUSALS: &[&str] = &["error not allowed\n", "error locked\n", "error busy\n"];
+/// The answers `may` gives when it refuses. The last three are the ones
+/// the Sentinel and the arms gave after it, before their conditions moved
+/// into `may`: a command kept for `system`, `storage` without the
+/// capability, and a command that is none to this caller.
+const REFUSALS: &[&str] = &[
+    "error not allowed\n",
+    "error locked\n",
+    "error busy\n",
+    "error not allowed (needs system)\n",
+    "error not allowed (needs phone-data)\n",
+    "error unknown command\n",
+];
 
 // `Caller::own` bits (sysui.rs; the private ones by their values there).
 const ANY: u16 = 1;
@@ -121,22 +131,36 @@ fn permit(line: &str, c: &Caller) -> Result<(), &'static str> {
 }
 
 /// A caller with each flag from a bit of `bits`: every combination, also
-/// those trusted_ui.rs never builds.
+/// those trusted_ui.rs never builds. Bit 10 is the five facts the arms used
+/// to ask for, all on or all off; `moved_conditions_answer_as_the_arms_did`
+/// takes each of them alone.
 fn any_caller(bits: u16, own: u16) -> Caller {
     let b = |k: u16| bits >> k & 1 != 0;
-    Caller { front: b(0), system: b(1), opener: b(2), settings: b(3), home: b(4), store: b(5), edge: b(6), usb: b(7), locked: b(8), covered: b(9), own }
+    Caller {
+        front: b(0), system: b(1), opener: b(2), settings: b(3), home: b(4), store: b(5), edge: b(6), usb: b(7), locked: b(8), covered: b(9), own,
+        sys: b(10), power: b(10), bare: b(10), vpn: b(10), data: b(10),
+    }
 }
-const FLAG_SETS: u16 = 1 << 10;
+const FLAG_SETS: u16 = 1 << 11;
 const OWNS: &[u16] = &[0, 1, 3, 5, 9, 17, 33, 65, 129, 257, 513, 0xffff];
 
-/// A caller as trusted_ui.rs `caller` builds one (lines 1448 to 1473 there,
-/// mirrored: that file does not build on a host). `own` is 0 for an app that
-/// is not the image's, or sysui::own(NAME) for the image's /apps/NAME; the
-/// other identity flags follow from it.
+/// A caller as trusted_ui.rs `caller` and `ui_may` build one (mirrored:
+/// that file does not build on a host). `own` is 0 for an app that is not
+/// the image's, or sysui::own(NAME) for the image's /apps/NAME; the other
+/// identity flags follow from it. Home, Settings, the Agent and the top
+/// edge hold `system` by their manifests, so `sys` is on for them (as it is
+/// for a command that needs `system`), and My Violet holds `phone-data`.
+/// The image's app runs from the image itself, and none here is WireGuard.
 fn real_caller(own: u16, front: bool, usb: bool, locked: bool, covered: bool) -> Caller {
     let is = |app: u16| own & app != 0;
     let (home, settings, agent, edge) = (is(sysui::HOME_), is(sysui::SETTINGS), is(sysui::AGENT), is(sysui::EDGE));
+    let system = home || settings || agent || edge;
     Caller {
+        sys: system,
+        power: home || settings || edge,
+        bare: own != 0,
+        vpn: false,
+        data: system || is(MYVIOLET),
         front: front && !covered,
         system: home || settings || agent || edge,
         opener: home || agent || edge,
@@ -460,30 +484,14 @@ fn system_commands_may_permits(callers: &[(String, Caller)]) -> BTreeSet<String>
     out
 }
 
-/// G2 as it should hold over `may` alone: an installed app gets a Permit
-/// for no command the Sentinel keeps for `system`, whatever it writes.
-// KNOWN FAILURE: GLUE: may() permits an installed app in front `open PATH` and `launch PATH`, and any installed app `shield-link`; only manifest.rs sys_refused (the Sentinel) refuses them.
+/// G2 over `may` alone: an installed app gets a Permit for no command the
+/// Sentinel keeps for `system`, whatever it writes. `may` asks for the
+/// Sentinel's yes (`Caller::sys`) where its own rule names the app in front
+/// or anybody: `open`, `launch` and `shield-link` with no word.
 #[test]
-#[should_panic(expected = "may() alone permits an installed app")]
 fn public_app_gets_no_permit_for_a_system_command() {
     let found = system_commands_may_permits(&installed_callers());
     assert!(found.is_empty(), "may() alone permits an installed app {} commands the Sentinel keeps for `system`: {found:#?}", found.len());
-}
-
-/// The same, as it stands today: exactly which `system` commands `may`
-/// alone would let an installed app give. Anything new here is a new hole
-/// in `may`; anything gone is a fix (then drop the KNOWN FAILURE above).
-#[test]
-fn public_app_system_commands_may_alone_permits_are_exactly_these() {
-    let found: Vec<String> = system_commands_may_permits(&installed_callers()).into_iter().collect();
-    let expected = [
-        "launch *: front, unlocked, uncovered",
-        "launch -: front, unlocked, uncovered",
-        "open *: front, unlocked, uncovered",
-        "open -: front, unlocked, uncovered",
-        "shield-link -: always",
-    ];
-    assert_eq!(found, expected, "found: {found:#?}");
 }
 
 /// Commands whose arm asks who the caller is after `may` has permitted it
@@ -529,76 +537,115 @@ fn arm_commands_may_permits(callers: &[(String, Caller)]) -> BTreeSet<String> {
 
 /// G2 over `may` alone for the commands only one of the phone's own apps
 /// may give: an installed app gets a Permit for none of them.
-// KNOWN FAILURE: GLUE: may() permits an installed app in front `power off` (unlocked), and any installed app `install-app .undo` (unlocked) and in front `.remove`/`.clear`; only the arms in power.rs and device.rs refuse them.
 #[test]
-#[should_panic(expected = "may() alone permits an installed app")]
 fn public_app_gets_no_permit_for_a_command_its_arm_keeps_for_the_phone() {
     let found = arm_commands_may_permits(&installed_callers());
     assert!(found.is_empty(), "may() alone permits an installed app {} commands whose arm asks who it is: {found:#?}", found.len());
 }
 
-/// The same, as it stands: exactly those.
-#[test]
-fn public_app_arm_commands_may_alone_permits_are_exactly_these() {
-    let found: Vec<String> = arm_commands_may_permits(&installed_callers()).into_iter().collect();
-    let expected = [
-        "install-app .clear: front, unlocked, uncovered",
-        "install-app .remove: front, unlocked, uncovered",
-        "install-app .undo: unlocked",
-        "power off: front, unlocked",
-    ];
-    assert_eq!(found, expected, "found: {found:#?}");
-}
-
 /// G2 over `may` alone for a plain app of the boot image: no command the
-/// Sentinel keeps for `system`, and none whose arm asks who it is.
-// KNOWN FAILURE: GLUE: beside what an installed app gets, may() permits any plain image app `power reboot`, `vpn`, `storage` and the five `store-*` commands by the IMAGE row, in front or not, locked or not; only the Sentinel and the arms in power.rs and device.rs refuse them.
+/// Sentinel keeps for `system`, and none whose arm asks who it is. The
+/// IMAGE rows still name it for `power`, `vpn`, `storage` and the `store-*`
+/// commands, and the end of `may` asks what their arms asked.
 #[test]
-#[should_panic(expected = "may() alone permits a plain image app")]
 fn public_image_app_gets_no_permit_for_a_system_or_arm_command() {
     let callers = plain_image_callers();
     let (system, arm) = (system_commands_may_permits(&callers), arm_commands_may_permits(&callers));
     assert!(system.is_empty() && arm.is_empty(), "may() alone permits a plain image app: for `system` {system:#?}, by its arm {arm:#?}");
 }
 
-/// The same, as it stands: exactly those.
+/// The conditions that moved into `may` from the Sentinel's check and from
+/// the arms, with the answer each gave there. For every caller (each of the
+/// 15 flags alone, 8 values of `own`) and every one of these lines, `may`
+/// answers what the three steps answered together before: its own rule
+/// first (the lock, the cover, then who), and only then the condition that
+/// moved, with its text. So nobody hears another line than before.
+///
+/// The steps are written out here from device.rs `system`, power.rs
+/// `power_command`, device.rs `sys_remove_app`, `sys_install_app`, the
+/// `store-*` and `storage` arms and the `vpn` arm, as they were read. They
+/// do not build on a host.
 #[test]
-fn public_image_app_system_and_arm_commands_may_alone_permits_are_exactly_these() {
-    let callers = plain_image_callers();
-    let system: Vec<String> = system_commands_may_permits(&callers).into_iter().collect();
-    let arm: Vec<String> = arm_commands_may_permits(&callers).into_iter().collect();
-    let expected_system = [
-        "launch *: front, unlocked, uncovered",
-        "launch -: front, unlocked, uncovered",
-        "open *: front, unlocked, uncovered",
-        "open -: front, unlocked, uncovered",
-        "shield-link -: always",
-        "vpn *: always",
-        "vpn -: always",
-    ];
-    let expected_arm = [
-        "install-app .clear: front, unlocked, uncovered",
-        "install-app .remove: front, unlocked, uncovered",
-        "install-app .undo: unlocked",
-        "power off: front, unlocked, uncovered",
-        "power reboot: always",
-        "storage *: always",
-        "storage -: always",
-        "store-artifacts *: always",
-        "store-artifacts -: always",
-        "store-fit *: always",
-        "store-fit -: always",
-        "store-status *: always",
-        "store-status -: always",
-        "store-target *: always",
-        "store-target -: always",
-        "store-verdicts *: always",
-        "store-verdicts -: always",
-        "vpn *: always",
-        "vpn -: always",
-    ];
-    assert_eq!(system, expected_system, "found: {system:#?}");
-    assert_eq!(arm, expected_arm, "found: {arm:#?}");
+fn moved_conditions_answer_as_the_arms_did() {
+    const NA: &str = "error not allowed\n";
+    const LOCKED: &str = "error locked\n";
+    const BUSY: &str = "error busy\n";
+    const NEEDS_SYSTEM: &str = "error not allowed (needs system)\n";
+    const NEEDS_DATA: &str = "error not allowed (needs phone-data)\n";
+    const INSTALLERS: u16 = sysui::HOME_ | sysui::SETTINGS | sysui::AGENT | sysui::STORE;
+    // The end of `may` as it was: a locked phone, a covered one, then who.
+    let rule = |c: &Caller, not_locked: bool, not_covered: bool, who: bool| -> Result<(), &'static str> {
+        if not_locked && c.locked {
+            Err(LOCKED)
+        } else if not_covered && c.covered {
+            Err(BUSY)
+        } else if who {
+            Ok(())
+        } else {
+            Err(NA)
+        }
+    };
+    let then = |ok: bool, refusal: &'static str| if ok { Ok(()) } else { Err(refusal) };
+    let mut tried = 0u32;
+    for bits in 0..1u32 << 15 {
+        let b = |k: u32| bits >> k & 1 != 0;
+        for own in [0, ANY, sysui::own("home"), sysui::own("settings"), sysui::own("agent"), sysui::own("store"), MYVIOLET | ANY, 0xffff] {
+            let c = Caller {
+                front: b(0), system: b(1), opener: b(2), settings: b(3), home: b(4), store: b(5), edge: b(6), usb: b(7), locked: b(8), covered: b(9), own,
+                sys: b(10), power: b(11), bare: b(12), vpn: b(13), data: b(14),
+            };
+            let image = own != 0;
+            let power_rule = |reboot: bool| {
+                if c.edge {
+                    rule(&c, true, true, c.system)
+                } else if reboot {
+                    rule(&c, false, false, image || c.usb)
+                } else {
+                    rule(&c, true, false, c.front)
+                }
+            };
+            let install = rule(&c, true, true, c.front || c.system);
+            let expected: [(&str, Result<(), &'static str>); 24] = [
+                // The Sentinel kept these for `system` (decide.rs `sys_cap`), asked before `may`.
+                ("open /apps/x", rule(&c, true, true, c.front || c.opener || c.usb).and(then(c.sys, NEEDS_SYSTEM))),
+                ("open", rule(&c, true, true, c.front || c.opener || c.usb).and(then(c.sys, NEEDS_SYSTEM))),
+                ("launch /apps/x", rule(&c, true, true, c.front || c.opener || c.usb).and(then(c.sys, NEEDS_SYSTEM))),
+                ("shield-link", then(c.sys, NEEDS_SYSTEM)),
+                // The arm: authentic Settings or the VPN service, which holds `system`.
+                ("vpn", rule(&c, false, false, image).and(then(c.sys, NEEDS_SYSTEM)).and(then(c.settings || c.vpn, NA))),
+                ("vpn status", rule(&c, false, false, image).and(then(c.sys, NEEDS_SYSTEM)).and(then(c.settings || c.vpn, NA))),
+                // power.rs `power_command`: Home, Settings, the top edge.
+                ("power off", power_rule(false).and(then(c.power, NA))),
+                ("power reboot", power_rule(true).and(then(c.power, NA))),
+                // device.rs `sys_remove_app`: My Violet or a trusted installer.
+                ("install-app .undo x", rule(&c, true, false, true).and(then(own & (INSTALLERS | MYVIOLET) != 0, NA))),
+                ("install-app .remove x", install.and(then(own & (INSTALLERS | MYVIOLET) != 0, NA))),
+                ("install-app .clear x", install.and(then(own & (INSTALLERS | MYVIOLET) != 0, NA))),
+                // device.rs `sys_install_app`: any other word with a dot is a trusted installer's.
+                ("install-app .bundle-chunk x 0", install.and(then(own & INSTALLERS != 0, NA))),
+                ("install-app .x", install.and(then(own & INSTALLERS != 0, NA))),
+                ("install-app x abc Title", install),
+                ("install-app", install),
+                // The guards of the `store-*` arms: anyone else fell through to the unknown command.
+                ("store-target", rule(&c, false, false, image).and(then(own & INSTALLERS != 0, NO_WORD))),
+                ("store-fit x", rule(&c, false, false, image).and(then(c.store && c.bare, NO_WORD))),
+                ("store-status", rule(&c, false, false, image).and(then(c.store && c.bare, NO_WORD))),
+                ("store-artifacts", rule(&c, false, false, image).and(then(c.store && c.bare, NO_WORD))),
+                ("store-verdicts x", rule(&c, false, false, image).and(then(c.store && c.bare, NO_WORD))),
+                // The `storage` arms: no word or one, for who holds `system` or `phone-data`; more words are no command.
+                ("storage", rule(&c, false, false, image).and(then(c.data, NEEDS_DATA))),
+                ("storage notes", rule(&c, false, false, image).and(then(c.data, NEEDS_DATA))),
+                ("storage notes more", rule(&c, false, false, image).and(Err(NO_WORD))),
+                // Untouched beside them: `power sheet` is still the app in front's.
+                ("power sheet", rule(&c, true, false, c.front)),
+            ];
+            for (line, want) in expected {
+                assert_eq!(permit(line, &c), want, "{line:?} bits {bits:#x} own {own:#x}");
+                tried += 1;
+            }
+        }
+    }
+    assert_eq!(tried, (1 << 15) * 8 * 24);
 }
 
 /// Everything `may` alone permits an installed app, whatever line it
@@ -639,8 +686,8 @@ fn public_app_is_refused_the_system_cable_and_image_rows() {
     for verb in rows.split_whitespace() {
         for arg in &args {
             let arg = arg.as_deref();
-            // `power off` and `power sheet` are the app in front's (see the KNOWN FAILURE for `off`).
-            if verb == "power" && matches!(arg, Some("off" | "sheet")) {
+            // `power sheet` is the app in front's.
+            if verb == "power" && arg == Some("sheet") {
                 continue;
             }
             for (name, c) in installed_callers() {
@@ -798,12 +845,18 @@ fn unlisted_verb_needs_system_at_the_sentinel_too() {
 }
 
 /// The same for a verb of no letters. `parse` never gives one (a verb is a
-/// word), so no line an app writes gets here: a fault in the function alone.
-// KNOWN FAILURE: LATENT: sys_cap_of("", None) is None (no capability needed), because decide.rs sys_cap answers None for a line with no word; unreachable through Command::parse.
+/// word), so no line an app writes gets here. The Sentinel answers it as
+/// any word it does not know (decide.rs `sys_cap`), with a word after it
+/// or without, and so does the line form for a line of blanks.
 #[test]
-#[should_panic(expected = "an empty verb")]
 fn sys_cap_of_needs_system_for_an_empty_verb() {
     assert_eq!(policy::sys_cap_of("", None), Some(Cap::System), "an empty verb");
+    for arg in ["x", "get", "join", ""] {
+        assert_eq!(policy::sys_cap_of("", Some(arg)), Some(Cap::System), "an empty verb, then {arg:?}");
+    }
+    for line in ["", " ", "\t\n", "   \r\n"] {
+        assert_eq!(policy::sys_cap(line), Some(Cap::System), "{line:?}");
+    }
 }
 
 /// What `may` alone permits an installed app: "VERB ARG: WHEN", ARG "-" for no word after the verb, "*" for any
@@ -846,15 +899,10 @@ app-api cancel: never\n\
 app-api disconnect: never\n\
 app-api discover: never\n\
 app-api result: never\n\
-power off: front, unlocked\n\
 power sheet: front, unlocked\n\
 wifi -: always\n\
 wifi list: front, unlocked, uncovered\n\
 wifi scan: front, unlocked, uncovered\n\
-open -: front, unlocked, uncovered\n\
-open *: front, unlocked, uncovered\n\
-launch -: front, unlocked, uncovered\n\
-launch *: front, unlocked, uncovered\n\
 open-here -: front, unlocked, uncovered\n\
 open-here *: front, unlocked, uncovered\n\
 picture -: front, unlocked, uncovered\n\
@@ -865,7 +913,9 @@ apps -: front, unlocked, uncovered\n\
 apps *: front, unlocked, uncovered\n\
 install-app -: front, unlocked, uncovered\n\
 install-app *: front, unlocked, uncovered\n\
-install-app .undo: unlocked\n\
+install-app .clear: never\n\
+install-app .remove: never\n\
+install-app .undo: never\n\
 volume -: front\n\
 volume *: front\n\
 sound -: front\n\
@@ -926,7 +976,6 @@ top playing: always\n\
 screen-share stop: front\n\
 usb -: always\n\
 passcode -: always\n\
-shield-link -: always\n\
 ";
 
 /// The same for a plain app of the boot image. Its `front` is never under a cover (trusted_ui.rs `caller`), so
@@ -973,7 +1022,8 @@ power -: always\n\
 power *: always\n\
 power dvfs: never\n\
 power hw: never\n\
-power off: front, unlocked, uncovered\n\
+power off: never\n\
+power reboot: never\n\
 power sheet: front, unlocked, uncovered\n\
 power spm: never\n\
 power spm-firmware: never\n\
@@ -990,33 +1040,15 @@ loop -: always\n\
 loop *: always\n\
 audio -: always\n\
 audio *: always\n\
-storage -: always\n\
-storage *: always\n\
-store-status -: always\n\
-store-status *: always\n\
-store-target -: always\n\
-store-target *: always\n\
-store-fit -: always\n\
-store-fit *: always\n\
-store-artifacts -: always\n\
-store-artifacts *: always\n\
-store-verdicts -: always\n\
-store-verdicts *: always\n\
 screen-access -: always\n\
 screen-access *: always\n\
 screen-access off: never\n\
 screen-access on: never\n\
 diary -: always\n\
 diary *: always\n\
-vpn -: always\n\
-vpn *: always\n\
 wifi -: always\n\
 wifi list: front, unlocked, uncovered\n\
 wifi scan: front, unlocked, uncovered\n\
-open -: front, unlocked, uncovered\n\
-open *: front, unlocked, uncovered\n\
-launch -: front, unlocked, uncovered\n\
-launch *: front, unlocked, uncovered\n\
 open-here -: front, unlocked, uncovered\n\
 open-here *: front, unlocked, uncovered\n\
 picture -: front, unlocked, uncovered\n\
@@ -1027,7 +1059,9 @@ apps -: front, unlocked, uncovered\n\
 apps *: front, unlocked, uncovered\n\
 install-app -: front, unlocked, uncovered\n\
 install-app *: front, unlocked, uncovered\n\
-install-app .undo: unlocked\n\
+install-app .clear: never\n\
+install-app .remove: never\n\
+install-app .undo: never\n\
 volume -: front, uncovered\n\
 volume *: front, uncovered\n\
 sound -: front, uncovered\n\
@@ -1085,5 +1119,4 @@ top playing: always\n\
 screen-share stop: front, uncovered\n\
 usb -: always\n\
 passcode -: always\n\
-shield-link -: always\n\
 ";
