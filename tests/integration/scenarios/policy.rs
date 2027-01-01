@@ -188,6 +188,99 @@ fn one_app_cannot_fill_tmp() {
     assert_eq!(mib(&mut p, "/tmp/hog-last"), Ok(()));
 }
 
+/// A file moved into /tmp is the mover's to pay for, like one written there.
+#[test]
+fn a_file_moved_into_tmp_is_charged_to_the_app_that_moved_it() {
+    const EDQUOT: i32 = -122;
+    let (mut w, hog) = phone();
+    let mut p = w.app(hog);
+    // 8 MiB in /data, moved into /tmp, twice: 16 MiB of its 18.
+    let moved = |p: &mut crate::world::AppHandle<'_>, to: &str| {
+        let fd = p.open("/data/probe", O_RDWR | O_CREAT).unwrap();
+        p.ftruncate(fd, 8 << 20, false).unwrap();
+        p.close(fd).unwrap();
+        p.rename("/data/probe", to)
+    };
+    assert_eq!(moved(&mut p, "/tmp/in-0"), Ok(0));
+    assert_eq!(moved(&mut p, "/tmp/in-1"), Ok(0));
+    // The third does not fit, and stays where it was.
+    assert_eq!(moved(&mut p, "/tmp/in-2"), Err(EDQUOT));
+    assert_eq!((p.stat("/data/probe"), p.stat("/tmp/in-2")), (Ok(0), Err(ENOENT)));
+    // Nor does writing 8 MiB there. (Before, the two moved files were charged to nobody.)
+    let fd = p.open("/tmp/more", O_RDWR | O_CREAT).unwrap();
+    assert_eq!(p.ftruncate(fd, 8 << 20, false), Err(EDQUOT));
+    assert_eq!(p.ftruncate(fd, 1 << 20, false), Ok(0));
+    // Moved over one of its own files, the file replaces it: nothing is counted twice.
+    assert_eq!(p.unlink("/data/probe"), Ok(0));
+    assert_eq!(p.write_file("/data/probe", b"small"), Ok(()));
+    assert_eq!(p.rename("/data/probe", "/tmp/in-0"), Ok(0));
+    assert_eq!(p.ftruncate(fd, 8 << 20, false), Ok(0));
+    // A new name within /tmp is still its to pay for.
+    assert_eq!(p.rename("/tmp/in-1", "/tmp/in-one"), Ok(0));
+    assert_eq!(moved(&mut p, "/tmp/in-3"), Err(EDQUOT));
+    // Empty files count as entries: 256, whichever way they come.
+    let (mut w, hog) = phone();
+    let mut p = w.app(hog);
+    for k in 0..256 {
+        assert_eq!(p.write_file("/data/probe", b""), Ok(()));
+        assert_eq!(p.rename("/data/probe", &format!("/tmp/e{k}")), Ok(0), "{k}");
+    }
+    assert_eq!(p.write_file("/data/probe", b""), Ok(()));
+    assert_eq!(p.rename("/data/probe", "/tmp/e256"), Err(EDQUOT));
+    assert_eq!(p.write_file("/tmp/e257", b""), Err(EDQUOT));
+}
+
+/// A file moved out of /tmp is not in /tmp: its room there is free again.
+#[test]
+fn a_file_moved_out_of_tmp_is_charged_to_nobody() {
+    const EDQUOT: i32 = -122;
+    let (mut w, hog) = phone();
+    let mut p = w.app(hog);
+    let sized = |p: &mut crate::world::AppHandle<'_>, path: &str, len: u32| {
+        let fd = p.open(path, O_RDWR | O_CREAT)?;
+        let grown = p.ftruncate(fd, len, false).map(|_| ());
+        p.close(fd).unwrap();
+        grown
+    };
+    assert_eq!(sized(&mut p, "/tmp/x", 16 << 20), Ok(()));
+    assert_eq!(sized(&mut p, "/tmp/y", 2 << 20), Ok(()));
+    assert_eq!(sized(&mut p, "/tmp/z", 1), Err(EDQUOT));
+    assert_eq!(p.unlink("/tmp/z"), Ok(0));
+    // The host's /data is the same store as /tmp, as on the 32-bit system, so the file is still there.
+    assert_eq!(p.rename("/tmp/x", "/data/probe"), Ok(0));
+    assert_eq!(w.rt.fs.stat("/data/probe").map(|s| s.size), Some(16 << 20));
+    let mut p = w.app(hog);
+    assert_eq!(sized(&mut p, "/tmp/z", 15 << 20), Ok(()));
+    // Moved back in, it is counted again.
+    assert_eq!(p.rename("/data/probe", "/tmp/x"), Err(EDQUOT));
+}
+
+/// A large file's buffer grows a step of 1 MiB at a time, and the step is what is counted.
+#[test]
+fn the_tmp_limit_counts_the_step_a_large_file_grows_by() {
+    const EDQUOT: i32 = -122;
+    let (mut w, hog) = phone();
+    let mut p = w.app(hog);
+    let fd = p.open("/tmp/big", O_RDWR | O_CREAT).unwrap();
+    assert_eq!(p.ftruncate(fd, 16 << 20, false), Ok(0));
+    let fd = p.open("/tmp/beside", O_RDWR | O_CREAT).unwrap();
+    assert_eq!(p.ftruncate(fd, (2 << 20) - (256 << 10), false), Ok(0));
+    // 256 KiB are left. A small file is counted as its length.
+    let fd = p.open("/tmp/x", O_RDWR | O_CREAT).unwrap();
+    assert_eq!(p.ftruncate(fd, 65536, false), Ok(0));
+    // One byte past 64 KiB would reserve 1 MiB more (vma.rs `grown`): refused, where it was granted before.
+    assert_eq!(p.ftruncate(fd, 65537, false), Err(EDQUOT));
+    assert_eq!(w.rt.fs.stat("/tmp/x").map(|s| s.size), Some(65536));
+    let held = |w: &World| ["/tmp/big", "/tmp/beside", "/tmp/x"].iter().map(|f| w.rt.fs.held(f)).sum::<usize>();
+    assert!(held(&w) <= crate::open::tmpquota::BYTES, "{}", held(&w));
+    // With the step's room it is granted, and what is held is still within the limit.
+    let mut p = w.app(hog);
+    assert_eq!(p.truncate("/tmp/beside", 0), Ok(0));
+    assert_eq!(p.ftruncate(fd, 65537, false), Ok(0));
+    assert_eq!(w.rt.fs.held("/tmp/x"), 65536 + (1 << 20));
+    assert!(held(&w) <= crate::open::tmpquota::BYTES);
+}
+
 #[test]
 fn tmp_holds_only_so_many_names_of_one_app() {
     let (mut w, hog) = phone();

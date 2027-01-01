@@ -1091,9 +1091,11 @@ impl Runtime {
                 let (old, new) = match (self.change(i, &from), self.change(i, &to)) { (Ok(f), Ok(t)) => (f, t), (Err(e), _) | (_, Err(e)) => return Done(e) }; // policy
                 let who = self.who(i, if from.starts_with(super::data::DIR) { &from } else { &to });
                 // What comes into /tmp from elsewhere is written there; within it a file only changes its name.
+                // (With no such file nothing is charged, and the rename below answers.)
                 if to.starts_with("/tmp/") && !from.starts_with("/tmp/") {
-                    let size = self.fs.stat_as(&who, old.seen()).map_or(0, |s| s.size);
-                    if let Err(e) = self.tmp_grow(i, &to, size) { return Done(e); }
+                    if let Some(s) = self.fs.stat_as(&who, old.seen()) {
+                        if let Err(e) = self.tmp_take(i, &to, s.size, &from) { return Done(e); }
+                    }
                 }
                 let kept = match self.keep_open(i, new, from == to) {
                     Ok(k) => k,
@@ -2810,11 +2812,20 @@ impl Runtime {
     /// (EDQUOT) past what one app may keep in /tmp (tmpquota.rs), and
     /// (ENOSPC) when a large file would take the heap all apps are served from.
     fn tmp_grow(&mut self, i: usize, path: &str, end: u64) -> Result<(), i32> {
+        self.tmp_take(i, path, end, "")
+    }
+    /// The same, and with `from` not empty: `path` is to be the file `from`,
+    /// of `end` bytes, moved into /tmp from elsewhere.
+    fn tmp_take(&mut self, i: usize, path: &str, end: u64, from: &str) -> Result<(), i32> {
         if !path.starts_with("/tmp/") {
             return Ok(());
         }
         let owner = self.apps[i].as_ref().map_or("", |a| a.owner.as_str());
-        self.tmp.grow(self.fs.local(), owner, path, end)?;
+        if from.is_empty() {
+            self.tmp.grow(self.fs.local(), owner, path, end)?;
+        } else {
+            self.tmp.moved_in(self.fs.local(), owner, from, path, end)?;
+        }
         // (a large file grows by at least 1 MiB at a time: vma.rs `resize_file`)
         let end = end.min(super::vma::FILE_MAX) as usize;
         let held = self.fs.local().held(path);

@@ -296,8 +296,10 @@ impl Runtime {
                 if let Some(e) = self.gate_errno(i, &to, AccessMode::Write) { return e; }
                 if let Err(e) = self.change(i, &from).and(self.change(i, &to)) { return e; }
                 if to.starts_with("/tmp/") && !from.starts_with("/tmp/") {
-                    let size = self.fs.stat(&from).map_or(0, |s| s.size);
-                    if let Err(e) = self.tmp_grow(i, &to, size) { return e; }
+                    // syscall.rs `tmp_take`
+                    if let Some(s) = self.fs.stat(&from) {
+                        if let Err(e) = self.tmp.moved_in(&self.fs, &self.apps[i].as_ref().unwrap().owner, &from, &to, s.size) { return e; }
+                    }
                 }
                 match self.fs.rename(&from, &to) {
                     Ok(()) => {
