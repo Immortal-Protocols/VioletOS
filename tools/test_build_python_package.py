@@ -121,6 +121,7 @@ class PythonBytecode(unittest.TestCase):
         host = self.host()
         (self.lib / 'violet.py').write_text('edited = True\n')
         (self.lib / 'turtle.py').write_text('value = 17\n')
+        (self.lib / 'stat.py').write_text('value = 18\n')
         first = pkg.stdlib_zip(self.root)
         self.assertEqual(first, pkg.stdlib_zip(self.root))
         stored = pkg.stdlib_zip(self.root, store_modules=True)
@@ -128,6 +129,7 @@ class PythonBytecode(unittest.TestCase):
             self.assertIn('sample.pyc', z.namelist())
             self.assertNotIn('violet.pyc', z.namelist())
             self.assertNotIn('turtle.pyc', z.namelist())
+            self.assertNotIn('stat.pyc', z.namelist())   # CPython has its own
             self.assertTrue(all(z.read(n)[:4] == bytes.fromhex('cb0d0d0a') for n in z.namelist()))
             self.assertNotIn(str(self.root).encode(), z.read('sample.pyc'))
             with zipfile.ZipFile(io.BytesIO(stored)) as pure:
