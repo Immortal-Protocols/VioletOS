@@ -385,7 +385,14 @@ pub fn page(page: Page, st: &Status, seen: &Seen) -> Vec<P> {
         }
         Page::Home => home(st),
         Page::Agent => agent(st),
-        Page::Mac if st.agent_paired => vec![does("Unpair this Mac", Act::AskUnpairAgent)],
+        Page::Mac if st.agent_paired => {
+            let mut rows = vec![];
+            if let Some((on, act)) = super::game_action(st) {
+                rows.push(switch("Mac developer games", on, act));
+            }
+            rows.push(does("Unpair this Mac", Act::AskUnpairAgent));
+            rows
+        }
         Page::Mac => vec![does("Pair a Mac", Act::AgentAt("pair"))],
         Page::Model => models(st),
         Page::Cellular => cellular(st, seen),
