@@ -764,8 +764,8 @@ enum SpeechInstalled {
         return home.appendingPathComponent(".cache/huggingface/hub", isDirectory: true)
     }
 
-    static func weightsCached(list: URL, hub: URL) -> Bool {
-        guard let downloads = try? SpeechModelDownloads.load(list) else { return true }
+    static func weightsCached(list: URL, hub: URL, ifListUnreadable: Bool = true) -> Bool {
+        guard let downloads = try? SpeechModelDownloads.load(list) else { return ifListUnreadable }
         let fm = FileManager.default
         return downloads.allSatisfy { download in
             let snapshots = hub.appendingPathComponent(download.cacheFolderName).appendingPathComponent("snapshots")
