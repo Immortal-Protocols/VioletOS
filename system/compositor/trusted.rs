@@ -1184,6 +1184,9 @@ impl Ui {
             Some(p) => *p == a,
             None => {
                 self.prompt = Some(a);
+                // Not drawn yet: no arming of an earlier prompt, or of the capture sheet, is this one's. Its buttons count from
+                // the next `arm`.
+                self.armed = Mode::App;
                 true
             }
         }
@@ -1209,6 +1212,11 @@ impl Ui {
     /// A real touch while an overlay is up. Returns the pass bits, with
     /// REDRAW and DONE also for a prompt answered.
     pub fn touch(&mut self, x: i32, y: i32, down: bool, now: u64) -> u8 {
+        // The sheet for a screen capture is Display's own to judge (server.rs `system_touch`). A touch under it is no key
+        // here and answers no prompt beneath it.
+        if self.snapshot_prompt {
+            return 0;
+        }
         let mode = self.mode();
         let target = match mode {
             Mode::Lock | Mode::Entry if self.pass.keyboard => kb_hit(x, y, mode == Mode::Entry),

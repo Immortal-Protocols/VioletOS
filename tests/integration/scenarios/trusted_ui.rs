@@ -392,3 +392,75 @@ fn night_light_preferences_survive_reboot() {
     assert_eq!(w.app(settings).sys("get fp.nightWhen"), "21:45-07:30");
     assert_eq!(w.app(settings).sys("get fp.nightPause"), "1");
 }
+
+/// A denial is kept for the boot (sysui.rs `Consent`). The list holds 32 answers. Full, it gives up its oldest grant for a new
+/// answer and never a denial, so an app that was told no cannot have its prompt again after others were asked. Full of denials,
+/// it asks nobody new, since that answer could not be kept: the app is refused with no prompt until one of the 32 is installed
+/// anew or removed.
+#[test]
+fn a_denial_is_not_forgotten_when_the_list_of_answers_is_full() {
+    use crate::open::sysui::{Cap, Consent, Decision};
+    let mut c = Consent::default();
+    assert_eq!(c.request(1, "first", Cap::MIC, true, false), Decision::Prompt);
+    c.answer(false);
+    for n in 0..40u32 {
+        assert_eq!(c.request(100 + n, &format!("app{n}"), Cap::CAMERA, true, false), Decision::Prompt, "app{n}");
+        c.answer(true);
+        assert_eq!(c.decided("first", Cap::MIC), Some(false), "after app{n}");
+        assert_eq!(c.request(1, "first", Cap::MIC, true, false), Decision::Deny, "after app{n}");
+        assert!(c.prompt.is_none());
+    }
+    // The 31 newest grants are held beside it; the older ones made room.
+    assert_eq!((c.decided("app8", Cap::CAMERA), c.decided("app9", Cap::CAMERA), c.decided("app39", Cap::CAMERA)), (None, Some(true), Some(true)));
+    // 31 more denials: each takes the place of a grant.
+    for n in 0..31u32 {
+        assert_eq!(c.request(200 + n, &format!("no{n}"), Cap::MIC, true, false), Decision::Prompt, "no{n}");
+        c.answer(false);
+    }
+    // 32 denials. Nobody new is asked, and nothing of the 32 is lost.
+    assert_eq!(c.request(300, "late", Cap::MIC, true, false), Decision::Deny);
+    assert!(c.prompt.is_none() && c.decided("late", Cap::MIC).is_none());
+    assert_eq!(c.decided("first", Cap::MIC), Some(false));
+    assert!((0..31u32).all(|n| c.decided(&format!("no{n}"), Cap::MIC) == Some(false)));
+    c.forget("no3");
+    assert_eq!(c.request(300, "late", Cap::MIC, true, false), Decision::Prompt);
+}
+
+/// The trusted UI's own state (system/compositor/trusted.rs `Ui`), with nothing of Display's server around it. A prompt put up
+/// in place of another is not armed by the arming of the first, and a touch under the sheet for a screen capture answers no
+/// prompt beneath it. Display's server did both for it before, and still does.
+#[test]
+fn a_prompt_counts_no_touch_before_it_is_armed_itself_nor_under_the_capture_sheet() {
+    use crate::open::sysui::trusted::{self, Ask, Ui, ALLOW, CAP_CAMERA, CAP_MIC, QUIET_NS};
+    let [x, y, width, height] = trusted::prompt_rect(ALLOW);
+    let (x, y) = ((x + width / 2) as i32, (y + height / 2) as i32);
+    let tap = |ui: &mut Ui, at: u64| {
+        ui.touch(x, y, true, at);
+        ui.touch(x, y, false, at + 1_000_000);
+    };
+    const T0: u64 = 1_000_000_000_000;
+
+    let mut ui = Ui::new();
+    assert!(ui.ask(Ask::new(5, CAP_MIC, b"compass", true)));
+    ui.arm(T0, false);
+    assert!(ui.withdraw(5));
+    assert!(ui.ask(Ask::new(6, CAP_CAMERA, b"lens", true)));
+    tap(&mut ui, T0 + QUIET_NS);
+    assert_eq!(ui.answer, None, "the second prompt was answered on the first one's arming");
+    ui.arm(T0 + 2 * QUIET_NS, false);
+    tap(&mut ui, T0 + 3 * QUIET_NS);
+    assert_eq!(ui.answer, Some((6, true)), "armed itself, it is answered");
+
+    let mut ui = Ui::new();
+    assert!(ui.ask(Ask::new(5, CAP_MIC, b"compass", true)));
+    ui.snapshot_prompt = true;
+    ui.arm(T0, false);
+    tap(&mut ui, T0 + QUIET_NS);
+    assert_eq!(ui.answer, None, "answered beneath the sheet");
+    assert!(ui.prompt.is_some());
+    // The sheet gone, its arming is not the prompt's either way: Display arms the prompt anew.
+    ui.snapshot_prompt = false;
+    ui.arm(T0 + 2 * QUIET_NS, false);
+    tap(&mut ui, T0 + 3 * QUIET_NS);
+    assert_eq!(ui.answer, Some((5, true)));
+}

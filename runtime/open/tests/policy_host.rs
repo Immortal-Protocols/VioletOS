@@ -274,9 +274,11 @@ fn devices_and_commands() {
     assert_eq!(sys_cap("mic record"), Some(Cap::Mic));
     assert_eq!(sys_cap("sound chime"), Some(Cap::AudioOut));
     assert_eq!(sys_cap("volume up"), Some(Cap::AudioOut));
-    for line in ["home", "status", "get city", "set city Tokyo", "log hi", "time", "wakelock 1", "wifi", "running", "installed", "audio", "  "] {
+    for line in ["home", "status", "get city", "set city Tokyo", "log hi", "time", "wakelock 1", "wifi", "running", "installed", "audio"] {
         assert_eq!(sys_cap(line), None, "{line}");
     }
+    // A line with no word names no command: like any unknown word, it needs `system`.
+    assert_eq!((sys_cap(""), sys_cap("  "), sys_cap("\t\n")), (Some(Cap::System), Some(Cap::System), Some(Cap::System)));
     assert_eq!((sys_cap("wifi scan"), sys_cap("  wifi   list ")), (Some(Cap::Location), Some(Cap::Location)));
     // The public commands: a capability only for the one that always had it.
     for verb in abi::SYS_COMMANDS {
