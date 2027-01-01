@@ -73,11 +73,26 @@ fn every_service_has_a_row() {
     }
 }
 
-/// What the table says today: every row is for the system tier alone.
+/// The contract (docs/open-runtime-split.md): the system tier is in every
+/// row, OPEN_JIT only where OPEN_APP is, and Runtime's rows are the system's.
 #[test]
-fn every_row_is_for_the_system_tier_alone() {
+fn every_row_is_the_systems_and_the_others_follow_the_contract() {
+    let (app, jit) = (Tier::App as u8, Tier::Jit as u8);
     for r in TABLE {
-        assert_eq!(r.tiers, Tier::Sys as u8);
+        assert!(r.tiers & Tier::Sys as u8 != 0);
+        assert!(r.tiers & jit == 0 || r.tiers & app != 0);
+        if matches!(r.op.service, Service::Runtime) {
+            assert_eq!(r.tiers, Tier::Sys as u8);
+        }
+    }
+    // Both lower tiers get something of every service but Runtime and (OPEN_JIT) Bluetooth.
+    for s in SERVICES {
+        let rows = |t: u8| TABLE.iter().filter(|r| r.op.service as u8 == s as u8 && r.tiers & t != 0).count();
+        match s {
+            Service::Runtime => assert_eq!(rows(app) + rows(jit), 0),
+            Service::Bluetooth => assert!(rows(app) > 0 && rows(jit) == 0),
+            _ => assert!(rows(app) > 0 && rows(jit) > 0, "service {}", s as u8),
+        }
     }
 }
 
@@ -93,8 +108,6 @@ fn allows_is_the_scan_for_lower_tiers_and_true_for_sys() {
                 let op = Op { service: s, code, sel };
                 for t in [Tier::App, Tier::Jit] {
                     assert_eq!(allows(t, op), scan(t, op));
-                    // Today that is: nothing.
-                    assert!(!allows(t, op));
                 }
                 assert!(allows(Tier::Sys, op));
                 asked += 1;
