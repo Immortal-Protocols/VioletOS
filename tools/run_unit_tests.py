@@ -1984,6 +1984,8 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("ChatSendRouterHost", [va / "ChatSendRouter.swift", ts / "ChatSendRouterHost.swift"], REPO / "build/tests/companion-store/chat-send-router", 12),
         ("HandsetTextQueueAdversarialHost", [va / "ChatSendRouter.swift", ts / "HandsetTextQueueAdversarialHost.swift"], REPO / "build/tests/companion-store/handset-text-queue", 12),
         ("ChatModelSelectionAdversarialHost", [va / "ChatSendRouter.swift", ts / "ChatModelSelectionAdversarialHost.swift"], REPO / "build/tests/companion-store/chat-model-selection", 12),
+        # Builds and previews under the real Seatbelt profile and violet-jail helper (companion/mac/AgentJail).
+        ("AgentJailHost", [va / "AgentJail.swift", ts / "AgentJailHost.swift"], REPO / "build/tests/companion-agent-jail/host", 8),
     ]
     if (va / "HermeticToolchain.swift").is_file() and (ts / "HermeticToolchainHost.swift").is_file():
         swift_specs.append(("HermeticToolchainHost", [va / "HermeticToolchain.swift", ts / "HermeticToolchainHost.swift"], REPO / "build/tests/companion-hermetic/host", 8))
