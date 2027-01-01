@@ -170,6 +170,8 @@ def readings(r):
                     out[f"contend_{key}_sum"] = sum(vals)
         out["contend_runtimes"] = len(co)
         out["contend_refused"] = len(r.get("contend_refused", []))
+    lr = r.get("launch_results") or {}
+    out["launches_refused"] = sum(1 for v in lr.values() if v & 0x80000000)
     out["errors"] = len(r.get("errors", []))
     out["limit"] = (r.get("limit") or {}).get("code")
     out["started"] = len((r.get("limit") or {}).get("started", [])) or count
@@ -274,8 +276,14 @@ def main():
             f = fit(pts)
             slope = f"{f['per_runtime']:.4g}" if f else ""
             straight = ""
-            if f and f["per_runtime"]:
-                straight = "yes" if f["worst_residual"] <= 0.25 * abs(f["per_runtime"]) else f"no (off by {f['worst_residual']:.3g})"
+            if f:
+                mean = sum(y for _, y in pts) / len(pts)
+                if abs(f["per_runtime"]) * 11 <= 0.1 * abs(mean) and f["worst_residual"] <= 0.25 * abs(mean):
+                    straight = "flat"
+                elif f["per_runtime"] and f["worst_residual"] <= 0.25 * abs(f["per_runtime"]):
+                    straight = "yes"
+                else:
+                    straight = f"no (off by {f['worst_residual']:.3g})"
             lines.append(f"| {n} | " + " | ".join(cells) + f" | {slope} | {straight} |")
             summary.setdefault(f"{profile}/{mode}/{state}", {})[n] = {"by_n": dict(pts), "fit": f}
     print("\n".join(lines))

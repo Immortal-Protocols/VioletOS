@@ -413,7 +413,7 @@ def main():
         until("contended rtbench launched", lambda: all(launched(k, s) for k, s in seqs.items()), 60)
         started = [k for k in ks if not r32(cfg(k), W_LAUNCH_RESULT) & 0x80000000]
         until("contended rtbench done", lambda: all("rtbench: done" in log(k)[marks[k]:] for k in started), 600)
-        result["contend"] = {k: parse_rtbench(log(k)[marks[k]:]) for k in started}
+        result["contend"] = {k: parse_rtbench(log(k)[log(k).rfind("rtbench: main"):]) for k in started}
         result["contend_refused"] = [k for k in ks if k not in started]
         event("contend_done")
     # 6. One more runtime on demand, then stopped: how long, and is the memory back.

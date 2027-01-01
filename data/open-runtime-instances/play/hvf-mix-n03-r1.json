@@ -1,0 +1,796 @@
+{
+ "plan": {
+  "count": 3,
+  "state": "mix",
+  "profile": "play",
+  "repeat": 1,
+  "launches": {
+   "1": [
+    "/apps/music",
+    "/apps/calculator"
+   ],
+   "2": [
+    "/apps/ladybird"
+   ]
+  },
+  "bench": true,
+  "ondemand": true,
+  "contend": false,
+  "idle_s": 20,
+  "settle_s": 15,
+  "peek": {
+   "check_failed": 1079506496,
+   "last_fault": 1079520300,
+   "mrt_mapped": 1079519874,
+   "mrt_on": 1079519876,
+   "mrt_want": 1079519928,
+   "next_slot": 1079519976,
+   "open_fault": 1079520276,
+   "open_setup": 1079520160,
+   "stop_caller": 1079506488
+  }
+ },
+ "events": {
+  "supervisor": 0.04690916600000001,
+  "rt0_ready": 0.418340125,
+  "home_shown": 1.003722916,
+  "all_ready": 1.5395229160000001,
+  "launched": 1.63320425,
+  "settled": 22.645281125,
+  "idle_done": 42.726546916000004,
+  "memory_done": 43.561821166,
+  "bench_done": 88.574395583,
+  "ondemand_done": 96.454821791
+ },
+ "errors": [],
+ "supervisor": {
+  "root_slot_after_boot": 5222
+ },
+ "home_shown_guest_ns": 1074022666,
+ "all_ready_guest_ns": 1597106916,
+ "boot": {
+  "0": {
+   "state": 3,
+   "enter_ns": 103338375,
+   "heap_ns": 164422083,
+   "seeded_ns": 431593750,
+   "ready_ns": 481444416,
+   "now_ns": 1608792666,
+   "passes": 2765,
+   "calls": 388,
+   "wakes": 0,
+   "apps": 1
+  },
+  "1": {
+   "state": 3,
+   "enter_ns": 533370541,
+   "heap_ns": 778240000,
+   "seeded_ns": 1050690708,
+   "ready_ns": 1059280416,
+   "now_ns": 1606287333,
+   "passes": 44,
+   "calls": 0,
+   "wakes": 0,
+   "apps": 0
+  },
+  "2": {
+   "state": 3,
+   "enter_ns": 1110357583,
+   "heap_ns": 1352168541,
+   "seeded_ns": 1594635875,
+   "ready_ns": 1597106916,
+   "now_ns": 1605196208,
+   "passes": 2,
+   "calls": 0,
+   "wakes": 0,
+   "apps": 0
+  }
+ },
+ "supervisor_records": {
+  "1": {
+   "tcb": 2048,
+   "cnode": 524288,
+   "vspace": 4096,
+   "tables": 24576,
+   "data": 8192,
+   "stack": 131072,
+   "ipc": 4096,
+   "windows": 217088,
+   "kernel": 1048576,
+   "ipc_objects": 48,
+   "timer": 4096,
+   "other": 4096,
+   "build_t0_ns": 531881500.0,
+   "build_t1_ns": 533368166.6666667,
+   "start_t_ns": 533368458.3333333,
+   "stop_t0_ns": 0.0,
+   "stop_t1_ns": 0.0,
+   "state": 1,
+   "returned_pages": 0,
+   "tables_kept": 0,
+   "faults": 0,
+   "root_slots": 452
+  },
+  "2": {
+   "tcb": 2048,
+   "cnode": 524288,
+   "vspace": 4096,
+   "tables": 24576,
+   "data": 8192,
+   "stack": 131072,
+   "ipc": 4096,
+   "windows": 217088,
+   "kernel": 1048576,
+   "ipc_objects": 48,
+   "timer": 4096,
+   "other": 4096,
+   "build_t0_ns": 1109467458.3333333,
+   "build_t1_ns": 1110354833.3333333,
+   "start_t_ns": 1110355208.3333333,
+   "stop_t0_ns": 0.0,
+   "stop_t1_ns": 0.0,
+   "state": 1,
+   "returned_pages": 0,
+   "tables_kept": 0,
+   "faults": 0,
+   "root_slots": 452
+  }
+ },
+ "launch_results": {
+  "1": 1,
+  "2": 3
+ },
+ "settle": {
+  "host_s": 6.007494125000001,
+  "quiet": true
+ },
+ "idle": [
+  {
+   "host_s": 20.017703667000003,
+   "qemu_cpu_s": 2.8500000000000014,
+   "runtimes": {
+    "0": {
+     "guest_s": 20.0082615,
+     "passes": 7648,
+     "calls": 288,
+     "wakes": 13,
+     "apps": 16
+    },
+    "1": {
+     "guest_s": 20.008439708,
+     "passes": 2977,
+     "calls": 6,
+     "wakes": 3,
+     "apps": 2
+    },
+    "2": {
+     "guest_s": 20.008170084,
+     "passes": 3039,
+     "calls": 0,
+     "wakes": 1,
+     "apps": 1
+    }
+   }
+  }
+ ],
+ "scan": {
+  "0": {
+   "heap_touched_pages": 370,
+   "heap_used_kib": 472,
+   "surface_touched_pages": 2250,
+   "stack_touched_pages": 17,
+   "data_touched_pages": 1,
+   "bss_touched_pages": 1,
+   "scan_us": 26848,
+   "heap_kib": 65537
+  },
+  "1": {
+   "heap_touched_pages": 62,
+   "heap_used_kib": 188,
+   "surface_touched_pages": 1125,
+   "stack_touched_pages": 17,
+   "data_touched_pages": 1,
+   "bss_touched_pages": 1,
+   "scan_us": 26360,
+   "heap_kib": 65537
+  },
+  "2": {
+   "heap_touched_pages": 46,
+   "heap_used_kib": 173,
+   "surface_touched_pages": 1125,
+   "stack_touched_pages": 17,
+   "data_touched_pages": 1,
+   "bss_touched_pages": 1,
+   "scan_us": 23604,
+   "heap_kib": 65537
+  }
+ },
+ "pm": {
+  "0": {
+   "held_pages": 0,
+   "heap_pages": 0,
+   "surface_pages": 0,
+   "view_tables": 0,
+   "pool_free_pages": 356617
+  },
+  "1": {
+   "held_pages": 18636,
+   "heap_pages": 16384,
+   "surface_pages": 2252,
+   "view_tables": 38,
+   "pool_free_pages": 356616
+  },
+  "2": {
+   "held_pages": 18636,
+   "heap_pages": 16384,
+   "surface_pages": 2252,
+   "view_tables": 38,
+   "pool_free_pages": 356616
+  }
+ },
+ "pool_free_pages": 356616,
+ "pool_touched_pages": 66808,
+ "slots_free": 59408,
+ "bench": {
+  "0": {
+   "syscall_ns": {
+    "median": 10670.0,
+    "min": 10363.0,
+    "max": 10857.0,
+    "n": 7
+   },
+   "pipe_roundtrip_us": {
+    "median": 26.262,
+    "min": 24.873,
+    "max": 29.008,
+    "n": 7
+   },
+   "page_fault_us": {
+    "median": 3.831,
+    "min": 3.797,
+    "max": 4.56,
+    "n": 7
+   },
+   "fork_exit_wait_ms": {
+    "median": 0.528,
+    "min": 0.473,
+    "max": 0.65,
+    "n": 7
+   },
+   "tmp_write_mib_s": {
+    "median": 1661.029,
+    "min": 1053.064,
+    "max": 1693.076,
+    "n": 5
+   },
+   "tmp_read_mib_s": {
+    "median": 6560.291,
+    "min": 5801.831,
+    "max": 6877.041,
+    "n": 5
+   },
+   "data_write_mib_s": {
+    "median": 8.263,
+    "min": 7.912,
+    "max": 8.574,
+    "n": 5
+   },
+   "data_read_mib_s": {
+    "median": 12.804,
+    "min": 12.395,
+    "max": 13.065,
+    "n": 5
+   },
+   "net_down_mib_s": {
+    "median": 5.682,
+    "min": 5.632,
+    "max": 6.013,
+    "n": 5
+   },
+   "net_up_mib_s": {
+    "median": 2.77,
+    "min": 2.755,
+    "max": 2.847,
+    "n": 5
+   },
+   "main_ns": 43636479541,
+   "launch_to_main_ms": 1.792958,
+   "launch_call_ms": 1.503
+  },
+  "2": {
+   "syscall_ns": {
+    "median": 8308.0,
+    "min": 8220.0,
+    "max": 15186.0,
+    "n": 7
+   },
+   "pipe_roundtrip_us": {
+    "median": 27.28,
+    "min": 27.063,
+    "max": 27.845,
+    "n": 7
+   },
+   "page_fault_us": {
+    "median": 3.969,
+    "min": 3.716,
+    "max": 5.659,
+    "n": 7
+   },
+   "fork_exit_wait_ms": {
+    "median": 0.502,
+    "min": 0.461,
+    "max": 31.122,
+    "n": 7
+   },
+   "tmp_write_mib_s": {
+    "median": 1764.203,
+    "min": 896.304,
+    "max": 1788.708,
+    "n": 5
+   },
+   "tmp_read_mib_s": {
+    "median": 6971.677,
+    "min": 6563.655,
+    "max": 7048.203,
+    "n": 5
+   },
+   "data_write_mib_s": {
+    "median": 8.359,
+    "min": 7.904,
+    "max": 8.781,
+    "n": 5
+   },
+   "data_read_mib_s": {
+    "median": 13.385,
+    "min": 10.794,
+    "max": 13.501,
+    "n": 5
+   },
+   "net_down_mib_s": {
+    "median": 5.771,
+    "min": 5.729,
+    "max": 6.017,
+    "n": 5
+   },
+   "net_up_mib_s": {
+    "median": 2.8,
+    "min": 2.758,
+    "max": 2.872,
+    "n": 5
+   },
+   "main_ns": 55837938083,
+   "launch_to_main_ms": 12.365208,
+   "launch_call_ms": 5.086
+  }
+ },
+ "frames": {
+  "window_ms": "16600",
+  "present": "458",
+  "present_avg_us": "1340",
+  "present_max_us": "18788",
+  "present_mpix": "527",
+  "compose": "458",
+  "compose_avg_us": "452",
+  "compose_max_us": "5833",
+  "wait": "458",
+  "wait_avg_us": "844",
+  "wait_max_us": "4902",
+  "input": "19",
+  "input_avg_us": "11282",
+  "input_max_us": "23580",
+  "redraw": "0",
+  "touch": "0",
+  "cadence": "448",
+  "cadence_avg_us": "18767",
+  "cadence_max_us": "41629",
+  "poll": "1898",
+  "poll_avg_us": "8777",
+  "poll_max_us": "29693"
+ },
+ "ondemand": {
+  "host_ready_s": 1.0760682500000058,
+  "runtime": {
+   "state": 3,
+   "enter_ns": 88846871833,
+   "heap_ns": 89546329583,
+   "seeded_ns": 89794555166,
+   "ready_ns": 89797286708,
+   "now_ns": 89814429625,
+   "passes": 3,
+   "calls": 0,
+   "wakes": 0,
+   "apps": 0
+  },
+  "supervisor": {
+   "tcb": 2048,
+   "cnode": 524288,
+   "vspace": 4096,
+   "tables": 24576,
+   "data": 8192,
+   "stack": 131072,
+   "ipc": 4096,
+   "windows": 217088,
+   "kernel": 1048576,
+   "ipc_objects": 48,
+   "timer": 4096,
+   "other": 4096,
+   "build_t0_ns": 88830519666.66667,
+   "build_t1_ns": 88846868166.66667,
+   "start_t_ns": 88846868916.66667,
+   "stop_t0_ns": 0.0,
+   "stop_t1_ns": 0.0,
+   "state": 1,
+   "returned_pages": 0,
+   "tables_kept": 0,
+   "faults": 0,
+   "root_slots": 452
+  },
+  "pool_free_before": 357143,
+  "pool_free_running": 338507,
+  "pm": {
+   "held_pages": 18636,
+   "heap_pages": 16384,
+   "surface_pages": 2252,
+   "view_tables": 38,
+   "pool_free_pages": 338507
+  },
+  "scan": {
+   "heap_touched_pages": 37,
+   "heap_used_kib": 148,
+   "surface_touched_pages": 1125,
+   "stack_touched_pages": 17,
+   "data_touched_pages": 1,
+   "bss_touched_pages": 1,
+   "scan_us": 6820,
+   "heap_kib": 65537
+  },
+  "host_stop_s": 0.34530129200000204,
+  "supervisor_after_stop": {
+   "tcb": 2048,
+   "cnode": 524288,
+   "vspace": 4096,
+   "tables": 24576,
+   "data": 8192,
+   "stack": 131072,
+   "ipc": 4096,
+   "windows": 217088,
+   "kernel": 1048576,
+   "ipc_objects": 48,
+   "timer": 4096,
+   "other": 4096,
+   "build_t0_ns": 88830519666.66667,
+   "build_t1_ns": 88846868166.66667,
+   "start_t_ns": 88846868916.66667,
+   "stop_t0_ns": 95081899333.33333,
+   "stop_t1_ns": 95356972916.66667,
+   "state": 2,
+   "returned_pages": 18636,
+   "tables_kept": 38,
+   "faults": 0,
+   "root_slots": 452
+  },
+  "pool_free_after": 357143,
+  "host_ready_again_s": 0.5987776670000073,
+  "runtime_again": {
+   "state": 3,
+   "enter_ns": 95557792875,
+   "heap_ns": 95818605541,
+   "seeded_ns": 96060741125,
+   "ready_ns": 96063429791,
+   "now_ns": 96063430500,
+   "passes": 1,
+   "calls": 0,
+   "wakes": 0,
+   "apps": 0
+  },
+  "supervisor_again": {
+   "tcb": 2048,
+   "cnode": 524288,
+   "vspace": 4096,
+   "tables": 24576,
+   "data": 8192,
+   "stack": 131072,
+   "ipc": 4096,
+   "windows": 217088,
+   "kernel": 1048576,
+   "ipc_objects": 48,
+   "timer": 4096,
+   "other": 4096,
+   "build_t0_ns": 95557616708.33333,
+   "build_t1_ns": 95557789875.0,
+   "start_t_ns": 95557790458.33333,
+   "stop_t0_ns": 0.0,
+   "stop_t1_ns": 0.0,
+   "state": 1,
+   "returned_pages": 0,
+   "tables_kept": 0,
+   "faults": 0,
+   "root_slots": 452
+  },
+  "pool_free_after_second": 357143
+ },
+ "final": {
+  "0": {
+   "state": 3,
+   "enter_ns": 103338375,
+   "heap_ns": 164422083,
+   "seeded_ns": 431593750,
+   "ready_ns": 481444416,
+   "now_ns": 96522403166,
+   "passes": 161569,
+   "calls": 23551,
+   "wakes": 58,
+   "apps": 18
+  },
+  "1": {
+   "state": 3,
+   "enter_ns": 533370541,
+   "heap_ns": 778240000,
+   "seeded_ns": 1050690708,
+   "ready_ns": 1059280416,
+   "now_ns": 96521780333,
+   "passes": 17626,
+   "calls": 908,
+   "wakes": 14,
+   "apps": 2
+  },
+  "2": {
+   "state": 3,
+   "enter_ns": 1110357583,
+   "heap_ns": 1352168541,
+   "seeded_ns": 1594635875,
+   "ready_ns": 1597106916,
+   "now_ns": 96522390875,
+   "passes": 106274,
+   "calls": 10125,
+   "wakes": 17,
+   "apps": 1
+  }
+ },
+ "faults": {},
+ "logs": {
+  "0": " p95 30.3 max 30.8 ms, over 20 ms 20 (at 1:22 4:27 7:30 9:31 11:21 16:30), woke late avg 0.4 p95 1.0 ms\n[open] lifecycle: froze rtbench (pid 146) in the background\nsettings: movement 48 frames in 868 ms, gap avg 18.5 p95 32.7 max 35.7 ms, over 20 ms 14 (at 7:27 8:21 10:30 11:22 20:33 24:26), woke late avg 0.6 p95 2.4 ms\nsettings: movement 46 frames in 854 ms, gap avg 19.0 p95 31.9 max 33.7 ms, over 20 ms 17 (at 3:20 4:21 6:21 7:20 9:32 11:27), woke late avg 0.4 p95 1.1 ms\nsettings: movement 44 frames in 864 ms, gap avg 20.1 p95 32.3 max 41.5 ms, over 20 ms 14 (at 4:29 6:21 10:30 12:20 15:29 18:33), woke late avg 0.4 p95 1.0 ms\n[open] meas: frames window_ms=16600 present=458 present_avg_us=1340 present_p50_ms<2 present_p95_ms<4 present_max_us=18788 present_mpix=527 compose=458 compose_avg_us=452 compose_p50_ms<2 compose_p95_ms<2 compose_max_us=5833 wait=458 wait_avg_us=844 wait_p50_ms<2 wait_p95_ms<2 wait_max_us=4902 input=19 input_avg_us=11282 input_p50_ms<16 input_p95_ms<33 input_max_us=23580 redraw=0 touch=0 cadence=448 cadence_avg_us=18767 cadence_p50_ms<33 cadence_p95_ms<33 cadence_max_us=41629 poll=1898 poll_avg_us=8777 poll_p50_ms<16 poll_p95_ms<16 poll_max_us=29693\nsettings: movement 27 frames in 468 ms, gap avg 18.0 p95 29.0 max 39.4 ms, over 20 ms 5 (at 1:21 3:39 10:22 23:21 25:29), woke late avg 0.4 p95 0.9 ms\n[open] stats: loop meter off: build with VIOLET_LOOP_METER=1 slowest poll 9550 us (ticks 926 focus 9461 touch 9166 write-back 282), 45 threads (44 waiting), heap 43 free blocks 65036 KiB\n[open] frames: window_ms=1800 present=15 present_avg_us=972 present_p50_ms<2 present_p95_ms<2 present_max_us=1275 present_mpix=17 compose=15 compose_avg_us=294 compose_p50_ms<2 compose_p95_ms<2 compose_max_us=406 wait=15 wait_avg_us=660 wait_p50_ms<2 wait_p95_ms<2 wait_max_us=897 input=0 redraw=0 touch=0 cadence=13 cadence_avg_us=16768 cadence_p50_ms<33 cadence_p95_ms<33 cadence_max_us=29019 poll=136 poll_avg_us=13746 poll_p50_ms<16 poll_p95_ms<16 poll_max_us=700015\n",
+  "1": "s online (this process and the services on core 0, the app in front and its other processes on core 1, others on 2-3)\n[open 1] shield: mode enforce (scorer 0e59d002)\n[open 1] shield: link to the Mac off\n[open 1] started /apps/music as pid 100 in 11 ms (1747224 KiB free)\n[open 1] meas: launched /apps/music as app 1 in 11631 us\n[open 1] started /apps/calculator as pid 101 in 14 ms (1746480 KiB free)\n[open 1] meas: launched /apps/calculator as app 2 in 14211 us\nmusic: Locomo Music starting\nstart: screen at 0 ms\nstart: screen at 29 ms\nstart: fonts begin at 61 ms\nstart: faceplate fonts at 61 ms\nstart: look begin at 61 ms\nstart: old fonts begin at 30 ms\nstart: old fonts at 30 ms\nstart: look at 62 ms\nmusic: loaded 153 indexed tracks (153 local on phone)\n[open 1] audio: no audio service for music (pid 100)\nstart: fonts begin at 52 ms\nstart: faceplate fonts at 52 ms\nstart: look begin at 56 ms\nstart: look at 57 ms\nstart: first frame at 197 ms\ncalculator: ready\nstart: first frame at 318 ms\n[open 1] lifecycle: froze calculator (pid 101) in the background\n[open 1] stats:  slowest poll 129 us (ticks 0 focus 0 touch 0 write-back 0), 5 threads (5 waiting), heap 13 free blocks 65348 KiB\n[open 1] frames: window_ms=31000 present=1 present_avg_us=103 present_p50_ms<2 present_p95_ms<2 present_max_us=103 present_mpix=1 compose=0 wait=1 wait_avg_us=102 wait_p50_ms<2 wait_p95_ms<2 wait_max_us=102 input=0 redraw=0 touch=0 cadence=0 poll=0\n[open 1] meas: scan heap_touched_pages=62 heap_used_kib=188 heap_kib=65537 surface_touched_pages=1125 stack_touched_pages=17 data_touched_pages=1 bss_touched_pages=1 scan_us=26360 pool_free_pages=358889 apps=2\n[open 1] stats: loop meter off: build with VIOLET_LOOP_METER=1 slowest poll 450 us (ticks 0 focus 0 touch 0 write-back 0), 5 threads (5 waiting), heap 13 free blocks 65348 KiB\n[open 1] stats: loop meter off: build with VIOLET_LOOP_METER=1 slowest poll 306 us (ticks 0 focus 0 touch 0 write-back 0), 5 threads (5 waiting), heap 13 free blocks 65348 KiB\n",
+  "2": "173 heap_kib=65537 surface_touched_pages=1125 stack_touched_pages=17 data_touched_pages=1 bss_touched_pages=1 scan_us=23604 pool_free_pages=358889 apps=1\n[open 2] started /apps/rtbench as pid 105 in 5 ms (1434276 KiB free)\n[open 2] meas: launched /apps/rtbench as app 20 in 5086 us\nrtbench: main mono_ns=55837938083\nrtbench: syscall_ns median=8308.000 min=8220.000 max=15186.000 n=7 ns\nrtbench: pipe_roundtrip_us median=27.280 min=27.063 max=27.845 n=7 us\nrtbench: page_fault_us median=3.969 min=3.716 max=5.659 n=7 us\n[open 2] ladybird (pid 100) exited with status 137 (30 ms to end)\n[open 2] app slot limit: closed ladybird in the background (1453536 KiB free; it was fg with 19296 KiB: app slot limit)\n[open 2] rtbench (pid 107) exited with status 0 (0 ms to end)\n[open 2] rtbench (pid 108) exited with status 0 (0 ms to end)\n[open 2] rtbench (pid 109) exited with status 0 (0 ms to end)\n[open 2] rtbench (pid 110) exited with status 0 (0 ms to end)\n[open 2] rtbench (pid 111) exited with status 0 (0 ms to end)\n[open 2] rtbench (pid 112) exited with status 0 (0 ms to end)\n[open 2] rtbench (pid 113) exited with status 0 (0 ms to end)\nrtbench: fork_exit_wait_ms median=0.502 min=0.461 max=31.122 n=7 ms\nrtbench: tmp_write_mib_s median=1764.203 min=896.304 max=1788.708 n=5 MiB/s\nrtbench: tmp_read_mib_s median=6971.677 min=6563.655 max=7048.203 n=5 MiB/s\nrtbench: data_write_mib_s median=8.359 min=7.904 max=8.781 n=5 MiB/s\nrtbench: data_read_mib_s median=13.385 min=10.794 max=13.501 n=5 MiB/s\n[open 2] stats: loop meter off: build with VIOLET_LOOP_METER=1 slowest poll 265 us (ticks 0 focus 0 touch 0 write-back 1411), 2 threads (2 waiting), heap 18 free blocks 65375 KiB\nrtbench: net_down_mib_s median=5.771 min=5.729 max=6.017 n=5 MiB/s\nrtbench: net_up_mib_s median=2.800 min=2.758 max=2.872 n=5 MiB/s\nrtbench: done\n[open 2] stats: loop meter off: build with VIOLET_LOOP_METER=1 slowest poll 419 us (ticks 0 focus 0 touch 0 write-back 0), 2 threads (2 waiting), heap 19 free blocks 65375 KiB\n",
+  "3": " pool for apps)\n[open 3] ready: 642 files in /apps image, 1322 MiB for apps\n[open 3] event-driven: the timer works; waiting for events at priority 150\n[open 3] scheduling: static priorities, 4 cores online (this process and the services on core 0, the app in front and its other processes on core 1, others on 2-3)\n[open 3] shield: mode enforce (scorer 0e59d002)\n[open 3] shield: link to the Mac off\n[open 3] meas: scan heap_touched_pages=37 heap_used_kib=148 heap_kib=65537 surface_touched_pages=1125 stack_touched_pages=17 data_touched_pages=1 bss_touched_pages=1 scan_us=6820 pool_free_pages=338507 apps=0\n[open 3] memory: the process manager holds the pool (1883 MiB for apps, 24 app slots); this process sees its heap and the screen surfaces only\n[open 3] net: the network bridge (component 28) answers (online 3); it holds the socket pages and the resolver, this process maps neither\n[open 3] bluetooth: the Bluetooth service (component 23) answers (controller off); it holds the HCI pages, the host and the bonds, this process maps none of them\n[open 3] entropy: seeded from the hardware source and timer jitter (256 bits credited to 16352 samples)\n[open 3] files: the file bridge (component 29) answers (start 0); Runtime refuses this process Storage's lane (1) and files (1)\n[open 3] trusted ui: Display did not answer (1)\n[open 3] /data: 0 saved files, status 0\n[open 3] installed apps: directory generation 1 checked\n[open 3] installed apps: 1 loaded in 0 ms\n[open 3] policy: 25 app manifests in the image, 0 apps with answers\n[open 3] apps: up to 24 at once (24 kernel slices, 1883 MiB of pool for apps)\n[open 3] ready: 642 files in /apps image, 1322 MiB for apps\n[open 3] event-driven: the timer works; waiting for events at priority 150\n[open 3] scheduling: static priorities, 4 cores online (this process and the services on core 0, the app in front and its other processes on core 1, others on 2-3)\n[open 3] shield: mode enforce (scorer 0e59d002)\n[open 3] shield: link to the Mac off\n"
+ },
+ "peek": {
+  "check_failed": [
+   0,
+   0,
+   2092,
+   0,
+   2096,
+   0
+  ],
+  "last_fault": [
+   29,
+   3,
+   1105404,
+   44037936,
+   1610613056,
+   33554432
+  ],
+  "mrt_mapped": [
+   16842753,
+   1572864000,
+   0,
+   0,
+   0,
+   655360
+  ],
+  "mrt_on": [
+   257,
+   24000,
+   0,
+   0,
+   0,
+   10
+  ],
+  "mrt_want": [
+   3,
+   3,
+   4198400,
+   0,
+   152043520,
+   0
+  ],
+  "next_slot": [
+   7033,
+   0,
+   251789312,
+   0,
+   2599928,
+   0
+  ],
+  "open_fault": [
+   0,
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "open_setup": [
+   9,
+   3985,
+   3790,
+   65536,
+   0,
+   0
+  ],
+  "stop_caller": [
+   0,
+   0,
+   0,
+   0,
+   2092,
+   0
+  ]
+ },
+ "control": [
+  1364480589,
+  3,
+  0,
+  0,
+  13,
+  3,
+  0,
+  13,
+  1,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  1398035021,
+  24000000,
+  2321183923,
+  0,
+  7,
+  58503,
+  5222,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  357143,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0
+ ],
+ "config0": [
+  827609677,
+  0,
+  3,
+  1,
+  1830912,
+  1835008,
+  1839104,
+  46137344,
+  32,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  3,
+  0,
+  103338375,
+  0,
+  481444416,
+  0,
+  2234232279,
+  22,
+  161607,
+  0,
+  23551,
+  0,
+  58,
+  0,
+  18,
+  472,
+  65537,
+  358889,
+  0,
+  0,
+  164422083,
+  0,
+  431593750,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  1,
+  1,
+  2,
+  2,
+  3,
+  1,
+  1,
+  0,
+  3444213393,
+  15,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0
+ ],
+ "host_s": 96.66013162499999,
+ "mode": "hvf",
+ "wall_s": 97.09225866700035,
+ "run_status": 0,
+ "run_stderr": "qemu-system-aarch64: terminating on signal 15 from pid 18400 (<unknown process>)\n",
+ "code_tags": {
+  "fd7bbfa928000090fd030091090940f9": "touch",
+  "fd7bbfa9280100d0fd030091093940f9": "bluetooth",
+  "fd7bbfa9080000b0fd030091090d40f9": "camera",
+  "fd7bbfa908010090fd030091096d42f9": "display",
+  "fd7bbfa988000090fd03009109ad40f9": "files",
+  "fd7bbfa9080000b0fd030091090940f9": "package_manager",
+  "fd7bbfa9280000b0fd030091090940f9": "net",
+  "fd7bbfa9e80500f0fd03009109a147f9": "open",
+  "fd7bbfa9080000d0fd030091092942f9": "power",
+  "fd7bbfa9680000b0fd030091093540f9": "procmgr",
+  "fd7bbfa988000090fd030091090d40f9": "radio",
+  "fd7bbfa948000090fd030091090940f9": "sentinel",
+  "fd7bbfa9080100b0fd030091090940f9": "storage",
+  "0908a0d23f010091e4020014080c00d0": "supervisor"
+ },
+ "load_before": [
+  4.64,
+  5.89,
+  5.69
+ ],
+ "load_after": [
+  3.64,
+  5.24,
+  5.46
+ ],
+ "lock_held": true,
+ "quiet_wait_s": 0.0027482079999572306
+}

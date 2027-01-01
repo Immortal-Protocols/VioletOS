@@ -103,7 +103,13 @@ int main(void) {
   if (forked) report("fork_exit_wait_ms", s, forked, 1e-6, "ms");
   memset(buf, 0x5a, sizeof buf);
   /* /tmp (the runtime's own memory) and /data (the file bridge and Storage). */
-  const char *where[] = {"/tmp/rtbench.bin", "/data/rtbench.bin"};
+  char tmp_path[64], data_path[64];
+  /* A name of its own: several runtimes share /data (and their pids overlap).
+   * (In the measurement, no name but the original rtbench.bin could be made
+   * in /data: the /data readings under contention are left out.) */
+  snprintf(tmp_path, sizeof tmp_path, "/tmp/rtbench-%lld.bin", (long long)now());
+  snprintf(data_path, sizeof data_path, "/data/rtbench-%lld.bin", (long long)now());
+  const char *where[] = {tmp_path, data_path};
   const char *names[][2] = {{"tmp_write_mib_s", "tmp_read_mib_s"}, {"data_write_mib_s", "data_read_mib_s"}};
   for (int w = 0; w < 2; w++) {
     int mib = w ? 4 : 8;
