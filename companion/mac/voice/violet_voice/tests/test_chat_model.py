@@ -23,6 +23,7 @@ from violet_voice import frames
 from violet_voice.bus import Bus
 from violet_voice.codex_conductor import TURN_FAILURES
 from violet_voice.conductor import VioletConductor
+from violet_voice.phone import VioletPhone
 from violet_voice.host import VoiceServer, intake, startup_failure
 from violet_voice.life_world import WorldLife, WorldStore
 from violet_voice.listener import ListenEvent
@@ -176,6 +177,22 @@ class TurnRouteTests(ConductorCase):
             c.bridge.call = Mock(return_value=result)
             self.assertEqual(c._conversation_tool("find_apps", {"query": "radio"})[0], result)
             c.bridge.call.assert_called_once_with("find_apps", {"query": "radio"}, timeout=45)
+
+    def test_resend_first_offer_is_separate_from_installed_apps(self):
+        c = self.conductor()
+        inventory = {"ok": True, "apps": [], "retryable_offers": [{"name": "aspen", "title": "Aspen"}]}
+        pending = {"ok": True, "installed": False, "reason": "Tap Install on your phone."}
+        c.bridge.call = Mock(side_effect=lambda name, *args, **kw: inventory if name == "list_apps" else pending)
+        c.phone = VioletPhone(c.bridge.call)
+        self.assertEqual(c.handset_action("list_apps", {}, SOL), inventory)
+        for action in ("open_app", "remove_app", "phone_task"):
+            self.assertFalse(c.handset_action(action, {"name": "aspen"}, SOL)["ok"])
+        self.assertFalse(c.handset_action("reinstall_app", {"name": "asp"}, SOL)["ok"])
+        self.assertEqual(c.handset_action("reinstall_app", {"name": "aspen"}, SOL), pending)
+        c.bridge.call.assert_called_with("reinstall_app", {"name": "aspen"}, timeout=120)
+        c.bridge.call.reset_mock()
+        self.assertEqual(c._conversation_tool("reinstall_app", {"name": "aspen"})[0], pending)
+        c.bridge.call.assert_called_once_with("reinstall_app", {"name": "aspen"}, timeout=120)
 
     def test_typed_handset_dispatch_uses_phone_packages_and_shared_controls(self):
         c = self.conductor()
