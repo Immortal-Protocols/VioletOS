@@ -110,6 +110,11 @@ impl Runtime {
                             log!("power key pressed: the session's microphone ({verb})");
                         }
                         lock::KeyAction::Hold => self.power_hold(now),
+                        // (an app's live session: Violet aside, the session on hold; the Agent decides what `talk` means then)
+                        lock::KeyAction::Talk => {
+                            let verb = self.session_talk(now);
+                            log!("power key held: Violet aside in the session ({verb})");
+                        }
                         lock::KeyAction::Nothing => (),
                     }
                 }

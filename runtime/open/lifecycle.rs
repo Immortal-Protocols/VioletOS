@@ -181,6 +181,11 @@ pub fn carries_session(session: Option<&str>, path: &str) -> bool {
     session.is_some_and(|name| name != "-" && !name.is_empty() && path.strip_prefix("/apps/") == Some(name))
 }
 
+/// What the runtime says for the Agent when it exits (mod.rs `end_taken`): no app's live session, and, whatever screen
+/// showed the last one, the app's own (`agent.surface`, docs/app-sessions.md §5), so the top edge's tile cannot go on
+/// opening an Agent that is gone.
+pub const AGENT_GONE: [(&str, &str); 2] = [("agent.session", "-"), ("agent.surface", "app")];
+
 pub fn next_state(f: &Facts, now: u64, p: Pressure) -> State {
     if f.front {
         return State::Foreground;

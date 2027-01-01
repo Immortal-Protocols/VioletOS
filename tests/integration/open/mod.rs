@@ -369,6 +369,8 @@ pub struct Runtime {
     pub gpu_vsync_paced: u32,
     /// device.rs's ephemeral `agent.session`: the app whose live session the Agent carries, `-` for none.
     pub session: Option<String>,
+    /// device.rs's ephemeral `agent.surface`: whose screen shows that session, `agent` or `app`.
+    pub surface: Option<String>,
 }
 
 impl Runtime {

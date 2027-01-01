@@ -1300,6 +1300,27 @@ impl Runtime {
         if muted { "mute" } else { "unmute" }
     }
 
+    /// The power key held during an app's live session (lock.rs `Talk`): `…:talk` to the Agent, which asks Violet aside and
+    /// holds the session (docs/app-sessions.md §5). The call goes on, and its microphone stays as it was until the Agent's
+    /// report, which acknowledges the token, says otherwise: a mute set before stays. Nothing while no call is on.
+    pub fn session_talk(&mut self, now: u64) -> &'static str {
+        let seq = {
+            let s = st();
+            let v = &mut s.voice;
+            if !v.active {
+                return "none";
+            }
+            v.cmd_seq = v.cmd_seq.wrapping_add(1);
+            let muted = v.muted;
+            v.command(&alloc::format!("t{}", v.cmd_seq), "talk", now);
+            v.muted = muted;
+            s.told[6] = u32::MAX;
+            v.cmd_seq
+        };
+        self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("t{seq}:talk"));
+        "talk"
+    }
+
     /// End the live call (the top edge's session tile). Nothing while none is on.
     pub fn end_agent_voice_call(&mut self, now: u64) -> &'static str {
         if !st().voice.active {

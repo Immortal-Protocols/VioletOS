@@ -23,6 +23,9 @@ pub const THIN34: Style = Style { size: 34.0, line: 38.0, weight: 300, tracking_
 
 pub const WHITE: Color = 0xFFFF_FFFF;
 pub const BLACK: Color = 0xFF00_0000;
+/// The purple of an app's live session shown on the Agent's screen (docs/app-sessions.md §5: Violet's own screen stays black,
+/// the colour says who is listening). The session's tile wears it round the app's sign then (`sign`, "live:NAME").
+pub const SESSION_PURPLE: Color = 0xFF7B3FE4;
 
 /// The greys on the black: the one scale of dark (violet::faceplate::dark), on a light page and on a dark one. (25 December, the owner:
 /// "I want that liquid agent thing to be darkest black, not some grey".)
@@ -151,6 +154,11 @@ pub fn sign(cv: &mut Canvas, f: &Typography, t: &Tones, name: &str, title: &str,
         ("icon", what) => icon(cv, what, cx - of(14.0), cy - of(14.0), of(28.0), 1.6, WHITE),
         // (the one it has everywhere, down to its letter)
         ("app", what) => fp::initial::draws_itself(cv, &fp::initial::of_app(what, title), cx - of(16.0), cy - of(16.0), of(32.0), f32::INFINITY, WHITE),
+        // (an app's live session on the Agent's purple screen: its own sign, smaller, on a disc of that purple; never her ring)
+        ("live", what) => {
+            cv.circle(cx * SCALE, cy * SCALE, (size / 2.0 + 2.0) * SCALE, SESSION_PURPLE);
+            fp::initial::draws_itself(cv, &fp::initial::of_app(what, title), cx - of(11.0), cy - of(11.0), of(22.0), f32::INFINITY, WHITE);
+        }
         _ if violet::shop::parts::has_sign(name) => {
             // (it moves as every sign of the marker does: a little, at first, and then it stands still)
             let (px, x, y) = (size * SCALE, ((cx - size / 2.0) * SCALE).round(), ((cy - size / 2.0) * SCALE).round());

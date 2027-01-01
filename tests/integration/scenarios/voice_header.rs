@@ -1,6 +1,6 @@
 //! The shipped runtime's voice lifecycle, without a live microphone or relay.
 #[path = "../../../runtime/open/voice_header.rs"]
-mod voice_header;
+pub(crate) mod voice_header;
 use voice_header::{options, VoiceUi, CONNECT_TIMEOUT_NS, LEVEL_FRESH_NS, REPORT_LEASE_NS};
 
 #[test]

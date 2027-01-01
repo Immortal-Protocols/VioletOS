@@ -587,8 +587,10 @@ pub fn screen_share_target_allowed(owner: &str, image: bool, privileged_caps: bo
 /// calls write_setting directly after its existing access check.
 /// `agent.session` names the installed app whose live session the Agent carries (docs/app-sessions.md), `-` when none:
 /// only the Agent writes it, and the top edge's session tile, the power key and Power's wake-lock bound go by it.
+/// `agent.surface` says whose screen shows that session (docs/app-sessions.md §5): `agent`, the Agent's purple one, or
+/// `app`, the app's own. Only the Agent writes it too; the session tile opens the Agent by it.
 pub fn phone_voice_setting_allowed(owner: &str, key: &str, value: &str, covered: bool) -> bool {
-    if !matches!(key, "agent.hold" | "agent.voice" | "agent.session") { return true; }
+    if !matches!(key, "agent.hold" | "agent.voice" | "agent.session" | "agent.surface") { return true; }
     (if key == "agent.hold" { matches!(owner, "/apps/home" | "/apps/agent" | "/apps/topedge") } else { owner == "/apps/agent" })
         && phone_voice_value_allowed(key, value, covered)
 }
@@ -601,6 +603,7 @@ pub fn phone_voice_value_allowed(key: &str, value: &str, covered: bool) -> bool 
         // `app`: the Agent carries an installed app's live session (docs/app-sessions.md).
         "agent.voice" => matches!(value, "ptt" | "phone-live" | "live" | "text" | "app"),
         "agent.session" => value == "-" || session_name_ok(value),
+        "agent.surface" => matches!(value, "agent" | "app"),
         "agent.hold" if value == "-" => true,
         "agent.hold" => value.split_once(':').is_some_and(|(owner, action)| {
             !owner.is_empty() && match action {

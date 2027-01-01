@@ -933,6 +933,7 @@ set agent.hold: never\n\
 set agent.offer: never\n\
 set agent.prefs: never\n\
 set agent.session: never\n\
+set agent.surface: never\n\
 set agent.voice: never\n\
 set agent.x: never\n\
 set fp.*: never\n\
@@ -1080,6 +1081,7 @@ set agent.hold: never\n\
 set agent.offer: never\n\
 set agent.prefs: never\n\
 set agent.session: never\n\
+set agent.surface: never\n\
 set agent.voice: never\n\
 set agent.x: never\n\
 set fp.*: never\n\

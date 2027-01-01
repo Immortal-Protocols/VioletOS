@@ -1816,6 +1816,53 @@ fn a_live_session_stands_there_with_mute_and_end() {
     assert!(p.e.tiles.iter().all(|t| !matches!(&t.stands, Stands::Said(Say { what: What::Call { .. }, .. }) | Stands::Small(Say { what: What::Call { .. }, .. }))));
 }
 
+/// A session shown on the Agent's purple screen (`agent.surface` = `agent`, runtime/open/toplayer.rs `session_say`): the tile
+/// leads to the Agent, so it stands there while the app is in front and goes while the Agent is; a touch opens the Agent
+/// without her black pouring over the glass (it is the app's call, not Violet); Mute and End are as ever.
+#[test]
+fn a_session_on_the_agent_s_screen_leads_to_the_agent() {
+    let _look = worn();
+    let mut p = Phone::new();
+    let call = |muted| Say::call("Trainer", muted).sign("live:trainer").opens("/apps/agent");
+    p.e.news("front /apps/trainer");
+    p.say("session", call(false));
+    p.run(1.0);
+    assert!(p.key() == "session", "the app in front: the tile stands there, {}", p.key());
+    // touched, it comes out; its key mutes, as the app's own tile does
+    p.did();
+    p.tap(150.0, 14.0);
+    p.run(1.0);
+    assert!(p.key() == "session");
+    p.did();
+    p.tap(196.0, ROW);
+    p.run(0.3);
+    let did = p.did();
+    assert!(did.contains("top tell session key") && !did.contains("open "), "{did}");
+    p.run(6.0);
+    // a touch on its words opens the Agent, and nothing of her own page pours
+    p.did();
+    p.tap(150.0, 14.0);
+    p.run(1.0);
+    p.tap(120.0, ROW);
+    let did = p.did();
+    assert!(did.contains("open /apps/agent") && !p.e.pours() && !p.e.open, "{did}");
+    // the Agent in front shows the session itself
+    p.e.news("front /apps/agent");
+    p.run(6.0);
+    assert!(p.key().is_empty(), "{}", p.key());
+    p.e.news("front /apps/trainer");
+    p.run(1.0);
+    assert!(p.key() == "session");
+    // and its sign is drawn: the app's on purple, not her ring
+    let mut cv = Canvas::new(200, 200);
+    let mid = 100.0 / SCALE;
+    crate::draw::sign(&mut cv, &p.e.f, &crate::draw::TONES, "live:trainer", "Trainer", (mid, mid, 34.0), (0.0, 0.0), 1.0);
+    assert!(cv.px.iter().any(|&c| c == crate::draw::SESSION_PURPLE) && cv.px.iter().any(|&c| c == crate::draw::WHITE), "the app's sign, white on purple");
+    let mut app = Canvas::new(200, 200);
+    crate::draw::sign(&mut app, &p.e.f, &crate::draw::TONES, "app:trainer", "Trainer", (mid, mid, 34.0), (0.0, 0.0), 1.0);
+    assert!(!app.px.iter().any(|&c| c == crate::draw::SESSION_PURPLE), "an app's own session has no purple");
+}
+
 #[test]
 fn a_touch_opens_what_a_message_leads_to_and_its_key_is_its_owner_s() {
     let _look = worn();

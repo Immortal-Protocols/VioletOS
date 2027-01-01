@@ -11,9 +11,11 @@ pub enum Press {
     Long,
 }
 
-/// `Mute`: the Agent's microphone on or off, the call goes on (an app's live session).
+/// `Mute`: the Agent's microphone on or off, the call goes on (an app's live session). `Talk`: the key is held during that
+/// session where it calls Violet: the Agent hears `…:talk` (power.rs) and asks Violet aside, the session on hold
+/// (docs/app-sessions.md §5 "Aside"). Without it the hold only found the call on and did nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum KeyAction { Wake, Sleep, EndAndSleep, ToggleVoice, Mute, Hold, Nothing }
+pub enum KeyAction { Wake, Sleep, EndAndSleep, ToggleVoice, Mute, Hold, Talk, Nothing }
 #[derive(Clone, Copy)]
 pub struct KeyContext {
     pub awake: bool,
@@ -25,7 +27,8 @@ pub struct KeyContext {
     pub waking: bool,
     /// The Agent carries an installed app's live session (`agent.voice` = `app`, docs/app-sessions.md): a workout with the
     /// phone in a pocket. A tap mutes or unmutes, two put the screen out and keep the call, whether or not the lock is up and
-    /// whether or not the key calls Violet; holding it is as always. Only End (the app, or the top edge) ends the call.
+    /// whether or not the key calls Violet; holding it where it calls Violet asks her aside (`Talk`), elsewhere it is as
+    /// always. Only End (the app, or the top edge) ends the call.
     pub session: bool,
 }
 pub fn mac_controls(voice: Option<&str>, mode: Option<&str>, standalone: bool) -> bool {
@@ -48,6 +51,7 @@ pub fn action(press: Press, c: KeyContext) -> KeyAction {
         Press::Long if !c.shortcut => if c.awake { Sleep } else { Wake },
         Press::Double => Sleep,
         Press::Long if c.covered => Nothing,
+        Press::Long if session => Talk,
         Press::Long => Hold,
     };
     if action == Sleep && c.mac && c.voice_on && !session { EndAndSleep } else { action }
@@ -399,7 +403,7 @@ mod routing_tests {
     #[test] fn in_an_app_session_a_tap_mutes_and_two_keep_the_call() {
         assert_eq!(action(Press::Short,session()),KeyAction::Mute);
         assert_eq!(action(Press::Double,session()),KeyAction::Sleep, "the screen goes out, the call goes on");
-        assert_eq!(action(Press::Long,session()),KeyAction::Hold, "holding is as always");
+        assert_eq!(action(Press::Long,session()),KeyAction::Talk, "holding asks Violet aside, the Agent hears `talk`");
         // (in a pocket: the lock is up, the key may not call Violet)
         for c in [KeyContext {covered:true,..session()}, KeyContext {shortcut:false,..session()}, KeyContext {covered:true,shortcut:false,..session()}] {
             assert_eq!(action(Press::Short,c),KeyAction::Mute);

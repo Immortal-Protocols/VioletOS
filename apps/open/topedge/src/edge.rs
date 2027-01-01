@@ -1760,7 +1760,7 @@ impl Edge {
             if let Some(c) = &mut self.card {
                 finger.h0 = self.liquid.h.value;
                 if !pulled {
-                    finger.violet = matches!(&c.stands, Stands::Small(s) | Stands::Said(s) if s.open == VIOLET && !matches!(s.what, What::Ask { .. })) && self.front != VIOLET;
+                    finger.violet = matches!(&c.stands, Stands::Small(s) | Stands::Said(s) if s.open == VIOLET && !matches!(s.what, What::Ask { .. } | What::Call { .. })) && self.front != VIOLET;
                     finger.hit = card::hit(c, f, x, y);
                     if finger.hit.is_none() && self.liquid.drop().is_some_and(|(at, r)| x > at - r - 6.0) {
                         (finger.hit, finger.violet) = (Some(Hit::Second), false);
@@ -2771,7 +2771,8 @@ impl Edge {
             self.tell(key, if by_key { "key" } else { "tap" });
         }
         // a touch on it opens what it leads to; its key is answered by whoever said it
-        if open == VIOLET && !by_key && !self.open && self.card.as_ref().is_some_and(|c| c.key == key) {
+        // (not an app's live session on her purple screen: that is the app's call, and the black of her own page does not pour for it)
+        if open == VIOLET && !by_key && !self.open && !matches!(s.what, What::Call { .. }) && self.card.as_ref().is_some_and(|c| c.key == key) {
             // (it was told above who was touched)
             self.out.pop_if(|l| l.starts_with("top tell "));
             return self.to_violet(0.0);

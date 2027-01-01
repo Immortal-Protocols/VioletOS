@@ -215,7 +215,7 @@ server routes the listener to the app session's conductor, not Violet's conversa
   state at once; the Agent's report, acknowledging the token, settles it). A double press blanks
   the screen and keeps the call, also under the lock and with the key's Violet shortcut off; a
   press with the screen off only wakes it, and a second press within the double-press window
-  (280 ms after it comes up) blanks the screen again, never mutes; a long press is unchanged. Lock or sleep never writes
+  (280 ms after it comes up) blanks the screen again, never mutes; a long press asks Violet aside (`agent.cmd …:talk`, section 5) wherever the key calls Violet, and does nothing under the lock, on the press that woke the screen, or with the key's Violet shortcut off (where it blanks the screen). Lock or sleep never writes
   `…:end` for this route (only `ptt` and `phone-live` end with the screen).
 - The runtime says the session tile itself, under the top-edge key `session`, while
   `agent.session` names an app and the call is on: `{"c":TITLE,"l":"Live"|"Muted","mu":bool,

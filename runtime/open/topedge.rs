@@ -23,7 +23,8 @@
 //! - **A live session.** While the Agent carries an installed app's live session (`agent.session`, docs/app-sessions.md) the
 //!   runtime itself says a tile under the key `session`: the app's title and sign, Mute (or Unmute) and End. Its answers are
 //!   the runtime's (`top_answer`): the key mutes or unmutes the Agent's microphone, End ends the call, and a touch opens the
-//!   app. No application can say anything under that key, nor look like it (violet::top::Say `tamed`).
+//!   app, or the Agent while the session is shown on its purple screen (`agent.surface` = `agent`; the tile then wears the
+//!   app's sign on purple). No application can say anything under that key, nor look like it (violet::top::Say `tamed`).
 use super::super::toplayer::{session_say, News, Place, Said, Step, Trail, Volume, Waits};
 use super::*;
 
@@ -195,7 +196,8 @@ impl Runtime {
         }
     }
     /// The live session's tile: there while the Agent carries an app's call (`agent.session` names it and the call is on),
-    /// said again when the microphone is muted or unmuted, taken back when the call ends or the Agent is gone.
+    /// said again when the microphone is muted or unmuted or the session moves to or from the Agent's screen
+    /// (`agent.surface`), taken back when the call ends or the Agent is gone.
     fn top_session(&mut self) {
         let none = self.ephemeral_settings.get("agent.session").is_none_or(|n| n == "-");
         if none && self.shell.top.session.is_empty() {
@@ -210,7 +212,8 @@ impl Runtime {
                     self.shell.top.session_of = (name, title);
                 }
                 let (name, title) = &self.shell.top.session_of;
-                String::from(SESSION) + " " + &session_say(name, title, self.agent_muted())
+                let on_agent = self.ephemeral_settings.get("agent.surface").is_some_and(|s| s == "agent");
+                String::from(SESSION) + " " + &session_say(name, title, self.agent_muted(), on_agent)
             }
             _ => String::new(),
         };

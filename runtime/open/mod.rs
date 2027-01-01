@@ -1446,7 +1446,9 @@ impl Runtime {
             WakeLock => {
                 powerctl::app_gone(app.pid);
                 if app.path == appstore::INSTALLER {
-                    self.ephemeral_settings.insert(String::from("agent.session"), String::from("-"));
+                    for (key, value) in lifecycle::AGENT_GONE {
+                        self.ephemeral_settings.insert(String::from(key), String::from(value));
+                    }
                 }
             }
             // Any screen share or prompt bound to this process ends with it.

@@ -192,7 +192,13 @@ impl Runtime {
         }
         // (mod.rs `end_taken`: the Agent's live session for an app ends with it)
         if self.apps[i].as_ref().is_some_and(|app| app.path == super::INSTALLER) {
-            self.session = Some(String::from("-"));
+            for (key, value) in super::lifecycle::AGENT_GONE {
+                match key {
+                    "agent.session" => self.session = Some(String::from(value)),
+                    "agent.surface" => self.surface = Some(String::from(value)),
+                    _ => unreachable!("{key}"),
+                }
+            }
         }
         if self.apps[i].as_ref().is_some_and(|app| !app.new_hash && app.path == super::INSTALLER) {
             trusted_ui::call(super::snapshot::process_ended(pid));
