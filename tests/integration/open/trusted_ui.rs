@@ -11,7 +11,6 @@
 use super::policy::{Cap, Decision};
 use super::sysui::{self, Mode};
 use super::Runtime;
-use crate::display::SLOT_DISPLAY;
 use crate::kernel::clock;
 use crate::protocol::*;
 use crate::storage::{writeback, Port};
@@ -70,7 +69,7 @@ pub fn reset() {
 
 /// trusted_ui.rs `call`: a call to Display; its state word is kept.
 pub fn call(m: Message) -> Message {
-    let r = m.call(SLOT_DISPLAY);
+    let r = super::services::call(super::services::Service::Display, m);
     with(|s| s.word = r.value);
     if m.key == SCREEN_SYNC && r.op == OK && r.arg & EV_PROMPT_GONE != 0 {
         let gone = u32::from_le_bytes(r.data[16..20].try_into().unwrap());
@@ -389,17 +388,20 @@ impl Runtime {
         }
     }
     /// trusted_ui.rs `ui_may`.
-    pub fn ui_may(&self, i: usize, line: &str) -> Result<(), &'static str> {
-        let mut w = line.split_whitespace();
-        let Some(verb) = w.next() else { return Ok(()) };
+    pub fn ui_may(&self, i: usize, cmd: &sysui::Command) -> Result<sysui::Permit, &'static str> {
         let caller = self.caller(i);
-        sysui::may(verb, w.next(), &caller)?;
+        let permit = sysui::may(cmd, &caller)?;
         let agent = self.apps[i].as_ref().is_some_and(|a| a.path == super::INSTALLER);
-        if caller.usb && sysui::direct_usb_blocked(line, agent) {
+        if caller.usb && sysui::direct_usb_blocked(cmd, agent) {
             crate::log!("trusted ui: refused: direct USB command");
             return Err("error touch the phone\n");
         }
-        Ok(())
+        Ok(permit)
+    }
+    /// `ui_may` of a line, for the scenarios that ask without giving the command. A line with no word is refused by nobody.
+    pub fn ui_may_line(&self, i: usize, line: &str) -> Result<(), &'static str> {
+        let Some(cmd) = sysui::Command::parse(line) else { return Ok(()) };
+        self.ui_may(i, &cmd).map(|_| ())
     }
     /// trusted_ui.rs `usb_may_install`, as written there.
     pub fn usb_may_install(&self, name: &str, offset: usize, data: &[u8]) -> bool {

@@ -52,12 +52,11 @@ use wire::*;
 /// and the two windows it mapped (system/supervisor/supervisor.c, "Sentinel").
 #[cfg(target_os = "none")]
 mod port {
+    use super::super::services::{self, Service};
     use super::client::Port;
     use super::common::{REQ_MAGIC, WINDOW};
     use crate::protocol::{Message, EXECUTE};
 
-    /// OPEN_SLOT_SENTINEL.
-    const SLOT: u32 = 9;
     /// Two pages this process writes and the Sentinel only reads.
     const REQUEST: usize = 0x0914_0000;
     /// Two pages the Sentinel writes and this process only reads.
@@ -82,7 +81,7 @@ mod port {
             }
             let mut m = Message::new(EXECUTE, REQ_MAGIC, seq).with_arg(len);
             m.data[..4].copy_from_slice(&crc.to_le_bytes());
-            let r = m.call(SLOT);
+            let r = services::call(Service::Sentinel, m);
             let word = |n: usize| u32::from_le_bytes([r.data[n], r.data[n + 1], r.data[n + 2], r.data[n + 3]]);
             Some([r.op, r.key, r.value, r.arg, word(0), word(4)])
         }
@@ -131,6 +130,10 @@ pub fn call_out(op: u8, a: u8, b: u8, fields: &[&[u8]]) -> Option<(u32, u32, Vec
     if !fits(fields) {
         return None;
     }
+    // The question itself: the message that carries it says only EXECUTE.
+    // (On the phone: the host tests that build this file alone have no services.rs.)
+    #[cfg(target_os = "none")]
+    super::services::may(super::services::Op::sentinel(op))?;
     let r = port::with(|p, seq| {
         let r = client::transact(p, seq, op, a, b, fields)?;
         Some((r.verdict, r.value, Vec::from(&p.output()[..r.len])))
@@ -265,8 +268,12 @@ fn clip(s: &str, max: usize) -> &[u8] {
 /// that is refused too.
 pub fn sys_cap(line: &str) -> Option<Cap> {
     let mut w = line.split_whitespace();
-    let verb = w.next()?;
-    let fields = [clip(verb, 64), clip(w.next().unwrap_or(""), 64)];
+    sys_cap_of(w.next()?, w.next())
+}
+
+/// `sys_cap` of a command whose words are split already (sysui.rs `Command`).
+pub fn sys_cap_of(verb: &str, arg: Option<&str>) -> Option<Cap> {
+    let fields = [clip(verb, 64), clip(arg.unwrap_or(""), 64)];
     match call(OP_SYS, 0, 0, if fields[1].is_empty() { &fields[..1] } else { &fields[..] }) {
         Some((V_ALLOW, cap)) => client::cap_of(cap).unwrap_or(Some(Cap::System)),
         _ => Some(Cap::System),

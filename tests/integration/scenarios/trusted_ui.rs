@@ -80,19 +80,30 @@ fn an_app_may_not_give_the_systems_sys_commands() {
     assert_eq!(w.app(settings).sys("passcode set"), "error not allowed");
 }
 
+/// A line with no word in it is no command: it has one answer, whoever writes it (device.rs `system`).
+#[test]
+fn a_line_with_no_word_is_no_command() {
+    let mut w = phone();
+    let (home, settings) = (w.open_app("home"), w.open_app("settings"));
+    for line in ["", "  ", "\t\n"] {
+        assert_eq!(w.rt.system(home, line), crate::open::sysui::NO_WORD, "{line:?}");
+        assert_eq!(w.rt.system(settings, line), "error unknown command\n", "{line:?}");
+    }
+}
+
 #[test]
 fn only_trusted_settings_in_front_can_request_problem_details() {
     let mut w = phone();
     let settings = w.open_app("settings");
     for action in ["incident details", "incident clear"] {
-        assert!(w.rt.ui_may(settings, action).is_ok());
+        assert!(w.rt.ui_may_line(settings, action).is_ok());
         w.front(None);
-        assert!(w.rt.ui_may(settings, action).is_err());
+        assert!(w.rt.ui_may_line(settings, action).is_err());
         w.front(Some(settings));
     }
     assert_eq!(w.app(settings).sys("passcode set"), "ok");
     w.settle();
-    assert!(w.rt.ui_may(settings, "incident details").is_err());
+    assert!(w.rt.ui_may_line(settings, "incident details").is_err());
 }
 
 #[test]

@@ -11,6 +11,7 @@
 //!     installed as /apps/NAME (its entrypoint and the helpers it starts);
 //!   - none otherwise: its own /data, the screen and touch.
 use super::Files;
+use super::paths::{Seen, Writ};
 use super::policy::{self, Cap, Decision, Grants, Origin, Profile};
 use super::Runtime;
 use alloc::string::String;
@@ -206,23 +207,51 @@ impl Runtime {
     }
 
     /// May app `i` reach `path` (as the resolver returned it)? Err is the
-    /// errno to answer with.
-    pub fn path_allowed(&self, i: usize, path: &str, write: bool) -> Result<(), i32> {
+    /// errno to answer with. Asked through `see`, `change`, `see_open`,
+    /// `holds_path` and `visible` below, and by nothing outside this file.
+    fn path_allowed(&self, i: usize, path: &str, write: bool) -> Result<(), i32> {
         let Some(app) = self.apps[i].as_ref() else { return Err(policy::EACCES) };
         // Only /data's shared files, /tmp's reserved names and the staging file depend on the manifest.
         let needs = path.starts_with("/data/") || path.starts_with("/tmp/.") || path == policy::STAGED;
         let profile = if needs { self.profile(i) } else { Profile::minimal(Origin::Other) };
-        policy::path_rule(&app.owner, &profile, path, write)
+        // The Sentinel's answer, by way of the list of channels (channels.rs).
+        super::channels::file(policy::path_rule(&app.owner, &profile, path, write)).map(|_| ())
     }
 
     /// open(): the path by the namespace, a device node by its capability.
-    pub fn open_allowed(&mut self, i: usize, path: &str, write: bool) -> Result<(), i32> {
+    fn open_allowed(&mut self, i: usize, path: &str, write: bool) -> Result<(), i32> {
         self.path_allowed(i, path, write)?;
         match policy::device_cap(path) {
             Err(()) => Err(policy::ENOENT),
             Ok(Some(cap)) if !self.may(i, cap) => Err(policy::EACCES),
             _ => Ok(()),
         }
+    }
+
+    /// `path` to read, if app `i` may (`path_allowed`, asked once).
+    #[inline]
+    pub fn see<'a>(&self, i: usize, path: &'a str) -> Result<Seen<'a>, i32> {
+        self.path_allowed(i, path, false).map(|()| Seen::checked(path))
+    }
+
+    /// `path` to change, if app `i` may (`path_allowed`, asked once).
+    #[inline]
+    pub fn change<'a>(&self, i: usize, path: &'a str) -> Result<Writ<'a>, i32> {
+        self.path_allowed(i, path, true).map(|()| Writ::checked(path))
+    }
+
+    /// `path` to open, if app `i` may (`open_allowed`), and to change as
+    /// well when it was asked about for writing.
+    #[inline]
+    pub fn see_open<'a>(&mut self, i: usize, path: &'a str, write: bool) -> Result<(Seen<'a>, Option<Writ<'a>>), i32> {
+        self.open_allowed(i, path, write).map(|()| (Seen::checked(path), write.then(|| Writ::checked(path))))
+    }
+
+    /// Does the policy give app `i` the name `path`? For a /dev/violet/sys
+    /// command that stands on one of /tmp's reserved names: a question
+    /// about the app, with no file of its own read or changed after it.
+    pub fn holds_path(&self, i: usize, path: &str, write: bool) -> bool {
+        self.path_allowed(i, path, write).is_ok()
     }
 
     /// A directory's entries as app `i` may see them (getdents).
@@ -234,10 +263,10 @@ impl Runtime {
     }
 
     /// A /dev/violet/sys command app `i` may not give, answered.
-    pub fn sys_refused(&mut self, i: usize, line: &str) -> Option<String> {
-        let cap = policy::sys_cap(line)?;
+    pub fn sys_refused(&mut self, i: usize, cmd: &super::sysui::Command) -> Option<String> {
+        let cap = policy::sys_cap_of(cmd.verb, cmd.arg)?;
         // Whoever may join a network (Settings) may see which there are, without the location.
-        if cap == Cap::Location && line.split_whitespace().next() == Some("wifi") && self.holds(i, Cap::WifiAdmin) {
+        if cap == Cap::Location && cmd.verb == "wifi" && self.holds(i, Cap::WifiAdmin) {
             return None;
         }
         (!self.may(i, cap)).then(|| alloc::format!("error not allowed (needs {})\n", cap.name()))

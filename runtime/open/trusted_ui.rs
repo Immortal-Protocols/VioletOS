@@ -214,7 +214,7 @@ fn st() -> &'static mut State {
 
 /// A call to Display; its state word is kept.
 pub(super) fn call(m: Message) -> Message {
-    let r = m.call(sys::SLOT_DISPLAY);
+    let r = super::services::call(super::services::Service::Display, m);
     st().word = r.value;
     if m.key == SCREEN_SYNC && r.op == OK && r.data[SYNC_MOVED] != 0 {
         super::device::moving::of_display(&r.data[SYNC_MOVED..]);
@@ -1583,17 +1583,15 @@ impl Runtime {
     }
 
     /// The trusted UI's check of a /dev/violet/sys command, before it runs.
-    pub fn ui_may(&self, i: usize, line: &str) -> Result<(), &'static str> {
-        let mut w = line.split_whitespace();
-        let Some(verb) = w.next() else { return Ok(()) };
+    pub fn ui_may(&self, i: usize, cmd: &sysui::Command) -> Result<sysui::Permit, &'static str> {
         let caller = self.caller(i);
-        sysui::may(verb, w.next(), &caller)?;
+        let permit = sysui::may(cmd, &caller)?;
         let agent = self.apps[i].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER);
-        if caller.usb && sysui::direct_usb_blocked(line, agent) {
+        if caller.usb && sysui::direct_usb_blocked(cmd, agent) {
             note("refused: direct USB command");
             return Err("error touch the phone\n");
         }
-        Ok(())
+        Ok(permit)
     }
 
     /// Whether the cable may write this now (sysui.rs `usb_install`).
@@ -1619,8 +1617,8 @@ impl Runtime {
     /// in front; Display's keypad asks for the digits), "lock", "consent
     /// CAP" (allow, deny or pending), "notify TEXT", "notifications" (Home),
     /// "usb" (on=0|1 busy=0|1 here=0|1 wait=0 for older clients), "usb on" (Settings: Display asks), "usb off".
-    pub fn ui_sys(&mut self, i: usize, verb: &str, line: &str) -> String {
-        let mut words = line.split_whitespace().skip(1);
+    pub fn ui_sys(&mut self, i: usize, cmd: &sysui::Command, _: &sysui::Permit) -> String {
+        let (verb, line, mut words) = (cmd.verb, cmd.line, cmd.words());
         let ok = |b: bool| String::from(if b { "ok\n" } else { "error\n" });
         match (verb, words.next()) {
             ("passcode", None) => {

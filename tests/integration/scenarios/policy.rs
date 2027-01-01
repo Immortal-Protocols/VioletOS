@@ -101,6 +101,24 @@ fn an_o_creat_open_does_not_tell_whether_a_hidden_file_exists() {
     }
 }
 
+/// manifest.rs `see` and `change`: a checked path (paths.rs) is given for
+/// exactly what the path rule allows, with the rule's own error otherwise.
+#[test]
+fn a_checked_path_is_given_only_where_the_rule_allows() {
+    let (w, probe) = phone();
+    for path in ["/data/probe", "/data/probe.state", "/tmp/scratch"] {
+        assert_eq!(w.rt.see(probe, path).map(|s| s.as_str()), Ok(path));
+        assert_eq!(w.rt.change(probe, path).map(|s| s.as_str()), Ok(path));
+    }
+    for path in ["/data/victim", "/data/victim.keys", "/data/networks", "/tmp/.ota-chunk"] {
+        assert_eq!(w.rt.see(probe, path).map(|s| s.as_str()), Err(ENOENT), "{path}");
+        assert!(HIDDEN.contains(&w.rt.change(probe, path).map(|s| s.as_str()).unwrap_err()), "{path}");
+    }
+    // The image is there to read and not to change.
+    assert_eq!(w.rt.see(probe, "/apps/probe").map(|s| s.as_str()), Ok("/apps/probe"));
+    assert!(READ_ONLY.contains(&w.rt.change(probe, "/apps/probe").map(|s| s.as_str()).unwrap_err()));
+}
+
 #[test]
 fn listing_data_shows_only_the_apps_own_names() {
     let (mut w, probe) = phone();

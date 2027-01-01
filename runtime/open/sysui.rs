@@ -276,14 +276,48 @@ pub fn usb_install(name: &str, offset: usize, len: usize, s: UsbState) -> bool {
     (offset, len) == (65, 0) || (offset, len) == (0, 65) && (!s.key_there || s.same_key)
 }
 
+/// A line written to /dev/violet/sys, split into its words once (device.rs
+/// `system`): the word that names the command, the two after it, and the
+/// line as it came, for the commands that read the rest themselves.
+#[derive(Clone, Copy)]
+pub struct Command<'a> {
+    pub verb: &'a str,
+    pub arg: Option<&'a str>,
+    pub third: Option<&'a str>,
+    pub line: &'a str,
+}
+impl<'a> Command<'a> {
+    /// None when the line has no word.
+    #[inline]
+    pub fn parse(line: &'a str) -> Option<Self> {
+        let mut w = line.split_whitespace();
+        let verb = w.next()?;
+        Some(Command { verb, arg: w.next(), third: w.next(), line })
+    }
+    /// The words after the verb.
+    #[inline]
+    pub fn words(&self) -> core::str::SplitWhitespace<'a> {
+        let mut w = self.line.split_whitespace();
+        w.next();
+        w
+    }
+}
+
+/// That `may` allowed a command. Only `may` makes one, and it has no size.
+pub struct Permit(());
+
+/// The answer to a command that is in no table: refused.
+pub const UNLISTED: &str = "error not allowed\n";
+/// The answer to a line with no word in it.
+pub const NO_WORD: &str = "error unknown command\n";
+
 /// Reserve these commands for the phone UI, never raw USB @sys requests.
-pub fn direct_usb_blocked(line: &str, agent: bool) -> bool {
-    let mut w = line.split_whitespace();
-    match (w.next(), w.next(), w.next()) {
-        (Some("incident"), _, _) => true,
-        (Some("meter"), Some("allow" | "revoke"), _) => true,
-        (Some("update"), Some("hand" | "manifest" | "ask" | "keep" | "back"), _) => !agent,
-        (Some("set"), Some("agent.cmd"), Some(value)) => value.split_once(':').is_some_and(|(_, verb)| matches!(verb, "offer_accept" | "offer_try")),
+pub fn direct_usb_blocked(cmd: &Command, agent: bool) -> bool {
+    match (cmd.verb, cmd.arg, cmd.third) {
+        ("incident", _, _) => true,
+        ("meter", Some("allow" | "revoke"), _) => true,
+        ("update", Some("hand" | "manifest" | "ask" | "keep" | "back"), _) => !agent,
+        ("set", Some("agent.cmd"), Some(value)) => value.split_once(':').is_some_and(|(_, verb)| matches!(verb, "offer_accept" | "offer_try")),
         _ => false,
     }
 }
@@ -568,25 +602,26 @@ pub fn wears_the_look(path: &str) -> bool {
     matches!(path, "/apps/settings" | "/apps/myviolet" | "/apps/store" | "/apps/missions" | "/apps/arcade")
 }
 
-/// Ok, or the answer that refuses the command.
-pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str> {
-    let rule = match (verb, arg) {
+/// A permit, or the answer that refuses the command.
+pub fn may(cmd: &Command, c: &Caller) -> Result<Permit, &'static str> {
+    let verb = cmd.verb;
+    let rule = match (verb, cmd.arg) {
         // Where the agent connects: the developer or a system app only.
         ("set", Some("relay" | "stun")) => SYSTEM | USB,
-        ("set", Some("agent.prefs")) => return if (c.settings && c.front && !c.locked && !c.covered) || (c.opener && !c.home && !c.edge && !c.usb) { Ok(()) } else { Err("error not allowed\n") },
-        ("set", Some("agent.offer")) => return if c.opener && !c.home && !c.usb { Ok(()) } else { Err("error not allowed\n") },
+        ("set", Some("agent.prefs")) => return if (c.settings && c.front && !c.locked && !c.covered) || (c.opener && !c.home && !c.edge && !c.usb) { Ok(Permit(())) } else { Err("error not allowed\n") },
+        ("set", Some("agent.offer")) => return if c.opener && !c.home && !c.usb { Ok(Permit(())) } else { Err("error not allowed\n") },
         ("set", Some(key)) if key.starts_with("fp.night") => {
             let manual = matches!(key, "fp.nightLight" | "fp.nightWarm");
             return if (c.settings && c.front || c.edge && manual) && !c.usb && !c.locked && !c.covered {
-                Ok(())
+                Ok(Permit(()))
             } else {
                 Err("error not allowed\n")
             };
         }
-        ("set", Some("fp.unlock")) => return if (c.settings && c.front && !c.locked) || c.usb { Ok(()) } else { Err("error not allowed\n") },
+        ("set", Some("fp.unlock")) => return if (c.settings && c.front && !c.locked) || c.usb { Ok(Permit(())) } else { Err("error not allowed\n") },
         // Which apps somebody made themselves (`fp.mine.ID`, for My Violet): the App Store finds it out behind Home too, and
         // says nothing else from there.
-        ("set", Some(key)) if c.store && key.starts_with("fp.mine.") => return Ok(()),
+        ("set", Some(key)) if c.store && key.starts_with("fp.mine.") => return Ok(Permit(())),
         ("set", Some(key)) if !c.usb && not_its_key(key, c) => return Err("error not allowed\n"),
         ("set", _) => FRONT | SYSTEM | USB,
         // Power off (power.rs): from the app on screen, never past the lock screen.
@@ -597,54 +632,54 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         // The top edge: only it says how it stands and hears what happens; only the phone's own
         // applications say something there themselves (any other notifies).
         // (the search in what is pulled down there is Home's own: over whatever is in front)
-        ("radios", _) => return if c.edge && !c.usb && !c.locked && !c.covered { Ok(()) } else { Err("error not allowed\n") },
+        ("radios", _) => return if c.edge && !c.usb && !c.locked && !c.covered { Ok(Permit(())) } else { Err("error not allowed\n") },
         ("home", Some("search")) if c.edge => SYSTEM | NOT_LOCKED | NOT_COVERED,
-        ("top", Some("take" | "tell" | "ground" | "gives" | "calls")) => return if c.edge { Ok(()) } else { Err("error not allowed\n") },
+        ("top", Some("take" | "tell" | "ground" | "gives" | "calls")) => return if c.edge { Ok(Permit(())) } else { Err("error not allowed\n") },
         // What an application plays, under its own name and sign, and what was answered to it: anyone's to say of itself.
-        ("top", Some("playing" | "live" | "answers")) => return Ok(()),
+        ("top", Some("playing" | "live" | "answers")) => return Ok(Permit(())),
         // That something was copied: one word of the phone's own, from whichever application is on screen (topedge.rs; no text comes along).
         ("top", Some("copied")) => FRONT | NOT_LOCKED | NOT_COVERED,
         ("top", _) => SYSTEM,
         // Screen-share revocation is always allowed from the app in front or system/USB.
         ("screenshot", Some("display")) => SYSTEM,
         ("audio-route", _) => return if c.settings && c.front && !c.locked && !c.covered && !c.usb {
-            Ok(())
+            Ok(Permit(()))
         } else {
             Err("error not allowed\n")
         },
-        ("incident", _) => return if incident::allowed(c) { Ok(()) } else { Err("error not allowed\n") },
+        ("incident", _) => return if incident::allowed(c) { Ok(Permit(())) } else { Err("error not allowed\n") },
         ("python-fault", _) if c.usb => return Err("error not allowed\n"),
-        ("agent-unpair", _) => return if c.settings && c.front && !c.locked && !c.covered { Ok(()) } else { Err("error not allowed\n") },
+        ("agent-unpair", _) => return if c.settings && c.front && !c.locked && !c.covered { Ok(Permit(())) } else { Err("error not allowed\n") },
         // Home's delete confirmation is meaningful only while Home is visible.
         // Agent and Settings keep their existing capability-checked install path.
         // (Undo stands at the phone's top edge, over whatever is in front by then: it only puts back what was deleted a moment ago, in
         // Home or in Settings, and not on a locked phone)
         ("uninstall", Some("undo")) if c.home || c.settings => NOT_LOCKED | HOME | SYSTEM,
-        ("install-app", Some(".undo")) => return if c.locked { Err("error locked\n") } else { Ok(()) },
-        ("uninstall", _) if c.home => return if c.front && !c.locked && !c.covered { Ok(()) } else { Err("error not allowed\n") },
-        ("screen-access", Some("on" | "off")) => return if c.settings && c.front && !c.locked { Ok(()) } else { Err("error not allowed\n") },
+        ("install-app", Some(".undo")) => return if c.locked { Err("error locked\n") } else { Ok(Permit(())) },
+        ("uninstall", _) if c.home => return if c.front && !c.locked && !c.covered { Ok(Permit(())) } else { Err("error not allowed\n") },
+        ("screen-access", Some("on" | "off")) => return if c.settings && c.front && !c.locked { Ok(Permit(())) } else { Err("error not allowed\n") },
         ("screen-share", Some("stop")) => FRONT | SYSTEM | USB,
         ("screen-share", _) => SYSTEM | USB,
         // The governor, the raw power hardware and suspend to RAM (powerctl.rs): the cable or a system app.
         ("power", Some("dvfs" | "hw" | "spm" | "watch" | "suspend" | "spm-firmware" | "spm-start" | "spm-park" | "spm-mcdi")) => SYSTEM | USB,
         // USB access: turned on by Display's question alone, which Settings may ask for.
-        ("usb", None) => return Ok(()),
-        ("usb", _) => return if c.settings && c.front && !c.usb { Ok(()) } else { Err("error not allowed\n") },
+        ("usb", None) => return Ok(Permit(())),
+        ("usb", _) => return if c.settings && c.front && !c.usb { Ok(Permit(())) } else { Err("error not allowed\n") },
         // Anyone may ask whether a passcode is set; only Settings in front changes it.
-        ("passcode", None) => return Ok(()),
-        ("passcode", _) => return if c.settings && c.front { Ok(()) } else { Err("error not allowed\n") },
+        ("passcode", None) => return Ok(Permit(())),
+        ("passcode", _) => return if c.settings && c.front { Ok(Permit(())) } else { Err("error not allowed\n") },
         // The Shield's link to the Mac (shield.rs `link_sys`): the same.
-        ("shield-link", None) => return Ok(()),
-        ("shield-link", _) => return if c.settings && c.front { Ok(()) } else { Err("error not allowed\n") },
+        ("shield-link", None) => return Ok(Permit(())),
+        ("shield-link", _) => return if c.settings && c.front { Ok(Permit(())) } else { Err("error not allowed\n") },
         // An app says what it can do (any may); only the agent and system apps look and call.
         ("app-api", Some(what)) if among("discover call result cancel disconnect", what) => SYSTEM,
-        ("wifi", None) => return Ok(()),
+        ("wifi", None) => return Ok(Permit(())),
         // Which networks are in reach is where the phone is: as `location`, for the app a person looks at. Settings, to join one.
         ("wifi", Some(what)) if !c.settings && among("scan list", what) => FRONT | NOT_LOCKED | NOT_COVERED,
-        _ if among(ANYONE, verb) => return Ok(()),
+        _ if among(ANYONE, verb) => return Ok(Permit(())),
         _ => match row(RULES, &|w| w == verb) {
             Some(who) => who,
-            None => return Err("error not allowed\n"),
+            None => return Err(UNLISTED),
         },
     };
     if rule & NOT_LOCKED != 0 && c.locked {
@@ -655,7 +690,7 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
     }
     let who = (c.front as u16) * FRONT | (c.system as u16) * SYSTEM | (c.opener as u16) * OPENER | (c.usb as u16) * USB | (c.home as u16) * HOME
         | (c.own != 0) as u16 * IMAGE;
-    if rule & who != 0 { Ok(()) } else { Err("error not allowed\n") }
+    if rule & who != 0 { Ok(Permit(())) } else { Err("error not allowed\n") }
 }
 
 // ---- theme / ground resolution for the status band ----

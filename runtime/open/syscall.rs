@@ -9,6 +9,7 @@
 use super::abi::*;
 use super::device::{Kind, OpenFile, BUFFER_BYTES, HEIGHT, STRIDE, WIDTH};
 use super::fs::{self, S_IFCHR, S_IFDIR, S_IFMT};
+use super::paths::{Resolved, Seen, Writ};
 use super::policy::{AccessMode, Action};
 use super::sys::{self, MR_CPSR, MR_FAULT_IP};
 use super::vma::Va;
@@ -19,36 +20,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-pub const EPERM: i32 = -1;
-pub const E2BIG: i32 = -7;
-pub const ENOEXEC: i32 = -8;
-pub const ENOENT: i32 = -2;
-pub const ESRCH: i32 = -3;
-pub const EINTR: i32 = -4;
-pub const EIO: i32 = -5;
-pub const ENXIO: i32 = -6;
-pub const EBADF: i32 = -9;
-pub const ECHILD: i32 = -10;
-pub const EAGAIN: i32 = -11;
-pub const ENOMEM: i32 = -12;
-pub const EACCES: i32 = -13;
-pub const EFAULT: i32 = -14;
-pub const EEXIST: i32 = -17;
-pub const ENODEV: i32 = -19;
-pub const ENOTDIR: i32 = -20;
-pub const EISDIR: i32 = -21;
-pub const EINVAL: i32 = -22;
-pub const EMFILE: i32 = -24;
-pub const ENOTTY: i32 = -25;
-pub const ESPIPE: i32 = -29;
-pub const EPIPE: i32 = -32;
-pub const ERANGE: i32 = -34;
-pub const ENOSYS: i32 = -38;
-pub const ENOTEMPTY: i32 = -39;
-pub const ETIMEDOUT: i32 = -110;
-pub const ENETDOWN: i32 = -100;
-pub const EBUSY: i32 = -16;
-pub const EAFNOSUPPORT: i32 = -97;
+pub use super::errno::*;
+pub use super::state::{CloseOnExec, Outcome, Vfork};
 
 const AT_FDCWD: i32 = -100;
 const O_ACCMODE: u32 = 3;
@@ -142,12 +115,6 @@ fn trace_path(p: &str) {
     }
 }
 
-pub enum Outcome {
-    Done(i32),
-    Block(Wait, Option<u64>),
-    /// The thread or its whole app ended; nothing to answer.
-    Gone,
-}
 use Outcome::*;
 
 fn align_up(v: u32, a: u32) -> u32 {
@@ -377,15 +344,14 @@ impl Runtime {
         if !super::vma::WIDE {
             return self.rd32(i, va).map(Va::from);
         }
-        let b = self.rd(i, va, 8)?;
-        Some(u64::from_le_bytes(b[..8].try_into().unwrap()))
+        super::decode::u64le(&self.rd(i, va, 8)?)
     }
     fn wr32(&mut self, i: usize, va: Va, v: u32) -> bool {
         self.wr(i, va, &v.to_le_bytes())
     }
     fn rstr(&mut self, i: usize, va: Va) -> Option<String> {
         let app = self.apps[i].as_mut()?;
-        app.space.read_string(&mut self.k, &mut self.pool, va, 4096)
+        app.space.read_string(&mut self.k, &mut self.pool, va, super::limits::PATH_BYTES)
     }
     pub(super) fn file(&self, i: usize, fd: i32) -> Option<FileRef> {
         self.apps[i].as_ref()?.fds.get(fd as usize)?.clone()
@@ -399,7 +365,7 @@ impl Runtime {
                 return n as i32;
             }
         }
-        if app.fds.len() >= 1024 {
+        if app.fds.len() >= super::limits::FDS {
             return EMFILE;
         }
         while app.fds.len() < from {
@@ -409,7 +375,7 @@ impl Runtime {
         app.fds.len() as i32 - 1
     }
     /// An absolute path for `path` relative to `dirfd` (or the working directory).
-    fn at(&mut self, i: usize, dirfd: i32, path_ptr: Va) -> Result<String, i32> {
+    fn at(&mut self, i: usize, dirfd: i32, path_ptr: Va) -> Result<Resolved, i32> {
         let path = self.rstr(i, path_ptr).ok_or(EFAULT)?;
         let base = if path.starts_with('/') || dirfd == AT_FDCWD {
             self.apps[i].as_ref().unwrap().cwd.clone()
@@ -421,40 +387,19 @@ impl Runtime {
                 _ => return Err(ENOTDIR),
             }
         };
-        let path = fs::normalize(&base, &path);
-        trace_path(&path);
         // The passcode record is the runtime's alone (trusted_ui.rs).
-        if super::trusted_ui::private_path(&path) {
-            return Err(ENOENT);
-        }
-        Ok(path)
+        super::paths::resolve(&base, &path, |p| {
+            trace_path(p);
+            super::trusted_ui::private_path(p)
+        })
     }
     fn timespec(&mut self, i: usize, ptr: Va, time64: bool) -> Option<u64> {
-        if time64 {
-            let b = self.rd(i, ptr, 12)?;
-            let sec = i64::from_le_bytes(b[..8].try_into().unwrap());
-            let nsec = u32::from_le_bytes(b[8..12].try_into().unwrap());
-            Some((sec.max(0) as u64) * 1_000_000_000 + u64::from(nsec))
-        } else {
-            let b = self.rd(i, ptr, 8)?;
-            let sec = i32::from_le_bytes(b[..4].try_into().unwrap());
-            let nsec = u32::from_le_bytes(b[4..8].try_into().unwrap());
-            Some((sec.max(0) as u64) * 1_000_000_000 + u64::from(nsec))
-        }
+        let b = self.rd(i, ptr, if time64 { 12 } else { 8 })?;
+        super::decode::timespec(&b, time64)
     }
     fn put_timespec(&mut self, i: usize, ptr: Va, ns: u64, time64: bool) -> bool {
-        let (sec, nsec) = (ns / 1_000_000_000, (ns % 1_000_000_000) as u32);
-        if time64 {
-            let mut b = [0u8; 16];
-            b[..8].copy_from_slice(&(sec as i64).to_le_bytes());
-            b[8..12].copy_from_slice(&nsec.to_le_bytes());
-            self.wr(i, ptr, &b)
-        } else {
-            let mut b = [0u8; 8];
-            b[..4].copy_from_slice(&(sec as i32).to_le_bytes());
-            b[4..].copy_from_slice(&nsec.to_le_bytes());
-            self.wr(i, ptr, &b)
-        }
+        let (b, n) = super::decode::put_timespec(ns, time64);
+        self.wr(i, ptr, &b[..n])
     }
     pub fn clock(&self, id: u32) -> u64 {
         let mono = sys::now_ns();
@@ -502,7 +447,7 @@ impl Runtime {
                         _ => return Done(EBADF),
                     }
                 } else {
-                    match self.at(i, dirfd, path) { Ok(p) => p, Err(e) => return Done(e) }
+                    match self.at(i, dirfd, path) { Ok(p) => p.into_string(), Err(e) => return Done(e) }
                 };
                 self.execve(i, slot, p, argv, envp)
             }
@@ -534,8 +479,7 @@ impl Runtime {
                     return Done(EPERM);
                 }
                 let Some(mask) = self.rd(i, v[2], 8) else { return Done(EFAULT) };
-                if !mask[0].is_power_of_two() || mask[1..].iter().any(|b| *b != 0) { return Done(EINVAL); }
-                let core = mask[0].trailing_zeros();
+                let Some(core) = super::decode::one_core(&mask) else { return Done(EINVAL) };
                 if core < 2 { return Done(EPERM); }
                 let t = &self.apps[i].as_ref().unwrap().threads[slot];
                 let tier = sys::Tier { core, ..sys::tier_thread(self.tier_of(i), slot) };
@@ -577,9 +521,8 @@ impl Runtime {
             178 | 363 => {
                 // rt_sigqueueinfo(tgid, sig, info), rt_tgsigqueueinfo(tgid, tid, sig, info)
                 let (tid, sig, ptr) = if n == 178 { (None, a[1], v[2]) } else { (Some(a[1]), a[2], v[3]) };
-                let Some(b) = self.rd(i, ptr, 24) else { return Done(EFAULT) };
-                let w = |k: usize| u32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap());
-                let info = Info { signo: sig, code: w(2) as i32, a: w(3), b: w(4), c: w(5) };
+                let Some(q) = self.rd(i, ptr, 24).and_then(|b| super::decode::queued_info(&b)) else { return Done(EFAULT) };
+                let info = Info { signo: sig, code: q.code, a: q.a, b: q.b, c: q.c };
                 self.kill(i, a[0] as i32, tid, sig, Some(info))
             }
             174 => self.sigaction(i, a[0], v[1], v[2], a[3]),
@@ -591,7 +534,7 @@ impl Runtime {
                 let size = if wide { 8 } else { 4 };
                 let set = if v[1] != 0 {
                     let Some(b) = self.rd(i, v[1], size) else { return Done(EFAULT) };
-                    Some(b.iter().rev().fold(0u64, |v, x| v << 8 | u64::from(*x)))
+                    Some(super::decode::sigset(&b))
                 } else {
                     None
                 };
@@ -621,8 +564,8 @@ impl Runtime {
                     if a[1] != 8 {
                         return Done(EINVAL);
                     }
-                    let Some(b) = self.rd(i, v[0], 8) else { return Done(EFAULT) };
-                    Some(u64::from_le_bytes(b[..8].try_into().unwrap()))
+                    let Some(mask) = self.rd(i, v[0], 8).and_then(|b| super::decode::u64le(&b)) else { return Done(EFAULT) };
+                    Some(mask)
                 } else {
                     None
                 };
@@ -759,9 +702,7 @@ impl Runtime {
             }
             78 => {
                 let now = self.clock(0);
-                let mut b = [0u8; 8];
-                b[..4].copy_from_slice(&((now / 1_000_000_000) as u32).to_le_bytes());
-                b[4..].copy_from_slice(&(((now % 1_000_000_000) / 1000) as u32).to_le_bytes());
+                let b = super::decode::put_timeval32(now);
                 if v[0] != 0 {
                     self.wr(i, v[0], &b);
                 }
@@ -973,7 +914,7 @@ impl Runtime {
                     match &f.kind {
                         #[cfg(target_arch = "aarch64")]
                         Kind::File { .. } if f.handle().is_some() => super::data::hstat(f.handle().unwrap_or(0)).map_or(0, |s| s.size) as i64,
-                        Kind::File { path } => self.fs.stat_as(&self.who(i, path), path).map_or(0, |s| s.size) as i64,
+                        Kind::File { path } => self.fs.stat_as(&self.who(i, path), Seen::held(path)).map_or(0, |s| s.size) as i64,
                         Kind::MemFd { shm, .. } | Kind::Detached { shm, .. } => shm.size() as i64,
                         Kind::Dir { .. } => 0,
                         _ => return Done(ESPIPE),
@@ -1014,7 +955,7 @@ impl Runtime {
                     return Done(pos as i32);
                 }
                 let target = a[1] as usize;
-                if target >= 1024 {
+                if target >= super::limits::FDS {
                     return Done(EBADF);
                 }
                 let replaced_mic = {
@@ -1048,27 +989,31 @@ impl Runtime {
             397 => Done(ENOSYS), // statx: C libraries fall back to fstatat64
             266 | 267 => {
                 // statfs64(path), fstatfs64(fd).
-                let (stored, p) = if n == 266 {
+                let room = if n == 266 {
                     let p = match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) };
-                    if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                    (None, p)
+                    let s = match self.see(i, &p) { Ok(s) => s, Err(e) => return Done(e) }; // policy (manifest.rs)
+                    let who = self.who(i, super::data::DIR);
+                    self.fs.space_as(&who, None, s)
                 } else {
                     let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
-                    let f = f.borrow();
-                    (f.handle(), match &f.kind { Kind::File { path } | Kind::Dir { path, .. } => path.clone(), _ => String::new() })
+                    let (stored, p) = {
+                        let f = f.borrow();
+                        (f.handle(), match &f.kind { Kind::File { path } | Kind::Dir { path, .. } => path.clone(), _ => String::new() })
+                    };
+                    let who = self.who(i, super::data::DIR);
+                    self.fs.space_as(&who, stored, Seen::held(&p))
                 };
-                let who = self.who(i, super::data::DIR);
-                let room = match self.fs.space_as(&who, stored, &p) { Ok(s) => s, Err(e) => return Done(e) };
+                let room = match room { Ok(s) => s, Err(e) => return Done(e) };
                 Done(if self.wr(i, v[2], &fs::statfs64(room)) { 0 } else { EFAULT })
             }
             33 | 334 | 439 => {
                 let (dirfd, ptr) = if n == 33 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
-                if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
+                let s = match self.see(i, &p) { Ok(s) => s, Err(e) => return Done(e) }; // policy (manifest.rs)
                 if p == "/dev/violet/gpu" {
                     return Done(if super::gpu::present() { 0 } else { ENOENT });
                 }
-                Done(self.fs.look(&self.who(i, &p), &p).err().unwrap_or(0))
+                Done(self.fs.look(&self.who(i, &p), s).err().unwrap_or(0))
             }
             217 | 141 => self.getdents(i, a[0] as i32, v[1], a[2]),
             183 => {
@@ -1082,14 +1027,14 @@ impl Runtime {
             }
             12 | 133 => {
                 let p = if n == 12 {
-                    match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) }
+                    match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p.into_string(), Err(e) => return Done(e) }
                 } else {
                     let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
                     let f = f.borrow();
                     match &f.kind { Kind::Dir { path, .. } => path.clone(), _ => return Done(ENOTDIR) }
                 };
-                if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                match self.fs.look(&self.who(i, &p), &p) {
+                let s = match self.see(i, &p) { Ok(s) => s, Err(e) => return Done(e) }; // policy (manifest.rs)
+                match self.fs.look(&self.who(i, &p), s) {
                     Ok(s) if s.mode & S_IFMT == S_IFDIR => {
                         self.apps[i].as_mut().unwrap().cwd = p;
                         Done(0)
@@ -1104,16 +1049,16 @@ impl Runtime {
                 // Violet Shield. A folder that exists changes nothing and keeps its EEXIST.
                 if self.fs.stat(&p).is_none() { if let Some(o) = self.gate_change(i, &p) { return o; } }
                 // Policy (manifest.rs): a folder the app can see keeps its EEXIST.
-                let seen = self.fs.stat(&p).is_some() && self.path_allowed(i, &p, false).is_ok();
+                let seen = self.fs.stat(&p).is_some() && self.see(i, &p).is_ok();
                 // As on Linux, a name that exists is EEXIST before any write
                 // permission: `mkdir -p` (Ladybird's Core::Directory::create)
                 // makes every parent and expects EEXIST for /data itself, which
                 // the file bridge would refuse as a write.
                 if seen { return Done(EEXIST); }
-                if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); }
+                let w = match self.change(i, &p) { Ok(w) => w, Err(e) => return Done(e) };
                 if let Err(e) = self.tmp_grow(i, &p, 0) { return Done(e); }
                 let who = self.who(i, &p);
-                Done(match self.fs.mkdir_as(&who, &p) { Ok(()) => 0, Err(e) => e })
+                Done(match self.fs.mkdir_as(&who, w) { Ok(()) => 0, Err(e) => e })
             }
             40 | 10 | 328 => {
                 let (dirfd, ptr, dir) = match n {
@@ -1123,13 +1068,13 @@ impl Runtime {
                 };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
                 if let Some(o) = self.gate_change(i, &p) { return o; } // Violet Shield
-                if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); } // policy (manifest.rs)
+                let w = match self.change(i, &p) { Ok(w) => w, Err(e) => return Done(e) }; // policy (manifest.rs)
                 let who = self.who(i, &p);
-                let kept = match self.keep_open(i, &p, dir) {
+                let kept = match self.keep_open(i, w, dir) {
                     Ok(k) => k,
                     Err(e) => return Done(e),
                 };
-                Done(match self.fs.unlink_as(&who, &p, dir) {
+                Done(match self.fs.unlink_as(&who, w, dir) {
                     Ok(()) => {
                         if let Some(k) = kept { k.detach(); }
                         0
@@ -1143,18 +1088,18 @@ impl Runtime {
                 let to = match self.at(i, ta, tp) { Ok(p) => p, Err(e) => return Done(e) };
                 // Violet Shield: a rename changes both names and takes the contents along.
                 if let Some(o) = self.gate_rename(i, &from, &to) { return o; }
-                if let Err(e) = self.path_allowed(i, &from, true).and(self.path_allowed(i, &to, true)) { return Done(e); } // policy
+                let (old, new) = match (self.change(i, &from), self.change(i, &to)) { (Ok(f), Ok(t)) => (f, t), (Err(e), _) | (_, Err(e)) => return Done(e) }; // policy
                 let who = self.who(i, if from.starts_with(super::data::DIR) { &from } else { &to });
                 // What comes into /tmp from elsewhere is written there; within it a file only changes its name.
                 if to.starts_with("/tmp/") && !from.starts_with("/tmp/") {
-                    let size = self.fs.stat_as(&who, &from).map_or(0, |s| s.size);
+                    let size = self.fs.stat_as(&who, old.seen()).map_or(0, |s| s.size);
                     if let Err(e) = self.tmp_grow(i, &to, size) { return Done(e); }
                 }
-                let kept = match self.keep_open(i, &to, from == to) {
+                let kept = match self.keep_open(i, new, from == to) {
                     Ok(k) => k,
                     Err(e) => return Done(e),
                 };
-                Done(match self.fs.rename_as(&who, &from, &to) {
+                Done(match self.fs.rename_as(&who, old, new) {
                     Ok(()) => {
                         if let Some(k) = kept { k.detach(); }
                         self.retarget(&from, &to);
@@ -1173,8 +1118,8 @@ impl Runtime {
                     let count = bytes.len() as i32;
                     return Done(if self.wr(i, buf, bytes) { count } else { EFAULT });
                 }
-                if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                Done(self.fs.look(&self.who(i, &p), &p).err().unwrap_or(EINVAL))
+                let s = match self.see(i, &p) { Ok(s) => s, Err(e) => return Done(e) }; // policy (manifest.rs)
+                Done(self.fs.look(&self.who(i, &p), s).err().unwrap_or(EINVAL))
             }
             92 | 93 | 193 | 194 => {
                 let len = match n {
@@ -1202,11 +1147,11 @@ impl Runtime {
                         _ => return Done(EINVAL),
                     }
                 } else {
-                    match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) }
+                    match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p.into_string(), Err(e) => return Done(e) }
                 };
                 // Violet Shield: truncate by path never went through open().
                 if matches!(n, 92 | 193) { if let Some(o) = self.gate_change(i, &path) { return o; } }
-                if matches!(n, 92 | 193) { if let Err(e) = self.path_allowed(i, &path, true) { return Done(e); } } // policy
+                let w = if matches!(n, 92 | 193) { match self.change(i, &path) { Ok(w) => w, Err(e) => return Done(e) } } else { Writ::held(&path) }; // policy
                 // ...and by descriptor only if it was opened for writing (the rules are asked again).
                 if matches!(n, 93 | 194) {
                     let flags = self.file(i, a[0] as i32).map_or(0, |f| f.borrow().flags);
@@ -1231,10 +1176,10 @@ impl Runtime {
                 }
                 if let Err(e) = self.tmp_grow(i, &path, len) { return Done(e); }
                 let who = self.who(i, &path);
-                let r = self.fs.resize_as(&who, &path, len, now);
+                let r = self.fs.resize_as(&who, w, len, now);
                 #[cfg(target_arch = "aarch64")]
                 if r.is_ok() {
-                    if let Some(s) = self.fs.stat_as(&who, &path) {
+                    if let Some(s) = self.fs.stat_as(&who, w.seen()) {
                         self.file_cut(s.inode, len);
                     }
                 }
@@ -1584,15 +1529,18 @@ impl Runtime {
         }
         // The capability policy (manifest.rs): after the Shield, so its
         // telemetry still sees the attempt; files by namespace, devices by capability.
-        if let Err(e) = self.open_allowed(i, &path, mode == AccessMode::Write) {
-            // The user is being asked (trusted_ui.rs): wait for the answer, then open again.
-            let asking = super::policy::device_cap(&path).ok().flatten().and_then(|c| self.consent_wait(i, c));
-            return match asking {
-                Some(_) if flags & O_NONBLOCK != 0 => Done(EAGAIN),
-                Some(w) if e == EACCES => Block(w, None),
-                _ => Done(e),
-            };
-        }
+        let (seen, writ) = match self.see_open(i, &path, mode == AccessMode::Write) {
+            Ok(checked) => checked,
+            Err(e) => {
+                // The user is being asked (trusted_ui.rs): wait for the answer, then open again.
+                let asking = super::policy::device_cap(&path).ok().flatten().and_then(|c| self.consent_wait(i, c));
+                return match asking {
+                    Some(_) if flags & O_NONBLOCK != 0 => Done(EAGAIN),
+                    Some(w) if e == EACCES => Block(w, None),
+                    _ => Done(e),
+                };
+            }
+        };
         // Small read-only /proc texts (`proc_text`), read like a file to its end.
         if let Some(text) = self.proc_text(i, &path) {
             if flags & O_ACCMODE != 0 {
@@ -1722,7 +1670,7 @@ impl Runtime {
                     .enumerate()
                     .filter_map(|(k, slot)| slot.as_ref().map(|_| (alloc::format!("{}", k), false)))
                     .collect();
-                Kind::Dir { path, entries, pos: 0 }
+                Kind::Dir { path: path.into_string(), entries, pos: 0 }
             }
             "/proc/self/task" => {
                 let app = self.apps[i].as_ref().unwrap();
@@ -1734,11 +1682,11 @@ impl Runtime {
                 if entries.is_empty() {
                     entries.push((alloc::format!("{}", app.pid), true));
                 }
-                Kind::Dir { path, entries, pos: 0 }
+                Kind::Dir { path: path.into_string(), entries, pos: 0 }
             }
             _ => {
                 let now = (self.clock(0) / 1_000_000_000) as u32;
-                let existing = match self.fs.look(&self.who(i, &path), &path) {
+                let existing = match self.fs.look(&self.who(i, &path), seen) {
                     Ok(s) => Some(s),
                     Err(ENOENT) => None,
                     Err(e) => return Done(e), // it may well be there
@@ -1753,8 +1701,8 @@ impl Runtime {
                             return Done(EISDIR);
                         }
                         let who = self.who(i, &path);
-                        let names = match self.fs.names(&who, &path) { Ok(n) => n, Err(e) => return Done(e) };
-                        Kind::Dir { entries: self.visible(i, &path, names), path, pos: 0 }
+                        let names = match self.fs.names(&who, seen) { Ok(n) => n, Err(e) => return Done(e) };
+                        Kind::Dir { entries: self.visible(i, &path, names), path: path.into_string(), pos: 0 }
                     }
                     Some(_) if flags & O_DIRECTORY != 0 => return Done(ENOTDIR),
                     Some(s) if s.mode & S_IFMT == S_IFCHR => Kind::Null,
@@ -1779,7 +1727,7 @@ impl Runtime {
                                         self.fs.note_mutation(&path);
                                         self.file_cut(stat.inode, 0);
                                     }
-                                    let mut file = OpenFile::new(Kind::File { path }, flags);
+                                    let mut file = OpenFile::new(Kind::File { path: path.into_string() }, flags);
                                     file.stored = Some(super::device::Stored(h));
                                     return Done(self.install(i, file, 0));
                                 }
@@ -1791,11 +1739,11 @@ impl Runtime {
                                 if let Err(e) = self.tmp_grow(i, &path, 0) { return Done(e); }
                             }
                             let who = self.who(i, &path);
-                            if !self.fs.create_as(&who, &path, flags & O_CREAT != 0, flags & O_TRUNC != 0, now) {
+                            if !self.fs.create_as(&who, writ.unwrap_or(seen.to_make()), flags & O_CREAT != 0, flags & O_TRUNC != 0, now) {
                                 return Done(ENOENT);
                             }
                         }
-                        Kind::File { path }
+                        Kind::File { path: path.into_string() }
                     }
                 }
             }
@@ -1997,7 +1945,7 @@ impl Runtime {
                 }
                 // The offset is the app's: bounded and fallible (vma.rs
                 // `resize_file`), never a wrap or an abort.
-                let written = match stored.unwrap_or_else(|| self.fs.write_as(&who, &path, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now)) {
+                let written = match stored.unwrap_or_else(|| self.fs.write_as(&who, Writ::held(&path), at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now)) {
                     Ok(w) => w,
                     Err(e) => return e,
                 };
@@ -2012,11 +1960,8 @@ impl Runtime {
                 written.count as i32
             }
             Kind::Screen => {
-                if data.len() < 24 {
-                    return EINVAL;
-                }
-                let word = |k: usize| u32::from_le_bytes(data[k * 4..k * 4 + 4].try_into().unwrap());
-                let rect = PresentRect { x: word(0), y: word(1), width: word(2), height: word(3), buffer_index: word(4), flags: word(5) };
+                let Some([x, y, width, height, buffer_index, flags]) = super::decode::present_rect(&data) else { return EINVAL };
+                let rect = PresentRect { x, y, width, height, buffer_index, flags };
                 drop(f);
                 if self.is_top(i) {
                     // (the phone's top edge says with its frame how it stands: topedge.rs)
@@ -2081,10 +2026,8 @@ impl Runtime {
                 len as i32
             }
             Kind::EventFd { count } => {
-                if data.len() < 8 {
-                    return EINVAL;
-                }
-                *count = count.saturating_add(u64::from_le_bytes(data[..8].try_into().unwrap()));
+                let Some(add) = super::decode::u64le(&data) else { return EINVAL };
+                *count = count.saturating_add(add);
                 8
             }
             Kind::Pipe { buffer, write: true, .. } => {
@@ -2217,9 +2160,7 @@ impl Runtime {
             },
             // AUDIO_IOC_CONFIG: 48 kHz s16, one or two channels.
             0x5610 => {
-                let Some(b) = self.rd(i, ptr, 16) else { return Done(EFAULT) };
-                let word = |k: usize| u32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap());
-                let (rate, channels, format) = (word(0), word(1), word(2));
+                let Some((rate, channels, format)) = self.rd(i, ptr, 16).and_then(|b| super::decode::audio_config(&b)) else { return Done(EFAULT) };
                 if rate != 48000 || !(1..=2).contains(&channels) || format != AUDIO_FMT_S16LE {
                     return Done(EINVAL);
                 }
@@ -2466,7 +2407,7 @@ impl Runtime {
                     if !super::shield::fd_reads(f.borrow().flags) { return Done(EACCES); }
                     let path = path.clone();
                     let who = self.who(i, &path);
-                    self.fs.read_at_as(&who, &path, offset as u64, usize::try_from(len).unwrap_or(usize::MAX))
+                    self.fs.read_at_as(&who, Seen::held(&path), offset as u64, usize::try_from(len).unwrap_or(usize::MAX))
                 }
                 Kind::Detached { .. } if !super::shield::fd_reads(f.borrow().flags) => return Done(EACCES),
                 Kind::Detached { shm, .. } | Kind::MemFd { shm, .. } => Some(shm.read(u64::from(offset), usize::try_from(len).unwrap_or(usize::MAX))),
@@ -2561,7 +2502,11 @@ impl Runtime {
     /// Every process's shared mappings of /data files, by app slot.
     #[cfg(target_arch = "aarch64")]
     fn shared_maps(&self) -> Vec<(usize, super::mapsync::Map)> {
-        self.apps.iter().enumerate().filter_map(|(i, a)| a.as_ref().map(|a| (i, a))).flat_map(|(i, a)| a.shared_files.iter().map(move |m| (i, m.map))).collect()
+        self.apps.iter().enumerate().filter_map(|(i, a)| a.as_ref().map(|a| (i, a))).flat_map(|(i, a)| a.shared_files.iter().map(move |m| {
+            // What any app writes to the file goes into this mapping (channels.rs).
+            let _ = super::channels::shared_mapping_unchecked(super::channels::Party { owner: &a.owner, pid: a.pid });
+            (i, m.map)
+        })).collect()
     }
     /// `data` was written at `at` of the file open as `h`: its shared
     /// mappings have it too (mapsync.rs rule 1).
@@ -2631,24 +2576,14 @@ impl Runtime {
     }
 
     fn put_stat(&mut self, i: usize, st: fs::Stat, buf: Va) -> i32 {
-        let mut b = [0u8; 104];
-        b[..8].copy_from_slice(&1u64.to_le_bytes());
-        b[12..16].copy_from_slice(&(st.inode as u32).to_le_bytes());
-        b[16..20].copy_from_slice(&st.mode.to_le_bytes());
-        b[20..24].copy_from_slice(&1u32.to_le_bytes());
-        b[48..56].copy_from_slice(&st.size.to_le_bytes());
-        b[56..60].copy_from_slice(&4096u32.to_le_bytes());
-        b[64..72].copy_from_slice(&((st.size + 511) / 512).to_le_bytes());
-        for at in [72usize, 80, 88] {
-            b[at..at + 4].copy_from_slice(&st.mtime.to_le_bytes());
-        }
-        b[96..104].copy_from_slice(&st.inode.to_le_bytes());
+        let b = super::decode::put_stat(st.inode, st.mode, st.size, st.mtime);
         if self.wr(i, buf, &b) { 0 } else { EFAULT }
     }
     fn stat_path(&mut self, i: usize, path: &str, buf: Va) -> i32 {
-        if let Err(e) = self.path_allowed(i, path, false) {
-            return e; // policy (manifest.rs): another app's files do not exist
-        }
+        let seen = match self.see(i, path) {
+            Ok(s) => s,
+            Err(e) => return e, // policy (manifest.rs): another app's files do not exist
+        };
         if path == "/dev/violet/gpu" {
             return if super::gpu::present() {
                 self.put_stat(i, fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: 0x6472_6980 }, buf)
@@ -2656,7 +2591,7 @@ impl Runtime {
                 ENOENT
             };
         }
-        match self.fs.look(&self.who(i, path), path) {
+        match self.fs.look(&self.who(i, path), seen) {
             Ok(st) => self.put_stat(i, st, buf),
             Err(e) => e,
         }
@@ -2666,7 +2601,7 @@ impl Runtime {
         let st = match &f.borrow().kind {
             #[cfg(target_arch = "aarch64")]
             Kind::File { .. } if f.borrow().handle().is_some() => super::data::hstat(f.borrow().handle().unwrap_or(0)),
-            Kind::File { path } | Kind::Dir { path, .. } => match self.fs.look(&self.who(i, path), path) { Ok(st) => Some(st), Err(e) => return e },
+            Kind::File { path } | Kind::Dir { path, .. } => match self.fs.look(&self.who(i, path), Seen::held(path)) { Ok(st) => Some(st), Err(e) => return e },
             Kind::Detached { shm, stat } => Some(fs::Stat { size: shm.size(), ..*stat }),
             Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1 }),
             // Sockets and pipes say what they are, as on Linux: a helper that
@@ -2719,12 +2654,10 @@ impl Runtime {
 
     fn poll(&mut self, i: usize, ptr: Va, nfds: u32, timeout: Option<u64>) -> Outcome {
         let mut fds = Vec::new();
-        for k in 0..nfds.min(1024) {
+        for k in 0..nfds.min(super::limits::POLL_SET as u32) {
             let Some(at) = ptr.checked_add(8 * Va::from(k)) else { return Done(EFAULT) };
-            let Some(b) = self.rd(i, at, 8) else { return Done(EFAULT) };
-            let fd = i32::from_le_bytes(b[..4].try_into().unwrap());
-            let events = i16::from_le_bytes(b[4..6].try_into().unwrap());
-            fds.push((fd, events));
+            let Some(entry) = self.rd(i, at, 8).and_then(|b| super::decode::pollfd(&b)) else { return Done(EFAULT) };
+            fds.push(entry);
         }
         let wait = Wait::Poll { fds, ptr, time64: false };
         if let Some(n) = self.ready(i, &wait) {
@@ -2747,8 +2680,8 @@ impl Runtime {
         let (mask, data) = if op == 2 {
             (0, 0)
         } else {
-            let Some(b) = self.rd(i, event, 16) else { return Done(EFAULT) };
-            (u32::from_le_bytes(b[..4].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap()))
+            let Some(e) = self.rd(i, event, 16).and_then(|b| super::decode::epoll_event(&b)) else { return Done(EFAULT) };
+            e
         };
         if self.file(i, fd).is_none() {
             return Done(EBADF);
@@ -2790,31 +2723,6 @@ impl Runtime {
 // handler is delivered by a register write. Handlers enter and leave through
 // the signal gate in the trampoline page (signal.rs); Thumb code resumes
 // through the thread's trampoline, as threads start.
-
-/// A descriptor to close at execve: its number and the open file it held
-/// when FD_CLOEXEC was set. A number since reused for another file no longer
-/// matches, so the record cannot close it.
-pub type CloseOnExec = (u32, alloc::rc::Weak<RefCell<OpenFile>>);
-
-/// The process a vfork child is while it runs in its parent's memory. Its
-/// fields are swapped with the parent app's for the length of each of its
-/// system calls (`vfork_swap`).
-pub struct Vfork {
-    pub pid: u32,
-    pub fds: Vec<Option<FileRef>>,
-    pub cwd: String,
-    pub actions: alloc::boxed::Box<[signal::Action; 64]>,
-    pub cloexec: Vec<CloseOnExec>,
-    pub children: Vec<signal::Child>,
-    pub ppid: u32,
-    /// Signals sent to the child's pid, and its timers.
-    pub pending: Vec<Info>,
-    pub timers: Vec<signal::Timer>,
-    /// The parent's thread, waiting until the child calls execve or exits.
-    pub parent_slot: usize,
-    /// Its fields are in the App now (during one of its calls), the App's here.
-    pub swapped: bool,
-}
 
 /// How a stopped thread gets its new registers.
 enum Via {
@@ -2878,23 +2786,23 @@ impl Runtime {
 
     /// Before unlink or replacement, prepare one object for all open
     /// descriptions. A failed read or allocation must leave the name intact.
-    fn keep_open(&self, i: usize, path: &str, skip: bool) -> Result<Option<Kept>, i32> {
+    fn keep_open(&self, i: usize, path: Writ<'_>, skip: bool) -> Result<Option<Kept>, i32> {
         if skip {
             return Ok(None);
         }
         let mut files = Vec::new();
         for f in self.open_descriptions() {
             // (A file Storage holds open stays whole there: nothing to keep.)
-            if f.borrow().stored.is_none() && matches!(&f.borrow().kind, Kind::File { path: p } if p == path) && !files.iter().any(|o| Rc::ptr_eq(o, f)) {
+            if f.borrow().stored.is_none() && matches!(&f.borrow().kind, Kind::File { path: p } if p == path.as_str()) && !files.iter().any(|o| Rc::ptr_eq(o, f)) {
                 files.push(f.clone());
             }
         }
         if files.is_empty() {
             return Ok(None);
         }
-        let who = self.who(i, path);
-        let stat = self.fs.stat_as(&who, path).ok_or(EIO)?;
-        let shm = super::memory::Shm::preserve(stat.size, |at, len| self.fs.read_at_as(&who, path, at, len))?;
+        let who = self.who(i, path.as_str());
+        let stat = self.fs.stat_as(&who, path.seen()).ok_or(EIO)?;
+        let shm = super::memory::Shm::preserve(stat.size, |at, len| self.fs.read_at_as(&who, path.seen(), at, len))?;
         Ok(Some(Kept { files, shm: Rc::new(shm), stat }))
     }
 
@@ -3093,7 +3001,7 @@ impl Runtime {
             }
             chain.push(p);
         }
-        signal::may_signal(ancestor, pid, &chain)
+        super::channels::signal(ancestor, pid, &chain).is_some()
     }
     /// The pid whose socket quota app `i` uses (slots.rs): the first
     /// ancestor still running, so a process tree shares one app's share.
@@ -3811,8 +3719,8 @@ impl Runtime {
         if a[3] != 8 {
             return Done(EINVAL);
         }
-        let Some(b) = self.rd(i, v[0], 8) else { return Done(EFAULT) };
-        let set = u64::from_le_bytes(b[..8].try_into().unwrap()) & !signal::UNBLOCKABLE;
+        let Some(set) = self.rd(i, v[0], 8).and_then(|b| super::decode::u64le(&b)) else { return Done(EFAULT) };
+        let set = set & !signal::UNBLOCKABLE;
         let app = self.apps[i].as_mut().unwrap();
         let got = signal::take(&mut app.threads[slot].sig.pending, set).or_else(|| signal::take(&mut app.sig.pending, set));
         if let Some(info) = got {
@@ -3864,18 +3772,13 @@ impl Runtime {
         let (out, value) = if set { (old, new) } else { (new, 0) };
         let cur = self.apps[i].as_ref().unwrap().sig.timers.iter().find(|t| t.id == signal::ITIMER).copied().unwrap_or_default();
         let next = if set && value != 0 {
-            let Some(b) = self.rd(i, value, 16) else { return Done(EFAULT) };
-            let w = |k: usize| u64::from(u32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap()));
-            Some((w(0) * 1_000_000_000 + w(1).min(999_999) * 1000, w(2) * 1_000_000_000 + w(3).min(999_999) * 1000))
+            let Some(next) = self.rd(i, value, 16).and_then(|b| super::decode::itimerval(&b)) else { return Done(EFAULT) };
+            Some(next)
         } else {
             None
         };
         // struct itimerval: the interval, then the time left, as timevals.
-        let mut b = [0u8; 16];
-        for (k, ns) in [cur.every, cur.left(now)].iter().enumerate() {
-            b[8 * k..8 * k + 4].copy_from_slice(&((ns / 1_000_000_000) as u32).to_le_bytes());
-            b[8 * k + 4..8 * k + 8].copy_from_slice(&(((ns % 1_000_000_000) / 1000) as u32).to_le_bytes());
-        }
+        let b = super::decode::put_itimerval(cur.every, cur.left(now));
         if out != 0 && !self.wr(i, out, &b) {
             return Done(EFAULT);
         }
@@ -3899,14 +3802,13 @@ impl Runtime {
         let mut t = signal::Timer { id, sig: signal::SIGALRM, value: id, clock, ..Default::default() };
         if sevp != 0 {
             // struct sigevent: value, signo, notify, thread id.
-            let Some(b) = self.rd(i, sevp, 16) else { return Done(EFAULT) };
-            let w = |k: usize| u32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap());
-            (t.value, t.sig) = (w(0), w(1));
-            match w(2) {
+            let Some(ev) = self.rd(i, sevp, 16).and_then(|b| super::decode::sigevent(&b)) else { return Done(EFAULT) };
+            (t.value, t.sig) = (ev.value, ev.signo);
+            match ev.notify {
                 0 => {}
                 1 => t.silent = true,
                 4 => {
-                    let tid = w(3);
+                    let tid = ev.tid;
                     if !self.apps[i].as_ref().unwrap().threads.iter().any(|th| th.alive && th.tid == tid) {
                         return Done(EINVAL);
                     }
@@ -4399,10 +4301,10 @@ impl Runtime {
         let Some(app) = self.apps[i].as_ref() else { return };
         let signal::WaitFor::Child { pid, status, options, waitid, rusage } = app.threads[s].sig.waiting else { return };
         let infop = waitid.then_some(status);
-        match signal::wait_pick(&app.sig.children, pid, app.pid) {
+        match super::channels::child_status(super::channels::Party { owner: &app.owner, pid: app.pid }, &app.sig.children, pid) {
             Err(()) => self.wake(i, s, ECHILD),
             Ok(None) => {}
-            Ok(Some(k)) => {
+            Ok(Some((k, _))) => {
                 let r = self.wait_result(i, k, if waitid { 0 } else { status }, options, rusage, infop);
                 self.wake(i, s, r);
             }
@@ -4412,9 +4314,9 @@ impl Runtime {
     /// wait4(pid, status, options, rusage), and waitid with `infop`.
     fn wait4(&mut self, i: usize, slot: usize, pid: i32, status: Va, options: u32, rusage: Va, infop: Option<Va>) -> Outcome {
         let app = self.apps[i].as_ref().unwrap();
-        match signal::wait_pick(&app.sig.children, pid, app.pid) {
+        match super::channels::child_status(super::channels::Party { owner: &app.owner, pid: app.pid }, &app.sig.children, pid) {
             Err(()) => Done(ECHILD),
-            Ok(Some(k)) => Done(self.wait_result(i, k, status, options, rusage, infop)),
+            Ok(Some((k, _))) => Done(self.wait_result(i, k, status, options, rusage, infop)),
             Ok(None) if options & 1 != 0 => {
                 // WNOHANG; waitid then reports si_pid 0.
                 if let Some(ptr) = infop.filter(|&p| p != 0) {
@@ -4550,7 +4452,7 @@ impl Runtime {
     fn execve(&mut self, i: usize, slot: usize, path: String, argv_ptr: Va, envp_ptr: Va) -> Outcome {
         let argv = match self.strings(i, argv_ptr) { Ok(v) => v, Err(e) => return Done(e) };
         let envp = match self.strings(i, envp_ptr) { Ok(v) => v, Err(e) => return Done(e) };
-        if let Err(e) = self.path_allowed(i, &path, false) {
+        if let Err(e) = self.see(i, &path) {
             return Done(e);
         }
         match self.fs.stat(&path) {
@@ -4603,12 +4505,12 @@ impl Runtime {
         if program != path {
             // The interpreter is a path the caller names too: the same
             // checks as any (a refused or private one is not there).
-            program = fs::normalize(&self.apps[i].as_ref().unwrap().cwd, &program);
-            args[0] = program.clone();
-            if super::trusted_ui::private_path(&program) {
-                return Done(ENOENT);
-            }
-            if let Err(e) = self.path_allowed(i, &program, false) {
+            let named = super::paths::resolve(&self.apps[i].as_ref().unwrap().cwd, &program, |p| {
+                args[0] = String::from(p);
+                super::trusted_ui::private_path(p)
+            });
+            program = match named { Ok(p) => p.into_string(), Err(e) => return Done(e) };
+            if let Err(e) = self.see(i, &program) {
                 return Done(e);
             }
             match self.fs.stat(&program) {
@@ -4657,6 +4559,9 @@ impl Runtime {
         let owner = self.shield_owner(&path, &digest, Some(i));
         // Another app's program started by this one is not that app (manifest.rs `exec_identity`).
         let (owner, new_hash) = self.exec_identity(i, &path, owner, new_hash);
+        // Its descriptors go with it, to another app too when the owner changes (channels.rs).
+        let from = self.party(i);
+        let _ = super::channels::exec_inherit_unchecked(from, super::channels::Party { owner: &owner, pid: from.pid });
         let mut drawn = [0u8; 40];
         if !self.entropy.fill(&mut drawn) && !(super::sys::entropy_collect(&mut self.entropy) && self.entropy.fill(&mut drawn)) {
             return Done(EAGAIN);
