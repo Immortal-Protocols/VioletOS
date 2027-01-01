@@ -349,6 +349,7 @@ class _Turn:
     generated: bool = False    # the model turn ended
     finished: bool = False     # the speech ended as well
     tool_count: int = 0
+    tool_names: list = field(default_factory=list)  # names only, never arguments (the latency record)
     partial_at: float = 0.0
     backend_turn: object = None
     submitted_text: str = ""   # what went to the model: notes and the message
@@ -1104,6 +1105,13 @@ class AppSessionConductor:
                 words = merged
             else:
                 self._cancel(turn, "barge")
+        elif self.speaker is not None and self.speaker.audible:
+            self.speaker.stop()  # what is left of a reply the user talked over goes
+        # The barge pauses the player even over silence, or over a turn that had no speech yet to stop: the next
+        # reply would queue behind a paused player and never play.
+        if self.speaker is not None and not self.speaker.audible and (
+                getattr(self.speaker, "paused", False) or getattr(self.speaker, "ducked", False)):
+            self.speaker.resume()
         self.history.append(("user", words))
         self._begin(_Turn(next(self._rids), "user", words, body, speech_end=speech_end, committed=committed))
 
@@ -1201,6 +1209,7 @@ class AppSessionConductor:
         with self._lock:
             turn.after_tool = True
             turn.tool_count += 1
+            turn.tool_names.append(name)
             turn.calls[call_id] = call
             self._calls[call_id] = (turn, call)
             if len(self._calls) > 256:  # kept for late answers; the oldest answered ones go
@@ -1390,7 +1399,7 @@ class AppSessionConductor:
                   "commit_ms": ms(turn.committed), "submit_ms": ms(turn.submitted),
                   "first_text_ms": ms(turn.first_text),
                   "first_audio_ms": ms(getattr(u, "first_audio_at", None)) if u is not None else None,
-                  "tools": turn.tool_count, "interrupted": interrupted, "why": why or None,
+                  "tools": turn.tool_count, "tool_names": turn.tool_names, "interrupted": interrupted, "why": why or None,
                   "from": "end_of_speech" if turn.speech_end else "submit"}
         self._log_record(record)
 

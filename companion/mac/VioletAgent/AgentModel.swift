@@ -5692,7 +5692,8 @@ final class AgentModel: ObservableObject {
     }
 
     private func sendSpeech(_ id: UInt32, _ pcm: Data) {
-        if currentSpeechOrigin == TurnOrigin.macText.rawValue && !phoneSpeakMacReplies {
+        // An app's live session speaks on the phone whatever Violet's last turn came from.
+        if appSession.live == nil && currentSpeechOrigin == TurnOrigin.macText.rawValue && !phoneSpeakMacReplies {
             return
         }
         var body = Data()

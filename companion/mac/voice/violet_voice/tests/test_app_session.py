@@ -123,13 +123,15 @@ class FakeSpeaker:
 
     def stop(self):
         self.stops += 1
+        self.paused = self.ducked = False
         for u in self.utterances:
             u.cancel()
 
-    def duck(self, gain=0.25): pass
-    def unduck(self): pass
-    def pause(self): pass
-    def resume(self): pass
+    paused = ducked = False
+    def duck(self, gain=0.25): self.ducked = True
+    def unduck(self): self.ducked = False
+    def pause(self): self.paused = True
+    def resume(self): self.paused = self.ducked = False
 
 
 @dataclass
@@ -555,6 +557,24 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("You were cut off", holder["client"].submitted()[2])
         self.assertTrue(holder["client"].submitted()[2].endswith("make it eight"))  # not merged: it was heard
         self.assertIn(("coach", "Your next set is ten squats at sixty kilos."), h.live.history)
+
+    def test_talking_over_silence_never_leaves_the_player_paused(self):
+        # The barge ducks and pauses the player even when nothing plays. The next reply would queue behind a
+        # paused player and never be heard (seen on the emulator: the call stuck on "speaking").
+        backend, holder = bridge([[("say", "Hi.")], [("say", "Sure.")], [("say", "Okay.")]])
+        h = Harness(self, backend, session=session_dict(turn={"merge": True})).started(self)
+        self.assertTrue(h.wait(lambda: not h.speaker.audible and h.live._turn is None))
+        h.live.on_listen(speech_start())
+        self.assertTrue(h.wait(lambda: h.speaker.paused, timeout=2))
+        h.live.on_listen(heard("wait a second"))
+        self.assertTrue(h.wait(lambda: len(holder["client"].submitted()) == 2))
+        self.assertFalse(h.speaker.paused or h.speaker.ducked)
+        # Again while that turn is still thinking (no speech yet): the merge cancels it with nothing to stop.
+        h.live.on_listen(speech_start())
+        self.assertTrue(h.wait(lambda: h.speaker.paused, timeout=2))
+        h.live.on_listen(heard("and another thing"))
+        self.assertTrue(h.wait(lambda: len(holder["client"].submitted()) >= 3))
+        self.assertFalse(h.speaker.paused or h.speaker.ducked)
 
     def test_handoff_opens_a_new_thread_with_the_conversation(self):
         backend, holder = bridge([[("say", "Let's plan.")], [("say", "Handing you over."), ("tool", "handoff_agent", {"agent": "live"})],

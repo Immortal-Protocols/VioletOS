@@ -157,8 +157,8 @@ server routes the listener to the app session's conductor, not Violet's conversa
     rules, tools through the loopback MCP server), Inkling (action lines).
   - Speak what is buffered before a tool call; a thinking sound from 1 s into a tool call.
   - Session voice without changing Violet's saved voice.
-  - A per-turn latency record (end of speech, commit, first text, first audio sent), timings
-    only, in `PROFILE/app-sessions/latency.jsonl`.
+  - A per-turn latency record (end of speech, commit, first text, first audio sent, and the names
+    of the tools called, never their arguments or any words), in `PROFILE/app-sessions/latency.jsonl`.
   - The model tells the app's messages from the user's words: a nudge arrives as `[App event]
     TEXT`, the kickoff as `[Session start] TEXT`, a `context` note as `[Context] TEXT` before the
     next message. A `nudge` with `reply:false` is a silent note. A late tool answer goes with the
