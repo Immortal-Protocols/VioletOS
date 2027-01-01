@@ -107,7 +107,7 @@ fn exec_and_fork_keep_what_linux_keeps() {
     p.timers.push(Timer { id: 0, at: 5, ..Default::default() });
     p.timers.push(Timer { id: ITIMER, at: 9, ..Default::default() });
     p.cloexec.push(3);
-    p.children.push(Child { pid: 200, status: None, exit_signal: SIGCHLD });
+    p.children.push(Child { pid: 200, status: None, exit_signal: SIGCHLD, other: false });
     queue(&mut p.pending, Info { signo: 12, ..Default::default() });
     let child = p.fork_copy(100);
     assert_eq!(child.ppid, 100);
@@ -290,15 +290,15 @@ fn wait_statuses_and_matching() {
     assert_eq!(child_code(exited(3)), (CLD_EXITED, 3));
     assert_eq!(child_code(signaled(9, false)), (CLD_KILLED, 9));
     assert_eq!(child_code(signaled(11, true)), (CLD_DUMPED, 11));
-    let kids = [Child { pid: 201, status: None, exit_signal: SIGCHLD }, Child { pid: 202, status: Some(0x100), exit_signal: SIGCHLD }];
-    assert_eq!(wait_pick(&kids, -1, 100), Ok(Some(1)));
-    assert_eq!(wait_pick(&kids, 201, 100), Ok(None));
-    assert_eq!(wait_pick(&kids, 202, 100), Ok(Some(1)));
-    assert_eq!(wait_pick(&kids, 0, 100), Ok(Some(1)));
-    assert_eq!(wait_pick(&kids, -100, 100), Ok(Some(1)));
-    assert_eq!(wait_pick(&kids, 300, 100), Err(()));
-    assert_eq!(wait_pick(&kids, -55, 100), Err(()));
-    assert_eq!(wait_pick(&[], -1, 100), Err(()));
+    let kids = [Child { pid: 201, status: None, exit_signal: SIGCHLD, other: false }, Child { pid: 202, status: Some(0x100), exit_signal: SIGCHLD, other: false }];
+    assert_eq!(wait_pick(&kids, -1, 100, false), Ok(Some(1)));
+    assert_eq!(wait_pick(&kids, 201, 100, false), Ok(None));
+    assert_eq!(wait_pick(&kids, 202, 100, false), Ok(Some(1)));
+    assert_eq!(wait_pick(&kids, 0, 100, false), Ok(Some(1)));
+    assert_eq!(wait_pick(&kids, -100, 100, false), Ok(Some(1)));
+    assert_eq!(wait_pick(&kids, 300, 100, false), Err(()));
+    assert_eq!(wait_pick(&kids, -55, 100, false), Err(()));
+    assert_eq!(wait_pick(&[], -1, 100, false), Err(()));
 }
 
 #[test]
@@ -582,12 +582,12 @@ fn alignment_faults_are_told_apart() {
 fn zombies_and_children_are_capped() {
     let mut kids = Vec::new();
     while room_for_child(&kids) {
-        kids.push(Child { pid: 100 + kids.len() as u32, status: Some(0), exit_signal: SIGCHLD });
+        kids.push(Child { pid: 100 + kids.len() as u32, status: Some(0), exit_signal: SIGCHLD, other: false });
         assert!(kids.len() <= 1000, "children are never capped");
     }
     assert_eq!(kids.len(), MAX_CHILDREN);
     // Reaping one makes room again.
-    let k = wait_pick(&kids, -1, 1).unwrap().unwrap();
+    let k = wait_pick(&kids, -1, 1, false).unwrap().unwrap();
     kids.remove(k);
     assert!(room_for_child(&kids));
 }

@@ -2985,7 +2985,15 @@ impl Runtime {
     fn ppid_of(&self, pid: u32) -> u32 {
         self.find_pid(pid).map_or(0, |(i, s)| self.ident(i, s).1)
     }
-    /// Whether `pid` is `ancestor` or one of its descendants.
+    /// Whether a core app runs as process `pid` now (channels.rs `Core`).
+    fn core_of(&self, pid: u32) -> super::channels::Core {
+        match self.find_pid(pid) {
+            Some((i, _)) if self.subject(i).role & super::shield::ROLE_CORE != 0 => super::channels::Core::Yes,
+            _ => super::channels::Core::No,
+        }
+    }
+    /// Whether `ancestor` may signal `pid`: it is `pid` or `pid` descends
+    /// from it, and they are one app unless `ancestor` is a core app.
     fn descends(&self, pid: u32, ancestor: u32) -> bool {
         let mut chain = Vec::new();
         let mut p = pid;
@@ -2996,7 +3004,9 @@ impl Runtime {
             }
             chain.push(p);
         }
-        super::channels::signal(ancestor, pid, &chain).is_some()
+        let owner = |p: u32| self.find_pid(p).map_or("", |(i, _)| self.owner_of(i));
+        let (from, to) = (super::channels::Party { owner: owner(ancestor), pid: ancestor }, super::channels::Party { owner: owner(pid), pid });
+        super::channels::signal(from, self.core_of(ancestor), to, &chain).is_some()
     }
     /// The pid whose socket quota app `i` uses (slots.rs): the first
     /// ancestor still running, so a process tree shares one app's share.
@@ -4021,7 +4031,7 @@ impl Runtime {
         if flags & CLONE_PARENT_SETTID != 0 {
             self.wr32(i, ptid, pid);
         }
-        self.apps[i].as_mut().unwrap().sig.children.push(signal::Child { pid, status: None, exit_signal });
+        self.apps[i].as_mut().unwrap().sig.children.push(signal::Child { pid, status: None, exit_signal, other: false });
         Done(pid as i32)
     }
 
@@ -4160,7 +4170,7 @@ impl Runtime {
         let app = self.apps[i].as_mut().unwrap();
         app.threads[s].sig.blocked = blocked;
         app.threads[s].sig.vfork = Some(alloc::boxed::Box::new(v));
-        app.sig.children.push(signal::Child { pid, status: None, exit_signal });
+        app.sig.children.push(signal::Child { pid, status: None, exit_signal, other: false });
         app.threads[slot].sig.waiting = signal::WaitFor::Vfork { child: pid };
         Block(Wait::Signal, None)
     }
@@ -4187,7 +4197,8 @@ impl Runtime {
             self.wake(i, parent, v.pid as i32);
         }
         if let Some(status) = status {
-            self.child_ended(i, v.pid, status);
+            // A vfork child that ends without execve is still its parent's app.
+            self.child_ended(i, v.pid, status, false);
         }
         Some(v)
     }
@@ -4201,10 +4212,11 @@ impl Runtime {
     /// An ended child's wait status reaches its parent `p`: a zombie for
     /// wait4 (none if the parent ignores SIGCHLD), waiting threads wake, and
     /// the child's exit signal is raised.
-    fn child_ended(&mut self, p: usize, pid: u32, status: u32) {
+    fn child_ended(&mut self, p: usize, pid: u32, status: u32, other: bool) {
         let Some(app) = self.apps[p].as_mut() else { return };
         let Some(k) = app.sig.children.iter().position(|c| c.pid == pid) else { return };
         app.sig.children[k].status = Some(status);
+        app.sig.children[k].other = other;
         let es = app.sig.children[k].exit_signal;
         let a = app.sig.action(signal::SIGCHLD);
         if es == signal::SIGCHLD && (a.handler == signal::SIG_IGN || a.flags & signal::SA_NOCLDWAIT != 0) {
@@ -4245,7 +4257,8 @@ impl Runtime {
             if let Some((p, None)) = self.find_pid(ppid) {
                 // A parent whose vfork child is mid-call gets it in its own fields.
                 let s = self.swapped_slot(p);
-                self.unswapped(p, s, |rt| rt.child_ended(p, pid, status));
+                let other = self.apps[p].as_ref().is_some_and(|parent| parent.owner != app.owner);
+                self.unswapped(p, s, |rt| rt.child_ended(p, pid, status, other));
             }
         }
     }
@@ -4296,7 +4309,7 @@ impl Runtime {
         let Some(app) = self.apps[i].as_ref() else { return };
         let signal::WaitFor::Child { pid, status, options, waitid, rusage } = app.threads[s].sig.waiting else { return };
         let infop = waitid.then_some(status);
-        match super::channels::child_status(super::channels::Party { owner: &app.owner, pid: app.pid }, &app.sig.children, pid) {
+        match super::channels::child_status(super::channels::Party { owner: &app.owner, pid: app.pid }, self.core_of(app.pid), &app.sig.children, pid) {
             Err(()) => self.wake(i, s, ECHILD),
             Ok(None) => {}
             Ok(Some((k, _))) => {
@@ -4309,7 +4322,7 @@ impl Runtime {
     /// wait4(pid, status, options, rusage), and waitid with `infop`.
     fn wait4(&mut self, i: usize, slot: usize, pid: i32, status: Va, options: u32, rusage: Va, infop: Option<Va>) -> Outcome {
         let app = self.apps[i].as_ref().unwrap();
-        match super::channels::child_status(super::channels::Party { owner: &app.owner, pid: app.pid }, &app.sig.children, pid) {
+        match super::channels::child_status(super::channels::Party { owner: &app.owner, pid: app.pid }, self.core_of(app.pid), &app.sig.children, pid) {
             Err(()) => Done(ECHILD),
             Ok(Some((k, _))) => Done(self.wait_result(i, k, status, options, rusage, infop)),
             Ok(None) if options & 1 != 0 => {

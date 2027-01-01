@@ -45,7 +45,7 @@ fn a_fixed_row_is_its_owners_constant() {
     let rest: Vec<Res> = ALL.into_iter().filter(|r| !matches!(TABLE[*r as usize].cap, Cap::Fixed(_))).collect();
     assert_eq!(rest, [Res::Slot, Res::Frames, Res::Pipe, Res::Socket, Res::Endpoint, Res::DataBytes, Res::Heap]);
     // The limits signal.rs keeps are the ones its own deciders use.
-    let child = signal::Child { pid: 1, status: None, exit_signal: signal::SIGCHLD };
+    let child = signal::Child { pid: 1, status: None, exit_signal: signal::SIGCHLD, other: false };
     assert!(signal::room_for_child(&vec![child; signal::MAX_CHILDREN - 1]));
     assert!(!signal::room_for_child(&vec![child; signal::MAX_CHILDREN]));
     let timers: Vec<signal::Timer> = (0..signal::TIMERS_MAX as u32).map(|id| signal::Timer { id, ..Default::default() }).collect();

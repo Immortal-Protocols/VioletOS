@@ -459,7 +459,10 @@ impl Runtime {
                 }
                 chain.push(p);
             }
-            super::channels::signal(me, pid, &chain).is_some()
+            // The stand-in has no Shield: a core app here is one of the three by name.
+            let owner = |p: u32| rt.index_of(p).and_then(|k| rt.apps[k].as_ref()).map_or("", |a| a.owner.as_str());
+            let core = if matches!(owner(me), "home" | "settings" | "agent") { super::channels::Core::Yes } else { super::channels::Core::No };
+            super::channels::signal(super::channels::Party { owner: owner(me), pid: me }, core, super::channels::Party { owner: owner(pid), pid }, &chain).is_some()
         };
         let targets: Vec<usize> = if pid > 0 {
             self.index_of(pid as u32).into_iter().collect()
@@ -485,7 +488,7 @@ impl Runtime {
                     let (pid, ppid, status) = (app.pid, app.sig.ppid, signal::signaled(sig, core));
                     // The parent finds the wait status (signal.rs `Child`).
                     if let Some(parent) = self.index_of(ppid).and_then(|p| self.apps[p].as_mut()) {
-                        parent.sig.children.push(signal::Child { pid, status: Some(status), exit_signal: signal::SIGCHLD });
+                        parent.sig.children.push(signal::Child { pid, status: Some(status), exit_signal: signal::SIGCHLD, other: false });
                     }
                     self.end(k, 128 + sig as i32);
                 }

@@ -559,6 +559,9 @@ pub struct Child {
     pub status: Option<u32>,
     /// The signal its end sends the parent (clone's low byte; fork: SIGCHLD).
     pub exit_signal: u32,
+    /// It ended as another owner's app than its parent was then (it ran
+    /// another app's program). Only a core app takes such a status.
+    pub other: bool,
 }
 
 pub fn exited(code: i32) -> u32 {
@@ -579,11 +582,16 @@ pub fn child_code(status: u32) -> (i32, u32) {
 /// wait4's choice among `children` for argument `pid` (process groups are
 /// not modelled: every child is in the caller's group, whose id is its pid).
 /// Err: no child matches (ECHILD). Ok(None): matching children are all running.
-pub fn wait_pick(children: &[Child], pid: i32, me: u32) -> Result<Option<usize>, ()> {
-    let matches = |c: &Child| match pid {
-        -1 | 0 => true,
-        p if p > 0 => c.pid == p as u32,
-        p => p.unsigned_abs() == me,
+/// A child that ended as another owner's app is no child of a caller that is
+/// not a core app (`core`): its status stays where it is.
+pub fn wait_pick(children: &[Child], pid: i32, me: u32, core: bool) -> Result<Option<usize>, ()> {
+    let matches = |c: &Child| {
+        (core || !c.other)
+            && match pid {
+                -1 | 0 => true,
+                p if p > 0 => c.pid == p as u32,
+                p => p.unsigned_abs() == me,
+            }
     };
     let mut any = false;
     for (k, c) in children.iter().enumerate() {
@@ -597,8 +605,9 @@ pub fn wait_pick(children: &[Child], pid: i32, me: u32) -> Result<Option<usize>,
     if any { Ok(None) } else { Err(()) }
 }
 
-/// The kill rule: a process may signal itself and its descendants only.
-/// `chain` is the target's ancestry, parent first.
+/// The kill rule, as far as pids go: a process may signal itself and its
+/// descendants only. `chain` is the target's ancestry, parent first. (Whose
+/// app each is: channels.rs `signal`.)
 pub fn may_signal(sender: u32, target: u32, chain: &[u32]) -> bool {
     target == sender || chain.contains(&sender)
 }
