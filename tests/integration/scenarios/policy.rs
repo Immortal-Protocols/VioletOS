@@ -390,6 +390,78 @@ fn listing_wifi_networks_needs_the_location() {
     assert!(w.app(walks).sys("wifi list").starts_with("error not allowed"));
 }
 
+/// A permit from sysui.rs `may` says this caller may run this command: what the Sentinel's check and the arms asked around it,
+/// `may` asks too, from what trusted_ui.rs `caller` and `ui_may` say of the app. Asked alone, it refuses what they refused, in
+/// their words, so what an app reads back is what it read before. (The dispatch here is the stand-in, which answers "ok" for an
+/// arm it does not carry: an answer other than that is the rules'.)
+#[test]
+fn a_permit_is_for_who_may_run_the_command() {
+    use crate::open::sysui::Command;
+    let mut w = World::boot(Image::new().app("probe", ""));
+    w.install("skin", "caps:\n");
+    let alone = |w: &World, i: usize, line: &str, sys: bool| w.rt.ui_may(i, &Command::parse(line).unwrap(), sys).map(|_| ());
+
+    // An app somebody installed, in front of an unlocked phone.
+    let skin = w.open_app("skin");
+    for line in ["open /apps/settings", "launch /apps/settings", "shield-link"] {
+        assert_eq!(w.app(skin).sys(line), "error not allowed (needs system)", "{line}");
+        // The Sentinel's check refuses it, and so does `may` with nothing before it.
+        assert!(w.rt.sys_refused(skin, &Command::parse(line).unwrap()).is_err(), "{line}");
+        assert_eq!(alone(&w, skin, line, false), Err("error not allowed (needs system)\n"), "{line}");
+    }
+    for line in ["power off", "power reboot"] {
+        assert_eq!(w.app(skin).sys(line), "error not allowed", "{line}");
+    }
+    assert_eq!(w.app(skin).sys("install-app .undo notes"), "error not allowed (needs install-apps)");
+    for line in ["install-app .undo notes", "install-app .remove notes", "install-app .clear notes", "install-app .bundle-abort notes"] {
+        assert_eq!(alone(&w, skin, line, false), Err("error not allowed\n"), "{line}");
+    }
+    let c = w.rt.caller(skin);
+    assert!(c.front && c.own == 0 && !c.power && !c.bare && !c.vpn && !c.sys && !c.data);
+
+    // A plain app of the image: the IMAGE rows name it, and it is none of the apps their arms are for.
+    let probe = w.open_app("probe");
+    for (line, answer) in [
+        ("power off", "error not allowed"),
+        ("power reboot", "error not allowed"),
+        ("vpn status", "error not allowed (needs system)"),
+        ("storage", "error not allowed (needs phone-data)"),
+        ("storage skin", "error not allowed (needs phone-data)"),
+        ("storage skin more", "error unknown command"),
+        ("store-status", "error unknown command"),
+        ("store-target", "error unknown command"),
+        ("store-fit x", "error unknown command"),
+        ("store-artifacts", "error unknown command"),
+        ("store-verdicts x", "error unknown command"),
+        ("shield-link", "error not allowed (needs system)"),
+        ("open /apps/settings", "error not allowed (needs system)"),
+    ] {
+        assert_eq!(w.app(probe).sys(line), answer, "{line}");
+    }
+    assert_eq!(alone(&w, probe, "vpn status", false), Err("error not allowed (needs system)\n"));
+    let c = w.rt.caller(probe);
+    assert!(c.own == 1 && c.bare && !c.power && !c.vpn);
+
+    // Settings holds `system`: the Sentinel says so once, and `may` goes by it.
+    let settings = w.open_app("settings");
+    for line in ["vpn status", "shield-link", "open /apps/probe"] {
+        let cmd = Command::parse(line).unwrap();
+        assert_eq!(w.rt.sys_refused(settings, &cmd), Ok(true), "{line}");
+        assert_eq!(w.rt.ui_may(settings, &cmd, true).map(|_| ()), Ok(()), "{line}");
+    }
+    assert_eq!(w.rt.sys_refused(settings, &Command::parse("storage").unwrap()), Ok(false), "no capability is asked for it there");
+    assert_eq!(alone(&w, settings, "storage", false), Ok(()), "who holds `system` is asked for `storage` by `ui_may`");
+    assert_eq!(alone(&w, settings, "storage skin more", false), Err("error unknown command\n"));
+    assert_eq!(alone(&w, settings, "power off", false), Ok(()));
+    assert_eq!(alone(&w, settings, "install-app .undo notes", false), Ok(()));
+    assert_eq!(alone(&w, settings, "store-target", false), Ok(()));
+    assert_eq!(alone(&w, settings, "store-status", false), Err("error unknown command\n"), "the App Store's alone");
+    assert!(w.rt.caller(settings).power);
+    // Behind the others it turns nothing off, and a locked phone is said first, as it was.
+    w.front(None);
+    assert_eq!(alone(&w, settings, "power off", false), Err("error not allowed\n"));
+}
+
 /// The whole way of a command (Sentinel, trusted UI, handler), for an installed app that is in front.
 #[test]
 fn an_installed_app_steers_neither_the_agent_nor_the_look() {

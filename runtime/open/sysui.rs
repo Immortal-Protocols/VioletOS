@@ -92,13 +92,17 @@ impl Consent {
     }
     /// An app asks. `front`: the caller is the app on screen; `blocked`: the
     /// phone is locked or the passcode pad is up. Only the app in front can
-    /// raise a prompt, one at a time; an answer is kept for the boot, so a
-    /// denied app cannot ask again and again.
+    /// raise a prompt, one at a time. A denial is kept for the boot, so a
+    /// denied app cannot ask again and again. The list holds 32 answers.
+    /// Full, it gives up its oldest grant for a new answer (`answer`). Full of
+    /// denials, it has no room, and nobody new is asked until one of those
+    /// apps is installed anew or removed (`forget`) or the phone starts again:
+    /// a prompt whose answer could not be kept is not raised.
     pub fn request(&mut self, pid: u32, owner: &str, cap: Cap, front: bool, blocked: bool) -> Decision {
         if let Some(allowed) = self.decided(owner, cap) {
             return if allowed { Decision::Allow } else { Decision::Deny };
         }
-        if cap.words().is_none() || blocked || !front {
+        if cap.words().is_none() || blocked || !front || (self.answers.len() >= 32 && !self.answers.iter().any(|a| a.2)) {
             return Decision::Deny;
         }
         match &self.prompt {
@@ -112,8 +116,13 @@ impl Consent {
     }
     pub fn answer(&mut self, allow: bool) {
         if let Some(p) = self.prompt.take() {
+            // Full: the oldest grant goes, never a denial. (`request` raised no prompt
+            // while all 32 were denials, so there is one; the grants book keeps a grant besides.)
             if self.answers.len() >= 32 {
-                self.answers.remove(0);
+                match self.answers.iter().position(|a| a.2) {
+                    Some(oldest) => drop(self.answers.remove(oldest)),
+                    None => return,
+                }
             }
             self.answers.push((p.owner, p.cap.0, allow));
         }
@@ -428,6 +437,18 @@ pub struct Caller {
     pub locked: bool,
     /// A prompt, the passcode pad or the lock screen is up.
     pub covered: bool,
+    /// The command needs the `system` capability and the Sentinel gave it to
+    /// this app (manifest.rs `sys_refused`, asked once for each command).
+    pub sys: bool,
+    /// It runs as Home or Settings, or is the top edge the runtime started:
+    /// who turns the phone off (power.rs `power_command`).
+    pub power: bool,
+    /// From the boot image itself, with no layer over it (device.rs `image_store`).
+    pub bare: bool,
+    /// The image's WireGuard under its own name (device.rs `vpn_service`).
+    pub vpn: bool,
+    /// Holds `system` or `phone-data`. Asked for `storage` alone (trusted_ui.rs `ui_may`).
+    pub data: bool,
 }
 
 /// Who may give a command: any of these callers (bits), and whether it is
@@ -441,6 +462,8 @@ const NOT_LOCKED: u16 = 32;
 const NOT_COVERED: u16 = 64;
 /// Any app from the boot image, in front or not.
 const IMAGE: u16 = 128;
+/// Whoever asks: the command's own conditions come after (`may`, at its end).
+const ANYBODY: u16 = 256;
 /// What any app may give, installed ones too, with or without words after it.
 /// abi.rs `SYS_COMMANDS` are the public ones (those with a rule of their own
 /// are below or in `may`); the rest are what the app library uses.
@@ -602,7 +625,8 @@ pub fn wears_the_look(path: &str) -> bool {
     matches!(path, "/apps/settings" | "/apps/myviolet" | "/apps/store" | "/apps/missions" | "/apps/arcade")
 }
 
-/// A permit, or the answer that refuses the command.
+/// A permit, or the answer that refuses the command. A permit says this caller may run this command: nothing after `may` asks again
+/// who the caller is for the commands decided at its end. What a command does with its words is still its own.
 pub fn may(cmd: &Command, c: &Caller) -> Result<Permit, &'static str> {
     let verb = cmd.verb;
     let rule = match (verb, cmd.arg) {
@@ -655,7 +679,7 @@ pub fn may(cmd: &Command, c: &Caller) -> Result<Permit, &'static str> {
         // (Undo stands at the phone's top edge, over whatever is in front by then: it only puts back what was deleted a moment ago, in
         // Home or in Settings, and not on a locked phone)
         ("uninstall", Some("undo")) if c.home || c.settings => NOT_LOCKED | HOME | SYSTEM,
-        ("install-app", Some(".undo")) => return if c.locked { Err("error locked\n") } else { Ok(Permit(())) },
+        ("install-app", Some(".undo")) => NOT_LOCKED | ANYBODY,
         ("uninstall", _) if c.home => return if c.front && !c.locked && !c.covered { Ok(Permit(())) } else { Err("error not allowed\n") },
         ("screen-access", Some("on" | "off")) => return if c.settings && c.front && !c.locked { Ok(Permit(())) } else { Err("error not allowed\n") },
         ("screen-share", Some("stop")) => FRONT | SYSTEM | USB,
@@ -669,7 +693,7 @@ pub fn may(cmd: &Command, c: &Caller) -> Result<Permit, &'static str> {
         ("passcode", None) => return Ok(Permit(())),
         ("passcode", _) => return if c.settings && c.front { Ok(Permit(())) } else { Err("error not allowed\n") },
         // The Shield's link to the Mac (shield.rs `link_sys`): the same.
-        ("shield-link", None) => return Ok(Permit(())),
+        ("shield-link", None) => ANYBODY,
         ("shield-link", _) => return if c.settings && c.front { Ok(Permit(())) } else { Err("error not allowed\n") },
         // An app says what it can do (any may); only the agent and system apps look and call.
         ("app-api", Some(what)) if among("discover call result cancel disconnect", what) => SYSTEM,
@@ -689,8 +713,30 @@ pub fn may(cmd: &Command, c: &Caller) -> Result<Permit, &'static str> {
         return Err("error busy\n");
     }
     let who = (c.front as u16) * FRONT | (c.system as u16) * SYSTEM | (c.opener as u16) * OPENER | (c.usb as u16) * USB | (c.home as u16) * HOME
-        | (c.own != 0) as u16 * IMAGE;
-    if rule & who != 0 { Ok(Permit(())) } else { Err("error not allowed\n") }
+        | (c.own != 0) as u16 * IMAGE | ANYBODY;
+    if rule & who == 0 {
+        return Err("error not allowed\n");
+    }
+    // What the Sentinel and the arm that runs the command ask besides (manifest.rs `sys_refused`, device.rs, power.rs), each with the
+    // answer it gives there. They come last, as they did there: whoever was refused above hears what it heard before.
+    const INSTALLERS: u16 = HOME_ | SETTINGS | AGENT | STORE;
+    Err(match (verb, cmd.arg) {
+        // The Sentinel keeps these for `system`.
+        ("open" | "launch" | "vpn", _) | ("shield-link", None) if !c.sys => "error not allowed (needs system)\n",
+        // Only Settings and the VPN service manage the tunnel.
+        ("vpn", _) if !c.settings && !c.vpn => "error not allowed\n",
+        ("power", Some("off" | "reboot")) if !c.power => "error not allowed\n",
+        // The words with a dot are the installers'; My Violet deletes, takes back and clears, and no more.
+        ("install-app", Some(w)) if w.starts_with('.') && c.own & (INSTALLERS | if matches!(w, ".remove" | ".undo" | ".clear") { MYVIOLET } else { 0 }) == 0 => {
+            "error not allowed\n"
+        }
+        // To anyone else the App Store's commands are no commands, and so is `storage` with more than a name.
+        ("store-target", _) if c.own & INSTALLERS == 0 => NO_WORD,
+        ("store-fit" | "store-status" | "store-artifacts" | "store-verdicts", _) if !(c.store && c.bare) => NO_WORD,
+        ("storage", _) if cmd.third.is_some() => NO_WORD,
+        ("storage", _) if !c.data => "error not allowed (needs phone-data)\n",
+        _ => return Ok(Permit(())),
+    })
 }
 
 // ---- theme / ground resolution for the status band ----

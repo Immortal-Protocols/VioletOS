@@ -901,7 +901,7 @@ impl Runtime {
             let image_agent = self.apps[i].as_ref().is_some_and(|a| {
                 !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::INSTALLER
             });
-            if self.sys_refused(i, &cmd).is_some() || !image_agent {
+            if self.sys_refused(i, &cmd).is_err() || !image_agent {
                 return b"ERR\n".to_vec();
             }
             let (Some(name), Some(off_s), Some(len_s), None) = (words.next(), words.next(), words.next(), words.next()) else {
@@ -934,11 +934,12 @@ impl Runtime {
         // device.rs `system`: the line's words, split once.
         let Some(cmd) = super::sysui::Command::parse(line) else { return String::from(super::sysui::NO_WORD) };
         // The capability each command needs (policy.rs `sys_cap`).
-        if let Some(refused) = self.sys_refused(i, &cmd) {
-            return refused;
-        }
+        let sys = match self.sys_refused(i, &cmd) {
+            Ok(sys) => sys,
+            Err(refused) => return refused,
+        };
         // Who may give it, in front or not, locked or not (sysui.rs `may`).
-        if let Err(refused) = self.ui_may(i, &cmd) {
+        if let Err(refused) = self.ui_may(i, &cmd, sys) {
             return String::from(refused);
         }
         let mut words = cmd.words();
