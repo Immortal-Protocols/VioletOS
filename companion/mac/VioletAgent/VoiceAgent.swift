@@ -131,23 +131,8 @@ final class VoiceAgent: VoiceBackend {
     /// Python environment for the voice server (MLX, VAD/ASR/TTS models):
     /// VOICE_ENV, Application Support/Violet Agent/voice-env, build/voice-env, or legacy build/rose-env.
     static func environment(repo: URL, support: URL? = nil) -> URL? {
-        var candidates: [URL] = []
-        let env = ProcessInfo.processInfo.environment
-        if let custom = env["VOICE_ENV"] ?? env["ROSE_ENV"] {
-            candidates.append(URL(fileURLWithPath: custom))
-        }
-        if let support {
-            candidates.append(support.appendingPathComponent("voice-env"))
-        }
-        if AgentIsolation.isIsolated {
-            return candidates.first { FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("bin/python").path) }
-        }
-        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            candidates.append(appSupport.appendingPathComponent("Violet Agent/voice-env"))
-        }
-        candidates.append(repo.appendingPathComponent("build/voice-env"))
-        candidates.append(repo.appendingPathComponent("build/rose-env"))
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("bin/python").path) }
+        AgentIsolation.voiceEnvironment(repo: repo, support: support, isolated: AgentIsolation.isIsolated,
+                                        env: ProcessInfo.processInfo.environment)
     }
 
     func start(
@@ -283,6 +268,17 @@ final class VoiceAgent: VoiceBackend {
         head.append(Data(bytes: &n, count: 4))
         let h = input
         queue.async { try? h?.write(contentsOf: head + data) }
+    }
+
+    private var handsetReplies: [String: ([String: Any]) -> Void] = [:]
+
+    func chatAction(_ action: String, arguments: [String: Any], reply: @escaping ([String: Any]) -> Void) {
+        let id = UUID().uuidString
+        handsetReplies[id] = reply
+        command(["cmd": "handset", "id": id, "action": action, "args": arguments])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 65) { [weak self] in
+            self?.handsetReplies.removeValue(forKey: id)?(["ok": false, "reason": "No result yet. Do not repeat the action."])
+        }
     }
 
     private func command(_ c: [String: Any]) {
@@ -456,6 +452,10 @@ final class VoiceAgent: VoiceBackend {
             onBus(m)
         case "control":
             if let m = e["msg"] as? [String: Any] { onControl(m) }
+        case "handset":
+            if let id = e["id"] as? String {
+                handsetReplies.removeValue(forKey: id)?(e["result"] as? [String: Any] ?? ["ok": false])
+            }
         case "call":
             onCall(e["id"] as? Int ?? 0, e["name"] as? String ?? "", e["args"] as? [String: Any] ?? [:])
         case "build":

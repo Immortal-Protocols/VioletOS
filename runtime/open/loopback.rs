@@ -50,6 +50,8 @@ pub const WAKE_NS: u64 = 10_000_000_000;
 /// Manifest `serve:` words.
 pub const SERVE_LAN: u8 = 1;
 pub const SERVE_APPS: u8 = 2;
+/// To the Ladybird browser alone (`ladybird`): the Agent's page service.
+pub const SERVE_LADYBIRD: u8 = 4;
 /// The longest backlog a listener keeps.
 pub const MAX_BACKLOG: usize = 8;
 /// The first port a port 0 bind may take (IANA's dynamic range).
@@ -73,7 +75,7 @@ pub fn is_loopback(ip: u32) -> bool {
     ip >> 24 == 127
 }
 
-/// The `serve:` words of a manifest (SERVE_LAN, SERVE_APPS). Unknown words
+/// The `serve:` words of a manifest (SERVE_LAN, SERVE_APPS, SERVE_LADYBIRD). Unknown words
 /// grant nothing.
 pub fn serve_words(manifest: &str) -> u8 {
     let mut m = 0;
@@ -84,6 +86,7 @@ pub fn serve_words(manifest: &str) -> u8 {
                 m |= match w {
                     "lan" => SERVE_LAN,
                     "apps" => SERVE_APPS,
+                    "ladybird" => SERVE_LADYBIRD,
                     _ => 0,
                 };
             }
@@ -96,6 +99,24 @@ pub fn serve_words(manifest: &str) -> u8 {
 /// `same`: the same app; `serves`: the receiving app's `serve_words`.
 pub fn may_reach(same: bool, serves: u8) -> bool {
     same || serves & SERVE_APPS != 0
+}
+
+/// The model listener is reached only through the consent-checked device
+/// channel, which supplies the caller identity. Ordinary app TCP uses this rule.
+/// `ladybird`: the connecting app is the browser (`ladybird` below).
+pub fn may_reach_tcp(same: bool, serves: u8, port: u16, ladybird: bool) -> bool {
+    port != AGENT_PORT && (may_reach(same, serves) || ladybird && serves & SERVE_LADYBIRD != 0)
+}
+
+/// Ladybird's repository on GitHub, whose name the App Store keeps for it (store/names.json).
+pub const LADYBIRD_REPO: u64 = 808045485;
+
+/// Is the app `owner` the Ladybird browser: the image's own, or the App
+/// Store's from its repository (`repo`: the GitHub repository the installed
+/// app of that name came from)? Somebody else's app of that name, sent over
+/// USB or built by the agent, is not.
+pub fn ladybird(owner: &str, image: bool, repo: Option<u64>) -> bool {
+    owner == "ladybird" && (image || repo == Some(LADYBIRD_REPO))
 }
 
 /// Does a UDP socket bound to `local`, connected to `peer` if it is, take a
@@ -115,6 +136,14 @@ pub fn takes_datagram(local: (u32, u16), peer: Option<(u32, u16)>, port: u16, fr
 /// /dev/violet/agent (capability `llm`), which the runtime turns into a
 /// connection to this port that starts with `agent_hello`.
 pub const AGENT_PORT: u16 = 1000;
+/// Local browser handoff on standalone trial images. Never exposed over the LAN.
+pub const AUTH_PORT: u16 = 1001;
+
+/// The browser's network helper runs under its bundle's owner. The name
+/// alone says nothing about the installed code.
+pub fn auth_browser(owner: &str, pinned: bool) -> bool {
+    owner == "violet-auth" && pinned
+}
 
 /// The first bytes the Agent reads on a connection from /dev/violet/agent:
 /// the caller's app name (App::owner), written by the runtime before the
@@ -158,6 +187,13 @@ impl Budget {
     /// `open`, for the app in front when `front`: past `APP_PIPES` it may
     /// take every pipe but the floor pool, which stays the other apps'.
     pub fn open_for(&self, owner: &str, front: bool) -> Result<(End, End), i32> {
+        let lease = self.reserve_for(owner, front)?;
+        let pipe = Pipe { to: [VecDeque::new(), VecDeque::new()], open: [true; 2], shut: [false; 2], fed: [0; 2], _lease: lease };
+        let pipe = Rc::new(RefCell::new(pipe));
+        Ok((End { pipe: pipe.clone(), side: 0 }, End { pipe, side: 1 }))
+    }
+    /// One reservation shared by both ends, released only when the connection dies.
+    pub(super) fn reserve_for(&self, owner: &str, front: bool) -> Result<Lease, i32> {
         let mut v = self.0.borrow_mut();
         let mine = v.iter().filter(|o| *o == owner).count();
         if v.len() >= MAX_PIPES || (mine >= PIPE_FLOOR && v.len() >= MAX_PIPES - FLOOR_POOL) {
@@ -171,9 +207,7 @@ impl Budget {
         }
         v.push(String::from(owner));
         drop(v);
-        let pipe = Pipe { to: [VecDeque::new(), VecDeque::new()], open: [true; 2], shut: [false; 2], fed: [0; 2], owner: String::from(owner), budget: self.clone() };
-        let pipe = Rc::new(RefCell::new(pipe));
-        Ok((End { pipe: pipe.clone(), side: 0 }, End { pipe, side: 1 }))
+        Ok(Lease { owner: String::from(owner), budget: self.clone() })
     }
 }
 
@@ -185,10 +219,14 @@ struct Pipe {
     shut: [bool; 2],
     /// When bytes were last queued to side 0, and to side 1 (ns).
     fed: [u64; 2],
+    _lease: Lease,
+}
+
+pub(super) struct Lease {
     owner: String,
     budget: Budget,
 }
-impl Drop for Pipe {
+impl Drop for Lease {
     fn drop(&mut self) {
         let mut v = self.budget.0.borrow_mut();
         if let Some(k) = v.iter().position(|o| *o == self.owner) {

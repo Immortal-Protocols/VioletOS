@@ -1,6 +1,58 @@
 #[path = "../../../services/audio/keys.rs"]
 mod volume_keys;
 
+#[test]
+fn local_routes_survive_unplug_and_restart_independently() {
+    use crate::{open::sysui::AUDIO_ROUTE_FILE, protocol::AudioRoute, world::*};
+    // The same four-pole headset is plugged in for all of these.
+    for (input, output, wired_mic, wired_out) in [
+        (0, 0, false, true), // Auto still uses the phone mic with headphones.
+        (1, 1, false, false),
+        (1, 2, false, true),
+        (2, 1, true, false),
+        (2, 2, true, true),
+    ] {
+        let route = AudioRoute { input, output };
+        assert_eq!(AudioRoute::from_wire(route.wire()), Some(route));
+        assert_eq!(route.headset_mic(true), wired_mic);
+        assert_eq!(route.headphones(true), wired_out);
+        assert!(!route.headset_mic(false)); // Unplug, or headphones without a mic.
+        assert!(!route.headphones(false));
+    }
+    // A lapel mic to the speaker. The jack can be empty when the phone starts.
+    let mut phone = World::boot(Image::new());
+    let saved = AudioRoute { input: 2, output: 1 };
+    assert!(phone.rt.fs.replace(AUDIO_ROUTE_FILE, &saved.bytes(), 0));
+    let phone = phone.reboot();
+    let restored = phone.rt.fs.with(AUDIO_ROUTE_FILE, AudioRoute::decode).flatten().unwrap();
+    assert_eq!(saved, restored);
+    assert!(!restored.headset_mic(false));
+    assert!(restored.headset_mic(true) && !restored.headphones(true));
+    for bad in [&[][..], &[1], &[1, 3], &[255, 0], &[0, 1, 2]] {
+        assert!(AudioRoute::decode(bad).is_none());
+    }
+    assert!(AudioRoute::from_wire(0x1_0000).is_none());
+}
+
+#[test]
+fn audio_routes_are_public_to_read_but_only_settings_in_front_can_choose() {
+    use crate::world::*;
+    let mut phone = World::boot(Image::new().app("player", "caps: audio-out mic\n"));
+    let choose = "audio-route 1 2";
+    let player = phone.open_app("player");
+    assert!(phone.rt.ui_may_line(player, "audio").is_ok());
+    assert!(phone.rt.ui_may_line(player, choose).is_err());
+    let settings = phone.open_app("settings");
+    assert!(phone.rt.ui_may_line(settings, choose).is_ok());
+    assert!(phone.rt.ui_may_line(player, "audio").is_ok());
+    phone.front(None);
+    assert!(phone.rt.ui_may_line(settings, choose).is_err());
+    phone.front(Some(settings));
+    assert_eq!(phone.app(settings).sys("passcode set"), "ok");
+    phone.settle();
+    assert!(phone.rt.ui_may_line(settings, choose).is_err());
+}
+
 #[path = "../../../targets/moto-g-play-2024/speaker_tone.rs"]
 mod speaker_tone;
 

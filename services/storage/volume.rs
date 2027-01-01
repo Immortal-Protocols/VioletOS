@@ -278,6 +278,7 @@ pub fn open<D: BlockDev + Clone>(fs: &mut Fs<Stack<D>>, raw: D, key: &[u8; 32], 
         // A metadata block or the integrity record is not what the last
         // commit left (violetfs/seal.rs): nothing is served or written.
         (Err(Error::Integrity), _) => return Err(b"DATA INTEGRITY"),
+        (Err(Error::Newer), _) => return Err(b"DATA NEWER THAN RECORD"),
         (Err(_), _) => return Err(b"DATA MOUNT"),
     };
     if known.is_none() {

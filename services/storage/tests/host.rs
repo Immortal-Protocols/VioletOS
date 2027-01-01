@@ -20,6 +20,8 @@ mod files_tests;
 mod writeback;
 mod writeback_tests;
 mod testdisk;
+#[cfg(host_aes)]
+mod host_crc;
 mod violetfs_tests;
 #[path = "../extent.rs"]
 mod extent;
@@ -31,6 +33,8 @@ mod crypt;
 mod volume;
 #[path = "../legacy.rs"]
 mod legacy;
+#[path = "../reseal.rs"]
+mod reseal;
 #[path = "../vfs.rs"]
 mod vfs;
 mod vfs_tests;

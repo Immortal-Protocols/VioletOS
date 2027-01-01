@@ -4,8 +4,7 @@
 //! as "time" in /dev/violet/sys.
 //!
 //! Until a network answers, the clock is the image's build time plus the
-//! time since boot, as before. Phone Internet has no UDP, so the clock is
-//! not set over it. A request is timed from when it is queued for Radio and
+//! time since boot, as before. A request is timed from when it is queued for Radio and
 //! its reply when the runtime next polls (at most 50 ms later); the timed
 //! request goes to an address, so no name lookup is in between.
 use super::net::{self, Net};
@@ -16,19 +15,15 @@ use alloc::vec::Vec;
 
 struct State {
     client: Client,
+    wifi: bool,
     slot: Option<usize>,
-}
-
-/// Seconds since 1970 when this image was built.
-fn build_epoch() -> u64 {
-    option_env!("VIOLET_BUILD_EPOCH").and_then(|s| s.parse().ok()).unwrap_or(1_795_000_000)
 }
 
 // The Open Runtime is single-threaded.
 static mut STATE: Option<State> = None;
 fn state() -> &'static mut State {
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
-    state.get_or_insert_with(|| State { client: Client::new(build_epoch()), slot: None })
+    state.get_or_insert_with(|| State { client: Client::new(super::sys::build_epoch()), wifi: false, slot: None })
 }
 
 /// Has a network set the clock since the start?
@@ -101,14 +96,23 @@ impl Wire for Link<'_> {
 
 /// Called on every poll of Runtime. `random` draws 64 fresh bits from the
 /// random generator (None if it has none): one call for each request sent.
-pub fn tick(net: &mut Net, now_ns: u64, random: &mut dyn FnMut() -> Option<u64>) {
+pub fn tick(net: &mut Net, now_ns: u64, wifi: bool, random: &mut dyn FnMut() -> Option<u64>) {
     let s = state();
-    // 1: a joined network, 3: the emulator's host. 2 is Phone Internet (no UDP).
+    // 1: a joined network, 3: the emulator's host. (2, Phone Internet, is gone.)
     let online = matches!(net.online(), 1 | 3);
+    let active = s.slot.is_some();
     let mut link = Link { net, slot: &mut s.slot, random };
+    if wifi && !s.wifi {
+        if !s.client.wall.synced && active {
+            link.close();
+            s.client.abort(now_ns);
+        }
+        s.client.wifi_joined(now_ns);
+    }
+    s.wifi = wifi;
     if s.client.step(&mut link, now_ns, online) {
         let c = &s.client;
-        crate::log!("time: synced={} rounds {}/{} refused {}", c.wall.synced as u32, c.good, c.good + c.failed, c.rejected);
+        crate::log!("time: synced={} rounds {}/{} refused {} last {:?} wifi={}", c.wall.synced as u32, c.good, c.good + c.failed, c.rejected, c.last_reject, wifi);
     }
 }
 

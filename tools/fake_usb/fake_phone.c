@@ -25,6 +25,7 @@ static struct fake_handle opened;
 static unsigned long now_us;
 static int off;
 static unsigned serial, done, result, landed;
+static char bundle_reply[96];
 static int key_there = -1;
 
 int usleep(useconds_t us) { now_us += us; return 0; } /* -Dusleep=fake_usleep in every file */
@@ -63,7 +64,7 @@ static int allowed(unsigned bm, unsigned b, unsigned value, unsigned word) {
     if (env("FAKE_OLD")) return 1;
     if (!pure()) return fg_usb_may(bm, b, value, word, 0) != FG_USB_REFUSE;
     if ((bm == 0xc0 && (b == 0x46 || b == 0x62 || b == 0x64 || b == 0x6d)) ||
-        (bm == 0x40 && (b == 0x65 || b == 0x6e || b == 0x70))) return 1;
+        (bm == 0x40 && (b == 0x65 || b == 0x6e))) return 1;
     if ((bits & 3) == 3) return b != 0x47 || (bits & FG_USB_CLEAR);
     return ((bm == 0xc0 && b == 0x48) || (bm == 0x40 && b >= 0x49 && b <= 0x4b)) && (bits & (FG_USB_SETUP | FG_USB_UNLOCKED)) == 10;
 }
@@ -98,6 +99,11 @@ static void commit(unsigned word, const unsigned char *c, int n) {
     if (key_there < 0) key_there = env("FAKE_KEY");
     int ok = on || (key && (bits & FG_USB_SETUP) && ((offset == 65 && !len) || (!offset && len == 65 && (!key_there || env("FAKE_SAME_KEY")))));
     if (ok && key && !offset) key_there = 1;
+    bundle_reply[0]=0;
+    if (ok && !offset && !len && !strncmp(name,"bundle-digest/",14) && getenv("FAKE_BUNDLE_DIGEST")) {
+        const char *pin=getenv("FAKE_BUNDLE_DIGEST");
+        snprintf(bundle_reply,sizeof bundle_reply,!strcmp(pin,"missing")?"error bundle not installed":"ok %s",pin);
+    }
     serial++;
     done = serial;
     result = ok ? 0 : 2;
@@ -122,6 +128,9 @@ int libusb_control_transfer(libusb_device_handle *h, uint8_t bm, uint8_t b, uint
         unsigned s[3] = {serial, done, result};
         memcpy(data, s, 12);
         n = 12;
+        if (value==1 && length>=108 && bundle_reply[0] && !env("FAKE_OLD")) {
+            memcpy(data+12,bundle_reply,96);n=108;
+        }
     } else if (bm == 0xc0 && b == 0x46 && pure()) {
         unsigned w = env("FAKE_OLD") ? 0 : word, magic = 0x31534456;
         if (index == 28) memcpy(data + 12, &w, 4);

@@ -393,6 +393,19 @@ impl Fs {
         }
         self.image.get(path).map(|e| e.data)
     }
+    /// The bytes of memory a file written here takes: its whole buffer,
+    /// which may be larger than the file (tmpquota.rs).
+    pub fn held(&self, path: &str) -> usize {
+        self.layer.get(path).map_or(0, |l| l.data.capacity())
+    }
+    /// `path` is gone from the layer: an image file of that name stays
+    /// hidden. In /tmp, where the image has none, nothing is remembered, or
+    /// every name an app ever used there would be.
+    fn hide(&mut self, path: &str) {
+        if !path.starts_with("/tmp/") || self.image.contains_key(path) {
+            self.hidden.insert(String::from(path));
+        }
+    }
     /// A writable copy of a file, created empty (or copied up from the image).
     pub fn writable(&mut self, path: &str, create: bool, truncate: bool, now: u32) -> Option<&mut Vec<u8>> {
         if !self.layer.contains_key(path) {
@@ -417,7 +430,8 @@ impl Fs {
             return None;
         }
         if truncate {
-            l.data.clear();
+            // (its memory goes back too, or an emptied file would keep it)
+            l.data = Vec::new();
             l.remote_size = None;
         }
         l.mtime = now;
@@ -459,7 +473,7 @@ impl Fs {
         if dir {
             self.dirs.remove(path);
         }
-        self.hidden.insert(String::from(path));
+        self.hide(path);
         Ok(())
     }
     /// Where an open file named `path` is after `from` was renamed to `to`:
@@ -504,7 +518,7 @@ impl Fs {
                 None => return Err(super::syscall::ENOENT),
             },
         };
-        self.hidden.insert(String::from(from));
+        self.hide(from);
         self.hidden.remove(to);
         self.layer.insert(String::from(to), Layer { data, mode, mtime, remote_size });
         note(&mut self.changed, from);
@@ -668,6 +682,28 @@ fn slash_join(a: &str, b: &str) -> String {
     s.push('/');
     s.push_str(b);
     s
+}
+
+/// The room in a file system for the app that asks: 4 KiB blocks, files.
+/// All zeros is "not known" (the in-memory file systems).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Space {
+    pub blocks: u32,
+    pub free: u32,
+    pub files: u32,
+    pub files_free: u32,
+}
+/// `struct statfs64` (84 bytes) saying so. What the app may use is both
+/// `f_bfree` and `f_bavail`: programs read either.
+pub fn statfs64(s: Space) -> [u8; 84] {
+    let mut b = [0u8; 84];
+    for (at, v) in [(0, 0x01021994), (4, 4096), (56, 255), (60, 4096)] {
+        b[at..at + 4].copy_from_slice(&u32::to_le_bytes(v));
+    }
+    for (at, v) in [(8, s.blocks), (16, s.free), (24, s.free), (32, s.files), (40, s.files_free)] {
+        b[at..at + 8].copy_from_slice(&(v as u64).to_le_bytes());
+    }
+    b
 }
 
 #[cfg(test)]

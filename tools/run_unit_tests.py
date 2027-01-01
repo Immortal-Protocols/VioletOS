@@ -12,6 +12,7 @@ SDK version, normalized flags, relevant env vars, and transitive dep-info /
 from __future__ import annotations
 
 import argparse
+import contextlib
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 import glob
@@ -1039,6 +1040,48 @@ def run_cmd(cmd: list[str], cwd: Path = REPO, env: dict[str, str] | None = None)
     return run.returncode == 0, run.stdout
 
 
+# App tests that hold real drawing to a few milliseconds or less. Beside others on
+# busy cores they fail for the machine's sake, so each runs by itself at the end.
+TIMED = {
+    "home": ("phone::the_loop_never_stands_as_a_tile_is_taken", "phone::the_first_search_opens_as_the_second_does"),
+    "topedge": ("tests::every_way_her_light_goes_stays_in_the_button",),
+}
+
+
+def run_cases(exe: str, cases: list[str], threads: int, cwd: Path = REPO, env: dict[str, str] | None = None) -> tuple[bool, str]:
+    """Run these cases of a libtest binary (none named: all of them) in one process, which must say it ran every one."""
+    ok, out = run_cmd([exe, *(["--exact", *cases] if cases else [])], cwd=cwd, env={**(env or {}), "RUST_TEST_THREADS": str(threads)})
+    ran = re.search(r"^running (\d+) tests?$", out, re.M)
+    if ok and cases and (not ran or int(ran[1]) != len(cases)):
+        return False, f"{len(cases)} tests were asked for: {ran[0] if ran else 'none ran'}\n{out}"
+    return ok, out
+
+
+def split_run(exe: str, groups: int, threads: int, cwd: Path = REPO, env: dict[str, str] | None = None, turns=None, later: tuple[str, ...] = ()) -> tuple[bool, str]:
+    """Run a libtest binary's cases in `groups` processes at once, or as `turns` (a semaphore) lets them.
+
+    Tests that hold a process-wide lock, or that share the process's clock, take turns within one
+    process however many cores there are. Every case runs exactly once: each process must say it ran
+    all it was given, and a listing that does not add up runs the whole binary instead. Cases in
+    `later` are left out: the caller runs those with `run_cases`.
+    """
+    def one(cases: list[str]) -> tuple[bool, str]:
+        with turns or contextlib.nullcontext():
+            return run_cases(exe, cases, threads, cwd, env)
+
+    ok, listing = run_cmd([exe, "--list"], cwd=cwd, env=env)
+    cases = [line.removesuffix(": test") for line in listing.splitlines() if line.endswith(": test")]
+    if not ok or len(set(cases)) != len(cases) or f"{len(cases)} tests, 0 benchmarks" not in listing.splitlines():
+        cases = []
+    mine = [case for case in cases if case not in later]
+    groups = min(groups, len(mine))
+    if groups < 2 and mine == cases:
+        return one([])
+    with ThreadPoolExecutor(groups) as pool:
+        outcomes = list(pool.map(one, [mine[i::groups] for i in range(groups)]))
+    return all(ok for ok, _ in outcomes), "\n".join(out for ok, out in outcomes if not ok)
+
+
 class DAGRunner:
     """Priority-ordered parallel DAG executor."""
 
@@ -1452,8 +1495,9 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         )
         dag.add(
             f"run:{tag}",
-            lambda outp=bin_path, cn=cname: (False, "compile failed") if not dag.results[cn][0] else run_cmd(
-                [str(outp)], env={"OTA_FIXTURES": str(int_out / "fixtures"), "WIFI_PKI": str(int_out / "pki")}
+            # (gpu_async.rs and its neighbours take turns: the GPU service's state is the process's)
+            lambda outp=bin_path, cn=cname: (False, "compile failed") if not dag.results[cn][0] else split_run(
+                str(outp), 4, max(1, jobs // 4), env={"OTA_FIXTURES": str(int_out / "fixtures"), "WIFI_PKI": str(int_out / "pki")}
             ),
             deps=[cname, "prep:wifi_pki"],
             priority=1,
@@ -1501,7 +1545,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     # --- Long-tail / high-priority tests started immediately at t=0 ---
     add_rustc_test(
         dag, cas, rustc_bin, cc_bin, "storage_host", REPO / "services/storage/tests/host.rs",
-        REPO / "build/tests/storage/host", extra_flags=["--cfg", "fogona_migration"], priority=1,
+        REPO / "build/tests/storage/host", extra_flags=["--cfg", "fogona_migration", "--cfg", "host_aes"], priority=1,
     )
     add_rustc_test(
         dag, cas, rustc_bin, cc_bin, "crypt_host", REPO / "services/storage/crypt/tests/host.rs",
@@ -1529,47 +1573,39 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
 
     apps_exes: list[tuple[str, str]] = []
     violet_nofeat_exes: list[tuple[str, str]] = []
-    deferred_agent_exes: list[tuple[str, str]] = []
+    # (what to call it, its binary, the cases: none for all)
+    timed_runs: list[tuple[str, str, list[str]]] = []
 
     def cargo_apps_build() -> tuple[bool, str]:
-        ok, exes, err = cargo_build_tests(["--lib", "--bins", "-p", "violet", "-p", "home", "-p", "settings", "-p", "bitchat", "-p", "agent", "-p", "missions", "-p", "topedge"])
+        ok, exes, err = cargo_build_tests(["--lib", "--bins", "-p", "violet", "-p", "home", "-p", "settings", "-p", "bitchat", "-p", "agent", "-p", "missions", "-p", "topedge", "-p", "atlas"])
         for name, exe in exes:
             if name == "agent":
-                deferred_agent_exes.append((name, exe))
+                timed_runs.append((name, exe, []))
             else:
                 apps_exes.append((name, exe))
+                timed_runs.extend((f"{name}:{case.rpartition('::')[2]}", exe, [case]) for case in TIMED.get(name, ()))
         return bool(apps_exes) and ok, err
 
-    def _run_app_crate(item: tuple[str, str, list[str]]) -> tuple[str, bool, str]:
-        name, exe, args = item
-        # Keep `violet` single-threaded so tests using process-global frame::time() never race.
-        threads = "1" if name == "violet" else "4"
-        return name, *run_cmd([exe, *args], cwd=REPO / "apps", env={"RUST_TEST_THREADS": threads})
+    # `violet` is single-threaded so tests using process-global frame::time() never race.
+    # `home` and `settings` hold process-wide locks, mostly while they wait for real time.
+    # `topedge` and `violet` draw, and take turns on the cores: `home` measures its own loop in
+    # real time (phone.rs), which more busy processes than cores would make late.
+    cores = max(2, min(jobs, 12))
+    drawing = threading.BoundedSemaphore(cores)
+
+    def _run_app_crate(item: tuple[str, str]) -> tuple[str, bool, str]:
+        name, exe = item
+        groups, threads, turns = {
+            "home": (4, 4, None), "settings": (8, 4, None),
+            "topedge": (2 * cores, 1, drawing), "violet": (2 * cores, 1, drawing),
+        }.get(name, (1, 4, None))
+        return name, *split_run(exe, groups, threads, cwd=REPO / "apps", turns=turns, later=TIMED.get(name, ()))
 
     def cargo_apps_run_all() -> tuple[bool, str]:
         if not dag.results["cargo:apps:build"][0]:
             return False, "skipped due to cargo build failure"
-        # Home phone simulations and top-edge rendering each hold a process-wide
-        # lock. Split their cases across processes so independent tests can overlap.
-        runs = []
-        for name, exe in apps_exes:
-            if name not in ("home", "topedge"):
-                runs.append((name, exe, []))
-                continue
-            filters = ["phone::"] if name == "home" else []
-            ok, listing = run_cmd([exe, "--list", *filters], cwd=REPO / "apps")
-            cases = [line.removesuffix(": test") for line in listing.splitlines() if line.endswith(": test")]
-            if not ok or not cases or f"{len(cases)} tests, 0 benchmarks" not in listing.splitlines():
-                # Fall back to the complete binary if libtest changes its format.
-                runs.append((name, exe, []))
-                continue
-            if filters:
-                runs.append((name, exe, ["--skip", *filters]))
-            groups = min(len(cases), 3 if filters else 4)
-            for i in range(groups):
-                runs.append((name, exe, ["--exact", *cases[i::groups]]))
-        with ThreadPoolExecutor(max(1, len(runs))) as pool:
-            outcomes = list(pool.map(_run_app_crate, runs))
+        with ThreadPoolExecutor(max(1, len(apps_exes))) as pool:
+            outcomes = list(pool.map(_run_app_crate, apps_exes))
         errs = [f"[{n}]\n{out}" for n, ok, out in outcomes if not ok]
         return not errs, "\n".join(errs)
 
@@ -1583,12 +1619,12 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     dag.add("cargo:apps:violet_nofeat_build", cargo_violet_nofeat_build, deps=["cargo:apps:build"], priority=2)
     dag.add(
         "cargo:apps:violet_nofeat_run",
-        lambda: (False, "build failed") if not dag.results["cargo:apps:violet_nofeat_build"][0] else run_cmd(
-            [violet_nofeat_exes[0][1]], cwd=REPO / "apps", env={"RUST_TEST_THREADS": "1"}
+        lambda: (False, "build failed") if not dag.results["cargo:apps:violet_nofeat_build"][0] else split_run(
+            violet_nofeat_exes[0][1], 2 * cores, 1, cwd=REPO / "apps", turns=drawing
         ),
         deps=["cargo:apps:violet_nofeat_build"], priority=2,
     )
-    dag.deferred_agent_exes = deferred_agent_exes
+    dag.timed_runs = timed_runs
 
     # Other Cargo packages (`runtime/verify` and `tests/formal`).
     # Use abspath (not resolve) so a rustup proxy symlink named `rustc` keeps its basename.
@@ -1617,6 +1653,18 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ], env=cargo_env),
         priority=4,
     )
+
+    # The relay service, two instances on one Redis (tools/chariot-relay/README.md).
+    def chariot_relay() -> tuple[bool, str]:
+        built = REPO / "build/redis/src/src/redis-server"
+        if not (os.environ.get("REDIS_SERVER") or built.exists() or shutil.which("redis-server")):
+            print("chariot-relay: no redis-server, so its tests across instances are skipped", flush=True)
+        return run_cmd([
+            str(cargo_bin), "test", "--locked", "--manifest-path", "tools/chariot-relay/Cargo.toml",
+            "--target-dir", "build/tests/relay",
+        ], env=cargo_env)
+
+    dag.add("cargo:chariot_relay", chariot_relay, priority=4)
 
     # AArch64 service cross-compilation & size checks.
     dag.add(
@@ -1672,6 +1720,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("audio_host", "runtime/open/tests/audio_host.rs", "build/tests/audio_host", [], [], None, 15),
         ("power_policy", "services/power/policy.rs", "build/tests/power_policy", [], [], None, 15),
         ("power_motor", "services/power/motor.rs", "build/tests/power_motor", [], [], None, 15),
+        ("pure_initfs_host", "runtime/open/pure_initfs.rs", "build/tests/pure_initfs_host", [], [], None, 15),
         ("haptic_host", "runtime/open/haptic.rs", "build/tests/haptic_host", [], [], None, 15),
         ("motion_draw", "runtime/open/motion_draw.rs", "build/tests/motion_draw", [], [], None, 15),
         ("gpu_clock", "targets/moto-g-play-2024/test_gpu_clock.rs", "build/tests/gpu_clock", ["-O"], [], None, 15),
@@ -1778,6 +1827,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("strings_test", ["platform/sel4/loader/test_strings.c"], "build/tests/power2/strings_test", [*sys_c_flags, "-Werror", "-fno-builtin"]),
         ("suspend_test", ["system/supervisor/tests/suspend_test.c"], "build/tests/power2/suspend_test", [*sys_c_flags, "-Werror"]),
         ("memory_test", ["system/supervisor/tests/memory_test.c"], "build/tests/aarch64-supervisor/memory_test", [*sys_c_flags, "-I", "system/supervisor/tests/model", "-I", "platform/sel4/include"]),
+        ("incident_record", ["system/supervisor/tests/incident_test.c"], "build/tests/aarch64-supervisor/incident_test", sys_c_flags),
         ("service_core", ["system/supervisor/tests/service_core_test.c"], "build/tests/aarch64-supervisor/service_core_test", sys_c_flags),
         ("service_core_fogona", ["system/supervisor/tests/service_core_test.c"], "build/tests/aarch64-supervisor/service_core_fogona_test", [*sys_c_flags, "-DVIOLET_FOGONA"]),
         ("ssc_wire", ["targets/moto-g-play-2024/ssc_wire.c", "targets/moto-g-play-2024/test_ssc_wire.c"], "build/tests/power2/ssc_wire_test", [*sys_c_flags, "-Werror"]),
@@ -1791,6 +1841,8 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("ellis_park", ["targets/moto-g-pure/test_ellis_park.c"], "build/tests/bootchain/ellis-park", [*sys_c_flags, "-Werror", "-pthread"]),
         ("radio_memory", ["targets/moto-g-pure/test_radio_memory.c"], "build/tests/bootchain/radio-memory", ["-std=c11", "-Wall", "-Wextra", "-Werror"]),
         ("fogona_mmu", ["targets/moto-g-play-2024/test_fg_mmu.c"], "build/tests/bootchain/fogona-mmu", ["-std=c11", "-Wall", "-Wextra", "-Werror"]),
+        ("fogona_ipa_smmu", ["targets/moto-g-play-2024/test_ipa_smmu.c"], "build/tests/bootchain/fogona-ipa-smmu", ["-std=c11", "-Wall", "-Wextra", "-Werror", "-I", "targets/moto-g-play-2024"]),
+        ("fogona_microphone", ["targets/moto-g-play-2024/test_microphone.c"], "build/tests/fogona-microphone", ["-std=c11", "-Wall", "-Wextra", "-Werror"]),
     ]
     for name, srcs, outp, flags in c_tests:
         add_cc_test(dag, cas, cc_bin, name, [REPO / s for s in srcs], REPO / outp, flags)
@@ -1844,12 +1896,11 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
     va = REPO / "companion/mac/VioletAgent"
     dag.add("py:test_chat_project_proposal", lambda: run_python_test(sys.executable, MAC_PROPOSAL_TEST))
     ts = REPO / "companion/mac/Tests"
-    ios_socks = REPO / "companion/ios/App/Socks5Server.swift"
     swift_specs: list[tuple[str, list[Path], Path, int]] = [
         # Existing 11 from Makefile + shield_host.sh:
         ("ShieldRelayEvidence", [va / "Shield/ShieldWindows.swift", ts / "ShieldRelayEvidence.swift"], REPO / "build/tests/companion-shield/ShieldRelayEvidence", 12),
         ("ShieldTier0", [va / "Shield/ShieldWindows.swift", ts / "ShieldTier0.swift"], REPO / "build/tests/companion-shield/ShieldTier0", 12),
-        ("ShieldMultiDeviceHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "Shield/ShieldWindows.swift", va / "Shield/ShieldChecker.swift", va / "Shield/ShieldSigner.swift", ios_socks, ts / "ShieldMultiDeviceHost.swift"], REPO / "build/tests/companion-shield/ShieldMultiDeviceHost", 8),
+        ("ShieldMultiDeviceHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "Shield/ShieldWindows.swift", va / "Shield/ShieldChecker.swift", va / "Shield/ShieldSigner.swift", va / "Socks5Server.swift", ts / "ShieldMultiDeviceHost.swift"], REPO / "build/tests/companion-shield/ShieldMultiDeviceHost", 8),
         ("MultiPhoneStoreHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", ts / "MultiPhoneStoreHost.swift"], REPO / "build/tests/companion-store/host", 10),
         ("YourAppsCatalogHost", [va / "PhoneApps.swift", va / "YourAppsCatalog.swift", ts / "YourAppsCatalogHost.swift"], REPO / "build/tests/companion-store/your-apps", 10),
         ("ReleasedAppDownloadHost", [va / "ReleasedAppDownload.swift", ts / "ReleasedAppDownloadHost.swift"], REPO / "build/tests/companion-store/download-host", 10),
@@ -1857,8 +1908,10 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("ModReleaseSourceHost", [va / "AppLanguagePolicy.swift", va / "BuildCardSource.swift", va / "ReleasedAppDownload.swift", va / "AppDirectory.swift", va / "ModSource.swift", va / "GitHubApps.swift", ts / "ModReleaseSourceHost.swift"], REPO / "build/tests/companion-store/mod-release-source", 8),
         ("AppBundleDeliveryHost", [va / "AppBundleDelivery.swift", ts / "AppBundleDeliveryHost.swift"], REPO / "build/tests/companion-store/app-bundle-delivery", 8),
         ("AppDirectoryHost", [va / "AppDirectory.swift", ts / "AppDirectoryHost.swift"], REPO / "build/tests/companion-store/app-directory", 10),
+        ("HostedDirectoryHost", [va / "AppDirectory.swift", ts / "HostedDirectoryHost.swift"], REPO / "build/tests/companion-store/hosted-directory", 10),
         ("MultiPhoneRoutingHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneLink.swift", va / "Direct.swift", va / "Relay.swift", ts / "MultiPhoneRoutingHost.swift"], REPO / "build/tests/companion-store/routing", 8),
         ("PairingCameraHost", [va / "Secure.swift", va / "PairingCamera.swift", ts / "PairingCameraHost.swift"], REPO / "build/tests/companion-pairing-camera/host", 8),
+        ("RelayRetryHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "Relay.swift", ts / "RelayRetryHost.swift"], REPO / "build/tests/companion-store/relay-retry", 8),
         ("PairingRecoveryHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneLink.swift", va / "Direct.swift", va / "Relay.swift", ts / "PairingRecoveryHost.swift"], REPO / "build/tests/companion-store/pairing-recovery", 8),
         ("PairingStoreRecoveryHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", ts / "PairingStoreRecoveryHost.swift"], REPO / "build/tests/companion-store/store-recovery", 8),
         ("MissionBuildsHost", [va / "MissionBuilds.swift", ts / "MissionBuildsHost.swift"], REPO / "build/tests/companion-store/mission-builds", 10),
@@ -1867,6 +1920,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("AppModelHost", [va / "AppModel.swift", va / "AppModelCodex.swift", va / "ChatLock.swift", va / "Codex.swift", va / "CodexDirectTools.swift", va / "CodexLogin.swift", ts / "AppModelHost.swift", ts / "AppModelCodexHost.swift"], REPO / "build/tests/companion-app-model/host", 8),
         ("CodexBuilderPermissionsHost", [va / "AppModel.swift", va / "AppModelCodex.swift", va / "ChatLock.swift", va / "Codex.swift", va / "CodexDirectTools.swift", va / "CodexLogin.swift", ts / "CodexBuilderPermissionsHost.swift"], REPO / "build/tests/companion-app-model/codex-builder-permissions", 8),
         ("LocalModelsStatusHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelInstaller.swift", va / "ModelResourceUsage.swift", va / "LocalModelRows.swift", ts / "LocalModelsStatusHost.swift"], REPO / "build/tests/companion-local-models/host", 10),
+        ("ProblemReportHost", [va / "ProblemReport.swift", ts / "ProblemReportHost.swift"], REPO / "build/tests/companion-report/host", 10),
         ("AgentDraftHost", [va / "AgentDraft.swift", va / "AgentSkill.swift", ts / "AgentDraftHost.swift"], REPO / "build/tests/companion-onboarding/draft", 10),
         ("OnboardingHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "MacLocalModels.swift", va / "Onboarding.swift", va / "MacGuidance.swift", va / "BuildPlace.swift", va / "AppLanguagePolicy.swift", va / "BuildCardSource.swift", va / "UnifiedChatStore.swift", va / "ChatDatabase.swift", va / "TaskLifecycle.swift", ts / "OnboardingHost.swift"], REPO / "build/tests/companion-onboarding/host", 10),
         ("MacGuidanceHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "MacLocalModels.swift", va / "Onboarding.swift", va / "MacGuidance.swift", ts / "MacGuidanceHost.swift"], REPO / "build/tests/companion-onboarding/guidance", 10),
@@ -1945,7 +1999,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
             "AgentIsolation", "BuildPlace", "UnifiedChatStore", "ChatDatabase", "TaskLifecycle",
             "AppLanguagePolicy", "BuildCardSource", "ProjectCatalog", "ProjectHistory", "ProjectCoordinator",
             "ProjectSourceRestore", "ProjectFileWriter", "BuildCardHistory", "MacLocalChat",
-            "PreviewToolBuildRecovery", "PromotionService")), ts / "PreviewToolBuildRecoveryHost.swift"],
+            "PreviewToolBuildRecovery", "PromotionService", "SavedAppRetry")), ts / "PreviewToolBuildRecoveryHost.swift"],
         REPO / "build/tests/companion-app-model/preview-recovery", priority=8)
     add_swift_test(
         dag, cas, "EmulatorFramebufferHost",
@@ -1988,7 +2042,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
 # remains the local and release gate (including both memory configurations).
 MAC_CORE = "UnifiedChat ChatSendRouter MacVoiceRoute PairingRecovery PhoneAppsRequests ExplicitBuildEdit AppBundleDelivery PhoneTwinSync PreviewAppLaunch".split()
 HOST_CORE = "audio_host bt_fogona mic wifi_pmf pairing_test twin_host verify_test boot_verified_test policy_host appstore_reconcile paging4 paging64 sysui_host hci_host storage_host".split()
-PACKAGE_CORE = "boot_manifest ota_bundle package_format release_invariants".split()
+PACKAGE_CORE = "boot_manifest ota_bundle package_format release_invariants daily_release fogona_kernel stack_guard".split()
 
 
 def select_presubmit(dag: DAGRunner, swift: bool) -> None:
@@ -2057,12 +2111,12 @@ def main() -> None:
     if presubmit:
         select_presubmit(dag, options.swift_only)
     ok, timings = dag.run()
-    # Run microbenchmark-sensitive `agent` test binary sequentially after the parallel DAG
-    # so `faceplate` frame timing checks aren't perturbed by concurrent compilers/tests.
-    for name, exe in getattr(dag, "deferred_agent_exes", []):
+    # What measures real time (all of `agent`, and TIMED) runs one after another once the DAG is
+    # done, so its frame timing checks aren't perturbed by concurrent compilers/tests.
+    for name, exe, cases in getattr(dag, "timed_runs", []):
         node_name = f"cargo:apps:run:{name}"
         t_a = time.monotonic()
-        a_ok, a_out = run_cmd([exe], cwd=REPO / "apps")
+        a_ok, a_out = run_cases(exe, cases, options.jobs, cwd=REPO / "apps")
         a_dur = time.monotonic() - t_a
         dag.results[node_name] = (a_ok, a_dur, a_out)
         timings.append((node_name, a_dur, a_out))

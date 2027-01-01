@@ -1,12 +1,56 @@
 //! App-bound key ioctls. The kernel-stamped current app supplies the binding;
 //! an inherited sys fd cannot select a different owner.
 use alloc::string::ToString;
-use super::{Runtime, trusted_ui, policy, data, vma::Va, syscall::{EACCES,EFAULT,EINVAL}};
-#[path = "../../services/storage/credential/mod.rs"]
-mod abi;
+use super::{Runtime, trusted_ui, policy, data, secrets, vma::Va, syscall::{EACCES,EFAULT,EINVAL}};
+use super::secrets::credential as abi;
+use super::secrets::credential_call;
 use abi::{binding::{authorize,RuntimeCaller,Binding},wire,Origin};
 
+/// The system's own secrets (secrets.rs), for the image's program that owns
+/// one: no slot is named, as each has one. The buffer is a u32 length and the
+/// bytes. LOAD answers how long the secret is and fills in at most the length
+/// given; SAVE takes that many; PLAIN says 1 while it belongs in the old file.
+pub const IOCTL_SECRET_LOAD: u32 = 0x56b4;
+pub const IOCTL_SECRET_SAVE: u32 = 0x56b5;
+pub const IOCTL_SECRET_PLAIN: u32 = 0x56b6;
+
 impl Runtime {
+    /// The secret of the program running as app `i`. Unlike an app's
+    /// credential it needs nobody at the screen: the Agent and the VPN run
+    /// behind other apps. A helper, an installed app or a program from
+    /// anywhere else than the image's /apps/OWNER has none.
+    fn own_secret(&mut self,i:usize)->Option<&'static secrets::Secret>{
+        if self.quarantined(i) {return None;}
+        let app=self.apps[i].as_ref()?;
+        if self.profile(i).origin!=policy::Origin::Image
+            || self.started_as(&app.path).strip_prefix("/apps/")!=Some(app.owner.as_str())
+            || !trusted_ui::opened() {return None;}
+        secrets::of(&app.owner)
+    }
+    pub(super) fn secret_ioctl(&mut self,i:usize,cmd:u32,ptr:Va)->i32{
+        let Some(secret)=self.own_secret(i) else {return EACCES};
+        let hold=secrets::hold(super::update::trying());
+        if cmd==IOCTL_SECRET_PLAIN {return secrets::is_plain(&self.fs,secret,hold) as i32;}
+        let Some(n)=self.rd(i,ptr,4) else {return EFAULT};
+        let n=u32::from_le_bytes([n[0],n[1],n[2],n[3]]) as usize;
+        if n>secrets::MAX {return EINVAL;}
+        if cmd==IOCTL_SECRET_LOAD {
+            return match secrets::load(&self.fs,secret) {
+                Ok(mut bytes)=>{
+                    let fits=self.wr(i,ptr+4,&bytes[..bytes.len().min(n)]);
+                    let len=bytes.len() as i32;
+                    abi::wipe(&mut bytes);
+                    if fits {len} else {EFAULT}
+                }
+                Err(e)=>e,
+            };
+        }
+        let mut bytes=if n==0 {Default::default()} else {match self.rd(i,ptr+4,n) {Some(b)=>b,None=>return EFAULT}};
+        let now=(super::timesync::wall_ns(super::sys::now_ns())/1_000_000_000) as u32;
+        let r=secrets::save(&mut self.fs,secret,&bytes,hold,&mut self.entropy,now);
+        abi::wipe(&mut bytes);
+        r.err().unwrap_or(0)
+    }
     fn credential_binding(&mut self,i:usize,slot:&str)->Option<Binding>{
         if self.quarantined(i) {return None;}
         let pid=self.apps[i].as_ref()?.pid;
@@ -38,7 +82,7 @@ impl Runtime {
             if cmd == abi::IOCTL_ACK_MIGRATION && binding.origin() == Origin::Installed
                 && frame[abi::KEY_START..].iter().all(|b| *b == 0) {
                 if !self.store.is_protected(binding.owner()) { return Err(EACCES); }
-                data::credential_call(wire::VAULT_EPOCH, 0, &[], 0).ok_or(EACCES)?;
+                credential_call(wire::VAULT_EPOCH, 0, &[], 0).ok_or(EACCES)?;
                 if !self.credential_binding(i, &slot).is_some_and(|current| current == binding) { return Err(EACCES); }
                 let _lowered = super::sys::Lowered::new();
                 if !self.store.acknowledge_credential(&mut data::AppWindow, binding.owner(), binding.digest(), &slot) { return Err(EACCES); }
@@ -64,11 +108,11 @@ impl Runtime {
                 },
                 _=>return Err(EINVAL),
             };
-            let (epoch,_)=data::credential_call(wire::VAULT_EPOCH,0,&[],0).ok_or(EACCES)?;
+            let (epoch,_)=credential_call(wire::VAULT_EPOCH,0,&[],0).ok_or(EACCES)?;
             let mut packet=[0u8;wire::MAX_REQUEST];
             let n=wire::encode_request(&mut packet,epoch,op,&binding,value).map_err(|_|EINVAL)?;
             abi::wipe(&mut migration_value);
-            let result=data::credential_call(op,epoch,&packet[abi::proto::HEAD..n],expected);
+            let result=credential_call(op,epoch,&packet[abi::proto::HEAD..n],expected);
             abi::wipe(&mut packet);
             let (_,mut response)=result.ok_or(EACCES)?;
             // Fresh trusted Display confirmation and exact committed release

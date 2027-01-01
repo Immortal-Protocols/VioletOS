@@ -5,7 +5,6 @@ import http.client
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import threading
 import unittest

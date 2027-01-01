@@ -9,7 +9,10 @@ mod station;
 mod bt;
 #[cfg(test)]
 mod bt {
-    pub fn service() -> bool {
+    pub fn service(_enabled: bool) -> bool {
+        false
+    }
+    pub fn on() -> bool {
         false
     }
 }
@@ -42,6 +45,7 @@ extern "C" {
     fn fg_driver_leave_step() -> i32;
     fn fg_driver_mac(mac: *mut u8);
     fn fg_radio_stage(stage: u32);
+    fn fg_radio_rest() -> i32;
     fn fg_wifi_signal(channel: u32, rssi: i32);
     fn ipc_try_receive(slot: u32, message: *mut Message) -> u32;
     fn open_sockets_poll(base: *mut u8, online: u32);
@@ -59,6 +63,7 @@ extern "C" {
     fn yield_cpu();
     fn station_net_uuid(out: *mut u8) -> i32;
     fn fg_cell_qmi_poll();
+    fn fg_cell_qmi_set_wifi(has_address: i32);
     fn fg_cell_bearer_generation() -> u32;
     fn fg_cell_qmi_status(out: *mut FgCellQmiStatus) -> i32;
     fn fg_cell_set_enabled(en: i32);
@@ -76,7 +81,7 @@ extern "C" {
     );
     fn cell_netif_apply_config(cfg: *const CellBearerCfg) -> i32;
     fn cell_netif_close();
-    fn cell_netif_sync_route(wifi_online: i32, wifi_hosting: i32) -> i32;
+    fn cell_netif_sync_route(wifi_online: i32) -> i32;
     fn cell_netif_poll();
     fn cell_netif_is_online() -> i32;
     fn cell_netif_is_default() -> i32;
@@ -362,6 +367,7 @@ struct Job { op: Operation, since: u32 }
 struct Radio {
     available: bool,
     enabled: bool,
+    bluetooth_enabled: bool,
     connected: u32,
     key: Option<ActiveKey>,
     recovery: Option<(Profile, usize, u32)>,
@@ -404,7 +410,7 @@ impl Radio {
             unsafe {
                 if cell_netif_is_online() != 0 {
                     cell_netif_close();
-                    cell_netif_sync_route(0, 0);
+                    cell_netif_sync_route(0);
                 }
             }
         }
@@ -418,7 +424,7 @@ impl Radio {
         self.draining = true;
         unsafe {
             station_net_close();
-            cell_netif_sync_route(0, 0);
+            cell_netif_sync_route(0);
             let cell_up = (self.available && cell_netif_is_online() != 0) as u32;
             open_sockets_poll(SOCKETS, cell_up);
             fg_radio_stage(if self.available { 2 } else { 1 });
@@ -428,6 +434,7 @@ impl Radio {
     fn sync_cellular(&mut self) {
         unsafe {
             if let Some(mode) = meter::transition() { fg_cell_set_enabled(mode); }
+            fg_cell_qmi_set_wifi((self.connected != 0 && station_net_has_address() != 0) as i32);
             fg_cell_qmi_poll();
             let gen = fg_cell_bearer_generation();
             let mut st: FgCellQmiStatus = c_zero_init();
@@ -435,7 +442,7 @@ impl Radio {
             if have_st && meter::stop_if_full(st.enabled == 1) {
                 fg_cell_set_enabled(0);
                 cell_netif_close();
-                cell_netif_sync_route((self.connected != 0 && station_net_has_address() != 0) as i32, 0);
+                cell_netif_sync_route((self.connected != 0 && station_net_has_address() != 0) as i32);
                 return;
             }
             if !self.available || (have_st && st.state == 6) {
@@ -454,7 +461,7 @@ impl Radio {
                 cell_netif_poll();
             }
             let wifi_up = (self.connected != 0 && station_net_has_address() != 0) as i32;
-            cell_netif_sync_route(wifi_up, 0);
+            cell_netif_sync_route(wifi_up);
         }
     }
 
@@ -781,7 +788,7 @@ impl Radio {
                             self.key = Some(profile.key);
                             self.publish_signal();
                             unsafe {
-                                cell_netif_sync_route(1, 0);
+                                cell_netif_sync_route(1);
                                 fg_wifi_event(7, 0);
                                 fg_radio_stage(6);
                             }
@@ -856,7 +863,8 @@ impl Radio {
                 r
             }
             (GET, PROFILE) => {
-                let mut r = Message::result(self.connected).with_arg(self.enabled as u32 | PROFILE_SWITCH);
+                let bt = if self.bluetooth_enabled { PROFILE_BT_AUTO } else { PROFILE_BT_OFF };
+                let mut r = Message::result(self.connected).with_arg(self.enabled as u32 | PROFILE_SWITCH | bt);
                 let (channel, rssi) = self.publish_signal();
                 r.data[0] = channel;
                 r.data[1] = rssi as u8;
@@ -876,6 +884,10 @@ impl Radio {
             }
             (GET, NETWORK) => {
                 Message::result((self.connected != 0) as u32).with_arg(self.enabled as u32)
+            }
+            (EXECUTE, BLUETOOTH_POWER) if m.value <= 1 => {
+                self.bluetooth_enabled = m.value != 0;
+                Message::result(m.value)
             }
             (EXECUTE, RADIO | PROFILE) if m.value == 0 => {
                 self.preempt_recovery();
@@ -936,6 +948,24 @@ impl ActiveBurstGate {
     }
 }
 
+/// How long the loop sleeps with nothing to move. No interrupt wakes it, so
+/// awake it looks every millisecond. While the phone rests (the supervisor's
+/// word) and nothing has moved for a moment, every ten: what comes in waits
+/// that long at most, and the first of it brings the short sleeps back.
+struct Pace {
+    moved: u32,
+}
+const REST_SLEEP_MS: u32 = 10;
+const REST_QUIET_MS: u32 = 50;
+impl Pace {
+    fn sleep_ms(&mut self, busy: bool, rests: bool, now: u32, one_ms: u32) -> u32 {
+        if busy || !rests {
+            self.moved = now;
+        }
+        if now.wrapping_sub(self.moved) >= one_ms.saturating_mul(REST_QUIET_MS) { REST_SLEEP_MS } else { 1 }
+    }
+}
+
 pub fn run() -> ! {
     let ready = unsafe { fg_platform_init() } != 0;
     unsafe {
@@ -953,6 +983,7 @@ pub fn run() -> ! {
     let mut state = Radio {
         available,
         enabled: available,
+        bluetooth_enabled: true,
         connected: 0,
         key: None,
         recovery: None, draining: false, job: None, token: 0, waiting: false, result: None,
@@ -962,6 +993,7 @@ pub fn run() -> ! {
     let burst_grace_ticks = one_ms_ticks.saturating_mul(3);
     let mut last_qmi_ticks = unsafe { ticks() };
     let mut burst_gate = ActiveBurstGate::new();
+    let mut pace = Pace { moved: last_qmi_ticks };
     loop {
         let now = unsafe { ticks() };
         let cell_online = unsafe {
@@ -1004,7 +1036,7 @@ pub fn run() -> ! {
             cell_up
         };
         // Whether or not Wi-Fi is there: the controller has a UART of its own.
-        let bt_busy = bt::service();
+        let bt_busy = bt::service(state.bluetooth_enabled);
         let mut request = Message::default();
         if unsafe { ipc_try_receive(SERVER, &mut request) } == 0 {
             let cell_rx = if cell_online { unsafe { cell_netif_rx_frames() } } else { 0 };
@@ -1021,12 +1053,17 @@ pub fn run() -> ! {
                 || (cell_online && unsafe { fg_cell_ipa_tx_pending() != 0 });
             // Keep polling across short active-traffic bursts (TX completions, 1 ms LTE TTIs,
             // and immediate app follow-ups) without burning CPU when idle.
+            // A scan, a join or Bluetooth's UART (no flow control) needs every millisecond.
+            let working = busy_now || state.job.is_some() || state.waiting || bt::on();
+            let sleep = pace.sleep_ms(working, unsafe { fg_radio_rest() } != 0, unsafe { ticks() }, one_ms_ticks);
             if burst_gate.should_yield(busy_now, unsafe { ticks() }, burst_grace_ticks) {
                 unsafe { yield_cpu() };
             } else {
-                unsafe { delay_ms(1) };
+                unsafe { delay_ms(sleep) };
             }
         } else {
+            // (a question is not traffic: Runtime asks for the state twenty times a second, and work
+            // that a request starts is seen on the next pass)
             let response = state.dispatch(&request);
             for byte in &mut request.data {
                 unsafe { core::ptr::write_volatile(byte, 0) };

@@ -56,6 +56,9 @@ fn open_index(buf: usize) -> usize {
 }
 const RING: usize = 0x0980_7000;
 const KEY_WINDOW: usize = 0x0981_0000;
+/// Argon2id's memory for the passcode, Display's alone (supervisor.c
+/// `display_kdf_memory`): kdf::BUILD_MIB MiB.
+const KDF_MEMORY: usize = 0x1000_0000;
 /// Handset: Display's status page, which USB Diagnostics reads
 /// (`moto-package display-status`), and the display engine's registers:
 /// DISP_OVL0 (0x1400b000; writable only in a `display_overlay` build on
@@ -161,6 +164,9 @@ const SSPP_SW_PIX_EXT_C3_REQ: usize = 0x128;
 const SSPP_CDP_CNTL: usize = 0x134;
 const SSPP_UBWC_ERR: usize = 0x138;
 const VIG0_QSEED3_OP_MODE: usize = 0xa00;
+/// What lies under all planes (12 bits a colour: green or blue above, and the alpha with the last).
+const LM_BORDER_COLOR_0: usize = 0x008;
+const LM_BORDER_COLOR_1: usize = 0x010;
 const LM_BLEND0_OP: usize = 0x020;
 const LM_BLEND0_CONST_ALPHA: usize = 0x024;
 const LM_BLEND1_OP: usize = 0x038;
@@ -187,6 +193,9 @@ const DSI_INT_CTRL: usize = 0x110;
 /// since boot.
 const M4U_RECORD: usize = 0x0981_2000;
 const FP_STATE: usize = 0x0981_3000;
+/// What Display orders of the Fingerprint service, which reads it; nobody else has the page.
+/// Words: a count that goes up with each order, the order, its finger (supervisor.c FP_ORDER_VA).
+const FP_ORDER: usize = 0x0981_4000;
 /// Where scanout and the Open Runtime's surfaces are (supervisor.c): 8 MiB
 /// each, one after the other.
 const SCANOUT_PA: u32 = 0x7945_0000;
@@ -327,6 +336,9 @@ struct Board {
     zc_pending: Option<(usize, u32, u32)>,
     zc_dma_want_h: u32,
     zc_dma_hw_h: u32,
+    /// How much of its light the application's plane keeps, and how much white it gets (`page_keeps`): asked for, and as the mixer has it.
+    page_want: (u8, u8),
+    page_hw: (u8, u8),
     #[cfg(fogona_gpu_rate_diag)]
     meter: flip_meter::FlipMeter,
     zc_flips: u32,
@@ -338,6 +350,8 @@ struct Board {
     lit: u32,
     /// (9 Dec) What the last backlight command came to on the G Play (`fg_dcs_brightness`).
     lit_dsi: u32,
+    /// The panel's last display-on or display-off (`fg_dcs_panel`; bit 0: on).
+    lit_panel: u32,
     /// QEMU: the host armed the frame doorbell this boot (`bell_probe`).
     #[cfg(frame_doorbell)]
     bell: bool,
@@ -388,10 +402,51 @@ fn fg_dcs_brightness(percent: u32) -> u32 {
     // 0x39), then bit 7 the last packet and bit 6 a long one; the payload; 0xff to the word
     let w0 = 3 | (0x39 << 16) | (0xc0 << 24);
     let w1 = 0x51 | ((lvl >> 8) & 0xff) << 8 | (lvl & 0xff) << 16 | 0xff << 24;
+    lvl & 0xfff | fg_dcs_send(&[w0, w1])
+}
+/// DCS 0x29 (display on) or 0x28 (display off): the panel drives its pixels, or not. Never sleep-in
+/// (0x10): these panels' chip is the touch controller too, and its firmware, which the loader puts in its
+/// memory at the start (targets/moto-g-play-2024/touch.rs), is not known to outlive the chip's sleep.
+#[cfg(fogona_board)]
+fn fg_dcs_panel(on: bool) -> u32 {
+    // a DCS short write without a parameter (0x05): one word, with bit 7 of its last byte the last packet
+    fg_dcs_send(&[if on { 0x29 } else { 0x28 } | 0x05 << 16 | 0x80 << 24])
+}
+#[cfg(not(fogona_board))]
+fn fg_dcs_panel(_on: bool) -> u32 {
+    0
+}
+/// The DSI timing engine, and with it the reading of the screen from memory: on, or off at the end
+/// of the frame it is in. Off it keeps its set-up. Waits for the first or the last frame, 40 ms at
+/// most; whether the frame count then moves as asked.
+fn fg_scan(on: bool) -> bool {
+    let ticks = || unsafe { ticks() };
+    let limit = 40 * unsafe { ticks_per_ms }.max(1);
+    let frames = || mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
+    let (start, mut last) = (ticks(), frames());
+    mdss_w32(FG_INTF_1 + INTF_TIMING_EN, on as u32);
+    let mut moved = 0;
+    while ticks().wrapping_sub(start) < limit {
+        let now = frames();
+        if now != last {
+            last = now;
+            moved += 1;
+            if on && moved == 2 {
+                return true;
+            }
+        }
+        core::hint::spin_loop();
+    }
+    !on && moved <= 1
+}
+/// The words of a command packet, sent once: `fg_dcs_brightness`'s bits 12 on.
+#[cfg(fogona_board)]
+fn fg_dcs_send(words: &[u32]) -> u32 {
     let packet = SCANOUT + FG_DSI_PACKET_OFF;
     unsafe {
-        (packet as *mut u32).write_volatile(w0);
-        ((packet + 4) as *mut u32).write_volatile(w1);
+        for (i, w) in words.iter().enumerate() {
+            ((packet + 4 * i) as *mut u32).write_volatile(*w);
+        }
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!("dsb sy");
     }
@@ -408,7 +463,7 @@ fn fg_dcs_brightness(percent: u32) -> u32 {
     // from memory, at high speed
     mdss_w32(FG_DSI0 + FG_DSI_CMD_DMA_CTRL, (dma & !(1 << 26)) | (1 << 28));
     mdss_w32(FG_DSI0 + FG_DSI_DMA_BASE, FG_SCANOUT_PA[0] + FG_DSI_PACKET_OFF as u32);
-    mdss_w32(FG_DSI0 + FG_DSI_DMA_LEN, 8);
+    mdss_w32(FG_DSI0 + FG_DSI_DMA_LEN, 4 * words.len() as u32);
     mdss_w32(FG_DSI0 + FG_DSI_TRIG_DMA, 1);
     // done within two frames, or given up
     let mut done = false;
@@ -426,7 +481,7 @@ fn fg_dcs_brightness(percent: u32) -> u32 {
     mdss_w32(FG_DSI0 + FG_DSI_CMD_DMA_CTRL, dma);
     mdss_w32(FG_DSI0 + FG_DSI_TRIG_CTRL, trig);
     mdss_w32(FG_DSI0 + FG_DSI_CTRL, ctrl);
-    lvl & 0xfff | 1 << 12 | (done as u32) << 13 | (ack & 0xffff) << 16
+    1 << 12 | (done as u32) << 13 | (ack & 0xffff) << 16
 }
 #[cfg(not(fogona_board))]
 fn fg_dcs_brightness(_percent: u32) -> u32 {
@@ -472,8 +527,15 @@ fn fg_program_pipe(base: usize, w: u32, h: u32, out_y: u32, addr: u32) {
     mdss_w32(base + SSPP_SW_PIX_EXT_C3_REQ, sz);
 }
 
-fn fg_setup_lm(stage1_alpha: bool) {
-    mdss_w32(FG_LM_0 + LM_BLEND0_CONST_ALPHA, LM_BLEND_OPAQUE_ALPHA);
+/// The first stage of the mixer, the application's plane over the border: what the plane keeps of its light, and what of the border, which is white, comes to it. (Each by a constant, as
+/// `LM_BLEND_OPAQUE_OP` says; the foreground's in bits 16 to 23. All of the one and nothing of the other is the plane as it is.)
+fn fg_page_alpha((keep, white): (u8, u8)) {
+    mdss_w32(FG_LM_0 + LM_BLEND0_CONST_ALPHA, (keep as u32) << 16 | white as u32);
+}
+fn fg_setup_lm(stage1_alpha: bool, page: (u8, u8)) {
+    mdss_w32(FG_LM_0 + LM_BORDER_COLOR_0, 0x0fff_0fff);
+    mdss_w32(FG_LM_0 + LM_BORDER_COLOR_1, 0x0fff_0fff);
+    fg_page_alpha(page);
     mdss_w32(FG_LM_0 + LM_BLEND0_OP, LM_BLEND_OPAQUE_OP);
     mdss_w32(FG_LM_0 + LM_BLEND1_CONST_ALPHA, LM_BLEND_OPAQUE_ALPHA);
     mdss_w32(
@@ -822,6 +884,10 @@ impl Board {
         let ver = mdss_r32(FG_MDSS_HW);
         let active = mdss_r32(FG_CTL_0 + CTL_INTF_ACTIVE);
         let master = mdss_r32(FG_CTL_0 + CTL_INTF_MASTER);
+        // A Display that went down with the screen off left the engine stopped, set up as it was.
+        if ver != 0 && ver != 0xffff_ffff && active & master & CTL_INTF1_BIT != 0 && mdss_r32(FG_INTF_1 + INTF_TIMING_EN) & 1 == 0 {
+            fg_scan(true);
+        }
         let timing_en = mdss_r32(FG_INTF_1 + INTF_TIMING_EN);
         if ver == 0 || ver == 0xffff_ffff || (active & CTL_INTF1_BIT) == 0 || (master & CTL_INTF1_BIT) == 0 || (timing_en & 1) == 0 {
             return;
@@ -854,7 +920,7 @@ impl Board {
         let pipe_act = mdss_r32(FG_CTL_0 + CTL_FETCH_PIPE_ACTIVE);
         if cur_addr != FG_SCANOUT_PA[0] || (pipe_act & CTL_FETCH_DMA0) != 0 {
             fg_program_pipe(FG_VIG0, W, scene::H, 0, FG_SCANOUT_PA[0]);
-            fg_setup_lm(false);
+            fg_setup_lm(false, (255, 0));
             mdss_w32(FG_CTL_0 + CTL_LAYER_0, single_layer0);
             fg_clear_layer_ext();
             mdss_w32(FG_CTL_0 + CTL_FETCH_PIPE_ACTIVE, CTL_FETCH_VIG0);
@@ -1036,6 +1102,8 @@ impl Board {
         put(443, self.lit);
         // Word 444: the G Play's last backlight command: its level, done, the panel's ack/error.
         put(444, self.lit_dsi);
+        // Word 450: the same of its last display-on (bit 0) or display-off.
+        put(450, self.lit_panel);
         // Words 445-447: what the beam did to writes (display.rs BEAM_NONE, BEAM_LATE, BEAM_FORCED)
         {
             use core::sync::atomic::Ordering::Relaxed;
@@ -1367,6 +1435,9 @@ impl Hardware for Board {
     fn set_overlay_height(&mut self, h: u32) {
         self.zc_dma_want_h = h.clamp(trusted::BAND_H, scene::H);
     }
+    fn page_keeps(&mut self, keep: u8, white: u8) {
+        self.page_want = (keep, white);
+    }
     fn overlay_height(&self) -> u32 {
         if FLIPS && self.zc_hw_active { self.zc_dma_hw_h } else { 0 }
     }
@@ -1473,6 +1544,20 @@ impl Hardware for Board {
         // Delivered before and held masked by the kernel: the next one may come.
         if on && self.frame_masked && self.frame_strays < 16 {
             self.frame_masked = unsafe { irq_ack(SLOT_FRAME_IRQ) } != 0;
+        }
+    }
+    fn set_panel(&mut self, on: bool) {
+        if cfg!(fogona_board) {
+            // The panel is told while the engine runs (its command goes between two frames), so
+            // the scan stops after it is off and starts before it is on.
+            let lit = if on {
+                let ran = mdss_r32(FG_INTF_1 + INTF_TIMING_EN) & 1 != 0 || fg_scan(true);
+                fg_dcs_panel(true) | (ran as u32) << 1
+            } else {
+                let sent = fg_dcs_panel(false);
+                sent | (fg_scan(false) as u32) << 1
+            };
+            self.lit_panel = lit | on as u32;
         }
     }
     fn set_brightness(&mut self, percent: u8) {
@@ -1659,7 +1744,8 @@ impl Hardware for Board {
             return;
         }
         let _ = self.retire_fb_flip(false);
-        if !self.fb_dirty && !self.zc_dirty && self.zc_dma_want_h == self.zc_dma_hw_h {
+        let page = self.zc_hw_active && self.zc_target.is_some() && self.page_want != self.page_hw;
+        if !self.fb_dirty && !self.zc_dirty && self.zc_dma_want_h == self.zc_dma_hw_h && !page {
             return;
         }
         let now = self.ticks();
@@ -1691,7 +1777,8 @@ impl Hardware for Board {
                 let fc_arm = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
                 fg_program_pipe(FG_VIG0, W, scene::H, 0, vig0_addr);
                 fg_program_pipe(FG_DMA0, W, dma_h, 0, FG_SCANOUT_PA[dma0_fb]);
-                fg_setup_lm(true);
+                fg_setup_lm(true, self.page_want);
+                self.page_hw = self.page_want;
                 mdss_w32(FG_CTL_0 + CTL_LAYER_0, CTL_LAYER0_DUAL);
                 fg_clear_layer_ext();
                 mdss_w32(FG_CTL_0 + CTL_FETCH_PIPE_ACTIVE, CTL_FETCH_VIG0 | CTL_FETCH_DMA0);
@@ -1712,10 +1799,17 @@ impl Hardware for Board {
             let dma_resize = dma_h != self.zc_dma_hw_h;
             let do_zc = self.zc_dirty && self.zc_pending.is_none();
             let do_fb = (self.fb_dirty || dma_resize) && self.fb_pending.is_none();
-            if !do_zc && !do_fb {
+            // (how dark the page is belongs to the picture over it: the two go together)
+            let do_page = page && (do_fb || !self.fb_dirty && self.fb_pending.is_none());
+            if !do_zc && !do_fb && !do_page {
                 return;
             }
             let mut flush = CTL_FLUSH_CTL;
+            if do_page {
+                fg_page_alpha(self.page_want);
+                self.page_hw = self.page_want;
+                flush |= CTL_FLUSH_LM0;
+            }
             if do_zc {
                 self.zc_dirty = false;
                 mdss_w32(FG_VIG0 + SSPP_SRC0_ADDR, vig0_addr);
@@ -1768,7 +1862,7 @@ impl Hardware for Board {
             self.zc_dirty = false;
             let fc_arm = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
             fg_program_pipe(FG_VIG0, W, scene::H, 0, FG_SCANOUT_PA[target_fb]);
-            fg_setup_lm(false);
+            fg_setup_lm(false, (255, 0));
             mdss_w32(FG_CTL_0 + CTL_LAYER_0, self.fg_boot_layer0);
             fg_clear_layer_ext();
             mdss_w32(FG_CTL_0 + CTL_FETCH_PIPE_ACTIVE, CTL_FETCH_VIG0);
@@ -1948,6 +2042,20 @@ impl server::Board for Board {
             }
         }
     }
+    fn fp_order(&mut self, op: u32, id: u32) {
+        if !cfg!(fp_service) {
+            return;
+        }
+        use core::sync::atomic::{fence, Ordering::SeqCst};
+        let page = FP_ORDER as *mut u32;
+        unsafe {
+            page.add(1).write_volatile(op);
+            page.add(2).write_volatile(id);
+            fence(SeqCst);
+            page.write_volatile(page.read_volatile().wrapping_add(1));
+        }
+        fence(SeqCst);
+    }
     fn fp_state(&mut self) -> Option<server::FpState> {
         if !cfg!(fp_service) {
             return None;
@@ -2074,10 +2182,29 @@ impl server::Board for Board {
     fn owner_os(&mut self, m: Message) -> Message {
         m.call(SLOT_STORAGE)
     }
+    #[cfg(target_arch = "aarch64")]
+    fn kdf_iterations(&mut self) -> u32 {
+        // Never asked: this board lends Argon2id its memory. 0 is no cost a
+        // key block takes, so nothing could be set with it.
+        0
+    }
+    /// The 32-bit system: no memory for Argon2id (supervisor.c), so PBKDF2
+    /// as before, timed for a second.
+    #[cfg(not(target_arch = "aarch64"))]
     fn kdf_iterations(&mut self) -> u32 {
         let t = self.now_ns();
         let _ = trusted::kdf::pbkdf2(b"calibrate", &[0x5a; 16], trusted::kdf::PROBE);
         trusted::kdf::iterations_for(self.now_ns() - t)
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn kdf_memory(&mut self) -> Option<&'static mut [trusted::argon2::Block]> {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static LENT: AtomicBool = AtomicBool::new(false);
+        if LENT.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        // The supervisor mapped it for Display alone; it is lent once, here.
+        Some(unsafe { core::slice::from_raw_parts_mut(KDF_MEMORY as *mut trusted::argon2::Block, trusted::kdf::BUILD_MIB as usize * 1024) })
     }
 }
 
@@ -2111,6 +2238,8 @@ pub fn run() -> ! {
         fb_stale: [Damage::new(), Damage::new()],
         alpha_clean_h: [0; 2],
         presync: Presync::No,
+        page_want: (255, 0),
+        page_hw: (255, 0),
         zc_ready: false,
         zc_hw_active: false,
         zc_target: None,
@@ -2125,6 +2254,7 @@ pub fn run() -> ! {
         fg_boot_layer0: (1 << 24) | (2 << 0),
         lit: 0,
         lit_dsi: 0,
+        lit_panel: 0,
         shm: shm_touch::ShmTouch::new(),
         #[cfg(frame_doorbell)]
         bell: false,
@@ -2132,6 +2262,8 @@ pub fn run() -> ! {
     #[cfg(frame_doorbell)]
     board.bell_probe();
     board.probe();
+    // A Display that starts again may find the panel as the one before left it: off.
+    display::Hardware::set_panel(&mut board, true);
     // Nothing over the cable until Display has said so itself.
     board.usb_access(0);
     let boot_now = board.now_ns();

@@ -78,6 +78,7 @@ class PreviewImagePolicyTests(unittest.TestCase):
         recipe = makefile.split("mac-emulator-image: setup $(MUSL64)\n", 1)[1].split("# The 32-bit", 1)[0]
         self.assertIn("VIOLET_ARCH=aarch64 $(PYTHON) tools/build_python.py ensure", recipe)
         self.assertIn("VIOLET_EMULATOR_STUDIO_DEFAULT=1", recipe)
+        self.assertIn('VIOLET_SYMBOL_DIR="$${VIOLET_SYMBOL_DIR:-$$HOME/.violet-symbols}"', recipe)
         self.assertIn("VIOLET_OPEN_LDSO=1", recipe)
         generic = makefile.split("qemu-image: setup $(MUSL64)\n", 1)[1].split("#", 1)[0]
         self.assertNotIn("VIOLET_OPEN_LDSO", generic)
@@ -507,15 +508,12 @@ class XcodegenStampTests(unittest.TestCase):
             root = Path(td)
             mac_dir = root / "companion" / "mac"
             src_dir = mac_dir / "VioletAgent"
-            ios_dir = root / "companion" / "ios" / "App"
             scripts_dir = mac_dir / "scripts"
             src_dir.mkdir(parents=True)
-            ios_dir.mkdir(parents=True)
             scripts_dir.mkdir(parents=True)
 
             (mac_dir / "project.yml").write_text("name: VioletAgent\n", encoding="utf-8")
             (src_dir / "App.swift").write_text("struct App {}\n", encoding="utf-8")
-            (ios_dir / "Socks5Server.swift").write_text("struct Socks5 {}\n", encoding="utf-8")
             (scripts_dir / "publishing_account.py").write_text("ACCOUNT = 'x'\n", encoding="utf-8")
             (mac_dir / "Package.resolved").write_text('{"version": 3, "pins": []}\n', encoding="utf-8")
 
@@ -1107,7 +1105,9 @@ class BundleRuntimeTests(unittest.TestCase):
             res = Path(td) / "Resources"
             rep = br.bundle_runtime(REPO_ROOT, res)
             self.assertTrue(rep["passed"], rep["problems"])
-            self.assertLess(rep["total_bytes"], 40 << 20)
+            # The standard Agent now ships its native speech dependency sources.
+            # They add about 2.2 MiB to the prior source bundle.
+            self.assertLess(rep["total_bytes"], 44 << 20)
             rt = res / "violet-runtime"
             manifest = json.loads((rt / br.RUNTIME_MANIFEST_NAME).read_text(encoding="utf-8"))
             self.assertEqual(manifest["schema_version"], 1)

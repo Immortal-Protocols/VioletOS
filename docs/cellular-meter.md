@@ -1,6 +1,6 @@
 # Meter for Moto G Play 2024
 
-[Meter](https://github.com/nskpaun/VioletMeter) is an optional built-in app. Clone it separately, link its ignored `sdk` path to this checkout and set `VIOLET_METER_DIR` to its absolute path when running the normal Fogona build. Use a fresh initfs. The default build has no Meter packet hook. A later flash without Meter support removes enforcement.
+[Meter](https://github.com/nskpaun/VioletMeter) is an optional built-in app. Clone it separately and set `VIOLET_METER_DIR` to its absolute path when running the normal Fogona build. Use a fresh initfs. The default build has no Meter packet hook. A later flash without Meter support removes enforcement.
 
 The user grants and revokes access in **Settings → Mobile data → Allow Meter to control data**. Settings needs its image identity, foreground focus and Wi-Fi administrator capability. Recent cable touches cannot grant or revoke permission. Only Meter from the image can use the delegated switch. It gets no Wi-Fi administration or networking permissions. The meter command accepts only status, on and off from Meter. Changing the APN and SIM PIN stays with Settings.
 

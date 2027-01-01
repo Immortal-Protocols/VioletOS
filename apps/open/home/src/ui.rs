@@ -105,7 +105,7 @@ impl AgentUi {
         };
         let phase = match phase_s {
             "connecting" => AgentPhase::Connecting,
-            "listening" => AgentPhase::Listening,
+            "listening" | "thinking" => AgentPhase::Listening,
             "muted" => AgentPhase::Muted,
             "speaking" => AgentPhase::Speaking,
             _ => AgentPhase::Idle,
@@ -127,7 +127,7 @@ pub enum Setup {
 
 impl Setup {
     /// Decide what Home should ask for next. Wi-Fi comes first unless there is no
-    /// usable Wi-Fi radio or the phone is already online via Phone Internet; once
+    /// usable Wi-Fi radio; once
     /// online, ask to pair until the runtime reports `paired=1`.
     pub fn needed(w: &violet::wifi::State, paired: Option<bool>) -> Self {
         Self::needed_for(w, paired, false)
@@ -141,7 +141,7 @@ impl Setup {
             return Self::Ready;
         }
         let can_wifi = !w.link.is_empty() && w.link != "unavailable";
-        if can_wifi && w.connected == 0 && !w.hosting {
+        if can_wifi && w.connected == 0 {
             return Self::Wifi;
         }
         if paired == Some(false) {

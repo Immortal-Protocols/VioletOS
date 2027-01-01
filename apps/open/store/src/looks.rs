@@ -13,10 +13,10 @@ use violet::shop::{
 };
 
 macro_rules! looks {
-    ($($id:literal $file:literal)*) => { &[$(($id, include_bytes!(concat!("../looks/", $file, ".png")) as &[u8])),*] };
+    ($($id:literal $file:literal)*) => { &[$(($id, $file)),*] };
 }
 /// By the application's name on the phone, the file its picture is in.
-const OWN: &[(&str, &[u8])] = looks![
+const OWN: &[(&str, &str)] = looks![
     "agent" "agent"
     "arcade" "arcade"
     "arrakis" "arrakis"
@@ -113,7 +113,7 @@ pub fn own(id: &str) -> bool {
 
 /// The picture the image has of it.
 pub fn picture(id: &str) -> Option<Vec<u32>> {
-    OWN.iter().find(|(n, _)| *n == id).and_then(|(_, raw)| pics::png(raw))
+    OWN.iter().find(|(n, _)| *n == id).and_then(|(_, file)| pics::png(&pics::look(file)?))
 }
 
 /// Where the store keeps `what`: a file of its own beside its list. None on a Mac that has no place for it (every test).
@@ -297,7 +297,7 @@ impl Looks {
             return;
         }
         // (a question only where there is something to hear)
-        let (figures, forks) = (!follows, app.forks > 0);
+        let (figures, forks) = (!app.indexed && !follows, app.forks > 0);
         if figures || forks {
             let _ = self.ask.send(Want::About { key: app.key.clone(), id: app.id.clone(), repo: app.repo.clone(), figures, forks });
         }
@@ -353,4 +353,18 @@ mod tests {
         assert!(forks(b"{}").is_empty());
         assert!(file("../x").is_none());
     }
+}
+
+#[test]
+fn opening_an_indexed_page_never_asks_for_release_counts() {
+    let (ask, requests) = channel();
+    let (_, got) = channel();
+    let mut looks = Looks { ask, got, asked: HashSet::new() };
+    let mut app = crate::shelf::App { id: "moonlander".into(), key: "indexed".into(), repo: "a/b".into(), indexed: true, ..Default::default() };
+    looks.open(&app, false);
+    assert!(requests.try_recv().is_err());
+    app.key = "direct".into();
+    app.indexed = false;
+    looks.open(&app, false);
+    assert!(matches!(requests.try_recv(), Ok(Want::About { figures: true, .. })));
 }

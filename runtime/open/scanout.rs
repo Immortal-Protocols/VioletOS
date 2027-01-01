@@ -39,6 +39,7 @@
 //! a SHOW then need not wait for the beam, but the next frame waits until
 //! the old front is the runtime's again (`ready`).
 use super::flip::{Area, Flip, Told, SURFACES};
+use super::services::{self, Service};
 use super::sys;
 use crate::protocol::*;
 use alloc::vec::Vec;
@@ -1081,7 +1082,7 @@ fn answered(r: &Message) {
 
 /// Ask Display which surface to draw into next (SCREEN_BACK).
 pub fn ask() {
-    let r = Message::new(EXECUTE, SCREEN_BACK, 0).call(sys::SLOT_DISPLAY);
+    let r = services::call(Service::Display, Message::new(EXECUTE, SCREEN_BACK, 0));
     super::trusted_ui::note_word(r.value);
     answered(&r);
 }
@@ -1116,7 +1117,7 @@ fn show_with_flags(gpu_dma: bool, page: u8) -> Option<u32> {
     m.data[1] = gpu_dma as u8;
     [m.data[2], m.data[4]] = top().as_ref().map_or(if unsafe { TOP_RUNS } { super::toplayer::BAND_REST } else { 0 }, |t| t.band).to_le_bytes();
     m.data[3] = page;
-    let r = m.call(sys::SLOT_DISPLAY);
+    let r = services::call(Service::Display, m);
     super::trusted_ui::note_word(r.value);
     answered(&r);
     (r.op == OK).then_some(r.arg)

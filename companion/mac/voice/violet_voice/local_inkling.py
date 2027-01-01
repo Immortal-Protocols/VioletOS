@@ -198,7 +198,7 @@ MAX_HISTORY_TURNS = 24
 VIOLET_LOCAL_TOOLS = [
     {"type": "function", "function": {
         "name": "find_apps",
-        "description": "Search GitHub for public VioletOS apps tagged with violetos.",
+        "description": "Search the signed VioletOS catalog for public projects, including source-only projects.",
         "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
     }},
     {"type": "function", "function": {
@@ -220,6 +220,24 @@ VIOLET_LOCAL_TOOLS = [
         "name": "remove_app",
         "description": "Remove an installed app after the owner explicitly confirmed removal.",
         "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+    }},
+    {"type": "function", "function": {
+        "name": "app_api",
+        "description": (
+            "Discover or invoke a foreground app's violet::app_api operation on the selected device. "
+            "Use action='discover', then action='call' with pid and method."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["discover", "call"]},
+                "pid": {"type": "integer", "minimum": 1},
+                "method": {"type": "string"},
+                "payloadText": {"type": "string"},
+                "payloadHex": {"type": "string"},
+            },
+            "required": ["action"],
+        },
     }},
     {"type": "function", "function": {
         "name": "share_app",

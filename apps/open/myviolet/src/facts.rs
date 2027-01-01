@@ -165,7 +165,7 @@ pub struct Out {
 struct Release {
     number: String,
     at: i64,
-    got: u64,
+    got: Option<u64>,
     /// The store can bring it onto this phone.
     fits: bool,
     news: String,
@@ -181,6 +181,8 @@ struct Known {
     text: String,
     late: (u32, String),
     releases: Vec<Release>,
+    // No sample line means a legacy Store. A dash means the total is unknown.
+    sample: Option<Option<u64>>,
 }
 
 /// How one comes from the version that is here to another one.
@@ -358,8 +360,14 @@ fn known(text: &str) -> HashMap<String, Known> {
                     a.late = (day, words.to_string());
                 }
             }
+            ["sample", total] => {
+                if let Some(a) = all.get_mut(&of) {
+                    a.sample = Some(total.parse().ok());
+                }
+            }
             ["release", number, at, got, fits, news @ ..] if !number.is_empty() => {
-                if let (Some(a), Ok(at), Ok(got)) = (all.get_mut(&of), at.parse(), got.parse()) {
+                let got = if *got == "-" { Ok(None) } else { got.parse().map(Some) };
+                if let (Some(a), Ok(at), Ok(got)) = (all.get_mut(&of), at.parse(), got) {
                     // (a version goes by its number: two of one number would be one. And the wish for one has to fit a shared setting, which has 64 letters)
                     if !a.releases.iter().any(|r| r.number == *number) {
                         a.releases.push(Release { number: number.to_string(), at, got, fits: *fits == "1" && number.len() < 40, news: news.join(" ").trim().into() });
@@ -703,11 +711,13 @@ impl Facts {
     }
     /// It is in the App Store.
     fn is_out(&self, id: &str) -> bool {
-        self.out.contains_key(id) || self.known.get(id).is_some_and(|k| k.theirs.is_some())
+        self.out.contains_key(id) || self.known.get(id).is_some_and(|k| k.theirs.is_some() || k.sample.is_some())
     }
     /// How often it was fetched, all its versions together; None: nobody has counted.
     pub fn downloads(&self, id: &str) -> Option<u64> {
-        let counted = || self.known.get(id).filter(|k| k.theirs.is_some() && !k.releases.is_empty()).map(|k| k.releases.iter().map(|r| r.got).sum());
+        if let Some(sample) = self.known.get(id).and_then(|k| k.sample) { return sample; }
+        let counted = || self.known.get(id).filter(|k| k.theirs.is_some() && !k.releases.is_empty())
+            .and_then(|k| k.releases.iter().try_fold(0u64, |n, r| n.checked_add(r.got?)));
         self.out(id).map(|o| o.downloads).or_else(counted)
     }
     fn came_out(&self, thing: &Thing) -> Vec<Version> {
@@ -718,7 +728,7 @@ impl Facts {
         // (as long as the store has not left more, how often each was fetched is all that is known)
         let releases = match self.known.get(&thing.id) {
             Some(k) if !k.releases.is_empty() => k.releases.clone(),
-            _ => self.out(&thing.id).map_or(&[][..], |o| &o.by).iter().rev().map(|(number, got)| Release { number: number.clone(), got: *got, ..Release::default() }).collect(),
+            _ => self.out(&thing.id).map_or(&[][..], |o| &o.by).iter().rev().map(|(number, got)| Release { number: number.clone(), got: Some(*got), ..Release::default() }).collect(),
         };
         let is = self.is(&thing.id);
         let here = releases.iter().position(|r| is == Some((&r.number, false)));
@@ -733,7 +743,7 @@ impl Facts {
                 name: format!("Version {}", r.number),
                 at: r.at,
                 news: r.news.clone(),
-                got: Some(r.got),
+                got: r.got,
                 here: here == Some(n),
                 way: if here == Some(n) || !r.fits { Way::None } else { Way::Store { number: r.number.clone(), newer: after(n) } },
                 look: self.look_of(thing, &releases, n, here),
@@ -996,6 +1006,18 @@ pub mod tests {
         assert_eq!([of_lake(&theirs("2.0")), of_lake(&theirs("2.1")), of_lake(&theirs(""))], [store("2.1", true), Way::None, Way::None], "nobody knows which one is here: then nobody says that there is a newer one");
         assert_eq!((theirs("2.0").in_store("lake"), now.in_store("lake"), now.downloads("lake")), (Some("Since 9 December".into()), None, None));
     }
+
+    #[test]
+    fn daily_total_is_independent_of_the_short_version_list() {
+        let sample = |n: &str| Facts::of(&Sources {
+            known: sources().known + &format!("app\tlake\t2026-12-09\tRipples\nis\t2.0\nsample\t{n}\nrelease\t2.1\t{}\t-\t1\tIt is deeper.\nrelease\t2.0\t{}\t9\t1\t\n", NOW - DAY, NOW - 9 * DAY),
+            ..sources()
+        });
+        assert_eq!(sample("1234").downloads("lake"), Some(1234));
+        assert_eq!(sample("-").downloads("lake"), None);
+        assert_eq!(sample("1234").known["lake"].releases[0].got, None);
+    }
+
     fn of_lake(f: &Facts) -> Way {
         f.versions(f.thing("lake").unwrap())[0].way.clone()
     }
@@ -1103,7 +1125,7 @@ pub mod tests {
         assert_eq!((f.title("store").as_str(), f.title("agent").as_str()), ("App Store", "Violet"));
         let odd = Facts::of(&Sources { diary: "error not allowed (needs phone-data)\nd x y:z\na\ne 1\nc 3\nm\n".into(), systems: "{}\nno\n[1]\n".into(), storage: "error".into(), power: "error".into(), build: "error".into(), tiles: "corner\n\n".into(), known: "release\t1\t2\t3\t1\nx\napp\ta\tsoon\nrelease\t1.0\tx\t3\t1\nrelease\t\t1\t1\t1\nrelease\t1.1\t5\t6\t1\nrelease\t1.1\t4\t2\t1\n".into(), ..Sources::default() });
         assert_eq!((odd.on_home.len(), odd.changed.len(), odd.events.len()), (0, 0, 0));
-        assert_eq!(odd.known, HashMap::from([("a".to_string(), Known { releases: vec![Release { number: "1.1".into(), at: 5, got: 6, fits: true, news: String::new() }], ..Known::default() })]), "what is no version is passed over");
+        assert_eq!(odd.known, HashMap::from([("a".to_string(), Known { releases: vec![Release { number: "1.1".into(), at: 5, got: Some(6), fits: true, news: String::new() }], ..Known::default() })]), "what is no version is passed over");
     }
 
     #[test]

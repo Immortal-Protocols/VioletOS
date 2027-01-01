@@ -236,6 +236,32 @@ static void short_waits_are_not_held(void) {
   EXPECT(scan(1501) == bit(APP));
 }
 
+// tk_rest: the idle loops named share their wake-ups; nothing else moves.
+static void idle_loops_share_a_grid_while_the_phone_rests(void) {
+  enum { GRID = 400 };
+  fresh();
+  k.hold_min = 3;
+  tk_rest(&k, bit(AUDIO) | bit(APP), GRID);
+  arm(AUDIO, 40);
+  arm(APP, 100);
+  arm(TOUCH, 50);
+  EXPECT(scan(1010) == 0 && next == 1060);
+  EXPECT(scan(1060) == bit(TOUCH) && next == 1200); // 1050 and 1110
+  EXPECT(scan(1200) == (bit(AUDIO) | bit(APP)));
+  // On the grid already: on time, not one step later.
+  arm(AUDIO, 400);
+  EXPECT(scan(1600) == 0 && next == 2000);
+  EXPECT(scan(2000) == bit(AUDIO));
+  // A device wait of a tick or two is kept.
+  arm(AUDIO, 2);
+  EXPECT(scan(2001) == 0 && next == 2003);
+  EXPECT(scan(2003) == bit(AUDIO));
+  // Awake again: as asked.
+  tk_rest(&k, bit(AUDIO) | bit(APP), 0);
+  arm(AUDIO, 40);
+  EXPECT(scan(2010) == 0 && next == 2050);
+}
+
 static void gpu_urgent_alias_does_not_delay_other_clients(void) {
   enum { GPU_TIMER_CLIENT = 26 };
   fresh();
@@ -413,10 +439,11 @@ int main(void) {
   a_wake_source_ends_the_freeze_and_others_cannot();
   a_hostile_page_cannot_hold_the_others();
   short_waits_are_not_held();
+  idle_loops_share_a_grid_while_the_phone_rests();
   gpu_urgent_alias_does_not_delay_other_clients();
   timer_values();
   random_sleepers();
   if (failures) return 1;
-  puts("timekeeper: 15 tests passed");
+  puts("timekeeper: 16 tests passed");
   return 0;
 }

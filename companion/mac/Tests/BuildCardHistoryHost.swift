@@ -17,6 +17,20 @@ import Foundation
         let workspace = root.appendingPathComponent("mac-builds")
         try fm.createDirectory(at: workspace, withIntermediateDirectories: true)
         let helper = BuildCardHistory(support: root, workspace: workspace, gitExecutable: URL(fileURLWithPath: "/usr/bin/git"))
+        // The capability validator returns realpath (/private/tmp), while Foundation
+        // standardizes the checkout and the ticket workspace to /tmp.
+        let checkout = URL(fileURLWithPath: "/private/tmp/card-checkout-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: checkout) }
+        let projectFolder = checkout.appendingPathComponent("trainer")
+        let app = projectFolder.appendingPathComponent("apps/trainer")
+        try fm.createDirectory(at: app.appendingPathComponent("src"), withIntermediateDirectories: true)
+        try Data("[package]\nname = \"trainer\"\n".utf8).write(to: app.appendingPathComponent("Cargo.toml"))
+        try Data("fn main() {}".utf8).write(to: app.appendingPathComponent("src/main.rs"))
+        let intent = BuildCardHistory.freshSource(in: projectFolder, package: "trainer",
+            work: checkout.standardizedFileURL, scratch: root, title: "Trainer")
+        guard let ticket = try helper.beginToolBuild(workspace: projectFolder, package: "trainer", fresh: intent)
+        else { throw Failed(message: "checkout build lost its registration") }
+        helper.cancelToolBuild(ticket)
         let ownerChoice = AppLanguagePolicy.requested(in: "Make a new C app called Coral Tap for Violet Preview.")
         let coral = try helper.prepareCard(buildID: UUID(), title: "Coral Tap", proposedPackage: "coraltap",
             brief: "A C tap counter that starts at zero", replacing: nil, liveLanguage: nil,

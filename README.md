@@ -2,14 +2,43 @@
 
 [![Runtime formally verified](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/runtime-proofs.yml/badge.svg?branch=main)](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/runtime-proofs.yml)
 
+**[Branch policy](docs/daily-releases.md)** — Keep `main` stable. Review the exact commit and dogfood results before cutting a release. Build VioletOS and companion releases only from the same reviewed `release/YYYY-MM-DD` branch and pinned commit. **@wonderdawg, @nskpaun and @Leanderlorenzo should stay on `main` for daily dogfooding** of both products. Everyone else should use a reviewed release branch or the installed release for everyday builds. Use topic branches for development and testing.
+
 VioletOS is a smartphone operating system built on the seL4 microkernel. VioletOS officially supports the Moto G Pure (XT2163DL) and Moto G Play 2024 (XT2413-2, RETUS). It also runs in QEMU on a Mac. All three run directly on seL4. Drivers and services are separate seL4 processes, mostly written in Rust. Apps come in two kinds:
 
 - **System components** (the boot [launcher](apps/launcher/README.md)) are small `no_std` Rust programs that talk to **Runtime**, VioletOS's own app interface.
 - **Open apps** are ordinary Linux ARM programs (Rust `std`, C, Go, or a `#!/bin/python3` script) dropped into `/apps`. The phone ships with [Home](apps/open/home), [Ladybird Browser](apps/open/ladybird/README.md), [Bitchat](apps/open/bitchat/README.md), [Violet Agent](apps/open/agent/README.md), Locomo Music and [Settings](apps/open/settings/README.md), all open apps written in Rust. Apps Violet Agent builds get their own icons on Home after these. The **Open Runtime** runs them unmodified by answering their Linux system calls. See the [Open Runtime](runtime/open/README.md) and its [RFC](docs/open-app-model-rfc.md).
 
-The look is dark layered paper with cream icons pressed into it ([paper.rs](apps/lib/violet/src/paper.rs)). Wi-Fi, Bluetooth, the phone link (Violet Shield and Phone Internet), the clock's city, deleting Agent-built apps and the passcode are all in Settings. The top 32 rows of the screen are the system's: a band no app can draw over says which app is in front, and turns violet with `VIOLET SYSTEM` for the system's permission prompts, passcode keypad and lock screen. Display draws all of these and reads touches first; the Open Runtime, which runs the apps, cannot write or read them ([compositor](system/compositor/README.md)). The power button turns the screen off, which locks the phone when a passcode is set, and turns it on again; holding it offers to power off.
+The look is dark layered paper with cream icons pressed into it ([paper.rs](apps/lib/violet/src/paper.rs)). Wi-Fi, Bluetooth, the phone link (Violet Shield), the clock's city, deleting Agent-built apps and the passcode are all in Settings. The top 32 rows of the screen are the system's: a band no app can draw over says which app is in front, and turns violet with `VIOLET SYSTEM` for the system's permission prompts, passcode keypad and lock screen. Display draws all of these and reads touches first; the Open Runtime, which runs the apps, cannot write or read them ([compositor](system/compositor/README.md)). Press the power button once to wake the phone. With the live voice shortcut enabled, one press starts or stops voice and a quick double press turns the screen off. Otherwise, a single press turns the screen off when voice is idle. Turning the screen off locks the phone if a passcode is set.
 
 **Rust is the preferred language for new VioletOS code**, including services, drivers and application logic.
+
+[Inspect or report a problem](docs/reporting.md) on a phone or Mac.
+
+**Store verification.** To earn Reviewed, build your release with the [Violet Docker builder](docs/store-releases.md#store-verification) and submit it for independent review. Preview and standard publishing work without Docker.
+
+## SDK and runtime policies
+
+Outside developers write open apps. The contract they build against is the **device ABI**: the Linux system calls the [Open Runtime](runtime/open/README.md) answers plus the `/dev/violet` devices, on AArch64. The [`violet` crate](apps/lib/violet) and the Python module are bindings over it. Each surface has its own rule, set by where its code lives: code built into the app may break at a major version, code shipped with the system only grows.
+
+| Surface | Version it carries | Compatibility rule | How developers get it |
+| --- | --- | --- | --- |
+| Device ABI ([runtime/open](runtime/open/README.md)) | The API level, one integer | Only grows. Existing calls, device numbers and layouts do not change, except in a breaking release. | Built into the system |
+| `violet` Rust crate ([apps/lib/violet](apps/lib/violet)) | Semver; each release names the lowest API level it needs | May break at a major version. It is linked statically, so apps already built keep running. | [crates.io](https://crates.io/crates/violet-os-sdk) as `violet-os-sdk`; the library is still `violet` ([how it is published](apps/lib/violet/README.md)) |
+| Python module ([apps/lib/python](apps/lib/python)) | None of its own; it reports the API level | Only grows, like the device ABI: the system image carries it at `/lib/python3.12/violet.py`, so an app cannot pin it. | Ships with the system |
+| Runtime ([runtime/sdk.rs](runtime/sdk.rs), [protocol.rs](runtime/protocol.rs)) | None | No promise. It is the system's private interface between the launcher and Runtime, and changes with the system. | Not offered to outside developers |
+
+**Breaking releases.** Only the project owner calls one. Developers get 90 days' notice before a breaking release ships, and it raises the API level. Nothing else may remove, renumber or change the layout of anything in the device ABI.
+
+**Version numbers.** Three numbers, each with one job, and none stands in for another:
+
+- The **security version** of a package or of the system (`VIOLET_SYSTEM_VERSION`) is a rollback floor ([signatures and versions](system/package-manager/README.md#signatures-and-versions)). Raising it forbids downgrade. It never signals a feature.
+- The **API level** goes up whenever the device ABI grows. Several releases can share one level. An app states the lowest level it runs on, and checks only this number.
+- The **release label** names a release for people. It carries no compatibility meaning.
+
+**Architecture.** The public SDK is AArch64 only. The 32-bit system stays in the tree for the test suites that only it carries, and is not a target for outside apps.
+
+**How the API level works.** It is `API_LEVEL` in [runtime/open/abi.rs](runtime/open/abi.rs), now 1. An app reads it with the line `api` to `/dev/violet/sys` (`violet::api_level()` in Rust, `violet.api_level()` in Python); a system from before API levels gives 0. An app states the lowest level it runs on with a `min-api: N` line in its manifest, and the Open Runtime does not start an app that asks for more than the system has. A Store release states it as `min_api` in its [install descriptor](docs/store-releases.md#apps-that-need-a-newer-system), and the Store does not give a phone a release above its level. The crate names the lowest level it needs as `violet::MIN_API_LEVEL`. [runtime/open/abi.levels](runtime/open/abi.levels) records what each level added, and `make test-unit` fails when the device ABI and that record disagree ([tools/abi_snapshot.py](tools/abi_snapshot.py)): an addition needs a new level, and a change or a removal is refused outside a breaking release. The record covers the constants and layouts of `abi.rs`, the device names, every Linux system call an AArch64 app can make ([runtime/arch/linux.rs](runtime/arch/linux.rs)) and the public commands of `/dev/violet/sys`. Those are the ones `SYS_COMMANDS` in `abi.rs` lists; every other command there is the system's own, for its built-in apps, and may change with the system. The record does not cover what a call or a command does with its arguments.
 
 ## Run it on the Mac
 
@@ -85,7 +114,7 @@ From the bottom up:
 4. **Two app interfaces.** [Runtime](runtime/README.md) gives built-in apps Subscribe, Get and Execute operations over a 14-word IPC message, decides which app is in front, and routes requests to services through worker threads. The [Open Runtime](runtime/open/README.md) gives open apps the Linux ARM system call interface plus `/dev/violet/{screen,events,sys,audio}`, and is itself one of Runtime's clients.
 5. **Apps.** Built-in apps draw into a private 240 × 400 surface that Display scales to the screen. Open apps `mmap` a full 720 × 1600 buffer; the Open Runtime copies what they present into its own surface and Display composes it.
 
-USB Diagnostics runs only on the handset and serves developer tools on a connected Mac. The [iPhone companion](companion/ios/README.md) relays the handset's traffic over cellular data (Phone Internet).
+USB Diagnostics runs only on the handset and serves developer tools on a connected Mac.
 
 **The voice agent.** [Agent](apps/open/agent/README.md) on the phone pairs with [Violet Agent for macOS](companion/mac/README.md) by a one-time QR code and then meets it through the [Chariot relay](tools/chariot-relay/README.md) at `relay.chariots.sh` from any network, encrypted end to end ([protocol](docs/agent-protocol.md)). Violet's Mac voice server ([companion/mac/voice](companion/mac/voice)) runs local speech detection, streaming ASR, and Phonon TTS on MLX, paired with Local Inkling 2 Mini by default, optional ChatGPT Codex CLI (with journal and background tasks), or the external Bro (`pixel-voice`) backend. Ask for an app ("Make me a simple scorekeeper") and Violet builds and installs it on the phone, where it stays. Apps can be Rust or Python ("make it in Python"), and Violet keeps listening when you leave the Agent app and keeps talking with you while an app builds.
 
@@ -100,7 +129,7 @@ Each component is a package in the [catalog](image/catalog/components.json); its
 | 4 | [Touch](services/touch/README.md) | Novatek touch controller over SPI. |
 | 5 | [Display](services/display/README.md) | The [compositor](system/compositor/README.md) and the trusted UI: the only process that maps scanout. Composes built-in apps' surfaces and the Open Runtime's (below the band, never under system UI), with damage tracking and a measured frame budget; draws the band, the lock screen, the passcode pad and the prompts, routes every touch, and checks the passcode with Storage. |
 | 6 | [Storage](services/storage/README.md) | Checkpoints, per-app files and the package catalog on disk (virtio in QEMU, eMMC on the handset). |
-| 7 | [Radio](services/radio/README.md) | Wi-Fi: scan, WPA2, WPA3 and 802.1X, DHCP, DNS, TCP and TLS; hosts the Phone Internet network; serves open apps' TCP sockets and, on the Moto G Pure, the Bluetooth controller's HCI. |
+| 7 | [Radio](services/radio/README.md) | Wi-Fi: scan, WPA2, WPA3 and 802.1X, DHCP, DNS, TCP and TLS; serves open apps' TCP sockets and, on the Moto G Pure, the Bluetooth controller's HCI. |
 | 8 | [Power](services/power/README.md) | Battery, the power key, sleep and shutdown, wake locks, the thermal and frequency governors (on the handset: the CPU's clock and supply by the load, throttled by the battery's temperature); brokers the PMIC for Audio and Camera. |
 | 9 | [Package manager](system/package-manager/README.md) | Installs, removes and rolls back components. Always loaded from the factory image. |
 | 15–20 | Runtime workers | Runtime's per-service request threads. |
@@ -124,9 +153,8 @@ Radio carries the Bluetooth controller's HCI on the Moto G Pure, since the contr
 | Touch and display | Mouse clicks become touch reports | Novatek touch on either DJN panel | Chipone ICNL9916C touch, 720 × 1600 display |
 | Storage | Virtual disks | eMMC volume inside boot B; app data survives reboot | Dedicated install: 10 GB for apps, remaining userdata for encrypted files; 500 MiB dual boot |
 | Wi-Fi | Virtual access points, open and WPA2; HTTPS through the Mac | Scan, choose and type the password in Settings › Wi-Fi (WPA2-Personal; WPA3-Personal and Enterprise are host-tested only, never tried on a real access point), or provision over USB; HTTPS UUID | WPA2-Personal in Settings. Saved profile, scan and DHCP verified on the handset. |
-| Phone Internet | — | Hosts a Wi-Fi network for the iPhone relay; traffic leaves over cellular | Unverified |
 | Audio | Mac speakers and microphone | Speaker, headphones, jack, Volume Down and microphone (Volume Up not yet) | RAM fixture |
-| Bluetooth LE | No radio | With Wi-Fi joined or Phone Internet hosted, Settings and apps can use the [Bluetooth host](services/bluetooth/README.md). Earlier handset tests covered Mac pairing, encrypted GATT reads, a retained bond across restart and [bitchat](apps/open/bitchat/README.md) over raw HCI. Keyboards and mice have host tests only. | The controller has [a UART of its own](targets/moto-g-play-2024/README.md#bluetooth) and needs no Wi-Fi. On the handset it starts, finds nearby devices, powers off when idle and starts again. LE pairing is not yet tried |
+| Bluetooth LE | No radio | With Wi-Fi joined, Settings and apps can use the [Bluetooth host](services/bluetooth/README.md). Earlier handset tests covered Mac pairing, encrypted GATT reads, a retained bond across restart and [bitchat](apps/open/bitchat/README.md) over raw HCI. Keyboards and mice have host tests only. | The controller has [a UART of its own](targets/moto-g-play-2024/README.md#bluetooth) and needs no Wi-Fi. On the handset it starts, finds nearby devices, powers off when idle and starts again. LE pairing is not yet tried |
 | Bluetooth headphones (AArch64) | [Opt-in virtual controller and stereo sink](services/bluetooth/README.md#qemu-stereo-sink) with SBC capture and AVRCP controls | Dual-mode controller and BR/EDR inquiry observed. Pairing and A2DP playback with physical headphones remain unverified. | Beats Studio Pro paired, reconnected after a restart and took a steady A2DP stream from Music for 30 seconds. Long playback, range and headset buttons remain untested. |
 | Camera | A synthetic sensor (colour bars) | Rear Hi-1336 at 1280 × 720, 30 frames per second (the service; no app ships for it now) | RAM fixture |
 | Open apps | Rust, C, Go and Python, with screen, touch, audio and TCP | Rust, C, Go and Python; PCM audio; TCP over Wi-Fi | Home and Settings verified on the handset |
@@ -142,7 +170,7 @@ apps/                 Built-in apps (no_std Rust) and open apps
   open/               the phone's apps for /apps: home, settings, ladybird, bitchat, agent, music
   lib/violet/         the open apps' shared Rust crate: devices, drawing, the paper look and icons, text, HTTPS
   examples/           Sketches from the open app model RFC
-runtime/              Runtime: protocol.rs (wire format and keys), process.rs, lanes.rs (workers), sdk.rs (app side)
+runtime/              Runtime: protocol.rs (wire format and keys), process.rs, lanes.rs (workers), sdk.rs (the launcher's side; private)
   open/               Open Runtime: syscalls, devices, sockets, file system, memory pool
   arch/               What differs between AArch32 and AArch64 (the qemu64 bootstrap task and the Open Runtime's AArch64 calls)
 services/             One folder per service: touch, display, storage, radio, power, audio, camera, usb-diagnostics, net (the network bridge), files (the file bridge)
@@ -164,9 +192,8 @@ targets/
   mac-simulator/      The native SDL simulator
 tests/integration/    Host integration tests: the shipped sources joined by in-memory fakes of the kernel and hardware
 tools/                Build and run on the Mac: run.py, the emulator viewer, image builders, network and USB helpers
-companion/ios/        Violet Relay, the iPhone app for Phone Internet
 companion/mac/        Violet Agent, the Mac half of the voice agent
-docs/                 Architecture slides, the open app model RFC and the relay plan
+docs/                 Architecture slides, the open app model RFC and design notes
 spikes/               Earlier experiments and the handset bring-up log
 src/, include/        The native simulator's UI, the bitmap font and shared headers
 ```
@@ -311,7 +338,6 @@ Useful tools on the Mac:
 
 - `build/moto-debug` prints a status snapshot; `build/moto-package` stages packages, reboots, plays sounds, reads the Open Runtime's log and starts open apps. See [USB Diagnostics](services/usb-diagnostics/README.md). Apart from the snapshot and a restart these need **Settings › USB access** on the phone; a refusal says so.
 - `services/usb-diagnostics/host/moto-wifi-profile` provisions a WPA2 network for the current boot (it asks for the password privately), then `build/moto-package join-wifi` joins it and fetches a UUID over HTTPS.
-- `services/usb-diagnostics/host/moto-relay` hosts the Phone Internet network for [Violet Relay](companion/ios/README.md) on an iPhone.
 
 The [handset README](targets/moto-g-pure/README.md) records the bring-up and each validation. The [handset bring-up log](spikes/sel4-ellis/) covers the first trials, and the [original architecture deck](docs/VioletOS-architecture.pdf) the earlier Linux prototype.
 
@@ -336,7 +362,7 @@ The older suites (`test-open`, `test-audio`, `test-memory`, `test-wifi-app`, `te
 
 ## Continuous integration
 
-[GitHub Actions](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/ci.yml) runs on pull requests, pushes to `main` and branch pushes in forks. Linux builds the 32-bit image and runs 19 core host groups. macOS runs nine companion groups and boots AArch64 once to open Settings from Home and check the touch and watchdog fixtures.
+[GitHub Actions](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/ci.yml) runs on pull requests, pushes to `main` and branch pushes in forks. Linux builds the 32-bit image and runs 20 core host groups including the [daily release](docs/daily-releases.md) checks. macOS runs nine companion groups and boots AArch64 once to open Settings from Home and check the touch and watchdog fixtures. Each run starts from the build results of the last run on `main`.
 
 The presubmit list is fixed. The job log lists selected groups. Build prerequisites count separately in the final summary.
 
@@ -354,12 +380,12 @@ Made by others with VioletOS, and not run by the VioletOS project. To add yours,
 - [Indigo](https://github.com/Sami-Gor/indigo): an end-to-end-encrypted Matrix client split across `indigo-core` (no `Cap::Net`) and `indigo-net` (`caps: net`) over IPC with a minimal `indigo-ui` framebuffer view (fixture-driven, emulator-verified). QEMU AArch64 verified; Stage 3 device execution, full 3C/3D handset checks, and the Fogona / Moto G Pure handset gates remain open.
 - [FlowerPod](https://github.com/JSuttHoops/FlowerPod) by [@JSuttHoops](https://github.com/JSuttHoops) — A native Rust podcast player for VioletOS with podcast discovery, RSS subscriptions, offline listening, customizable download quality, chapters and synchronized transcripts. Available through Violet Store. Tested in the ARM64 emulator, with handset verification pending.
 - [UltraViolet](https://github.com/JSuttHoops/UltraViolet) by [@JSuttHoops](https://github.com/JSuttHoops) — A retro-inspired camera with customizable film presets and a built-in photo library. Save a film version and an unprocessed JPEG from the same shot. Available through Violet Store. Tested in the ARM64 emulator. Handset testing and feedback welcome.
+- [VioletSky](https://github.com/JSuttHoops/VioletSky) by [@JSuttHoops](https://github.com/JSuttHoops) — A native Bluesky client for VioletOS. Read your feeds, write posts and watch videos inline with your existing account. Available through Violet Store. Tested in the ARM64 emulator. Handset feedback welcome.
 
 ## Design documents
 
 - [Developing on your Violet](docs/developing-on-your-violet.md): official release vs. local dev builds, key pinning (Key ID 1 vs. Key ID 2), A/B OTA channels, and returning to production OTAs.
 - [Open app model RFC](docs/open-app-model-rfc.md), with its implementation status.
-- [Cellular relay plan](docs/cellular-relay-plan.md) for Phone Internet.
 - [Cellular](docs/cellular.md), [Biometrics](docs/biometrics.md) and [GPU, video and the display engine](docs/gpu-video.md): what the device has, what VioletOS drives of it, and why the rest is not done.
 - [Shield data](docs/shield-data.md) and [Shield pairing](docs/shield-pairing.md): collecting real traces, and enrolling a companion's key.
 - [Verified boot](docs/verified-boot.md): what the loader checks on QEMU, and why the handset stays unlocked and unverified.

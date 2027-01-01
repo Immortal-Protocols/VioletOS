@@ -31,6 +31,7 @@ if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 import violet_build_cas as cas
 import violet_toolchain as tc
+import violet_symbols as symbols
 LIMIT = 0x06000000
 TARGET = "armv7-unknown-linux-musleabihf"
 
@@ -114,6 +115,8 @@ def pie():
 
 def _cargo_dev_profile_env(env):
     """In non-release builds, allow faster thin-LTO / multi-CGU codegen while preserving VIOLET_RELEASE=1 parity."""
+    if symbols.enabled():
+        env.update(CARGO_PROFILE_RELEASE_STRIP="none", CARGO_PROFILE_RELEASE_DEBUG="line-tables-only")
     if env.get("VIOLET_RELEASE") != "1" and env.get("VIOLET_RELEASE_PARITY") != "1":
         env.setdefault("CARGO_PROFILE_RELEASE_LTO", "thin")
         env.setdefault("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "4")
@@ -205,7 +208,7 @@ def build_rust(source, out, arch="aarch32"):
     rustc_sys = cas.rust_sysroot(rustc)
     seal = relro_seal(arch=arch) if pie() else None
     cmd = [
-        rustc, "--edition=2021", "-O", "-C", "strip=symbols", "--target", a["target"], *a["cpu"],
+        rustc, "--edition=2021", "-O", "-C", "debuginfo=line-tables-only" if symbols.enabled() else "strip=symbols", "--target", a["target"], *a["cpu"],
         *pie_flags(rustc, seal=seal, arch=arch), *cas.rust_remap_flags(ROOT, out.parent, sysroot=rustc_sys),
         "-C", f"linker={lld}", "-C", "linker-flavor=ld.lld",
     ]
@@ -316,8 +319,14 @@ def speaker_aec_enabled(arch, board, skip=()):
 # of its pace. For speed it is 4 MB more: too much for the slot of the 32-bit system.
 QUICK = ("agent", "settings", "store", "myviolet", "missions", "arcade", "music", "recorder", "notes")
 
+# The apps workspace builds these crates at -O3. On Pure use -Os, retaining
+# vectorization. Leave the speech and matrix kernels at their normal speed.
+PURE_SIZE = ("violet", "home", "topedge", "hypernova", "moonlander", "meld", "chess", "community", "violet3d")
 
-def build_cargo(work, arch="aarch32", board=None, skip=()):
+
+def build_cargo(work, arch="aarch32", board=None, skip=(), *, compact=False):
+    from agent_support import configure
+    configure(os.environ, arch, board, skip)
     cargo, env = cargo_build_env(arch)
     TARGET = ARCHES[arch]["target"]
     skip = set(skip) | {n for n in os.environ.get("VIOLET_OPEN_SKIP", "").split(",") if n}
@@ -327,9 +336,24 @@ def build_cargo(work, arch="aarch32", board=None, skip=()):
     features = ["violet/image-fonts"]
     if speaker_aec_enabled(arch, board, skip):
         features.append("agent/speaker-aec")
-    quick = arch == "aarch64" and board != "pure"
-    speed = [arg for name in QUICK if quick for arg in ("--config", f"profile.release.package.{name}.opt-level=3")]
-    subprocess.run([cargo, "build", *speed, "--release", "--target", TARGET, "--features", ",".join(features), *chosen], cwd=ROOT / "apps", env=env, check=True)
+    from agent_support import enabled
+    if enabled(arch, board, skip):
+        features.append("agent/phone-live")
+    profile = []
+    if compact:
+        # Compile shared crates once. Per-executable LTO makes duplicate
+        # code less alike and the compressed archive considerably larger.
+        env.update(CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1")
+        profile = [arg for name in PURE_SIZE for arg in ("--config", f'profile.release.package.{name}.opt-level="s"')]
+    elif arch == "aarch64" and board != "pure":
+        profile = [arg for name in QUICK for arg in ("--config", f"profile.release.package.{name}.opt-level=3")]
+    if not symbols.enabled():
+        # Cargo strips only the debug info of a package with settings of its own
+        # (rust-lang/cargo, `strip = true` in [profile.release]): each such app
+        # took its symbol table to the phone, up to a sixth of it. Say it for each.
+        profile += [arg for folder in members if folder.name not in skip and (folder / "src/main.rs").is_file()
+                    for arg in ("--config", f'profile.release.package.{cargo_package(folder)}.strip="symbols"')]
+    subprocess.run([cargo, "build", *profile, "--release", "--target", TARGET, "--features", ",".join(features), *chosen], cwd=ROOT / "apps", env=env, check=True)
     return ROOT / "build/open-cargo" / TARGET / "release"
 
 
@@ -363,7 +387,7 @@ def ladybird_toolchain(version, TARGET=TARGET):
                      f"rustup toolchain install {version} --target {TARGET}")
 
 
-def build_ladybird(folder, arch="aarch32"):
+def build_ladybird(folder, arch="aarch32", *, compact=False):
     """The Ladybird browser: its own Cargo workspace on Ladybird's Rust HTML
     parser, fetched at a pinned commit, built with Ladybird's Rust version."""
     import shutil
@@ -421,8 +445,18 @@ def build_ladybird(folder, arch="aarch32"):
         if sdk and not env.get("SDKROOT"):
             env["SDKROOT"] = str(sdk)
     _cargo_dev_profile_env(env)
+    if compact:
+        # Its separate workspace defaults to -O3. Like the other apps,
+        # Ladybird aborts on panic and needs no unwind tables.
+        env.update(CARGO_PROFILE_RELEASE_OPT_LEVEL="z", CARGO_PROFILE_RELEASE_LTO="true",
+                   CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1")
     build = ["rustc", "--release", "--locked", "--target", TARGET, "--bin", "ladybird", "--", *map(str, pie_flags(rustc, seal=seal, arch=arch))] if pie() \
         else ["build", "--release", "--locked", "--target", TARGET]
+    if arch == "aarch64" and pie():
+        build.extend(["-C", f"link-arg=-T{ROOT / 'tools/no-unwind.ld'}"])
+        # Its pointers' relocations, a bit each. Ladybird's Rust brings musl 1.2.5,
+        # whose start code reads them; that of the other apps' Rust (1.2.3) does not.
+        build.extend(["-C", "link-arg=--pack-dyn-relocs=relr"])
     subprocess.run([cargo, *build], cwd=folder, env=env, check=True)
     return ROOT / "build/ladybird-cargo" / TARGET / "release/ladybird"
 
@@ -437,7 +471,7 @@ def build_go(folder, out, arch="aarch32"):
                GOCACHE=str(out.parent / "go-cache"), GOPATH=str(out.parent / "go-path"), GOFLAGS="-trimpath")
     if not (folder / "go.mod").exists():
         env["GO111MODULE"] = "off"
-    subprocess.run([go, "build", "-ldflags=-s -w", "-o", out.resolve(), "."], cwd=folder, env=env, check=True)
+    subprocess.run([go, "build", *(["-ldflags=-compressdwarf=false"] if symbols.enabled() else ["-ldflags=-s -w"]), "-o", out.resolve(), "."], cwd=folder, env=env, check=True)
 
 
 def c_toolchain(arch="aarch32"):
@@ -468,6 +502,8 @@ def c_toolchain(arch="aarch32"):
         link = ["-static-pie", "-Wl,-z,text", "-Wl,-z,relro", "-fuse-ld=lld", "-nostdlib", str(sysroot / "lib/rcrt1.o"),
                 str(sysroot / "lib/crti.o"), str(relro_seal(arch=arch))]
     tail = [f"-L{sysroot / 'lib'}", "-lc", str(builtins), str(sysroot / "lib/crtn.o")]
+    if symbols.enabled():
+        flags.append("-gline-tables-only")
     return clang, flags, link, tail
 
 
@@ -714,8 +750,8 @@ def root_certificates():
 MANIFEST = "manifest.txt"
 CAPS = ("net", "audio-out", "mic", "bluetooth", "camera", "hci", "wifi-admin", "system", "install-apps", "biometrics", "location", "llm", "usb-serial", "phone-data")
 SHARE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,22}")
-SERVE = ("apps", "lan")
-WHY = 96
+SERVE = ("apps", "lan", "ladybird")
+WHY = 160  # system/compositor/trusted.rs, five 32-byte SCREEN_PROMPT_WHY chunks
 
 
 def read_manifest(text, where, others=()):
@@ -728,14 +764,22 @@ def read_manifest(text, where, others=()):
             continue
         key, sep, rest = line.partition(":")
         words = rest.replace(",", " ").split()
+        if sep and key.strip() == "min-api":
+            level = rest.strip()
+            if not re.fullmatch(r"[0-9]{1,10}", level) or int(level) > 0xffffffff:
+                raise SystemExit(f"{where}:{n}: min-api must be an unsigned 32-bit API level")
+            if any(item.startswith("min-api:") for item in out):
+                raise SystemExit(f"{where}:{n}: duplicate min-api")
+            out.append(f"min-api: {int(level)}")
+            continue
         if not sep or key.strip() not in ("caps", "data", "tmp", "serve", "why"):
-            raise SystemExit(f"{where}:{n}: expected 'caps: ...', 'data: ...', 'tmp: ...', 'serve: ...' or 'why: ...'")
+            raise SystemExit(f"{where}:{n}: expected 'caps: ...', 'data: ...', 'tmp: ...', 'serve: ...', 'min-api: N' or 'why: ...'")
         if key.strip() == "why":
             # as written (its commas too): what Display's prompt type has, ASCII, ’ and ·
             why = " ".join(rest.split())
             bad = sorted({c for c in why if not (" " <= c <= "~" or c in "\u2019\u00b7")})
             if not why or bad or len(why) > WHY:
-                raise SystemExit(f"{where}:{n}: why: is one sentence of at most {WHY} characters in ASCII, ’ and · (got {bad or len(why)})")
+                raise SystemExit(f"{where}:{n}: why: must contain 1 to {WHY} characters in ASCII, ’ and · (got {bad or len(why)})")
             out.append(f"why: {why}")
             continue
         if key.strip() == "serve":
@@ -839,7 +883,7 @@ def refresh_python_api(files):
     """The cached interpreter can predate the SDK used by the Mac app builder."""
     if "bin/python3" not in files:
         return
-    for module in ("violet", "violet_gpu"):
+    for module in ("violet", "violet_gpu", "violet_list"):
         files[f"lib/python3.12/{module}.py"] = ((ROOT / f"apps/lib/python/{module}.py").read_bytes(), 0o100644)
         for name in list(files):
             if name.startswith(f"lib/python3.12/__pycache__/{module}.") and name.endswith(".pyc"):
@@ -857,15 +901,94 @@ def include_python_bytecode(files, python_root):
         files["lib/python312.zip"] = (stdlib_zip(python_root, preview=True), 0o100644)
 
 
+def uses_vlz1(compress, arch, board):
+    return compress and board == "pure" and arch == "aarch64"
+
+
+def encode_archive(blob, compress, arch, board):
+    """Encode the release-checked CPIO for the selected boot path."""
+    if len(blob) > LIMIT:
+        raise SystemExit(f"open apps image is {len(blob)} bytes; the window holds {LIMIT}")
+    if uses_vlz1(compress, arch, board):
+        import pure_initfs
+        try:
+            return pure_initfs.pack(blob)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+    if compress:
+        import gzip, struct
+        try:
+            from zopfli.gzip import compress as pack_gzip
+            # Firmware and the catalog share the space below the stock device tree.
+            # Keep the existing gzip wire format and spend the extra work on the host.
+            packed = pack_gzip(bytes(blob), numiterations=2)
+        except ModuleNotFoundError:
+            packed = gzip.compress(bytes(blob), compresslevel=9, mtime=0)
+        blob = b"VGZ1" + struct.pack("<I", len(packed)) + packed
+    return bytes(blob)
+
+
+def reserve_compressed_initfs(blob, headroom_mib=0):
+    """Optional factory room for bounded, in-place embedded initfs rebuilds.
+
+    VGZ1 readers use their recorded gzip length; zero tail bytes are ignored.
+    The default is byte-identical. Fresh apps, image trust and code policy are
+    unchanged. This is an opt-in build layout, not an updater bypass.
+    """
+    if headroom_mib not in (0, 1, 2, 4):
+        raise ValueError("VIOLET_INITFS_HEADROOM_MIB must be0,1,2 or4")
+    if not headroom_mib:
+        return bytes(blob)
+    import struct
+    if len(blob)<8 or blob[:4]!=b"VGZ1" or struct.unpack_from("<I",blob,4)[0]+8!=len(blob):
+        raise ValueError("initfs headroom requires a freshly compressed VGZ1 archive")
+    mib=1024*1024
+    capacity=((len(blob)+mib-1)//mib+headroom_mib)*mib
+    if capacity>32*mib:
+        raise ValueError("reserved initfs exceeds the32MiB OS input span")
+    return bytes(blob)+bytes(capacity-len(blob))
+
+
+def stamp_source(files, pin):
+    # Bake OS git commit SHA for Phone Twin base_commit identification (zero Rust rebuild cost).
+    base_commit = os.environ.get("VIOLET_BASE_COMMIT", "").strip()
+    if not base_commit:
+        try:
+            r = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                base_commit = r.stdout.strip()
+        except Exception:
+            base_commit = ""
+    if pin:
+        import daily_release
+        daily_release.verify_artifact(daily_release.check(ROOT), pin, base_commit)
+        files["etc/violet-release"] = (f"{pin}\n".encode(), 0o100444)
+    if base_commit:
+        files["etc/violet-commit"] = (f"{base_commit}\n".encode(), 0o100444)
+
+
+def add_voice_extras(files):
+    # Keep the sealed Zoey package identical across OS upgrades and rollbacks.
+    for name in ("bryony.safetensors", "easton.safetensors", "spencer.safetensors", "NOTICE.txt"):
+        files[f"etc/voice-extras/{name}"] = ((ROOT / "image/voice-extras" / name).read_bytes(), 0o100444)
+    files["etc/voice-extras/LICENSE-APACHE.txt"] = (
+        (ROOT / "image/phone-voice-licenses/LICENSE-APACHE.txt").read_bytes(), 0o100444)
+
+
 def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=False, board=None):
-    """compress=True writes "VGZ1", the gzip length, then the gzip of the
-    archive (the handset carries it compressed in its boot image's ramdisk).
+    """compress=True writes a VLZ1 ramdisk on AArch64 Pure and VGZ1 elsewhere.
     `arch` is the programs' architecture: VIOLET_ARCH (aarch64) unless given.
     `board` ("play" or "pure", else VIOLET_WHATS_NEW_BOARD) is the handset whose features of
     "What's new" are packed; without one the notes are packed whole (QEMU)."""
     arch = arch_of(arch)
     sys.path.insert(0, str(ROOT / "tools"))
     import build_python
+    compact = uses_vlz1(compress, arch, board)
+    # Preview also ships this builder without the release operator tools.
+    pin = None
+    if "VIOLET_RELEASE_SOURCE" in os.environ:
+        import daily_release
+        pin = daily_release.check(ROOT)
     out = Path(out)
     work = out.parent / "initfs-build"
     work.mkdir(parents=True, exist_ok=True)
@@ -875,6 +998,15 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     folders = [ROOT / "apps/open"] + [Path(d) for d in os.environ.get("VIOLET_OPEN_EXTRA_APPS", "").split(":") if d]
     skip = set(skip) | {n for n in os.environ.get("VIOLET_OPEN_SKIP", "").split(",") if n}
     apps = sorted((a for d in folders for a in d.iterdir()), key=lambda a: a.name)
+    from agent_support import configure
+    support = configure(os.environ, arch, board, skip)
+    if support:
+        add_voice_extras(files)
+        support_bytes = json.dumps(support, sort_keys=True).encode()
+        files["etc/agent-support.json"] = (support_bytes, 0o100444)
+        (out.parent / "agent-support.json").write_bytes(support_bytes)
+
+
     fonts = ROOT / "apps/lib/violet/fonts"
     # each font with the outlines no system text reaches emptied (tools/font_trim.py): every
     # application parses the outlines of the fonts it draws with when it starts
@@ -933,10 +1065,10 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                             "--manifest-path", str(app / "Cargo.toml"), "--bin", "wireguard",
                             "--features", "violet/image-fonts"], cwd=app, env=env, check=True)
             binary = Path(env["CARGO_TARGET_DIR"]) / target / "release" / "wireguard"
-            return ("bin", app.name, binary.read_bytes(), False)
+            return ("bin", app.name, symbols.app_image(binary, arch), False)
         if app.name == "ladybird":
             try:
-                return ("bin", app.name, build_ladybird(app, arch).read_bytes(), False)
+                return ("bin", app.name, symbols.app_image(build_ladybird(app, arch, compact=compact), arch), False)
             except (SystemExit, subprocess.CalledProcessError) as e:
                 if release_strict:
                     raise
@@ -951,7 +1083,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                     raise
                 print(f"skipping {app.name}: {e}", file=sys.stderr)
                 return None
-            return ("bin", app.name, binary.read_bytes(), elf_check.fixed_test_program(ROOT, app))
+            return ("bin", app.name, symbols.app_image(binary, arch), elf_check.fixed_test_program(ROOT, app))
         if (app / "main.c").exists():
             binary = work / app.name
             try:
@@ -961,7 +1093,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                     raise
                 print(f"skipping {app.name}: {e}", file=sys.stderr)
                 return None
-            return ("bin", app.name, binary.read_bytes(), False)
+            return ("bin", app.name, symbols.app_image(binary, arch), False)
         if (app / "main.rs").exists():
             binary = work / app.name
             try:
@@ -971,7 +1103,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                     raise
                 print(f"skipping {app.name}: {e}", file=sys.stderr)
                 return None
-            return ("bin", app.name, binary.read_bytes(), False)
+            return ("bin", app.name, symbols.app_image(binary, arch), False)
         if (app / "Cargo.toml").exists():
             return ("cargo", app, None, False)
         tree = []
@@ -984,7 +1116,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
         certs_fut = pool.submit(root_certificates)
         font_futs = [pool.submit(_load_asset, asset) for asset in font_assets]
-        cargo_fut = pool.submit(build_cargo, work, arch, board, skip) if need_cargo else None
+        cargo_fut = pool.submit(build_cargo, work, arch, board, skip, compact=compact) if need_cargo else None
         app_futs = [(app, pool.submit(_build_one, app)) for app in active_apps if not (app / "Cargo.toml").exists() or app.name in standalone]
 
         for ff in font_futs:
@@ -995,6 +1127,10 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         # (8 Dec) the marker pictures, flattened (tools/import_faceplate.py marks): read at start, as the fonts
         for asset in sorted((ROOT / "apps/lib/violet/marks").glob("*.bin")):
             files[f"etc/marks/{asset.name}"] = (asset.read_bytes(), 0o100444)
+        # the apps' pictures, for the store and for My Violet (apps/lib/violet/src/shop/pics.rs `look`)
+        if any(a.name in ("store", "myviolet") for a in active_apps):
+            for asset in sorted((ROOT / "apps/open/store/looks").glob("*.png")):
+                files[f"etc/looks/{asset.name}"] = (asset.read_bytes(), 0o100444)
         files["etc/words/words.bin"] = ((ROOT / "apps/lib/violet/words/words.bin").read_bytes(), 0o100444)
 
         fixed_ok = set()
@@ -1022,7 +1158,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             if cargo_out:
                 for app in active_apps:
                     if app.name not in standalone and (app / "Cargo.toml").exists():
-                        files[f"apps/{app.name}"] = ((cargo_out / cargo_package(app)).read_bytes(), 0o100755)
+                        files[f"apps/{app.name}"] = (symbols.app_image(cargo_out / cargo_package(app), arch), 0o100755)
     if board == "play" and (meter := os.environ.get("VIOLET_METER_DIR")):
         cargo, env = cargo_build_env(arch)
         target = ARCHES[arch]["target"]
@@ -1030,7 +1166,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                         "--manifest-path", str(Path(meter).resolve() / "Cargo.toml"),
                         "--features", "violet/image-fonts"], env=env, check=True)
         binary = Path(env["CARGO_TARGET_DIR"]) / target / "release" / "meter"
-        files["apps/meter"] = (binary.read_bytes(), 0o100755)
+        files["apps/meter"] = (symbols.app_image(binary, arch), 0o100755)
         files["etc/cell-meter"] = (b"1", 0o100444)
     # Ship the handoff's offline region by default: Lastbook's own map set, the centre of
     # Berlin (Faceplate round 23). A regional Lastbook import can replace it without changing
@@ -1055,17 +1191,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     files["etc/hosts"] = (b"127.0.0.1 localhost\n", 0o100644)
     files["etc/nsswitch.conf"] = (b"hosts: files dns\n", 0o100644)
     files["etc/ssl/certs/ca-certificates.crt"] = (certs_fut.result(), 0o100644)
-    # Bake OS git commit SHA for Phone Twin base_commit identification (zero Rust rebuild cost).
-    base_commit = os.environ.get("VIOLET_BASE_COMMIT", "").strip()
-    if not base_commit:
-        try:
-            r = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
-            if r.returncode == 0 and r.stdout.strip():
-                base_commit = r.stdout.strip()
-        except Exception:
-            base_commit = ""
-    if base_commit:
-        files["etc/violet-commit"] = (f"{base_commit}\n".encode(), 0o100444)
+    stamp_source(files, pin)
     # Optional "What's new" release notes for Home (never fails a build if absent). A handset's
     # image has only its board's features: the phone itself cannot tell which handset it is.
     wn_override = os.environ.get("VIOLET_WHATS_NEW_FILE", "").strip()
@@ -1111,12 +1237,14 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             files["lib/python3.12/violet_font.bin"] = (font(), 0o100644)
     if bundle_python and python:
         from build_python_package import runtime_files
-        target = build_python.TARGETS[arch]
+        target = build_python.target(arch, compact=compact)
         binary = target.pyroot / "bin/python3"
         if (not build_python.runtime_current(target) or not build_python.has_https(binary)
                 or build_python.stale(binary, not allow_fixed)):
             build_python.build_python(target)
-        files.update(runtime_files(arch))
+        # VLZ1 can share matches across Python modules if zipimport reads
+        # stored members. Other images and the downloadable package use deflate.
+        files.update(runtime_files(arch, compact=compact))
     # musl's dynamic loader, for dynamically linked programs (make test-abi).
     if os.environ.get("VIOLET_OPEN_LDSO") == "1":
         files[ARCHES[arch]["loader"]] = (stripped(musl_loader(arch)), 0o100755)
@@ -1137,23 +1265,27 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     for name, (data, mode) in sorted(files.items()):
         blob += entry(name, data, mode)
     blob += entry("TRAILER!!!", b"", 0)
-    if len(blob) > LIMIT:
-        raise SystemExit(f"open apps image is {len(blob)} bytes; the window holds {LIMIT}")
-    if compress:
-        import gzip, struct
-        try:
-            from zopfli.gzip import compress as pack_gzip
-            # Firmware and the catalog share the space below the stock device tree.
-            # Keep the existing gzip wire format and spend the extra work on the host.
-            packed = pack_gzip(bytes(blob), numiterations=2)
-        except ModuleNotFoundError:
-            packed = gzip.compress(bytes(blob), compresslevel=9, mtime=0)
-        blob = b"VGZ1" + struct.pack("<I", len(packed)) + packed
-    out_bytes = bytes(blob)
+    blob = encode_archive(blob, compress, arch, board)
+    raw_headroom=os.environ.get("VIOLET_INITFS_HEADROOM_MIB", "0")
+    if raw_headroom not in ("0", "1", "2", "4"):
+        raise SystemExit("VIOLET_INITFS_HEADROOM_MIB must be0,1,2 or4")
+    try:
+        out_bytes=reserve_compressed_initfs(blob,int(raw_headroom))
+    except ValueError as e:
+        raise SystemExit(str(e))
     if not out.is_file() or out.read_bytes() != out_bytes:
         tmp_out = out.with_name(f".{out.name}.{os.getpid()}.tmp")
         tmp_out.write_bytes(out_bytes)
         os.replace(tmp_out, out)
+    if symbols.enabled():
+        index = {"sha256": hashlib.sha256(out_bytes).hexdigest(),
+                 "apps": {name: "app-" + hashlib.sha256(data).hexdigest()
+                          for name, (data, _) in files.items()
+                          if name.startswith("apps/") and data.startswith(b"\x7fELF")}}
+        for name, (data, _) in files.items():
+            if name.startswith("apps/") and name.endswith("/main.py"):
+                index["apps"][name] = symbols.python_source(data, root=symbols.archive_root())
+        out.with_name(out.name + ".symbols.json").write_text(json.dumps(index, sort_keys=True))
     print(f"open apps image: {len(files)} files, {len(out_bytes)} bytes -> {out}")
 
 

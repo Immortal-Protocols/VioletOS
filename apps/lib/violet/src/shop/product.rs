@@ -36,6 +36,8 @@ pub enum Act {
     /// On the page of its versions: a row, by its place, which opens or closes; and the key in it.
     Row(u8),
     Take(u8),
+    /// Change the selected release or future update preference.
+    ReleaseChoice,
 }
 
 /// What leads to the versions: how often it was fetched, how many there are, and the row that says which one it is.

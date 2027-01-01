@@ -75,6 +75,22 @@ unsafe fn sel4(call: isize, cptr: usize, info: usize) -> usize {
     badge
 }
 
+/// statfs() or fstatfs(): the blocks in all and those the app may use.
+fn room(path: &std::ffi::CStr, fd: Option<i32>) -> (u64, u64) {
+    extern "C" {
+        fn statfs(path: *const core::ffi::c_char, buf: *mut u64) -> i32;
+        fn fstatfs(fd: i32, buf: *mut u64) -> i32;
+    }
+    // struct statfs, 120 bytes: f_type, f_bsize, f_blocks, f_bfree, f_bavail.
+    let mut s = [0u64; 16];
+    let r = match fd {
+        Some(fd) => unsafe { fstatfs(fd, s.as_mut_ptr()) },
+        None => unsafe { statfs(path.as_ptr(), s.as_mut_ptr()) },
+    };
+    assert_eq!((r, s[1]), (0, 4096));
+    (s[2], s[4])
+}
+
 /// Exercise the real Linux dispatch, including the bridge's 56 KiB windows.
 fn file_progress() -> std::io::Result<()> {
     use std::fs::{self, File, OpenOptions};
@@ -111,6 +127,10 @@ fn file_progress() -> std::io::Result<()> {
     assert_eq!(f.stream_position()?, 0);
     let mut last = [0];
     assert_eq!(f.read_at(&mut last, limit)?, 1);
+    // statfs says what the app may still store, by a path and by a file.
+    let (total, before) = room(c"/data", None);
+    assert!(before > 0 && before < total, "{before} of {total} blocks");
+    assert_eq!(room(c"", Some(f.as_raw_fd())), (total, before));
     assert_eq!(last, [7]);
     f.set_len(80 * 1024)?;
     f.write_at(b"old", 0)?;
@@ -132,7 +152,12 @@ fn file_progress() -> std::io::Result<()> {
     source.read_exact(&mut unlinked)?;
     assert_eq!(&unlinked, b"new");
     assert_eq!(fs::read(path)?, b"again");
-    fs::remove_file(path)?;
+    // Moved to /tmp while open, the file itself stays on /data's volume.
+    let moved = File::open(path)?;
+    fs::rename(path, "/tmp/abi64.moved")?;
+    let (blocks, free) = room(c"", Some(moved.as_raw_fd()));
+    assert!(blocks == total && free > 0, "{free} of {blocks} blocks after a move to /tmp");
+    fs::remove_file("/tmp/abi64.moved")?;
     Ok(())
 }
 
@@ -167,6 +192,9 @@ fn main() {
         let badge = unsafe { sel4(SYS_NB_RECV, 1, 0) };
         println!("received {:#x}", badge);
         std::process::exit(0);
+    }
+    if std::env::args().nth(1).as_deref() == Some("confined") {
+        return confined();
     }
     if std::env::args().nth(1).as_deref() == Some("fault-forge") {
         let _sleeper = std::thread::spawn(|| std::thread::sleep(Duration::from_secs(20)));
@@ -213,6 +241,20 @@ fn main() {
     println!("abi64: child exit {:?}", status.ok().and_then(|s| s.code()));
     let out = Command::new("/apps/abi64").arg("child").output();
     println!("abi64: child said {:?}", out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default());
+    // The networks, the identity and the VPN profile are for the three programs
+    // that own them (runtime/open/secrets.rs): load, save, where it is kept.
+    {
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn ioctl(fd: i32, request: i32, ...) -> i32;
+        }
+        let sys = std::fs::OpenOptions::new().read(true).write(true).open("/dev/violet/sys").unwrap();
+        let mut buffer = [0u8; 64];
+        let refused = [0x56b4, 0x56b5, 0x56b6].iter().all(|&c| {
+            (unsafe { ioctl(sys.as_raw_fd(), c, buffer.as_mut_ptr()) }) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(13)
+        });
+        println!("abi64: the system's secrets refused {refused}");
+    }
     println!("abi64: missing program refused {}", Command::new("/apps/no-such-program").status().is_err());
     // A file in its own /data, made durable: test_system.py then looks for
     // these bytes on the raw disk, where the encrypted volume must not show them.
@@ -234,6 +276,8 @@ fn main() {
         out.is_ok_and(|o| !o.status.success() && !String::from_utf8_lossy(&o.stdout).contains(alive))
     };
     println!("abi64: fault endpoint receive refused {}", refused("fault-recv", "received"));
+    let out = Command::new("/apps/abi64").arg("confined").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    println!("abi64: a confined process: {}", out.unwrap_or_default());
     println!("abi64: a forged message for a waiting thread closed the app {}", refused("fault-forge", "survived"));
     // The network bridge (component 28, services/net): a name answered by
     // the phone's resolver there, and a TCP echo through the socket pages
@@ -388,5 +432,36 @@ fn sync_beside() {
         calls.iter().map(|c| c.1 - c.0).max().unwrap_or(0) / 1000);
     if !ok {
         println!("abi64: the other app's fsyncs said {:?}", out);
+    }
+}
+
+/// runtime/open/confine.rs with the real kernel: once it said "confine" this
+/// process keeps its memory, its threads and its pipes, and nothing else.
+fn confined() {
+    use std::io::{Read, Write};
+    let mut file = std::fs::File::open("/apps/abi64").expect("its own program");
+    let sys = std::fs::OpenOptions::new().read(true).write(true).open("/dev/violet/sys").and_then(|mut f| {
+        f.write_all(b"confine\n")?;
+        let mut answer = [0u8; 64];
+        let n = f.read(&mut answer)?;
+        Ok(answer[..n] == *b"ok\n")
+    });
+    let no = |r: std::io::Result<()>| r.is_err_and(|e| e.raw_os_error() == Some(1));
+    let refused = [
+        sys.is_ok_and(|ok| ok),
+        file.read(&mut [0u8; 4]).is_err(),
+        no(std::fs::File::open("/apps/abi64").map(|_| ())),
+        no(std::fs::write("/data/abi64", b"x")),
+        no(std::fs::File::open("/dev/violet/sys").map(|_| ())),
+        no(std::net::TcpStream::connect("127.0.0.1:7").map(|_| ())),
+        Command::new("/apps/abi64").arg("child").status().is_err(),
+        unsafe { fork() } < 0,
+        unsafe { mmap(0, 4096, 5, 0x22, -1, 0) } == usize::MAX,
+    ];
+    let sum = std::thread::spawn(|| vec![1u64; 1 << 20].iter().sum::<u64>()).join();
+    std::thread::sleep(Duration::from_millis(5));
+    println!("refused {}, works {}", refused.iter().all(|r| *r), sum.is_ok_and(|s| s == 1 << 20));
+    if !refused.iter().all(|r| *r) {
+        println!("{refused:?}");
     }
 }

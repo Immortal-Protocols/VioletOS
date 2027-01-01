@@ -26,20 +26,22 @@ def run32(root, target):
     runpy.run_path(str(root / "kernel/sel4/build.py"), run_name="__main__")
 
 
-def fetch_shared(root):
-    """dtc and BearSSL, pinned (kernel/sel4/build.py), which the 32-bit build fetches for itself."""
+def fetch_shared(root, target):
+    """Prepare pinned sources that the 32-bit build fetches for itself."""
     import importlib.util
     spec = importlib.util.spec_from_file_location("violet_kernel_sources", root / "kernel/sel4/build.py")
     kernel = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(kernel)
     kernel.fetch_shared()
+    if target in ("moto", "moto-aarch64"):
+        kernel.fetch_moto_radio()
 
 
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[1]
     target = sys.argv[1] if len(sys.argv) > 1 else ""
     if target in ("qemu", "qemu-aarch64", "moto", "moto-aarch64"):
-        fetch_shared(root)
+        fetch_shared(root, target)
     if target in ("qemu", "qemu-aarch64"):
         sys.argv[1:2] = []
         runpy.run_path(str(root / "targets/qemu64/stack.py"), run_name="__main__")

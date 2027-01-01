@@ -19,7 +19,7 @@ typedef unsigned char u8;
 
 #define PSTORE_CONSOLE      0xaf000000ul
 #include "../reset_trace.h"
-#define PSTORE_CONSOLE_SIZE FG_TRACE_OFFSET
+#define PSTORE_CONSOLE_SIZE FG_NOTE_OFFSET
 #define PSTORE_SIG          0x43474244u
 
 #ifndef ROOT_PA
@@ -844,100 +844,36 @@ static void fogona_check_uim1_tlmm(void) {
     logx("tlmm: uim1_76_79 ", state);
 }
 
-/* Program apps_smmu@0x0c600000 Stage-1 4K LPAE bank for ipa_smmu_{ap,wlan,uc}
- * SIDs 0x140..0x142 -> IOVA 0x10000000..0x1007ffff (512 KiB DMA) + IMEM 0x0c123000. */
-static u32 fogona_ipa_smmu_map(void) {
-    const u64 smmu = 0x0c600000ul;
-    const u32 sids[3] = { 0x140u, 0x141u, 0x142u };
-    if (mmio_r32(smmu + 0x20ul) != 0x4c017e32u ||
-        mmio_r32(smmu + 0x24ul) != 0x50000030u ||
-        (mmio_r32(smmu) & 0x409u) != 0x400u)
-        return 0u;
-
-    u32 slots[3] = { 0, 0, 0 };
-    u32 free_n = 0u;
-    u64 used = 0u;
-    for (u32 slot = 0u; slot < 50u; slot++) {
-        u32 smr = mmio_r32(smmu + 0x800ul + 4ul * slot);
-        u32 s2cr = mmio_r32(smmu + 0xc00ul + 4ul * slot);
-        if ((smr >> 31) == 0u) {
-            if (free_n < 3u) slots[free_n++] = slot;
-            continue;
-        }
-        for (u32 i = 0u; i < 3u; i++) {
-            if (((smr ^ sids[i]) & ~(smr >> 16) & 0x7fffu) == 0u)
-                return 0u;
-        }
-        if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) < 48u)
-            used |= (1ul << (s2cr & 0xffu));
-    }
-    if (free_n < 3u) return 0u;
-
-    u32 bank = 0u;
-    for (u32 b = 47u; b >= 1u; b--) {
-        if (!(used & (1ul << b)) && (mmio_r32(smmu + 0x40000ul + (u64)b * 4096ul) & 1u) == 0u) {
-            bank = b;
-            break;
-        }
-    }
-    if (!bank) return 0u;
-
-    volatile u64 *l1 = (volatile u64 *)(u64)FG_IPA_SMMU_L1_PA;
-    volatile u64 *l2 = (volatile u64 *)(u64)FG_IPA_SMMU_L2_PA;
-    volatile u64 *l3_imem = (volatile u64 *)(u64)FG_IPA_SMMU_L3_IMEM_PA;
-    volatile u64 *l3_dma = (volatile u64 *)(u64)FG_IPA_SMMU_L3_DMA_PA;
-    for (u32 i = 0u; i < 512u; i++) {
-        l1[i] = 0ul; l2[i] = 0ul; l3_imem[i] = 0ul; l3_dma[i] = 0ul;
-    }
-    l1[0] = (u64)FG_IPA_SMMU_L2_PA | 3ul;
-    l2[(0x0c123000u >> 21) & 511u] = (u64)FG_IPA_SMMU_L3_IMEM_PA | 3ul;
-    l2[(FG_IPA_IOVA >> 21) & 511u] = (u64)FG_IPA_SMMU_L3_DMA_PA | 3ul;
-    for (u32 p = 0u; p < 2u; p++) {
-        u64 pa = 0x0c123000ul + (u64)p * 4096ul;
-        l3_imem[((0x0c123000u >> 12) & 511u) + p] = pa | (3ul << 53) | 0x743ul;
-    }
-    for (u32 p = 0u; p < (FG_IPA_DMA_BYTES / 4096u); p++) {
-        u64 pa = (u64)FG_IPA_DMA_PA + (u64)p * 4096ul;
-        l3_dma[p] = pa | (3ul << 53) | 0x743ul;
-    }
-    for (u64 a = FG_IPA_SMMU_L1_PA; a < FG_IPA_SMMU_L1_PA + 0x4000ul; a += 64ul)
+/* The IPA's streams 0x140..0x142, each behind its own Stage-1 bank
+ * (ipa_smmu.h). Never bypass: on any failure no entry for them stays valid. */
+static inline u32 fg_smmu_r32(u64 a) { return mmio_r32(a); }
+static inline void fg_smmu_w32(u64 a, u32 v) { mmio_w32(a, v); }
+static inline u64 fg_smmu_r64(u64 a) {
+    u64 v = *(volatile u64 *)a;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return v;
+}
+static inline void fg_smmu_w64(u64 a, u64 v) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    *(volatile u64 *)a = v;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+static inline volatile u64 *fg_smmu_table(u64 pa) { return (volatile u64 *)pa; }
+static inline void fg_smmu_clean(u64 pa, u64 bytes) {
+    for (u64 a = pa; a < pa + bytes; a += 64ul)
         __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
+}
+#include "ipa_smmu.h"
 
-    u64 cb = smmu + 0x40000ul + (u64)bank * 4096ul;
-    u64 ttbr = (((u64)(0x100u + bank)) << 48) | (u64)FG_IPA_SMMU_L1_PA;
-    mmio_w32(smmu + 0x1800ul + 4ul * bank, 1u);
-    mmio_w32(smmu + 0x1000ul + 4ul * bank, 0x1f300u);
-    mmio_w32(cb + 0x10ul, 0x38010u);
-    mmio_w32(cb + 0x30ul, 0x803020u);
-    *(volatile u64 *)(cb + 0x20ul) = ttbr;
-    *(volatile u64 *)(cb + 0x28ul) = 0ul;
-    mmio_w32(cb + 0x38ul, 0x44u);
-    mmio_w32(cb + 0x3cul, 0u);
-    mmio_w32(cb + 0x610ul, 0x100u + bank);
-    mmio_w32(cb + 0x7f0ul, 0u);
-    for (u32 i = 0u; i < 10000u && (mmio_r32(cb + 0x7f4ul) & 1u); i++) {}
-    mmio_w32(cb, 0x1007u);
-    __asm__ volatile("dsb sy" ::: "memory");
-    if ((mmio_r32(cb) & 1u) == 0u || *(volatile u64 *)(cb + 0x20ul) != ttbr) {
-        mmio_w32(cb, 0u);
-        return 0u;
-    }
-    /* SID 0x140 (ipa_smmu_ap) uses the confined Stage-1 bank (0x10000000..0x1007ffff
-     * -> FG_IPA_DMA_PA); SIDs 0x141/0x142 (ipa_smmu_wlan/uc) use S2CR bypass (1<<16)
-     * so TZ-authenticated ipa_fws/uC can reach modem-owned DDR during QMI_IPA_INIT_DRIVER. */
-    for (u32 i = 0u; i < 3u; i++) {
-        u32 slot = slots[i];
-        u32 s2cr_val = (i == 0u) ? bank : (1u << 16);
-        mmio_w32(smmu + 0xc00ul + 4ul * slot, s2cr_val);
-        mmio_w32(smmu + 0x800ul + 4ul * slot, 0x80000000u | sids[i]);
-        if (mmio_r32(smmu + 0x800ul + 4ul * slot) != (0x80000000u | sids[i])) {
-            for (u32 j = 0u; j <= i; j++) mmio_w32(smmu + 0x800ul + 4ul * slots[j], 0u);
-            mmio_w32(cb, 0u);
-            return 0u;
-        }
-    }
-    return 1u;
+static u32 fogona_ipa_smmu_map(void) {
+    struct FgIpaSmmuPlan plan;
+    fg_ipa_smmu_confine(&plan);
+    fg_ipa_smmu_record((volatile struct FgIpaSmmuHandoff *)(FG_WLAN_HANDOFF + FG_IPA_SMMU_HANDOFF_OFFSET), &plan);
+    logx("ipa: SMMU status   ", plan.status);
+    logx("ipa: SMMU banks    ", ((u64)plan.banks[0] << 32) | (plan.banks[1] << 16) | plan.banks[2]);
+    logx("ipa: SMMU entries  ", ((u64)plan.slots[0] << 32) | (plan.slots[1] << 16) | plan.slots[2]);
+    return plan.status == FG_IPA_SMMU_CONFINED;
 }
 #endif
 
@@ -1566,6 +1502,8 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     volatile struct FgWlanHandoff *wlan = (void *)(uintptr_t)FG_WLAN_HANDOFF;
     wlan->ready = wlan->stage = wlan->detail = 0;
     wlan->last_event[0] = 0;
+    /* Not zero after this: the bootloader's (bootstrap.c boot_seed). */
+    for (unsigned i = 0; i < sizeof(wlan->seed); ++i) wlan->seed[i] = 0;
     fast_zero(FG_WLAN_HANDOFF + FG_FW_INFO_HANDOFF_OFFSET, sizeof(struct FgFwInfoHandoff));
     fast_zero(FG_WLAN_HANDOFF + FG_CRASH_DIAG_HANDOFF_OFFSET, sizeof(struct FgCrashDiagHandoff));
 #ifdef FOGONA_DAILY_AUDIO
@@ -1738,7 +1676,8 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
 
     if (!check_elf(kernel_elf)) die("bad kernel ELF");
 
-    /* 1. Zero virtual device + catalog scratch region and install the developer VRK1. */
+    /* 1. Zero virtual device + catalog scratch region and install the
+       root key every G Play shared (build.py make_vrk). */
     fast_zero(SCRATCH_PA, SCRATCH_SIZE);
     fast_zero(NET_PA, NET_SIZE);
 #ifdef FOGONA_DAILY_AUDIO
@@ -1773,12 +1712,15 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     fogona_check_uim1_tlmm();
     u32 smmu_ok = fogona_ipa_smmu_map();
     u32 ipa_loader_diag = (smmu_ok != 0u) ? 1u : 0u;
-    logx("ipa: SMMU SID 0x140..2 map ", smmu_ok);
+    /* Without all three streams confined the IPA stays off: its firmware is
+     * not started and Radio does not drive it (ipa_gsi.c). */
+    if (!smmu_ok) logx("ipa: off, SMMU not confined ", 0);
 #ifdef FOGONA_IPA_FIRMWARE
-    ipa_loader_diag |= (1u << 1) | fogona_boot_ipa_fw_blob(
-        ipa_fw_blob, (u64)(ipa_fw_blob_end - ipa_fw_blob));
+    if (smmu_ok)
+        ipa_loader_diag |= (1u << 1) | fogona_boot_ipa_fw_blob(
+            ipa_fw_blob, (u64)(ipa_fw_blob_end - ipa_fw_blob));
 #elif defined(FOGONA_UFS_FIRMWARE)
-    if (fogona_ufs_res.ipa_blob_size >= 24u) {
+    if (smmu_ok && fogona_ufs_res.ipa_blob_size >= 24u) {
         ipa_loader_diag |= (1u << 1) | fogona_boot_ipa_fw_blob(
             (const u8 *)(uintptr_t)(FG_IPA_DMA_PA + 0x10000ul),
             (u64)fogona_ufs_res.ipa_blob_size);

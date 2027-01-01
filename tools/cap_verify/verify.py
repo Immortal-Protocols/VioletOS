@@ -658,7 +658,8 @@ def _check_theorem_c_confidentiality(graph: CapGraph, closure: AuthorityClosure)
     forbidden_subjects = graph.untrusted_subjects() | ({"PROCMGR"} if "PROCMGR" in graph.components else set())
 
     sensitive_categories: List[Tuple[str, List[CapObject], Set[str]]] = [
-        ("FG_PA_ROOT_KEY", graph.objects_by_tag("root_key"), {"STORAGE", "SENTINEL"}),
+        ("FG_PA_ROOT_KEY", graph.objects_by_tag("root_key"), {"STORAGE"}),
+        ("Sentinel root key (STORAGE_SENTINEL_KEY)", graph.objects_by_tag("storage_sentinel_key"), {"STORAGE", "SENTINEL"}),
         ("Touch SPI (FG_PA_QUP_SPI0)", graph.objects_by_tag("touch_spi"), {"TOUCH"}),
         ("Touch GPIO80 (FG_PA_TLMM_GPIO80)", graph.objects_by_tag("touch_gpio"), {"TOUCH"}),
         ("Touch mailbox (FG_PA_TOUCH_MBOX)", graph.objects_by_tag("touch_mbox"), {"TOUCH", "SUPERVISOR"}),
@@ -667,6 +668,8 @@ def _check_theorem_c_confidentiality(graph: CapGraph, closure: AuthorityClosure)
         ("UFS DMA buffers", graph.objects_by_tag("ufs_dma"), {"STORAGE"}),
         ("Sentinel private heap/image", graph.objects_by_tag("sentinel_private"), {"SENTINEL"}),
         ("Bluetooth sealing key (STORAGE_BT_KEY)", graph.objects_by_tag("storage_bt_key"), {"STORAGE", "BT"}),
+        ("Storage hardware seed (STORAGE_SEED)", graph.objects_by_tag("storage_seed"), {"STORAGE"}),
+        ("Bluetooth hardware seed (BT_SEED)", graph.objects_by_tag("bt_seed"), {"BT"}),
     ]
 
     if graph.features.get("FOGONA_FP_SERVICE"):
@@ -675,8 +678,15 @@ def _check_theorem_c_confidentiality(graph: CapGraph, closure: AuthorityClosure)
             for o in graph.objects_by_tag("fp_shared")
             if "STORAGE" in graph.holders_of_object(o.obj_id)
         ]
+        # Orders to enrol or delete a finger: Display gives them, after the passcode.
+        fp_orders = [
+            o
+            for o in graph.objects_by_tag("fp_shared")
+            if closure.has("DISPLAY", AUTH_WRITE, o.obj_id)
+        ]
         sensitive_categories.extend(
             [
+                ("Display->Fingerprint orders", fp_orders, {"DISPLAY", "FINGERPRINT"}),
                 ("Fingerprint MMIO GPIOs", graph.objects_by_tag("fp_mmio"), {"FINGERPRINT"}),
                 ("Fingerprint TA (FG_PA_FP_TA)", graph.objects_by_tag("fp_ta"), {"FINGERPRINT"}),
                 ("Fingerprint SHMBridge (FG_PA_FP_SHM)", graph.objects_by_tag("fp_shm"), {"FINGERPRINT"}),
@@ -724,7 +734,7 @@ def _check_theorem_c_confidentiality(graph: CapGraph, closure: AuthorityClosure)
                     )
                 )
 
-    # Extra check: FG_PA_ROOT_KEY must be Read-Only everywhere (zero Write authority even for Storage/Sentinel!)
+    # Extra check: FG_PA_ROOT_KEY must be Read-Only everywhere (zero Write authority even for Storage!)
     for rk in graph.objects_by_tag("root_key"):
         for w in sorted(closure.subjects_with(AUTH_WRITE, rk.obj_id)):
             if w != "SUPERVISOR":
@@ -770,7 +780,7 @@ def _check_theorem_c_confidentiality(graph: CapGraph, closure: AuthorityClosure)
 
     # Note trusted declassification channels cleanly
     notes.append(
-        "Direct 0-hop authority confinement holds for all secrets; multi-hop data flow from FG_PA_ROOT_KEY "
+        "Direct 0-hop authority confinement holds for all secrets; multi-hop data flow from the root keys "
         "to OPEN_RT is mediated exclusively by trusted declassifiers STORAGE (via FILES) and SENTINEL (via SENTINEL_REPLY)."
     )
 

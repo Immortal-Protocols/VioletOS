@@ -1,5 +1,5 @@
 """Wire formats shared with the supervisor. The factory catalog in a 64-bit
-boot image holds up to 1.9375 MiB (FACTORY_LIMIT); an installed one what its
+boot image holds up to 2 MiB (FACTORY_LIMIT); an installed one what its
 board's banks hold (catalog_limit).
 
 A package is a VPK2 record: header[24] | image[size] | signature trailer[80]
@@ -39,7 +39,9 @@ QEMU_LIMIT = 0x1F0000
 # image, not of a bank, so only the root task's window bounds it (ROOT_BYTES in
 # targets/qemu64/stack.py and both handsets' builds), which leaves the
 # supervisor's own code, data and stack more than a MiB beside it.
-FACTORY_LIMIT = 0x1F0000
+# Keep 64 KiB of growth room beyond the prior 0x1f0000 factory ceiling.
+# Installed banks and the final root-image/stack checks remain independent.
+FACTORY_LIMIT = 0x200000
 
 
 def catalog_limit(target, arch=None):
@@ -62,7 +64,7 @@ TRAILER = 80
 
 
 # Services whose stack is outside their image (supervisor.c own_stack) may
-# fill 0x80000 bytes, the Open Runtime (24) 0xC0000 (supervisor.c
+# fill 0x80000 bytes, the Open Runtime (24) 0xD0000 (supervisor.c
 # OPEN_WINDOW); Runtime (3) 0x38000; the rest 0x3E000.
 # supervisor.c TOTAL - 1: the most records a catalog may hold (parse).
 MAX_RECORDS = 31
@@ -96,7 +98,7 @@ def package_window(identity):
     if identity == 3:
         return 0x38000
     if identity == 24:
-        return 0xC0000
+        return 0xD0000
     return 0x80000 if identity in OWN_STACK else 0x3E000
 
 
@@ -104,6 +106,7 @@ def package_window(identity):
 # it always had (1, 2 for Runtime, 3 or 4 for Radio); AArch64 sets 0x64.
 ARCH_ABI = {"aarch32": 0, "aarch64": 0x64 << 24}
 ARCH_MASK = 0xFF << 24
+PURE_OPEN_ABI = 7 | ARCH_ABI["aarch64"]  # Reads both VLZ1 and legacy VGZ1.
 
 
 def selected_arch(arch=None):
@@ -117,7 +120,9 @@ def selected_arch(arch=None):
     return violet_arch.selected(os.environ)
 
 
-def package_abi(identity, arch="aarch32"):
+def package_abi(identity, arch="aarch32", target=None):
+    if identity == 24 and target == "moto" and arch == "aarch64":
+        return PURE_OPEN_ABI
     # Runtime also boots as service workers using the supervisor's mailbox ABI.
     return (2 if identity == 3 else 1) | ARCH_ABI[arch]
 
@@ -168,6 +173,8 @@ def inspect(blob, keys=None, target=None, arch=None):
     if (
         magic != b"VPK2"
         or (abi != package_abi(identity, arch)
+            and not (identity == 24 and abi == PURE_OPEN_ABI and target in (None, "moto")
+                     and blob[12 - TRAILER:16 - TRAILER] == b"MOTO")
             and not (identity == 4 and abi == touch_assets_abi(arch))
             and not (identity == 7 and abi in (radio_abi(3, arch), radio_abi(4, arch)))
             and not (identity == 7 and arch == "aarch64" and abi == radio_abi(5, arch)))

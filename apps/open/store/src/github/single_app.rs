@@ -124,6 +124,8 @@ mod tests {
                 &mut input,
                 Some(size),
                 None,
+                super::super::versions::Publisher { owner: 7, repo: 9 },
+                Some(&sha256_hex(&source)),
                 None,
                 "demo",
                 "Demo",
@@ -145,7 +147,7 @@ mod tests {
             assert_eq!(sha256_hex(&received), expected);
             assert_eq!(
                 cmds.last().unwrap(),
-                &format!("install-app .bundle-end demo {size} {expected} new")
+                &format!("install-app .github-end demo {size} {expected} 7 9 {} new", sha256_hex(&source))
             );
         }
     }

@@ -13,11 +13,14 @@
 //! and the bridge applies the policy's path rule to it again, so an app's
 //! calls reach only its own view; the runtime's own requests (its settings,
 //! the consent answers, the Bluetooth bonds, an uninstalled app's files)
-//! name nobody (`Who::RUNTIME`). `contents` and `writable`, which lend the
+//! name nobody (`Who::RUNTIME`). A call for an app takes its path checked
+//! (paths.rs): `Seen` to read, `Writ` to change. `contents` and `writable`, which lend the
 //! bytes themselves, are for the files here only: a /data file is read and
 //! written through `with`, `read_at`, `write_as` and `replace`.
 #[cfg(all(target_os = "none", not(target_arch = "aarch64")))]
 use super::fs::{Fs, Stat};
+#[cfg(all(target_os = "none", not(target_arch = "aarch64")))]
+use super::paths::{Seen, Writ};
 #[cfg(all(target_os = "none", not(target_arch = "aarch64")))]
 use alloc::{string::String, vec::Vec};
 
@@ -36,40 +39,49 @@ impl Fs {
         self
     }
     #[inline]
-    pub fn stat_as(&self, _: &Who, path: &str) -> Option<Stat> {
-        self.stat(path)
+    pub fn stat_as(&self, _: &Who, path: Seen<'_>) -> Option<Stat> {
+        self.stat(path.as_str())
     }
     #[inline]
-    pub fn list_as(&self, _: &Who, path: &str) -> Vec<(String, bool)> {
-        self.list(path)
+    pub fn look(&self, _: &Who, path: Seen<'_>) -> Result<Stat, i32> {
+        self.stat(path.as_str()).ok_or(super::syscall::ENOENT)
     }
     #[inline]
-    pub fn mkdir_as(&mut self, _: &Who, path: &str) -> Result<(), i32> {
-        self.mkdir(path)
+    pub fn names(&self, _: &Who, path: Seen<'_>) -> Result<Vec<(String, bool)>, i32> {
+        Ok(self.list(path.as_str()))
     }
     #[inline]
-    pub fn unlink_as(&mut self, _: &Who, path: &str, dir: bool) -> Result<(), i32> {
-        self.unlink(path, dir)
+    pub fn mkdir_as(&mut self, _: &Who, path: Writ<'_>) -> Result<(), i32> {
+        self.mkdir(path.as_str())
     }
     #[inline]
-    pub fn rename_as(&mut self, _: &Who, from: &str, to: &str) -> Result<(), i32> {
-        self.rename(from, to)
+    pub fn unlink_as(&mut self, _: &Who, path: Writ<'_>, dir: bool) -> Result<(), i32> {
+        self.unlink(path.as_str(), dir)
     }
     #[inline]
-    pub fn create_as(&mut self, _: &Who, path: &str, create: bool, truncate: bool, now: u32) -> bool {
-        self.create(path, create, truncate, now)
+    pub fn rename_as(&mut self, _: &Who, from: Writ<'_>, to: Writ<'_>) -> Result<(), i32> {
+        self.rename(from.as_str(), to.as_str())
     }
     #[inline]
-    pub fn write_as(&mut self, _: &Who, path: &str, at: u64, append: bool, data: &[u8], now: u32) -> Result<super::fileops::Written, i32> {
-        self.write_at(path, at, append, data, now)
+    pub fn create_as(&mut self, _: &Who, path: Writ<'_>, create: bool, truncate: bool, now: u32) -> bool {
+        self.create(path.as_str(), create, truncate, now)
     }
     #[inline]
-    pub fn resize_as(&mut self, _: &Who, path: &str, len: u64, now: u32) -> Result<(), i32> {
-        self.resize(path, len, now)
+    pub fn write_as(&mut self, _: &Who, path: Writ<'_>, at: u64, append: bool, data: &[u8], now: u32) -> Result<super::fileops::Written, i32> {
+        self.write_at(path.as_str(), at, append, data, now)
     }
     #[inline]
-    pub fn read_at_as(&self, _: &Who, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
-        self.read_at(path, offset, len)
+    pub fn resize_as(&mut self, _: &Who, path: Writ<'_>, len: u64, now: u32) -> Result<(), i32> {
+        self.resize(path.as_str(), len, now)
+    }
+    #[inline]
+    pub fn read_at_as(&self, _: &Who, path: Seen<'_>, offset: u64, len: usize) -> Option<Vec<u8>> {
+        self.read_at(path.as_str(), offset, len)
+    }
+    /// /data is held in memory here: its room is not known.
+    #[inline]
+    pub fn space_as(&self, _: &Who, _stored: Option<u64>, _path: Seen<'_>) -> Result<super::fs::Space, i32> {
+        Ok(super::fs::Space::default())
     }
     #[inline]
     pub fn mark_twin_dirty(&mut self) {}
@@ -94,7 +106,8 @@ pub use bridged::*;
 #[cfg(any(target_arch = "aarch64", not(target_os = "none")))]
 mod bridged {
     use super::super::data;
-    use super::super::fs::{Fs, Stat, S_IFDIR, S_IFMT};
+    use super::super::fs::{Fs, Space, Stat, S_IFDIR, S_IFMT};
+    use super::super::paths::{Seen, Writ};
     use alloc::string::String;
     use alloc::vec::Vec;
 
@@ -201,17 +214,17 @@ mod bridged {
 
         // ---- the runtime's own word (Who::RUNTIME) ----
         pub fn stat(&self, path: &str) -> Option<Stat> {
-            self.stat_as(&Who::RUNTIME, path)
+            self.stat_as(&Who::RUNTIME, Seen::own(path))
         }
         pub fn is_dir(&self, path: &str) -> bool {
             self.stat(path).is_some_and(|s| s.mode & S_IFMT == S_IFDIR)
         }
         pub fn list(&self, path: &str) -> Vec<(String, bool)> {
-            self.list_as(&Who::RUNTIME, path)
+            self.list_as(&Who::RUNTIME, Seen::own(path))
         }
         /// At most `len` bytes of a file from `offset` (fileops.rs `read_at` on AArch32).
         pub fn read_at(&self, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
-            self.read_at_as(&Who::RUNTIME, path, offset, len)
+            self.read_at_as(&Who::RUNTIME, Seen::own(path), offset, len)
         }
         pub fn with<R>(&self, path: &str, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
             if bridged(path) {
@@ -235,13 +248,13 @@ mod bridged {
             ok
         }
         pub fn mkdir(&mut self, path: &str) -> Result<(), i32> {
-            self.mkdir_as(&Who::RUNTIME, path)
+            self.mkdir_as(&Who::RUNTIME, Writ::own(path))
         }
         pub fn unlink(&mut self, path: &str, dir: bool) -> Result<(), i32> {
-            self.unlink_as(&Who::RUNTIME, path, dir)
+            self.unlink_as(&Who::RUNTIME, Writ::own(path), dir)
         }
         pub fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
-            self.rename_as(&Who::RUNTIME, from, to)
+            self.rename_as(&Who::RUNTIME, Writ::own(from), Writ::own(to))
         }
         /// `path` is not there (for /data: the bridge answered ENOENT, not
         /// some other failure such as EIO after a fault in it).
@@ -253,17 +266,31 @@ mod bridged {
             if bridged(path) { data::stored(path, bytes) } else { self.local.saved(path, bytes) }
         }
 
-        // ---- for an app (`Runtime::who`) ----
-        pub fn stat_as(&self, who: &Who, path: &str) -> Option<Stat> {
+        // ---- for an app (`Runtime::who`), by a path it may read or change (paths.rs) ----
+        pub fn stat_as(&self, who: &Who, path: Seen<'_>) -> Option<Stat> {
+            let path = path.as_str();
             if bridged(path) { data::stat(who, path) } else { self.local.stat(path) }
         }
-        pub fn list_as(&self, who: &Who, path: &str) -> Vec<(String, bool)> {
+        /// `stat_as` for a call that says why it failed: ENOENT only if there is no such file.
+        pub fn look(&self, who: &Who, path: Seen<'_>) -> Result<Stat, i32> {
+            let path = path.as_str();
+            if bridged(path) { data::look(who, path) } else { self.local.stat(path).ok_or(ENOENT) }
+        }
+        /// All the names in a folder; an error if they could not all be read.
+        pub fn names(&self, who: &Who, path: Seen<'_>) -> Result<Vec<(String, bool)>, i32> {
+            let path = path.as_str();
+            if bridged(path) { data::list_checked(who, path).ok_or(data::proto::EIO) } else { Ok(self.local.list(path)) }
+        }
+        pub fn list_as(&self, who: &Who, path: Seen<'_>) -> Vec<(String, bool)> {
+            let path = path.as_str();
             if bridged(path) { data::list(who, path) } else { self.local.list(path) }
         }
-        pub fn mkdir_as(&mut self, who: &Who, path: &str) -> Result<(), i32> {
+        pub fn mkdir_as(&mut self, who: &Who, path: Writ<'_>) -> Result<(), i32> {
+            let path = path.as_str();
             if bridged(path) { data::mkdir(who, path) } else { self.local.mkdir(path) }
         }
-        pub fn unlink_as(&mut self, who: &Who, path: &str, dir: bool) -> Result<(), i32> {
+        pub fn unlink_as(&mut self, who: &Who, path: Writ<'_>, dir: bool) -> Result<(), i32> {
+            let path = path.as_str();
             let res = if bridged(path) { data::unlink(who, path, dir) } else { self.local.unlink(path, dir) };
             if res.is_ok() {
                 self.note_mutation(path);
@@ -273,7 +300,8 @@ mod bridged {
         /// A rename within /data, or within the rest, moves the file; one
         /// across (/tmp to /data, /data to /tmp) copies it, then removes the
         /// old name, as a move between file systems does.
-        pub fn rename_as(&mut self, who: &Who, from: &str, to: &str) -> Result<(), i32> {
+        pub fn rename_as(&mut self, who: &Who, from: Writ<'_>, to: Writ<'_>) -> Result<(), i32> {
+            let (from, to) = (from.as_str(), to.as_str());
             let res = match (bridged(from), bridged(to)) {
                 (true, true) => data::rename(who, from, to),
                 (false, false) => self.local.rename(from, to),
@@ -301,28 +329,41 @@ mod bridged {
             }
             res
         }
-        pub fn create_as(&mut self, who: &Who, path: &str, create: bool, truncate: bool, now: u32) -> bool {
+        /// The room where a file is, for statfs() and fstatfs(): under /data
+        /// what the app may still store, elsewhere not known (in memory).
+        /// `stored` is an open file's handle in Storage. It says where the
+        /// file is whatever its path became: a rename to /tmp copies the
+        /// file, and the open one goes on in Storage.
+        pub fn space_as(&self, who: &Who, stored: Option<u64>, path: Seen<'_>) -> Result<Space, i32> {
+            let path = path.as_str();
+            if stored.is_some() || bridged(path) { data::statfs(who) } else { Ok(Space::default()) }
+        }
+        pub fn create_as(&mut self, who: &Who, path: Writ<'_>, create: bool, truncate: bool, now: u32) -> bool {
+            let path = path.as_str();
             let ok = if bridged(path) { data::create(who, path, create, truncate, now) } else { self.local.create(path, create, truncate, now) };
             if ok && truncate {
                 self.note_mutation(path);
             }
             ok
         }
-        pub fn write_as(&mut self, who: &Who, path: &str, at: u64, append: bool, bytes: &[u8], now: u32) -> Result<super::super::fileops::Written, i32> {
+        pub fn write_as(&mut self, who: &Who, path: Writ<'_>, at: u64, append: bool, bytes: &[u8], now: u32) -> Result<super::super::fileops::Written, i32> {
+            let path = path.as_str();
             let res = if bridged(path) { data::write_at(who, path, at, append, bytes, now) } else { self.local.write_at(path, at, append, bytes, now) };
             if res.as_ref().is_ok_and(|w| w.count > 0) {
                 self.note_mutation(path);
             }
             res
         }
-        pub fn resize_as(&mut self, who: &Who, path: &str, len: u64, now: u32) -> Result<(), i32> {
+        pub fn resize_as(&mut self, who: &Who, path: Writ<'_>, len: u64, now: u32) -> Result<(), i32> {
+            let path = path.as_str();
             let res = if bridged(path) { data::resize(who, path, len, now) } else { self.local.resize(path, len, now) };
             if res.is_ok() {
                 self.note_mutation(path);
             }
             res
         }
-        pub fn read_at_as(&self, who: &Who, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
+        pub fn read_at_as(&self, who: &Who, path: Seen<'_>, offset: u64, len: usize) -> Option<Vec<u8>> {
+            let path = path.as_str();
             if bridged(path) {
                 return data::read_at(who, path, offset, len);
             }

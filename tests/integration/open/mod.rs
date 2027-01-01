@@ -4,11 +4,15 @@
 //! path and compiled unchanged. What is written here is only what joins
 //! them where the phone's join cannot be built for a host:
 //!
-//!   - runtime/open/mod.rs, syscall.rs, device.rs, sockets.rs, net.rs,
-//!     trusted_ui.rs, data.rs and guard.rs reach
-//!     memory at fixed 32-bit addresses (the pool at 0x2000_0000, the
-//!     framebuffer, the shared pages) or seL4 directly, so they are not
-//!     here. `Runtime` below is the stand-in for mod.rs's: it has the fields
+//!   - Six files, runtime/open/mod.rs, syscall.rs, device.rs, sockets.rs,
+//!     trusted_ui.rs and guard.rs, reach memory at fixed 32-bit addresses
+//!     (the pool at 0x2000_0000, the framebuffer, the shared pages) or seL4
+//!     directly, so they are not here. (net.rs and data.rs are built, for
+//!     the bridges that run them: ../netbridge.rs and ../filebridge.)
+//!   - state.rs and file.rs hold the types that were in mod.rs and
+//!     device.rs. They have no hardware in them, but their fields name
+//!     types of the six files, so they are not here yet either. `Runtime`,
+//!     `App` and `File` below are the stand-ins: `Runtime` has the fields
 //!     the shipped `impl Runtime` blocks use (manifest.rs is one, built
 //!     unchanged against it).
 //!   - `front.rs` is the stand-in for syscall.rs's dispatch: the same Linux
@@ -17,8 +21,11 @@
 //!     a host test cannot vouch for: targets/qemu/test_system.py runs the
 //!     real dispatch.
 //!
-//! When a file moves out of that list (its fixed addresses go behind a
-//! function), add it to `shipped!` and delete its stand-in.
+//! When a file can be built here (its fixed addresses go behind a
+//! function, its field types are here), add it to `shipped!` and delete its
+//! stand-in. The order they can join in: file.rs (for `File`), state.rs
+//! (for `App` and `Runtime`), guard.rs, sockets.rs, syscall.rs (which
+//! deletes front.rs), trusted_ui.rs, and device.rs last.
 pub use crate::kernel::{pool, sys};
 use crate::kernel::clock;
 use alloc::string::String;
@@ -35,6 +42,8 @@ macro_rules! shipped {
 }
 shipped! {
     abi = "../../../runtime/open/abi.rs";
+    // The error numbers the system calls answer with.
+    errno = "../../../runtime/open/errno.rs";
     shm_ring = "../../../runtime/open/shm_ring.rs";
     replacement = "../../../runtime/open/replacement.rs";
     app_motion = "../../../runtime/open/app_motion.rs";
@@ -50,6 +59,10 @@ shipped! {
     // Sorting the short lists.
     sort = "../../../runtime/open/sort.rs";
     policy = "../../../runtime/open/policy.rs";
+    // What a process that gave up its powers may still do.
+    confine = "../../../runtime/open/confine.rs";
+    // The paths apps name, by how far they have been checked.
+    paths = "../../../runtime/open/paths.rs";
     manifest = "../../../runtime/open/manifest.rs";
     // What the phone was used for (scenarios/policy.rs), and the phone's own days.
     diary = "../../../runtime/open/diary.rs";
@@ -58,6 +71,8 @@ shipped! {
     fs = "../../../runtime/open/fs.rs";
     // What the system calls do to a file by path (the file bridge runs it too).
     fileops = "../../../runtime/open/fileops.rs";
+    // What each app may keep in /tmp.
+    tmpquota = "../../../runtime/open/tmpquota.rs";
     shield = "../../../runtime/open/shield.rs";
     scorer_model = "../../../runtime/open/scorer_model.rs";
     scorer = "../../../runtime/open/scorer.rs";
@@ -81,7 +96,14 @@ shipped! {
     // Whether a message on the fault endpoint can be the kernel's (mod.rs `handle_fault`).
     sender = "../../../runtime/open/sender.rs";
     loopback = "../../../runtime/open/loopback.rs";
+    seqpacket = "../../../runtime/open/seqpacket.rs";
+    // The closed list of ways between apps, and the gate of each (scenarios/channels.rs).
+    channels = "../../../runtime/open/channels.rs";
+    // What an app can hold, with its limit and what gives it back (scenarios/limits.rs).
+    limits = "../../../runtime/open/limits.rs";
     sockaddr = "../../../runtime/open/sockaddr.rs";
+    // The records apps hand the system calls, as bytes.
+    decode = "../../../runtime/open/decode.rs";
     slots = "../../../runtime/open/slots.rs";
     small = "../../../runtime/open/small.rs";
     names = "../../../runtime/open/names.rs";
@@ -101,6 +123,8 @@ shipped! {
     turn = "../../../runtime/open/turn.rs";
     powerctl = "../../../runtime/open/powerctl.rs";
     wifi = "../../../runtime/open/wifi.rs";
+    // The saved networks, the Agent's identity and the WireGuard profile in the vault (scenarios/secrets.rs).
+    secrets = "../../../runtime/open/secrets.rs";
     // The installed apps' directory and its integrity checks, over a
     // `Medium` (scenarios/integrity.rs gives it the shipped Storage). The
     // World below keeps its own stand-in `Store` for the policy's tests.
@@ -113,6 +137,8 @@ shipped! {
     arch = "../../../runtime/arch/mod.rs";
     // Structured 3D GPU ABI (/dev/violet/gpu) over the narrow `gpu::Link` edge.
     gpu = "../../../runtime/open/gpu.rs";
+    // Calls to other services, and the table of what the runtime sends.
+    services = "../../../runtime/open/services.rs";
 }
 
 /// The files the shipped code names (runtime/open/vfs.rs): here the
@@ -121,6 +147,7 @@ shipped! {
 pub type Files = fs::Fs;
 impl fs::Fs {
     pub fn local(&self) -> &Self { self }
+    pub fn absent(&self, path: &str) -> bool { self.stat(path).is_none() }
 }
 
 /// What server.rs and proto.rs name beside them.
@@ -132,6 +159,21 @@ use vma::{Layout, Vma};
 /// /data in memory; the separate file bridge tests exercise real writeback.
 pub mod data {
     pub use crate::filebridge::{bridge::proto, data::update};
+    pub use crate::storage::writeback;
+    use writeback::Port as _;
+
+    /// A request to this thread's Storage (data.rs `Storage`).
+    pub struct Storage(pub usize);
+    impl writeback::Port for Storage {
+        fn call(&mut self, r: &writeback::proto::Req, path: &[u8], data: &[u8]) -> writeback::Reply {
+            crate::storage::Port.call(r, path, data)
+        }
+        fn data(&self) -> &[u8] {
+            // (No Storage on this thread, no answer.)
+            if crate::storage::disk().is_some() { crate::storage::Port.data() } else { &[] }
+        }
+    }
+    pub fn wipe_credential_window() {}
     use std::cell::Cell;
 
     std::thread_local! {
@@ -173,12 +215,12 @@ pub fn request(op: u32, key: u32, value: u32) -> Message {
     request_with(op, key, value, 0)
 }
 pub fn request_with(op: u32, key: u32, value: u32, arg: u32) -> Message {
-    let r = Message::new(op, key, value).with_arg(arg).call(sys::SLOT_RUNTIME);
+    let r = services::call(services::Service::Runtime, Message::new(op, key, value).with_arg(arg));
     if r.op != OK {
         return Message::error(r.op);
     }
     loop {
-        let p = Message::new(POLL, 0, r.value).call(sys::SLOT_RUNTIME);
+        let p = services::call(services::Service::Runtime, Message::new(POLL, 0, r.value));
         if p.op != BUSY {
             return p;
         }
@@ -217,6 +259,9 @@ pub struct Store {
 /// appstore.rs's answers of these names. The shipped ones, with the numbers
 /// of the directories, are runtime/open/tests/appstore_reconcile_host.rs's.
 impl Store {
+    pub fn entry_for_owner(&self, owner: &str) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.name == owner && !e.package)
+    }
     pub fn keep(&mut self, name: &str) -> Option<u32> {
         self.kept = self.entries.iter().find(|e| e.name == name && !e.package).cloned();
         self.kept.as_ref().map(|_| 1)
@@ -272,6 +317,8 @@ pub struct App {
     pub sp: u32,
     /// Last color this app presented into its own Surface (World::present).
     pub frame_color: Option<u32>,
+    /// confine.rs
+    pub confined: bool,
     /// True once the app has presented a 3D frame via `/dev/violet/gpu`.
     pub gpu_has_frame: bool,
 }
@@ -285,6 +332,7 @@ pub struct Runtime {
     pub diary: diary::Diary,
     pub apps: [Option<App>; MAX_APPS],
     pub book: manifest::Book,
+    pub tmp: tmpquota::Quota,
     pub focused: bool,
     pub foreground: Option<usize>,
     pub home: Option<usize>,

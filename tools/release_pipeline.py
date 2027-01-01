@@ -136,7 +136,7 @@ def _read_external_notary_seconds(steps_path: Path) -> tuple[list[dict[str, Any]
 def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     sys.path.insert(0, str(MAC_SCRIPTS))
     import mac_whats_new
-    release_source = mac_whats_new.source_identity(REPO_ROOT)
+    release_source = mac_whats_new.source_identity(REPO_ROOT, release=True)
     t_pipeline_start = time.monotonic()
     build_dir = REPO_ROOT / "build"
     derived_data = Path(args.derived_data).resolve()
@@ -232,8 +232,12 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             [sys.executable, str(MAC_SCRIPTS / "bundle_emulator.py"), "stage", str(emulator_cache)],
         )
 
+    # Host tests create their own temporary repos and synthetic artifacts.
+    test_env = _toolchain_env()
+    test_env.pop("VIOLET_RELEASE_SOURCE", None)
+
     def _job_unit_tests() -> dict[str, Any]:
-        return _run_step("unit-tests", ["make", "test-unit"], env=_toolchain_env())
+        return _run_step("unit-tests", ["make", "test-unit"], env=test_env)
 
     def _job_qemu_image() -> dict[str, Any]:
         return _run_step("qemu-image", ["make", "mac-emulator-image"], env=_toolchain_env())
@@ -274,6 +278,8 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         raise SystemExit(f"Built Release app not found at {built_app}")
 
     mac_whats_new.stamp_build(built_app, release_source, repo=REPO_ROOT)
+    import violet_symbols
+    violet_symbols.archive_mac(built_app, release_source, root=violet_symbols.archive_root())
 
     # Stage 2a: Single-pass APFS assembly (skipping intermediate ad-hoc sign when sign_and_notarize_macos signs inside-out!)
     asm_cmd = [
@@ -390,6 +396,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                 _run_step,
                 "mac-script-tests",
                 [sys.executable, "-m", "unittest", "discover", "-s", str(MAC_SCRIPTS), "-p", "test_*.py"],
+                env=test_env,
             )
         }
         if args.verify_updater:
@@ -416,6 +423,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         "passed": len(failed_s3) == 0,
         "mode": "cold" if args.cold else "warm",
         "mac_only": args.mac_only,
+        "release_source": os.environ.get("VIOLET_RELEASE_SOURCE"),
         "swift_mode": args.swift_mode,
         "enable_xcode_cas": args.enable_xcode_cas,
         "dmg_format": args.dmg_format,

@@ -39,6 +39,9 @@ pub struct Server {
     /// This thread's starts (process.rs): in every answer's `arg`.
     pub starts: u32,
     loaded: bool,
+    /// The last load read all of /data: what `fs` does not have of an app's
+    /// is on the volume, also after Storage failed and nothing more is kept.
+    volume: bool,
     /// Requests answered and refused since start.
     pub served: u32,
     pub refused: u32,
@@ -113,7 +116,7 @@ fn wide(m: &Message, i: usize) -> u64 {
 
 impl Server {
     pub fn new(starts: u32) -> Server {
-        Server { sent: None, owed: false, replacement: None, fs: Fs::new(&[]), starts, loaded: false, served: 0, refused: 0 }
+        Server { sent: None, owed: false, replacement: None, fs: Fs::new(&[]), starts, loaded: false, volume: false, served: 0, refused: 0 }
     }
 
     /// The write-back's state, for every answer's `key`.
@@ -147,6 +150,7 @@ impl Server {
             LOAD => {
                 let (files, status) = super::data::load_counted(&mut self.fs);
                 self.loaded = true;
+                self.volume = status == 0;
                 if m.value == 1 && status == 0 {
                     let _ = super::data::direct(&mut self.fs, vfs::HCLOSE, 0, 0, 0, 0, b"", b"", b"", &[], &mut []);
                 }
@@ -172,7 +176,7 @@ impl Server {
                     None => answer(Ok(0)),
                 }
             }
-            STAT | READ | CREATE | WRITE | REPLACE | RESIZE | MKDIR | UNLINK | RENAME | LIST | STORED | FSYNC | OPEN => self.file(m, win),
+            STAT | READ | CREATE | WRITE | REPLACE | RESIZE | MKDIR | UNLINK | RENAME | LIST | STORED | FSYNC | OPEN | STATFS => self.file(m, win),
             HREAD | HWRITE | HRESIZE | HSTAT | HCLOSE => self.by_handle(m, win),
             HSEND if self.owed && super::data::busy() => answer(Ok(0)),
             HSEND => {
@@ -240,16 +244,21 @@ impl Server {
         }) else {
             return answer(Err(EINVAL));
         };
-        let write = !matches!(m.op, STAT | READ | LIST | FSYNC) && (m.op != OPEN || m.value & (OPEN_MAKE | OPEN_EMPTY | OPEN_WRITE) != 0);
+        let write = !matches!(m.op, STAT | READ | LIST | FSYNC | STATFS) && (m.op != OPEN || m.value & (OPEN_MAKE | OPEN_EMPTY | OPEN_WRITE) != 0);
         let check = if m.op == FSYNC && path.is_empty() { Ok(()) } else { allowed(&a, &path, write) };
         if let Err(e) = check.and_then(|()| if m.op == RENAME { allowed(&a, &to, true) } else { Ok(()) }) {
             return answer(Err(e));
         }
         let runtime = a.owner.is_empty();
+        if m.op == STATFS {
+            return self.space(&a);
+        }
         // An app's files are Storage's to hold, not this process's: only
         // the system's own names (and everything, with no data volume) are
-        // in `fs` here.
-        let here = |p: &str| writeback::resident(p) || !super::data::kept();
+        // in `fs` here. Once Storage has failed `direct` answers EIO: that a
+        // name is not in `fs` does not mean that there is no such file.
+        let volume = self.volume;
+        let here = |p: &str| writeback::resident(p) || !volume;
         if m.op == RENAME && here(&path) != here(&to) {
             return answer(Err(EXDEV));
         }
@@ -340,7 +349,7 @@ impl Server {
                 // A listing of /data shows an app only what it may reach.
                 let mine = |name: &str| path != "/data" || allowed(&a, &alloc::format!("/data/{}", name), false).is_ok();
                 let mut names = self.fs.list(&path);
-                if path == "/data" && super::data::kept() {
+                if path == "/data" && volume {
                     // The system's names are here, the apps' on the volume.
                     names.retain(|(n, _)| writeback::system_name(n));
                     let (who, flags) = who_of(&a, "");
@@ -375,6 +384,21 @@ impl Server {
                 }
             }
             _ => answer(Err(EINVAL)),
+        }
+    }
+
+    /// What the app may still store. Storage counts it for `who`; an owner
+    /// it is told nothing of (`who_of`) is found by its name's path.
+    fn space(&mut self, a: &Asker) -> Message {
+        if !super::data::kept() {
+            return with_words(answer(Ok(0)), &[0; 4]);
+        }
+        let mut out = [0u8; 32];
+        let (who, _) = who_of(a, "");
+        match super::data::direct(&mut self.fs, vfs::STATFS, 0, 0, 0, 0, a.owner.as_bytes(), b"", who.as_bytes(), &[], &mut out) {
+            Ok((_, 32)) => with_words(answer(Ok(0)), &[word_of(&out, 0), word_of(&out, 4), word_of(&out, 8), word_of(&out, 12)]),
+            Ok(_) => answer(Err(EIO)),
+            Err(e) => answer(Err(e)),
         }
     }
 

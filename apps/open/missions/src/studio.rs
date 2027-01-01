@@ -101,10 +101,12 @@ enum Hit {
     /// On your own page: Change your GitHub name.
     ChangeName,
     /// (9 Dec) The leaderboard could not be fetched: fetch it again.
-    Retry,
+    RefreshBoard,
+    RefreshMissions,
 }
 
 enum Body {
+    Refresh,
     /// A mission: its name, its points and size, its picture.
     Mission(u64),
     /// A person on the board (their place in the leaderboard), you or not.
@@ -260,6 +262,8 @@ pub struct App {
     made: Vec<Vec<String>>,
     started: BTreeSet<u64>,
     loading: bool,
+    refresh_label: &'static str,
+    refresh_failed: bool,
     board_loading: bool,
     board_error: Option<String>,
     faces: pic::Faces,
@@ -294,6 +298,8 @@ impl App {
             made: Vec::new(),
             started: BTreeSet::new(),
             loading: false,
+            refresh_label: state.refresh_label(),
+            refresh_failed: false,
             board_loading: false,
             board_error: None,
             faces: pic::Faces::new(std::iter::empty::<&str>()),
@@ -339,11 +345,17 @@ impl App {
         self.made = self.people.iter().map(|(n, _)| state.contributors.iter().find(|c| &c.handle == n).map(|c| c.made.clone()).unwrap_or_default()).collect();
         self.started = state.started.clone();
         self.loading = state.loading;
+        self.refresh_label = state.refresh_label();
+        self.refresh_failed = state.error.is_some();
         self.board_loading = state.board_loading;
         self.board_error = state.board_error.clone();
-        let missions = &self.missions;
+        if matches!(self.scr(), Scr::Mission(n) if state.open_mission(n).is_none())
+            || matches!(self.pressed, Some(Hit::Mission(n) | Hit::Take(n)) if state.open_mission(n).is_none())
+        {
+            self.cancel_touch();
+        }
         self.stack.retain(|o| match o.scr {
-            Scr::Mission(n) => missions.iter().any(|m| m.number == n),
+            Scr::Mission(n) => state.open_mission(n).is_some(),
             _ => true,
         });
     }
@@ -409,6 +421,10 @@ impl App {
             "your points: you lead".to_string()
         };
         let mut p = Page::new(f, "Missions".into(), (data::pts(st.mine), "pt"), say, FOOT);
+        let refresh = (!self.loading).then_some(Hit::RefreshMissions);
+        if self.refresh_failed {
+            p.row(KEY_H, Body::Refresh, refresh, TILE);
+        }
         for (k, kind) in KINDS.iter().enumerate() {
             let list: Vec<u64> = self.open_of(kind).take(FIRST).map(|m| m.number).collect();
             if list.is_empty() {
@@ -418,6 +434,9 @@ impl App {
             for n in list {
                 p.row(studio::ROW_H, Body::Mission(n), Some(Hit::Mission(n)), TILE);
             }
+        }
+        if !self.refresh_failed {
+            p.row(KEY_H, Body::Refresh, refresh, TILE);
         }
         p.end()
     }
@@ -439,7 +458,7 @@ impl App {
             if failed {
                 // (9 Dec, the owner's phone: the words said "tap Retry" and there was nothing to
                 // tap) the key the words ask for, under them, a white one as Not now
-                p.keys.push(Key { y: p.height, says: Says::word("Try again"), look: Look::LIGHT, hit: Hit::Retry });
+                p.keys.push(Key { y: p.height, says: Says::word("Try again"), look: Look::LIGHT, hit: Hit::RefreshBoard });
             }
             return p.end();
         }
@@ -665,6 +684,7 @@ impl App {
         let says = |cv: &mut Canvas, list: &[(&str, Color)], left: f32, right: f32| kit::lines(cv, f, [y, h], left, room(left, right), list);
         let mid = |side: f32| y + ((h - side) / 2.0).round();
         match &r.body {
+            Body::Refresh => p::mid(cv, f, body(), self.refresh_label, 180.0, mid(20.0), INK),
             Body::Mission(n) => {
                 let Some(m) = self.get(*n) else { return };
                 let worth = m.points.map_or(String::new(), |p| format!("+{} pt, ", data::pts(p)));
@@ -900,6 +920,7 @@ impl App {
 
     fn act(&mut self, hit: Hit) -> Option<Ask> {
         match hit {
+            Hit::Mission(n) | Hit::Take(n) if self.get(n).is_none_or(|m| m.closed) => None,
             Hit::Mission(i) => Some(Ask::Open(Scr::Mission(i))),
             Hit::Person(i) => Some(Ask::Open(Scr::Person(i))),
             Hit::SeeAll(k) => Some(Ask::Open(Scr::Kind(k))),
@@ -916,9 +937,13 @@ impl App {
                 fp::feel::haptic("success");
                 Some(Ask::Agent(n))
             }
-            Hit::Retry => {
+            Hit::RefreshBoard => {
                 fp::feel::haptic("tick");
-                Some(Ask::Retry)
+                Some(Ask::Refresh(Action::RefreshBoard))
+            }
+            Hit::RefreshMissions => {
+                fp::feel::haptic("tick");
+                Some(Ask::Refresh(Action::Refresh))
             }
             Hit::Join | Hit::ChangeName => {
                 fp::feel::haptic("tick");
@@ -953,8 +978,7 @@ enum Ask {
     Agent(u64),
     /// Open Violet: the agent, as it is (a mission already taken on).
     OpenAgent,
-    /// Fetch the leaderboard again.
-    Retry,
+    Refresh(Action),
 }
 
 /// A place on the board as words (missions.js `place2`): first, second, third, then 4th, 5th …
@@ -998,6 +1022,16 @@ struct Touched {
 impl Turns {
     fn new() -> Turns {
         Turns { pages: Pages::begin(), asof: 0, off: 0.0, rests: false }
+    }
+    fn sync(&mut self, app: &mut App, f: &Typography, state: &crate::faceplate::AppState) {
+        let depth = app.stack.len();
+        app.sync(state);
+        if app.stack.len() < depth {
+            // The refresh already closed the page. Finishing its swipe would pop the next one.
+            self.pages.stop();
+        }
+        app.fit(f);
+        self.asof += 1;
     }
     fn what(&self, app: &App) -> Option<Under> {
         let n = app.stack.len().checked_sub(1)?;
@@ -1104,9 +1138,7 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, live: &mut
     loop {
         // what the live app fetched since (the missions, the leaderboard)
         if live.poll_worker() {
-            app.sync(&live.state);
-            app.fit(f);
-            turns.asof += 1;
+            turns.sync(&mut app, f, &live.state);
             dirty = true;
         }
         // a picture is drawn when one is due, on the panel's grid, however many touches came since the last
@@ -1198,9 +1230,7 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, live: &mut
                     return true;
                 }
                 app.read();
-                app.sync(&live.state);
-                app.fit(f);
-                turns.asof += 1;
+                turns.sync(&mut app, f, &live.state);
                 dirty = true;
             } else if active && matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
                 let now = Instant::now();
@@ -1230,19 +1260,15 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, live: &mut
                 match ask {
                     Some(Ask::Open(to)) => turns.opens(&mut app, f, to, &c, violet::frame::time()),
                     Some(Ask::Agent(n)) => {
-                        if let Some(m) = live.state.missions.iter().find(|m| m.number == n) {
+                        if let Some(m) = live.state.open_mission(n) {
                             let prompt = crate::model::compose_agent_prompt(m, "");
                             live.handle_action(Action::SendToAgent { number: n, prompt });
-                            app.sync(&live.state);
-                            app.fit(f);
-                            turns.asof += 1;
+                            turns.sync(&mut app, f, &live.state);
                         }
                     }
-                    Some(Ask::Retry) => {
-                        live.handle_action(Action::RefreshBoard);
-                        app.sync(&live.state);
-                        app.fit(f);
-                        turns.asof += 1;
+                    Some(Ask::Refresh(action)) => {
+                        live.handle_action(action);
+                        turns.sync(&mut app, f, &live.state);
                     }
                     Some(Ask::OpenAgent) => {
                         // (through Home, as Build with Violet does: `open` itself is for system
@@ -1290,10 +1316,89 @@ mod tests {
         (app, Typography::load())
     }
 
-    /// A touch on a row of the leaderboard asks for that person's page.
     fn tap(app: &mut App, f: &Typography, x: f32, y: f32) -> Option<Ask> {
         app.touch(f, TOUCH_DOWN, x, y, 1_000);
         app.touch(f, TOUCH_UP, x, y, 60_000)
+    }
+
+    #[test]
+    fn closing_a_mission_cancels_a_held_row_or_build_key() {
+        let _look = hold_worn();
+        for build in [false, true] {
+            let (mut app, f) = studio();
+            let page = app.missions(&f);
+            let (n, row_y) = page.rows.iter().find_map(|row| match row.hit {
+                Some(Hit::Mission(n)) => Some((n, row.top + row.h / 2.0)),
+                _ => None,
+            }).unwrap();
+            let (hit, y) = if build {
+                app.open(&f, Scr::Mission(n));
+                (Hit::Take(n), KEY_TOP + KEY_H / 2.0)
+            } else {
+                (Hit::Mission(n), row_y)
+            };
+            app.touch(&f, TOUCH_DOWN, 180.0, y, 1_000);
+            assert_eq!(app.pressed, Some(hit));
+            let mut updated = state();
+            updated.missions.iter_mut().find(|m| m.number == n).unwrap().closed = true;
+            app.sync(&updated);
+            assert_eq!(app.scr(), Scr::Main);
+            assert!(app.pressed.is_none());
+            assert!(app.touch(&f, TOUCH_UP, 180.0, y, 60_000).is_none());
+            assert!(app.act(hit).is_none());
+        }
+    }
+
+    #[test]
+    fn retiring_a_mission_during_a_back_swipe_keeps_the_category_open() {
+        let _look = hold_worn();
+        use fp::swiped::Page as _;
+        let (app, _) = studio();
+        let (kind, n) = KINDS.iter().enumerate().find_map(|(k, kind)| {
+            app.open_of(kind).next().map(|m| (k, m.number))
+        }).expect("an open mission");
+        let mut ui = Runs::new(0, &[Scr::Kind(kind), Scr::Mission(n)]);
+        let now = Instant::now();
+        ui.touch(TOUCH_DOWN, 12, 240, 1_000, now);
+        ui.touch(TOUCH_MOVE, 480, 240, 80_000, now);
+        let mut updated = state();
+        ui.turns.sync(&mut ui.app, &ui.f, &updated);
+        assert!(ui.turns.pages.held());
+        updated.missions.retain(|m| m.number != n);
+        ui.turns.sync(&mut ui.app, &ui.f, &updated);
+        assert!(!ui.turns.pages.on_its_way());
+        ui.touch(TOUCH_UP, 480, 240, 100_000, now);
+        assert_eq!(ui.app.scr(), Scr::Kind(kind));
+    }
+
+    #[test]
+    fn stale_missions_offer_retry_without_hiding_saved_rows() {
+        let _look = hold_worn();
+        let (mut app, f) = studio();
+        let mut saved = state();
+        saved.error = Some("Offline".into());
+        app.sync(&saved);
+        let page = app.missions(&f);
+        assert!(page.rows.iter().any(|r| matches!(r.body, Body::Mission(_))));
+        let y = page.rows[0].top + KEY_H / 2.0;
+        assert!(matches!(tap(&mut app, &f, 180.0, y), Some(Ask::Refresh(Action::Refresh))));
+        saved.loading = true;
+        app.sync(&saved);
+        assert!(app.hit(&f, 180.0, y).is_none());
+    }
+
+    #[test]
+    fn leaderboard_retry_is_independent_of_a_missions_refresh() {
+        let _look = hold_worn();
+        let (mut app, f) = studio();
+        let mut saved = state();
+        saved.loading = true;
+        saved.contributors.clear();
+        saved.board_error = Some("Offline".into());
+        app.sync(&saved);
+        app.go_place(1);
+        let y = app.board(&f).keys[0].y + KEY_H / 2.0;
+        assert!(matches!(tap(&mut app, &f, 180.0, y), Some(Ask::Refresh(Action::RefreshBoard))));
     }
 
     /// (9 Dec, the owner: "if you tap on a profile I want that screen we designed in the OS

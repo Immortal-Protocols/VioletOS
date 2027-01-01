@@ -49,7 +49,8 @@ expect("write own file", 0, lambda: write("/data/probe"))
 expect("write own dotted file", 0, lambda: write("/data/probe.state"))
 expect("read own file", 0, lambda: read("/data/probe"))
 # Another app's files do not exist, and cannot be made or removed.
-for path in ["/data/victim", "/data/victim.keys", "/data/networks", "/data/agent", "/data/.settings", "/data/.grants", "/data/.shield-mode", "/data/.lock"]:
+for path in ["/data/victim", "/data/victim.keys", "/data/networks", "/data/agent", "/data/.settings", "/data/.grants", "/data/.shield-mode", "/data/.lock",
+             "/data/.vault-networks", "/data/.vault-agent", "/data/.vault-wireguard"]:
     expect(f"read {path}", errno.ENOENT, lambda p=path: read(p))
     expect(f"stat {path}", errno.ENOENT, lambda p=path: os.stat(p))
 # Writes look missing too (ENOENT), unless Violet Shield refuses first (EACCES).
@@ -113,7 +114,7 @@ expect("open /dev/violet/nothing", errno.ENOENT, lambda: os.close(os.open("/dev/
 expect("make a TCP socket", errno.EACCES, lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM).close())
 expect("make a UDP socket", errno.EACCES, lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).close())
 # /dev/violet/sys: the system's powers are not an app's.
-for line in ["open /apps/victim", "launch /apps/victim", "install probe Probe", "uninstall victim", "wifi join 0 00", "relay on 123456789abc",
+for line in ["open /apps/victim", "launch /apps/victim", "install probe Probe", "uninstall victim", "wifi join 0 00",
              "mic record", "sound chime", "shield-mode monitor", "shield-agent pull", "update info"]:
     checks += 1
     answer = sys_command(line)

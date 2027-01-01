@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import getpass
 import json
 import os
 import plistlib
@@ -87,14 +86,6 @@ FORBIDDEN_XATTRS = (
 
 def is_macho_header(header: bytes) -> bool:
     return len(header) >= 4 and header[:4] in MACHO_MAGICS
-
-
-def is_macho(path: Path) -> bool:
-    try:
-        with path.open("rb") as fh:
-            return is_macho_header(fh.read(4))
-    except OSError:
-        return False
 
 
 def run_cmd(cmd):
@@ -239,7 +230,6 @@ def scan_bundle(
         problems.append("Bundled Node missing or not a Mach-O binary: Contents/Helpers/node")
 
     # 2. Walk all files and nested bundles
-    current_user = getpass.getuser()
     forbidden_terms_bytes = [t.encode("utf-8").lower() for t in extra_forbidden_terms if t]
 
     macho_records = []

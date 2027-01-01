@@ -13,13 +13,15 @@ mod gpu_ceiling;
 mod gpu_clock;
 #[path = "gpu_rate.rs"]
 mod gpu_rate;
-use gpu_clock::{at, At, Clock};
+use gpu_clock::{at, feed, At, Clock};
 
 const ticks_per_ms: u32 = 19_200;
 const PLL: usize = 0x90000 / 4;
 const CMD: usize = 0x9101c / 4;
 const CFG: usize = CMD + 1;
 const GMU: usize = 0x91124 / 4;
+const CX: usize = 0x910a4 / 4;
+const GX: usize = 0x91054 / 4;
 
 struct Model {
     l: u32, alpha: u32, user: u32, locked: bool, relock: u32,
@@ -33,6 +35,8 @@ struct Model {
     ceiling: u8,
     /// The process dies at this write.
     dies: Option<u32>,
+    /// The branches to the core, always-on side first.
+    cx: u32, gx: u32,
     stuck_mux: bool, never_locks: bool, no_counter: bool, deaf: Option<u32>,
     /// `deaf` ends after this many ticks. The top alone reads wrong.
     deaf_for: u32, deaf_top: bool,
@@ -44,7 +48,7 @@ fn m<T>(f: impl FnOnce(&mut Model) -> T) -> T { M.with(|m| f(&mut m.borrow_mut()
 impl Model {
     fn new() -> Self {
         Self { l: 33, alpha: 0x5555, user: 0x0100_0101, locked: true, relock: 0, cfg: 0x101, cmd: 0, gmu: 0x505, own: true,
-            time: u32::MAX - 5_000, cycles: 1 << 40, writes: 0, step: 0, ceiling: 2, dies: None, stuck_mux: false, never_locks: false,
+            time: u32::MAX - 5_000, cycles: 1 << 40, writes: 0, step: 0, ceiling: 2, dies: None, cx: 0x4220 | 1, gx: 0x4220 | 1, stuck_mux: false, never_locks: false,
             no_counter: false, deaf: None, deaf_for: u32::MAX, deaf_top: false, late: None, reads: 0 }
     }
     fn khz(&self) -> u32 { if self.own { ((self.l as u64 * 65536 + self.alpha as u64) * 9600 / 65536) as u32 } else { 600_000 } }
@@ -71,6 +75,9 @@ fn mmio_r32(r: usize) -> u32 {
         CFG => m.cfg,
         GMU => m.gmu,
         _ if r == GMU - 1 => 0,
+        CX => m.cx,
+        GX => m.gx,
+        _ if m.cx & m.gx & 1 == 0 => panic!("read of {r:#x} with the core's clock closed"),
         gpu_rate::SELECT => 0,
         gpu_rate::CONTROL => !m.no_counter as u32,
         gpu_rate::LOW => {
@@ -97,6 +104,8 @@ fn mmio_w32(r: usize, v: u32) {
                 if r == PLL + 1 { m.l = v } else { m.alpha = v }
                 (m.locked, m.relock) = (false, 1000);
             }
+            CX => { assert!(v & 1 != 0 || m.gx & 1 == 0, "the core outlives its always-on side"); m.cx = v }
+            GX => { assert!(m.cx & 1 != 0); m.gx = v }
             CFG => m.cfg = v,
             CMD => {
                 assert_eq!(v, 1);
@@ -378,4 +387,28 @@ fn registers_it_does_not_know_are_not_touched() {
     m(|m| (m.l, m.step) = (90, 2));
     assert_eq!(at(), At::Fast);
     assert!(Clock::new().settle(&mut Gpu { ready: false, ..Gpu::ok() }) && at_base());
+}
+/// `rest` and `wake` of the service (gpu_governor.rs) around its sleep.
+#[test]
+fn a_closed_clock_opens_as_it_was() {
+    for l in 0..3 {
+        let mut c = begin(l);
+        feed(true);
+        assert_eq!(m(|m| m.writes), 0, "open already");
+        feed(false);
+        assert_eq!((m(|m| (m.cx, m.gx)), at()), ((0x4220, 0x4220), At::Step(l)));
+        assert!(catch_unwind(|| mmio_r32(gpu_rate::LOW)).is_err());
+        feed(false);
+        assert_eq!(m(|m| m.writes), 2, "closed already");
+        feed(true);
+        assert_eq!((m(|m| (m.cx, m.gx)), at()), ((0x4221, 0x4221), At::Step(l)));
+        assert!(c.go(&mut Gpu::ok(), 2 - l, may) && at() == At::Step(2 - l));
+    }
+    // A service that ended half way is followed by one that opens both.
+    for (cx, gx) in [(0x4221, 0x4220), (0x4220, 0x4220)] {
+        begin(0);
+        m(|m| (m.cx, m.gx) = (cx, gx));
+        feed(true);
+        assert!(Clock::new().settle(&mut Gpu::ok()) && at_base());
+    }
 }

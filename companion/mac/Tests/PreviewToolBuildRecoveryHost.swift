@@ -114,13 +114,13 @@ import Foundation
                   task: delivery, support: root, history: disk) == nil,
               !output.matches(package: name, bytes: Data("newer same-package draft".utf8))
         else { throw Failure.unexpected("card and managed delivery must agree on the exact build") }
-        // The approval card has its own identity, even if a second draft uses
-        // the exact same output file and bytes. Only the accepted ACK counts.
-        do {
-            let phone = "approval-phone"
+        // The same build can succeed in Preview while the first phone offer
+        // disappears. A resend needs a new approval, not a prior phone receipt.
+        for scenario in ["normal", "dismissed", "failed"] {
+            let phone = "approval-phone-" + scenario
             let key = PromotionService.InstallEvidence.Identity(card: attempt, attempt: attempt, owner: current,
                 project: original.id.uuidString, revision: output.checkpoint, package: name, phone: phone)
-            let service = PromotionService(supportDirectory: root)
+            let service = PromotionService(supportDirectory: root.appendingPathComponent(scenario))
             let item = service.stage(kind: .app, targetName: name, title: "Aspen", summary: "App",
                                      artifactPath: artifact.path, chatOffer: key)
             service.sendPhoneJSON = { _, _ in true }
@@ -154,8 +154,37 @@ import Foundation
                 ack = exact
                 done(true, "installed")
             }
+            var activeID = item.id
+            if scenario != "normal" {
+                restarted.setCards([awaiting], chat: current)
+                guard let saved = ChatStore(folder: root).current else { throw Failure.unexpected("missing card") }
+                if scenario == "dismissed" {
+                    service.handlePhoneMessage(["t": "dismiss_offer", "offer_id": item.id], fromPhoneKey: phone)
+                } else {
+                    service.markFailed(id: item.id, error: "transfer stopped")
+                }
+                let reopenedOffers = PromotionService(supportDirectory: root.appendingPathComponent(scenario))
+                guard reopenedOffers.pendingAppOffer(package: name, phone: phone, chat: saved)?.id == item.id,
+                      let ended = service.pendingAppOffer(package: name, phone: phone, chat: saved),
+                      service.pendingAppOffer(package: name, phone: "elsewhere", chat: saved) == nil
+                else { throw Failure.unexpected("missing or misdirected retry") }
+                func retry() throws -> StagedPromotion {
+                    try service.retryFirstOffer(ended, phone: phone, chat: saved, history: disk, support: root)
+                }
+                try Data("different build".utf8).write(to: artifact)
+                guard (try? retry()) == nil else { throw Failure.unexpected("changed artifact") }
+                try bytes.write(to: artifact)
+                let fresh = try retry()
+                let resent = try service.offerToPhone(id: fresh.id, phoneKey: phone, macName: "Mac", isPhoneOnline: true)
+                service.handlePhoneMessage(["t": "accept_offer", "offer_id": item.id], fromPhoneKey: phone)
+                guard fresh.id != item.id, resent.state == .offered, resent.chatOffer == key,
+                      sends == 0, (try? retry()) == nil,
+                      try disk.projectForBuild(buildID: tool.id).installedRevisions[phone] == nil
+                else { throw Failure.unexpected("resend must wait for its own approval") }
+                activeID = fresh.id
+            }
             for target in ["wrong", phone, phone] {
-                service.handlePhoneMessage(["t": "accept_offer", "offer_id": item.id], fromPhoneKey: target)
+                service.handlePhoneMessage(["t": "accept_offer", "offer_id": activeID], fromPhoneKey: target)
             }
             guard sends == 1, let ack, ack.chatOffer == key else { throw Failure.unexpected("one exact acceptance") }
             restarted.setCards([awaiting], chat: current)

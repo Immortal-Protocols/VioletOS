@@ -14,6 +14,9 @@ use super::themes::{Roles, Theme, RAMP, THEMES};
 use super::tokens::{self, radius, size};
 use crate::Color;
 
+/// Standalone speech. The first entry is the default for an unset preference.
+pub const PHONE_VOICES: &[&str] = &["bryony", "zoey", "spencer", "easton"];
+
 /// Every choice of the reference's review panel that the handset can make, with its options.
 /// The first option is the default, unless `DEFAULTS` names another. (HANDOFF section 0,
 /// "Appearance on the handset".)
@@ -107,9 +110,10 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("textmenu", &["black", "smoke"]),
     // (28 Dec) the volume as its keys are pressed: beside them at the right side, or in a card at the camera (apps/open/topedge/src/beside.rs, card.rs)
     ("volume", &["side", "card"]),
-    // Settings › Agent › Installing › Install apps when ready: on unless turned off (an app or
-    // a change to one installs once built and checked). System changes still require approval.
-    ("agentAutoApps", &["on", "off"]),
+    // Settings › Agent › Installing › Install apps when ready: off until turned on (then an app or
+    // a change to one installs once built and checked). System changes require approval either way.
+    ("agentAutoApps", &["off", "on"]),
+    ("agentVoice", PHONE_VOICES),
     ("agentSpeakMac", &["off", "on"]),
     // (28 Dec, later) the keyboard: the phone's own, or rounder with its keys closer to each other (keyboard.rs `OWN`, `ROUND`)
     // (28 Dec, version 27) close to each other as one slab, letters without a box, or black (`CLOSE`, `OPEN`, `BLACK`)
@@ -123,14 +127,16 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("sliders", &["weight", "firm"]),
     // (28 Dec, morning) what stands in the battery at the top: its figure (a bolt over the middle while it charges); nothing; or its figure always, and a small bolt beside it (system/compositor/status_band.rs)
     ("battery", &["figure", "plain", "both"]),
-    // (28 Dec, morning) what the page does as Violet begins to listen or looks at it: it goes out of focus for a breath, or gets a shade darker (apps/open/topedge/src/see.rs)
-    ("sees", &["focus", "shade"]),
+    // (28 Dec, version 28) the page behind what comes over it: a shade lies on it (afar.rs), or it goes out of focus under a grey veil (apps/open/topedge/src/see.rs). It is another word than before (`sees`, whose first was the blur), so that
+    // nobody has the blur who had only put the phone's own back
+    ("behind", &["shade", "focus"]),
     // (28 Dec, morning) her word at the top: before the camera with her ring behind it, or her ring first (apps/open/topedge/src/card.rs)
     ("herword", &["word", "ring"]),
     // (28 Dec, morning) what stands over a finger that moves an end of what is taken: a glass, or the letter (select/letter.rs)
     ("lens", &["glass", "letter"]),
-    // (28 Dec, morning) what is said while one talks to her: from the left, so that nothing moves, or each line in the middle (words.rs `middle`)
-    ("talk", &["left", "middle"]),
+    // (28 Dec, version 28) what is said while one talks to her: up to three lines in the middle and then the next (words/block.rs), or from the column on that her words have everywhere, so that nothing moves. (That was `left`, and the phone's own,
+    // until version 27: a phone that has it stored gets what is the phone's own now)
+    ("talk", &["middle", "column"]),
     // (28 Dec, later) the OS Store's own front page: all of it two across; three across, only names under them; or the owner's phone first and the rest by what it changes (apps/open/osstore/src/wall.rs)
     ("osfront", &["all", "wall", "parts"]),
     ("storebar", &["grey", "ink", "bare"]),
@@ -344,6 +350,7 @@ impl Settings {
         let field = (!self.dark_appearance()).then(|| FIELD.iter().find(|(name, _, _)| *name == THEMES[self.theme].name)).flatten();
         (self.ground.or_else(|| field.and_then(|f| step(f.1))), self.boxes.or_else(|| field.and_then(|f| step(f.2))))
     }
+
 
     /// Is the system dressed in a ground or boxes of the ramp (`data-colours` in os/shell.js):
     /// steps the owner chose, or a field's. Ask this, not `ground`/`boxes` alone, where a part

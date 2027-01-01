@@ -787,6 +787,7 @@ final class EmulatorRAMInspector {
         data: Data,
         firstTimeoutSeconds: TimeInterval = 30,
         blockTimeoutSeconds: TimeInterval = 10,
+        onSpaceError: (String) -> Void = { _ in },
         cancelled: () -> Bool = { false }
     ) -> Bool {
         lock.lock()
@@ -803,6 +804,7 @@ final class EmulatorRAMInspector {
             data: data,
             firstTimeoutSeconds: firstTimeoutSeconds,
             blockTimeoutSeconds: blockTimeoutSeconds,
+            onSpaceError: onSpaceError,
             cancelled: { [weak self] in
                 if cancelled() { return true }
                 guard let self else { return true }
@@ -821,13 +823,13 @@ final class EmulatorRAMInspector {
         firstTimeoutSeconds: TimeInterval = 30,
         blockTimeoutSeconds: TimeInterval = 10,
         cancelled: () -> Bool = { false }
-    ) -> Bool {
+    ) -> PreviewAppStoreInventory.Diagnosis? {
         let cleanName = name
             .replacingOccurrences(of: "\t", with: "")
             .replacingOccurrences(of: "\n", with: "")
             .replacingOccurrences(of: "\0", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty, !cleanName.contains("/") else { return false }
+        guard !cleanName.isEmpty, !cleanName.contains("/") else { return .init(message: "Invalid Preview bundle name.", isConflict: true) }
         let cleanTitle = (title ?? "")
             .replacingOccurrences(of: "\t", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
@@ -839,13 +841,20 @@ final class EmulatorRAMInspector {
         } else {
             target = "bundle/\(cleanName)\t\(cleanTitle)"
         }
-        return pushData(
+        var spaceError: String?
+        let ok = pushData(
             name: target,
             data: vbdlData,
             firstTimeoutSeconds: firstTimeoutSeconds,
             blockTimeoutSeconds: blockTimeoutSeconds,
+            onSpaceError: { spaceError = $0 },
             cancelled: cancelled
         )
+        if ok { return nil }
+        if let spaceError {
+            return .init(message: "Preview cannot install '\(cleanName)'. \(spaceError). Free space before retrying.", isConflict: true)
+        }
+        return .init(message: "Shared-RAM VBDL1 bundle push for '\(cleanName)' failed or timed out.", isConflict: false)
     }
 
     // MARK: - Live RAM Hot-Swap (`0x5900_0000` "VHSP")

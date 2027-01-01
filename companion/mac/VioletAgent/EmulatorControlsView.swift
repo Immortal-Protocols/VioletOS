@@ -396,6 +396,7 @@ struct EmulatorControlsView: View {
                         .foregroundStyle(isErr ? Violet.problemInk : Violet.ink)
                         .lineLimit(2)
                     Spacer()
+                    if isErr { ReportProblemButton(area: .preview) }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)

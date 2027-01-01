@@ -137,6 +137,9 @@ pub const RADIO_PENDING: u32 = 0x40e0;
 /// Private continuation cancellation and worker-only provenance on a join request.
 pub const RADIO_CANCEL: u32 = 0x40e1;
 pub const RADIO_AUTO_JOIN: u32 = 0x40e2;
+/// Disable Bluetooth (0) or allow it (1). A demand-powered controller can
+/// still sleep while allowed.
+pub const BLUETOOTH_POWER: u32 = 0x40e3;
 pub const RADIO_DIAGNOSTIC: u32 = 1 << 31;
 pub const POWER_MILLIVOLTS: u32 = 1 << 31;
 
@@ -343,6 +346,10 @@ pub const PROFILE_SWITCH: u32 = 1 << 8;
 /// it is in: the Open Runtime gives them to Settings alone
 /// (runtime/open/wifi.rs).
 pub const PROFILE_LINK: u32 = 1 << 9;
+/// A demand-powered controller reports exactly one policy bit even when
+/// Wi-Fi is off. HCI reports whether the controller is currently awake.
+pub const PROFILE_BT_AUTO: u32 = 1 << 10;
+pub const PROFILE_BT_OFF: u32 = 1 << 11;
 /// `Link::mode[0]` for a link without 802.11n: 802.11a in the 5 GHz band, 802.11b/g in 2.4 GHz.
 pub const LINK_LEGACY: u8 = 1;
 /// PROFILE_LINK's fields.
@@ -451,29 +458,7 @@ pub const CELL_FLAG_PROBE_ONLY: u32 = 1 << 15;
 /// means there is none, not that the card has not been read yet.
 pub const CELL_FLAG_SIM_KNOWN: u32 = 1 << 28;
 
-/// Phone internet: Radio hosts a Wi-Fi network for a phone running Violet Relay.
-/// GET: value is RELAY_OFF..=RELAY_ONLINE, arg the last failure code.
-/// EXECUTE 1 turns it on with the pairing code in the text (12 characters: the
-/// network tag, then the relay password); EXECUTE 0 turns it off; EXECUTE 2 returns
-/// a new random pairing code. The launcher and the Open Runtime (for Settings) may send it.
-pub const RELAY: u32 = 29;
-pub const RELAY_OFF: u32 = 0;
-pub const RELAY_STARTING: u32 = 1;
-pub const RELAY_WAITING: u32 = 2;
-pub const RELAY_JOINED: u32 = 3;
-pub const RELAY_ONLINE: u32 = 4;
-pub const RELAY_CODE_LEN: usize = 12;
-/// Network name for a pairing code: "VioletRelayOpen-" + its first four characters.
-pub fn relay_ssid(code: &[u8], out: &mut [u8; 32]) -> usize {
-    let prefix = b"VioletRelayOpen-";
-    out[..prefix.len()].copy_from_slice(prefix);
-    out[prefix.len()..prefix.len() + 4].copy_from_slice(&code[..4]);
-    prefix.len() + 4
-}
-pub fn valid_relay_code(code: &[u8]) -> bool {
-    code.len() >= RELAY_CODE_LEN
-        && code[..RELAY_CODE_LEN].iter().all(|c| matches!(c, b'0'..=b'9' | b'A'..=b'F'))
-}
+// 29 was Phone Internet (RELAY), removed: do not reuse it for another key.
 
 pub const STORAGE_DIAGNOSTIC: u32 = 0x300;
 
@@ -490,9 +475,42 @@ pub const VOLUME_MAX: u32 = 15;
 /// EXECUTE VOLUME values beside an absolute level 0..=VOLUME_MAX.
 pub const VOLUME_UP: u32 = 0x100;
 pub const VOLUME_DOWN: u32 = 0x101;
+/// Change the local routes without changing volume. arg carries the two IDs
+/// in AudioRoute::bytes order. GET VOLUME returns the choices in tail[3..5].
+pub const VOLUME_ROUTE: u32 = 0x102;
+
+/// Stable IDs for the two independent choices: 0 automatic, 1 built-in,
+/// 2 wired. The trailing two wire bytes are reserved. Never save a fallback
+/// over a choice: the user may plug the same accessory back in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioRoute {
+    pub input: u8,
+    pub output: u8,
+}
+impl AudioRoute {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let &[input @ 0..=2, output @ 0..=2] = bytes else { return None };
+        Some(Self { input, output })
+    }
+    pub fn bytes(self) -> [u8; 2] {
+        [self.input, self.output]
+    }
+    pub fn wire(self) -> u32 {
+        u16::from_le_bytes(self.bytes()) as u32
+    }
+    pub fn from_wire(arg: u32) -> Option<Self> {
+        Self::decode(&u16::try_from(arg).ok()?.to_le_bytes())
+    }
+    pub fn headset_mic(self, available: bool) -> bool {
+        self.input == 2 && available
+    }
+    pub fn headphones(self, plugged: bool) -> bool {
+        self.output != 1 && plugged
+    }
+}
 /// VOLUME replies: value is the level, arg carries these flags. tail[0] counts the presses of the hardware volume keys (at either end of the scale too), tail[1..3] says for how long the one that is
 /// down has been (milliseconds, little endian): services/audio/keys.rs.
-pub const AUDIO_HEADPHONES: u32 = 1 << 0; // A plug is in the jack; output follows it.
+pub const AUDIO_HEADPHONES: u32 = 1 << 0; // Local output goes to wired headphones.
 pub const AUDIO_SPEAKER_OUT: u32 = 1 << 1; // The speaker path is available.
 pub const AUDIO_HEADPHONE_OUT: u32 = 1 << 2; // The headphone path is available.
 pub const AUDIO_BUTTONS: u32 = 1 << 3; // Hardware volume buttons are being read.
@@ -504,6 +522,9 @@ pub const PCM_DROP_TO: usize = 13;
 pub const PCM_DROP_GENERATION: usize = 14;
 pub const AUDIO_KEY_UP: u32 = 1 << 7; // The key for louder is down.
 pub const AUDIO_KEY_DOWN: u32 = 1 << 8; // The key for quieter is down.
+pub const AUDIO_PLUGGED: u32 = 1 << 9; // A plug is in the jack, even with speaker selected.
+pub const AUDIO_HEADSET_MIC: u32 = 1 << 10; // A wired microphone is available.
+pub const AUDIO_MIC_WIRED: u32 = 1 << 11; // The effective microphone is the wired one.
 /// PLAYBACK: EXECUTE value is a sound (SOUND_STOP stops). For SOUND_TONE, arg is
 /// frequency in hertz in the low 16 bits and duration in milliseconds in the high 16.
 /// Replies carry the sound now playing in value (0 when idle) and, in arg, the
@@ -590,6 +611,10 @@ pub const DISPLAY_COMPONENT: u32 = 5;
 /// Edge (0), Bars, Wave, Gauge, Lamp, Glow. Bit 6 reduces motion, bit 7 indicates connecting.
 /// data[31] bit 7 selects the three-row Edge ramp.
 pub const SCREEN_SYNC: u32 = 0x5c01;
+/// From this byte of its answer on: how the last movement of a question, the lock or the pad went (0 pictures: none ended since the last SYNC): pictures and how many
+/// came over 20 ms after the one before, a byte each; then all of it in ms, and in tenths of a ms the average and the longest time between two, and how long Display
+/// was at work for one, on average and at the most: two bytes each.
+pub const SYNC_MOVED: usize = 20;
 /// A frame is drawn: data[0] the surface it is in (0 or 1, the Open
 /// Runtime's two; the Moto G Play 2024 has a third, 2), of which rows changed: value x0 | y0 << 16, arg x1 | y1
 /// << 16. Reply arg: what the composition took, in microseconds. DENIED:
@@ -676,7 +701,7 @@ pub fn unpack_touch_times(n: usize, key: u32, arg: u32, tail4_8: &[u8], now_us: 
 pub const REPORT_CANCELLED: u8 = 0x40;
 /// Settings asked to set (value 1) or turn off (0) the passcode: data[0..16]
 /// a salt for it, data[16..32] the key block's wrapping salt (random bytes:
-/// Display has no generator). Reply arg: the PBKDF2 iterations a new one gets.
+/// Display has no generator). Reply arg: the cost a new one gets (kdf.rs `Cost::code`: Argon2id).
 pub const SCREEN_PASSCODE: u32 = 0x5c04;
 /// A prompt for the app in front: value the capability (one bit, 0 to
 /// withdraw), arg its pid, data[0..24] its title, tail[0] 1 if installed.
@@ -745,9 +770,24 @@ pub const SHARE_CONSUME: u32 = 1;
 /// count), and the last chunk consumes the authorization. The signed Agent's
 /// process ID is in request data[0..4] on all operations.
 pub const SCREEN_SNAPSHOT: u32 = 0x5c0c;
-/// Enable or disable fingerprint lock-screen unlock (value 1 on, 0 off).
-/// Refused (`DENIED`) while locked or in passcode entry. Reply arg is 1 if on.
+/// Fingerprints (value FINGER_*, arg the finger's id for FINGER_REMOVE). Unlock off is done at
+/// once. All else waits for the passcode on Display's own pad: reply arg 1, and the answer
+/// comes as a question's does (EV_ANSWER, EV_ALLOW, from FINGER_PID); Display then has Storage
+/// keep the switch, or gives the Fingerprint service the order itself, on a page nobody else
+/// writes. With no passcode set there is none to ask for: fingers are only removed (reply arg
+/// 0, done), and the rest is INVALID, as is everything on a phone with no sensor. DENIED: not
+/// now (locked, asleep, a pad or a question up).
 pub const SCREEN_FP: u32 = 0x5c0e;
+pub const FINGER_OFF: u32 = 0;
+pub const FINGER_ON: u32 = 1;
+// The next four are the Fingerprint service's commands, by its own numbers.
+pub const FINGER_ENROL: u32 = 2;
+/// (Display's to the service, never asked of Display.)
+pub const FINGER_CANCEL: u32 = 3;
+pub const FINGER_REMOVE: u32 = 6;
+pub const FINGER_CLEAR: u32 = 7;
+/// Who the answer is for: no app's pid (nor sysui.rs's or trusted_ui.rs's other ones).
+pub const FINGER_PID: u32 = 0x7fff_fffa;
 /// Whether the system before this one can be gone back to, for an app that
 /// would offer it: the reply's arg is 1 or 0. SCREEN_PROMPT then asks the
 /// person (trusted.rs CAP_OS_BACK; CAP_OWNER_OS for a system of their own,
@@ -767,7 +807,7 @@ pub const SCREEN_VAULT_QUERY: u32 = 0x5c11;
 /// The night light (runtime/open/night.rs): how much of red, green and blue every pixel keeps on its way to the glass, 255 all of it, in
 /// the value's bytes from the lowest. Reply arg 1: the display engine does it, on everything there is to see; 0: this board's cannot,
 /// and whoever draws has to.
-pub const SCREEN_NIGHT: u32 = 0x5c12;
+pub const SCREEN_NIGHT: u32 = 0x5c13;
 /// What Display says a computer on the cable may do, in one word of its
 /// status page: USB_TAG and the USB_* bits. Each bit is a permission, so a
 /// blank page, a word from something else or a Display that has not got there
@@ -779,7 +819,7 @@ pub const USB_TAG: u32 = 0x5553_4200;
 pub const USB_ON: u32 = 1;
 /// The phone is not locked behind a passcode.
 pub const USB_UNLOCKED: u32 = 2;
-/// No passcode pad and no question of Display's is, or just was, on the glass.
+/// Display permits USB viewing and taps, including ordinary approval prompts.
 pub const USB_CLEAR: u32 = 4;
 /// /data is open and no passcode is set: a phone being set up may look like this.
 pub const USB_SETUP: u32 = 8;
@@ -787,11 +827,17 @@ pub const SNAPSHOT_BEGIN: u32 = 0;
 pub const SNAPSHOT_STATUS: u32 = 1;
 pub const SNAPSHOT_READ: u32 = 2;
 pub const SNAPSHOT_CANCEL: u32 = 3;
-/// Open Runtime checked a persistent user grant for the authenticated pairing.
+/// A capture with no question of its own. Display takes it only while it holds the
+/// person's standing approval, which it collected itself (ST_SCREEN_ALLOWED); else DENIED.
+/// The Open Runtime asks only for the pairing that approval was given for.
 pub const SNAPSHOT_BEGIN_GRANTED: u32 = 4;
-/// Settings asks for trusted confirmation of a persistent grant, with no capture.
+/// Settings asks for trusted confirmation of a standing approval, with no capture. After the
+/// person's yes TAKE_GRANT puts it in force (INVALID: Storage could not keep it, so it is not).
 pub const SNAPSHOT_ASK_GRANT: u32 = 5;
 pub const SNAPSHOT_TAKE_GRANT: u32 = 6;
+/// The standing approval is off, now and from now on: never a question. INVALID: off, but
+/// Storage could not keep it, so a restart may find it on.
+pub const SNAPSHOT_REVOKE_GRANT: u32 = 7;
 /// STATUS response op when the user explicitly pressed Cancel.
 pub const SNAPSHOT_DECLINED: u32 = 0x100;
 /// BEGIN response op for a screen with credential entry or a pairing code.
@@ -857,6 +903,10 @@ pub const ST_MULTI: u32 = 1 << 17;
 pub const ST_SCREEN_SHARE: u32 = 1 << 18;
 /// Lock-screen fingerprint attempts exhausted until unlocked by passcode.
 pub const ST_FP_LOCKOUT: u32 = 1 << 19;
+/// Display holds the person's standing approval of screen captures (SNAPSHOT_BEGIN_GRANTED).
+pub const ST_SCREEN_ALLOWED: u32 = 1 << 20;
+/// A finger opens the phone (SCREEN_FP). Known once /data is open.
+pub const ST_FINGER: u32 = 1 << 21;
 /// USB access is on, /data is open and the phone is not locked.
 pub const ST_USB: u32 = 1 << 24;
 /// The passcode was set, changed or removed (ST_PIN_SET says which).
@@ -889,6 +939,7 @@ pub const EV_AGENT_AWAY: u32 = 2048;
 pub const EV_SCREEN_REVOKED: u32 = 4096;
 /// Consent answer belonging to a protected app update, never an ordinary grant.
 pub const EV_CREDENTIAL_MIGRATION: u32 = 1 << 15;
+pub const CAP_INSTALL_CHANGE: u32 = 1 << 24;
 pub const CAP_CREDENTIAL_MIGRATION: u32 = 1 << 23;
 /// Voice glow state flags in SCREEN_SYNC request tail[4], and what else is told in that byte.
 pub const VOICE_ACTIVE: u8 = 1;
@@ -902,3 +953,5 @@ pub const AGENT_OWN_WAY: u8 = 8;
 pub const AGENT_AT_SIDE: u8 = 16;
 /// (the same byte) A finger that comes in from the right edge is the app's (Settings, Agent: "Swipe from the right edge" is off).
 pub const SIDE_APPS: u8 = 32;
+/// SCREEN_SYNC tail[4]: show the double-press tip while the app is visible.
+pub const LOCK_TIP: u8 = 64;

@@ -13,27 +13,34 @@
 //!           (VioletFS's metadata tag, the integrity record, the app store's
 //!           directory tag: docs/encryption-at-rest.md "Integrity")
 //!
-//! The passcode secret is the trusted UI's PBKDF2-HMAC-SHA-256 value of the
-//! passcode (kdf.rs, run by runtime/open/sysui.rs), computed with the salt
-//! and iteration count kept here in the key block; with no passcode it is 32 zero bytes
-//! and the flag says so. Changing the passcode wraps the same volume key
-//! again: no sector of the volume is re-encrypted.
+//! The passcode secret is the trusted UI's Argon2id value of the passcode
+//! (kdf.rs, run by Display), or the PBKDF2-HMAC-SHA-256 value an earlier
+//! build set, computed with the salt and cost kept here in the key block;
+//! with no passcode it is 32 zero bytes and the flag says so. Changing the
+//! passcode wraps the same volume key again: no sector of the volume is
+//! re-encrypted. Moving a PBKDF2 passcode to Argon2id (`upgrade_pin`) is such
+//! a change, with the same passcode.
 //!
 //! The key block is one 512-byte sector, kept twice (sectors 0 and 1 of the
 //! device, the rest of the first 4 KiB reserved). Every change is written
 //! over the older copy and flushed, so a power cut leaves the old block or
 //! the new one. Layout, little-endian:
-//!     0  "VKB1"            4  version (1)
+//!     0  "VKB1"            4  version: 1, or 2 when bytes 24..28 hold an
+//!        Argon2id cost (earlier builds know only 1, and refuse a block of
+//!        version 2 as damaged instead of running PBKDF2 on that word)
 //!     8  generation (u64)  16 failed attempts since the last good one
 //!    20  flags (bit 0: a passcode is set; bit 1: it is not digits only,
 //!        so the lock screen opens on the keyboard)
-//!    24  PBKDF2 iterations
-//!    28  bit 0: USB access is on (`set_access`; the rest zero)
-//!    32  PBKDF2 salt[16]   48 kek salt[16]
+//!    24  the passcode's cost (kdf.rs `Cost`): PBKDF2 iterations, or
+//!        Argon2id's memory and passes; 0 with no passcode
+//!    28  what the person allowed on Display (`set_access`; the rest zero): bit 0 USB
+//!        access, bit 1 a finger opens the phone (gone with the passcode), bit 2 the paired
+//!        agent sees the screen.
+//!    32  passcode salt[16] 48 kek salt[16]
 //!    64  wrapped volume key[32]
 //!    96  wrap tag[32]: HMAC under the wrap tag key of bytes 0..8, 20..28 and
 //!        32..96. It verifies only with the right root key and passcode.
-//!        Bytes 28..32 are the seal's alone, so USB access changes without
+//!        Bytes 28..32 are the seal's alone, so an approval changes without
 //!        the passcode, and not without the root key.
 //!   128  seal[32]: HMAC under the seal key of bytes 0..128. It needs the
 //!        root key only, so the attempt counter is counted, sealed and
@@ -48,6 +55,7 @@
 //! integrity record cannot help here: the counter is used before the volume
 //! key is known. That needs a counter the disk cannot roll back (RPMB), see
 //! docs/hardware-root-of-trust.md.
+use super::kdf::Cost;
 use super::sha::{hmac, same, wipe};
 use crate::blockdev::{BlockDev, SECTOR};
 
@@ -137,12 +145,19 @@ pub struct Params {
     /// USB access is on (Settings > USB access). For the owner of an open
     /// volume only: mount.rs reports it in no other state.
     pub usb: bool,
+    /// Violet may see the screen (Settings > Agent): approved on Display's own
+    /// sheet. Reported as `usb` is.
+    pub screen: bool,
+    /// A finger opens the phone: turned on with the passcode, on Display's own
+    /// pad, and off with it. Reported as `usb` is.
+    pub finger: bool,
 }
 
-/// A new passcode: its PBKDF2 value and the parameters that produced it.
+/// A new passcode: its derived value and the parameters that produced it.
 pub struct NewPin<'a> {
     pub secret: &'a PinSecret,
     pub salt: [u8; 16],
+    /// kdf.rs `Cost::code`: PBKDF2 iterations or an Argon2id cost.
     pub iterations: u32,
     /// Not digits only (`Params::alnum`).
     pub alnum: bool,
@@ -187,7 +202,12 @@ impl Throttle {
 
 const FLAG_PIN: u32 = 1;
 const FLAG_ALNUM: u32 = 2;
-const ACCESS_USB: u32 = 1;
+/// What `set_access` keeps. An earlier build drops the bits it does not know, so going back to
+/// one and forward again leaves them off.
+pub const ACCESS_USB: u32 = 1;
+pub const ACCESS_FINGER: u32 = 2;
+pub const ACCESS_SCREEN: u32 = 4;
+const ACCESS: u32 = ACCESS_USB | ACCESS_FINGER | ACCESS_SCREEN;
 const SEALED: usize = 128;
 
 #[derive(Clone, Copy)]
@@ -196,7 +216,7 @@ struct Block {
     failures: u32,
     flags: u32,
     pin_iterations: u32,
-    /// ACCESS_USB or 0 (an earlier build's block has 0 here).
+    /// ACCESS_* bits (an earlier build's block has 0 or ACCESS_USB here).
     access: u32,
     pin_salt: [u8; 16],
     kek_salt: [u8; 16],
@@ -237,7 +257,7 @@ impl Block {
     fn fields(&self) -> [u8; SECTOR] {
         let mut s = [0u8; SECTOR];
         s[..4].copy_from_slice(b"VKB1");
-        s[4..8].copy_from_slice(&1u32.to_le_bytes());
+        s[4..8].copy_from_slice(&self.version().to_le_bytes());
         s[8..16].copy_from_slice(&self.generation.to_le_bytes());
         s[16..20].copy_from_slice(&self.failures.to_le_bytes());
         s[20..24].copy_from_slice(&self.flags.to_le_bytes());
@@ -255,25 +275,36 @@ impl Block {
         s[SEALED..SEALED + 32].copy_from_slice(&tag);
         s
     }
+    /// 2 for an Argon2id passcode, 1 otherwise (what earlier builds read).
+    fn version(&self) -> u32 {
+        if self.flags & FLAG_PIN != 0 && Cost::decode(self.pin_iterations).is_argon2() {
+            2
+        } else {
+            1
+        }
+    }
     fn decode(s: &[u8; SECTOR], seal: &Secret<32>) -> Option<Block> {
         let word = |i: usize| u32::from_le_bytes(s[i..i + 4].try_into().unwrap());
         if !marked(s) || !same(&hmac(seal.expose(), &[&s[..SEALED]]), &s[SEALED..SEALED + 32]) {
             return None;
         }
-        Some(Block {
+        let b = Block {
             generation: u64::from_le_bytes(s[8..16].try_into().unwrap()),
             failures: word(16),
             flags: word(20),
             pin_iterations: word(24),
-            access: word(28) & ACCESS_USB,
+            access: word(28) & ACCESS,
             pin_salt: s[32..48].try_into().unwrap(),
             kek_salt: s[48..64].try_into().unwrap(),
             wrapped: s[64..96].try_into().unwrap(),
             wrap_tag: s[96..128].try_into().unwrap(),
-        })
+        };
+        // The version says how to read the cost: a block whose version does
+        // not match it was not written by this code.
+        (word(4) == b.version()).then_some(b)
     }
     fn params(&self) -> Params {
-        Params { pin_set: self.flags & FLAG_PIN != 0, alnum: self.flags & FLAG_ALNUM != 0, failures: self.failures, pin_salt: self.pin_salt, pin_iterations: self.pin_iterations, usb: self.access & ACCESS_USB != 0 }
+        Params { pin_set: self.flags & FLAG_PIN != 0, alnum: self.flags & FLAG_ALNUM != 0, failures: self.failures, pin_salt: self.pin_salt, pin_iterations: self.pin_iterations, usb: self.access & ACCESS_USB != 0, screen: self.access & ACCESS_SCREEN != 0, finger: self.access & ACCESS_FINGER != 0 }
     }
     /// Wrap `key` under the root key and, if given, a passcode.
     fn wrap(&mut self, root: &RootKey, key: &VolumeKey, pin: Option<&NewPin>, kek_salt: &[u8; 16]) {
@@ -305,7 +336,7 @@ impl Block {
 }
 
 fn marked(s: &[u8; SECTOR]) -> bool {
-    &s[..8] == b"VKB1\x01\0\0\0"
+    &s[..4] == b"VKB1" && matches!(&s[4..8], b"\x01\0\0\0" | b"\x02\0\0\0")
 }
 
 /// Whether two blocks wrap the key the same way (only the generation, the
@@ -483,32 +514,101 @@ pub fn unlock_or_format<B: BlockDev>(dev: &mut B, root: &RootKey, pin: Option<&P
 /// `Err(Io)` from the write itself means the device failed mid-write: the
 /// caller cannot know which passcode is in effect and must try both.
 pub fn set_pin<B: BlockDev>(dev: &mut B, root: &RootKey, old: Option<&PinSecret>, new: Option<&NewPin>, kek_salt: &[u8; 16], throttle: &mut Throttle, now: u64) -> Result<(), Error> {
-    if new.is_some_and(|p| !(1000..=10_000_000).contains(&p.iterations)) {
+    if new.is_some_and(|p| !Cost::decode(p.iterations).valid()) {
         return Err(Error::Invalid);
     }
     let (key, mut block, mut at) = attempt(dev, root, old, throttle, now)?;
     let seal = seal_key(root);
     block.wrap(root, &key, new, kek_salt);
+    if new.is_none() {
+        // It stands in for the passcode: the next one starts without it.
+        block.access &= !ACCESS_FINGER;
+    }
     store(dev, &seal, &mut block, &mut at)?;
     // In effect from here on; see above for a second copy that fails.
     let _ = store(dev, &seal, &mut block, &mut at);
     Ok(())
 }
 
-/// Turn USB access on or off. Needs the root key and no passcode: who may ask
+/// Move the passcode in effect to a new derivation of the same passcode:
+/// `current` is its secret as the key block's cost derives it, `new` the
+/// Argon2id secret, salt and cost (its `alnum` is ignored: the passcode is
+/// the same). Counts as an attempt with `current`, as `set_pin` does. The
+/// wrapping salt is kept, so this needs no random bytes: the key-encryption
+/// key changes with the secret.
+///
+/// Safe to cut at any point, as `set_pin` is: the new block goes over the
+/// older copy, so the newest copy that verifies is the old block or the new
+/// one, and the lock screen reads the cost from that copy (`params`): either
+/// way the passcode opens it. `Err(Io)` from the write leaves either.
+pub fn upgrade_pin<B: BlockDev>(dev: &mut B, root: &RootKey, current: &PinSecret, new: &NewPin, throttle: &mut Throttle, now: u64) -> Result<(), Error> {
+    if !Cost::decode(new.iterations).is_argon2() || !Cost::decode(new.iterations).valid() {
+        return Err(Error::Invalid);
+    }
+    let (key, mut block, mut at) = attempt(dev, root, Some(current), throttle, now)?;
+    if block.flags & FLAG_PIN == 0 {
+        // No passcode: nothing to move (and `attempt` checked nothing).
+        return Err(Error::Invalid);
+    }
+    let same = NewPin { secret: new.secret, salt: new.salt, iterations: new.iterations, alnum: block.flags & FLAG_ALNUM != 0 };
+    let kek_salt = block.kek_salt;
+    let seal = seal_key(root);
+    block.wrap(root, &key, Some(&same), &kek_salt);
+    store(dev, &seal, &mut block, &mut at)?;
+    let _ = store(dev, &seal, &mut block, &mut at);
+    Ok(())
+}
+
+/// Wrap the open volume's `key` under another device root key, first copy:
+/// the older copy of the key block becomes one under `new`, is flushed and is
+/// read back. The newest copy stays as it is, under `old`, so the volume
+/// opens with either root key until `move_root_last`. `pin` is the passcode
+/// secret in effect, if one is set: the caller unlocked with it just now, so
+/// it does not count as an attempt. The passcode, its parameters and what
+/// the person allowed (`set_access`) stay the same.
+pub fn move_root<B: BlockDev>(dev: &mut B, old: &RootKey, new: &RootKey, pin: Option<&PinSecret>, key: &VolumeKey) -> Result<(), Error> {
+    let (mut block, mut at, _) = load(dev, &seal_key(old))?;
+    if block.flags & FLAG_PIN != 0 && pin.is_none() {
+        return Err(Error::PinNeeded);
+    }
+    let opens = |b: &Block, root: &RootKey| b.unwrap(root, pin).is_some_and(|k| same(k.expose(), key.expose()));
+    if !opens(&block, old) {
+        return Err(Error::Damaged);
+    }
+    let (flags, salt, kek_salt) = (block.flags, block.pin_salt, block.kek_salt);
+    let same_pin = pin.filter(|_| flags & FLAG_PIN != 0).map(|secret| NewPin { secret, salt, iterations: block.pin_iterations, alnum: flags & FLAG_ALNUM != 0 });
+    block.wrap(new, key, same_pin.as_ref(), &kek_salt);
+    let (seal, written) = (seal_key(new), at);
+    store(dev, &seal, &mut block, &mut at)?;
+    let mut s = [0u8; SECTOR];
+    dev.read(written, &mut s).map_err(|_| Error::Io)?;
+    match Block::decode(&s, &seal) {
+        Some(b) if opens(&b, new) => Ok(()),
+        _ => Err(Error::Io),
+    }
+}
+/// The second copy, once `new` is kept where the next boot finds it: from
+/// here on the old root key opens nothing.
+pub fn move_root_last<B: BlockDev>(dev: &mut B, new: &RootKey) -> Result<(), Error> {
+    let seal = seal_key(new);
+    let (mut block, mut at, _) = load(dev, &seal)?;
+    store(dev, &seal, &mut block, &mut at)
+}
+
+/// Turn one of the person's approvals (`which`, an ACCESS_* bit) on or off. Needs the root key and no passcode: who may ask
 /// is the caller's rule (mount.rs: Display, over an open volume).
 ///
 /// `Ok` means it is in effect after a restart too. Off is `Ok` only once both
 /// copies say so, so that a newest copy lost later cannot bring "on" back; on
 /// is in effect with the first, as a passcode is. `Err(Io)` means the device
 /// failed and either may be what a restart finds.
-pub fn set_access<B: BlockDev>(dev: &mut B, root: &RootKey, usb: bool) -> Result<(), Error> {
+pub fn set_access<B: BlockDev>(dev: &mut B, root: &RootKey, which: u32, on: bool) -> Result<(), Error> {
     let seal = seal_key(root);
     let (mut block, mut at, _) = load(dev, &seal)?;
-    block.access = if usb { ACCESS_USB } else { 0 };
+    block.access = if on { block.access | which & ACCESS } else { block.access & !which };
     store(dev, &seal, &mut block, &mut at)?;
     match store(dev, &seal, &mut block, &mut at) {
-        Err(e) if !usb => Err(e),
+        Err(e) if !on => Err(e),
         _ => Ok(()),
     }
 }

@@ -19,6 +19,12 @@ pub struct Feature {
     pub points: Vec<(f32, f32)>,
 }
 
+impl Feature {
+    fn intersects(&self, [west, south, east, north]: [f32; 4]) -> bool {
+        self.bounds[2] >= west && self.bounds[0] <= east && self.bounds[3] >= south && self.bounds[1] <= north
+    }
+}
+
 /// The classes of land that are drawn, in the order they are laid, and how far each is
 /// moved from the land's tone toward `level`.
 pub const LAND: [(&str, f32); 6] = [("farm", 0.07), ("grass", 0.16), ("orchard", 0.24), ("park", 0.30), ("wood", 0.50), ("pitch", 0.20)];
@@ -27,6 +33,8 @@ pub const ROAD: [f32; 6] = [0.9, 1.5, 2.6, 3.6, 4.6, 5.6];
 
 #[derive(Default)]
 pub struct Ground {
+    // MVT geometry can extend beyond a tile. Only its owner paints each pixel.
+    pub parts: Vec<([f64; 4], std::sync::Arc<Ground>)>,
     pub land: Vec<Feature>,
     pub water: Vec<Feature>,
     pub streams: Vec<Feature>,
@@ -96,12 +104,20 @@ impl Ground {
         }
         ground
     }
+    /// Installed geometry only. Places and online tiles cannot establish local coverage.
+    pub fn has_local_geometry(&self, view: [f32; 4]) -> bool {
+        [&self.roads, &self.land, &self.water, &self.buildings, &self.streams, &self.rail]
+            .into_iter().any(|layer| layer.iter().any(|feature| feature.intersects(view)))
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.land.is_empty() && self.water.is_empty() && self.roads.is_empty() && self.buildings.is_empty()
+        self.parts.is_empty() && self.land.is_empty() && self.water.is_empty() && self.roads.is_empty()
+            && self.buildings.is_empty() && self.streams.is_empty() && self.rail.is_empty()
     }
 }
 
 /// The tones of the map: role tokens and mixtures of them, or a sheet's own paper and inks.
+#[derive(Clone)]
 pub struct Tones {
     pub land: Color,
     /// The tone below the land: `level` on a light ground, `recess` on a dark one.
@@ -198,20 +214,48 @@ pub fn clash(taken: &Taken, x: f32, y: f32, w: f32, h: f32) -> bool {
 /// the system's greys, or as the sheet of `tones` (`paint()` in os/apps/maps.js).
 pub fn paint(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones) {
     let area = fp::bounds(0.0, camera::TOP, camera::WIDTH, camera::HEIGHT);
+    paint_area(cv, ground, cam, tones, area);
+}
+
+/// The same projection and strokes for a whole frame and any part of one. Keep the
+/// whole path (including its dash phase) when it crosses the edge of the clip.
+pub fn paint_area(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones, area: Rect) {
+    paint_masked(cv, ground, cam, tones, area, &mut Mask::new(area));
+}
+
+/// `Mask` empties its touched rows after each fill. Keep one on the worker
+/// to avoid allocating a quarter MiB of coverage for every new tile.
+pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones, area: Rect, mask: &mut Mask) {
     let before = cv.clip();
     cv.set_clip(area);
     cv.fill(area, tones.land);
+    if !ground.parts.is_empty() {
+        let edge = |v: f32| (v * fp::SCALE).round() as i32;
+        for &([w, s, e, n], ref part) in &ground.parts {
+            let (l, t) = cam.to_px(w, n);
+            let (r, b) = cam.to_px(e, s);
+            let clip = Rect::new(edge(l), edge(t), edge(r), edge(b)).intersect(area);
+            if !clip.is_empty() {
+                paint_masked(cv, part, cam, tones, clip, mask);
+            }
+        }
+        cv.set_clip(before);
+        return;
+    }
     let sheet = tones.sheet;
     let z = cam.z as f32;
-    let view = cam.bounds(12.0).map(|v| v as f32);
-    let seen = |f: &Feature| f.bounds[2] >= view[0] && f.bounds[0] <= view[2] && f.bounds[3] >= view[1] && f.bounds[1] <= view[3];
+    // Include the widest road casing and, on a sheet, the outermost shore line.
+    let pad = sheet.map_or(12.0, |s| (f32::from(s.rings) * 11.0 + 1.0).max(12.0));
+    let (west, north) = cam.ground(area.x0 as f32 / fp::SCALE - pad, area.y0 as f32 / fp::SCALE - pad);
+    let (east, south) = cam.ground(area.x1 as f32 / fp::SCALE + pad, area.y1 as f32 / fp::SCALE + pad);
+    let view = [west as f32, south as f32, east as f32, north as f32];
+    let seen = |f: &Feature| f.intersects(view);
     let (cx, cy) = (cam.x as f32, cam.y as f32);
     let px = |p: &(f32, f32)| (camera::MIDDLE.0 + (p.0 - cx) * z, camera::MIDDLE.1 - (p.1 - cy) * z);
     let device = |p: &(f32, f32)| {
         let (x, y) = px(p);
         (x * fp::SCALE, y * fp::SCALE)
     };
-    let mut mask = Mask::new(area);
     let mut ring: Vec<(f32, f32)> = Vec::new();
     let mut lay = |mask: &mut Mask, f: &Feature| {
         ring.clear();
@@ -233,7 +277,7 @@ pub fn paint(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones) {
         for class in 0..LAND.len() as u8 {
             let mut any = false;
             for f in ground.land.iter().filter(|f| f.class == class && seen(f)) {
-                lay(&mut mask, f);
+                lay(mask, f);
                 any = true;
             }
             if any {
@@ -246,7 +290,7 @@ pub fn paint(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones) {
     if let Some((ink, gap)) = sheet.and_then(|s| s.hatch) {
         let mut any = false;
         for f in ground.land.iter().filter(|f| seen(f)) {
-            lay(&mut mask, f);
+            lay(mask, f);
             any = true;
         }
         if any {
@@ -268,10 +312,10 @@ pub fn paint(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones) {
     }
     let water: Vec<&Feature> = ground.water.iter().filter(|f| seen(f)).collect();
     for f in &water {
-        lay(&mut mask, f);
+        lay(mask, f);
     }
     match sheet.filter(|s| s.rings > 0) {
-        Some(s) => shore(cv, &mut mask, &water, &device, tones.sea, s.ring_ink.unwrap_or(s.water_line), s.rings, z),
+        Some(s) => shore(cv, mask, &water, &device, tones.sea, s.ring_ink.unwrap_or(s.water_line), s.rings, z),
         None => mask.fill(cv, tones.sea, 1.0),
     }
     if let Some(s) = sheet {
@@ -290,7 +334,7 @@ pub fn paint(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones) {
     if cam.z >= 0.42 {
         if let Some(fill) = tones.building {
             for f in ground.buildings.iter().filter(|f| seen(f)) {
-                lay(&mut mask, f);
+                lay(mask, f);
             }
             mask.fill(cv, fill, 1.0);
         }
@@ -342,8 +386,8 @@ pub fn paint(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones) {
 
 /// The ruling of a sheet: lines that rise to the right at 45°, `gap` px apart along a row
 /// (wider when the map is far: `gap · max(1, 0.5 / z)`), 0.6 px wide. They lie where the
-/// reference's canvas lays them: drawn from the foot of the view, so their place follows the
-/// ground east and west and the view up and down.
+/// reference's canvas lays them at the origin. Anchor them to the ground in both axes so
+/// that two pieces drawn at different times agree where they meet.
 pub struct Ruling {
     /// Along a row, in logical pixels.
     gap: f32,
@@ -355,10 +399,8 @@ impl Ruling {
     pub fn new(gap: f32, cam: &Camera) -> Self {
         let z = cam.z as f32;
         let gap = gap * (0.5 / z).max(1.0);
-        // (in the reference the lines run from (x, y0) to (x + (y1 − y0), y1) in the shapes'
-        // own units, x a multiple of the gap and y0 the foot of the view; on the screen that is
-        // x + y = h + w / 2 − z · camera x, modulo the gap)
-        Self { gap, phase: (camera::HEIGHT + camera::WIDTH / 2.0 - z * cam.x as f32).rem_euclid(gap) }
+        let phase = f64::from(camera::HEIGHT + camera::WIDTH / 2.0) + cam.z * (cam.y - cam.x);
+        Self { gap, phase: phase.rem_euclid(f64::from(gap)) as f32 }
     }
 
     /// How much of a device pixel the ruling covers.
@@ -500,7 +542,7 @@ fn shore(cv: &mut Canvas, mask: &mut Mask, water: &[&Feature], device: &impl Fn(
 pub fn names(cv: &mut Canvas, f: &Typography, ground: &Ground, places: &[(Place, f64, f64)], cam: &Camera, tones: &Tones, taken: &mut Taken) {
     let area = fp::bounds(0.0, camera::TOP, camera::WIDTH, camera::HEIGHT);
     let before = cv.clip();
-    cv.set_clip(area);
+    cv.set_clip(area.intersect(before));
     let (fine, caption) = (fp::t().fine, fp::t().caption);
     // the reference counts in the canvas's own pixels, which begin under the band
     let (w, h) = (camera::WIDTH, camera::HEIGHT);
@@ -672,6 +714,35 @@ mod tests {
         // half a gap east: the lines lie between the old ones
         let half = Ruling::new(5.0, &Camera { x: f64::from(rule.gap) / 2.0 / cam.z, ..cam });
         assert!((0..720).filter(|&x| first[x as usize] > 0.9).all(|x| half.cover(x, 400) == 0.0));
+    }
+
+    #[test]
+    fn clipped_pieces_meet_across_water_hatching_and_dashed_roads() {
+        let _look = crate::worn();
+        wear(settings_from(&[]));
+        let cam = Camera { x: 0.0, y: 0.0, z: 0.5 };
+        let ground = Ground {
+            land: vec![square(0.0, 0.0, 160.0)],
+            water: vec![square(0.0, 0.0, 72.0)],
+            roads: vec![Feature {
+                points: vec![(-150.0, 20.0), (150.0, -20.0)],
+                ..square(0.0, 0.0, 150.0)
+            }],
+            ..Ground::default()
+        };
+        let area = Rect::new(240, 560, 480, 800);
+        for style in &STYLES {
+            let tones = Tones::drawn(style.sheet.as_ref());
+            let mut whole = Canvas::new(480, 800);
+            let mut pieces = Canvas::new(480, 800);
+            paint_area(&mut whole, &ground, &cam, &tones, area);
+            for x in [240, 360] {
+                for y in [560, 680] {
+                    paint_area(&mut pieces, &ground, &cam, &tones, Rect::new(x, y, x + 120, y + 120));
+                }
+            }
+            assert!(whole.px.iter().eq(pieces.px.iter()), "{}", style.id);
+        }
     }
 
     #[test]

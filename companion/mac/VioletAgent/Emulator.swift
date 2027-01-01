@@ -148,6 +148,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     private var snapshotRestoredThisBoot = false
     let diagnostics = EmulatorDiagnostics()
     @Published private(set) var displayStatus = EmulatorDisplayStatus()
+    @Published private(set) var bundleTransfer: (task: Progress, percent: Int)?
     @Published private(set) var osStatus: EmulatorOSStatus
     var compositorTelemetry: EmulatorCompositorTelemetry? {
         get { diagnostics.compositorTelemetry }
@@ -580,6 +581,41 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         )
     }
 
+    /// Captures the live device session at tool-call entry so a queued or in-flight `app_api`
+    /// call stays bound to its originally selected device session for its entire lifetime.
+    /// Must be invoked on the main thread when inspecting physical phone tenants.
+    static func captureAppAPISession(
+        isEmulatorTarget: Bool,
+        activePhoneKey: String?
+    ) -> AppAPISessionBinding {
+        if isEmulatorTarget {
+            return capturePreviewAppAPISession()
+        }
+        let host = AppDelegate.shared
+        let candidate: AgentModel?
+        if let requestedKey = activePhoneKey {
+            candidate = host.tenants[requestedKey].flatMap { $0.phone?.isEmulator == true ? nil : $0 }
+        } else {
+            candidate = host.physicalTenant
+        }
+        guard let tenant = candidate,
+              tenant.online,
+              let key = tenant.phone?.key else {
+            return .unavailable(errorCode: "offline")
+        }
+        return .physical(phoneKey: key, linkEpoch: tenant.linkSessionEpoch)
+    }
+
+    /// Thread-safe Preview session snapshot for off-MainActor HTTP control requests.
+    static func capturePreviewAppAPISession() -> AppAPISessionBinding {
+        let shm = Emulator.shared.ramInspector.shmRing
+        let session = shm.currentSessionId
+        guard shm.isGuestReady, session != 0 else {
+            return .unavailable(errorCode: "unavailable")
+        }
+        return .preview(sessionID: session)
+    }
+
     func makeExecutionContext(
         caller: CapabilityAudience,
         activeWorkspace: URL? = nil,
@@ -587,7 +623,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     ) -> CapabilityExecutionContext {
         let localRepo = resolvedOSWorkspaceURL
         let snap = snapshotHostMetadata()
-        return CapabilityExecutionContext(
+        var ctx = CapabilityExecutionContext(
             caller: caller,
             supportDirectory: supportDirectory,
             activeWorkspace: activeWorkspace ?? snap.workspace,
@@ -595,6 +631,9 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             activePhoneKey: activePhoneKey ?? snap.phoneKey,
             isEmulatorTarget: true
         )
+        ctx.appAPISession = Self.capturePreviewAppAPISession()
+        ctx.appAPIDeadlineUptimeNs = DispatchTime.now().uptimeNanoseconds &+ AppAPIWire.defaultTimeoutNs
+        return ctx
     }
 
     @MainActor
@@ -792,13 +831,15 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             throw EmulatorControlError.internalError(why)
         }
         if state == .missing {
-            throw EmulatorControlError.unavailable("No VioletOS emulator image is available.")
+            throw EmulatorControlError.unavailable(buildingImage ? "Building the Preview image." : "No VioletOS emulator image is available.")
         }
     }
 
     @MainActor
     private func startNow(accelOverride: EmulatorAccelPolicy? = nil) {
-        guard !on else { return }
+        guard !on, !buildingImage else { return }
+        rebuildCheckout = nil
+        imageBuildError = nil
         lastActionError = nil
         guard let resolved = resolveSource() else {
             state = .missing
@@ -1015,7 +1056,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             throw EmulatorControlError.internalError(why)
         }
         if state == .missing {
-            throw EmulatorControlError.unavailable("No VioletOS emulator image is available.")
+            throw EmulatorControlError.unavailable(buildingImage ? "Building the Preview image." : "No VioletOS emulator image is available.")
         }
     }
 
@@ -1285,8 +1326,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             HermeticToolchain.shared.osWorkspace.rebuild(component: clean)
         }.value
         guard build.ok, let path = build.path else {
-            let reason = build.tail.isEmpty ? "Build failed for \(clean)." : build.tail
-            throw EmulatorControlError.internalError(reason)
+            throw CapabilityError.buildFailed(BuildFailure(stdout: build.output).forAgent)
         }
         let elfData = try Data(contentsOf: URL(fileURLWithPath: path))
         guard !elfData.isEmpty else {
@@ -1890,6 +1930,9 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             try p.run()
             process = p
             folder = dir
+            // tools/run.py reports RAM asynchronously. Register this launch now
+            // or updateRamPath will reject its first frame as a stale generation.
+            framebufferPipeline.prepareForGeneration(gen, ramPath: nil, folder: dir)
             ramPath = nil
             activeQMPURL = nil
             activeQMPNeedsCleanup = false
@@ -2276,7 +2319,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 }
                 return (
                     online: true,
-                    freeBytes: tenant?.phoneAppsFreeBytes,
+                    freeBytes: tenant?.online == true ? tenant?.phoneAppsFreeBytes : nil,
                     pythonInstalled: (json["pythonReady"] as? Bool) ?? parsed.contains(where: { $0.name == "python" }),
                     apps: parsed,
                     initfsApps: initfsApps
@@ -2288,7 +2331,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         }
         return (
             online: tenant?.online ?? false,
-            freeBytes: tenant?.phoneAppsFreeBytes,
+            freeBytes: tenant?.online == true ? tenant?.phoneAppsFreeBytes : nil,
             pythonInstalled: tenant?.phoneAppsPythonInstalled,
             apps: tenant?.phoneApps ?? [],
             initfsApps: initfsApps
@@ -2422,16 +2465,55 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         start()
     }
 
-    /// `make qemu-image` in Terminal, when running from a local VioletOS checkout.
+    @Published private(set) var disconnectedCheckout: URL?
+    private var rebuildCheckout: URL?
+    @Published private(set) var buildingImage = false
+    @Published private(set) var imageBuildError: String?
+    var imageBuildLog: URL { supportDirectory.appendingPathComponent("emulator-build.log") }
+
+    @MainActor
+    func rebuildDisconnectedCheckout() {
+        guard let repo = disconnectedCheckout, !stopping, !buildingImage else { return }
+        disconnectedCheckout = nil
+        Task {
+            await stopAndWait()
+            guard state == .off, resolveSource()?.checkoutRoot == repo else { return }
+            rebuildCheckout = repo
+            state = .missing
+            build()
+        }
+    }
+
+    @MainActor
     func build() {
         guard AppDelegate.shared.hasLocalCheckout else { choose(); return }
-        let repo = AppDelegate.shared.repo
-        let script = FileManager.default.temporaryDirectory.appendingPathComponent("Build the VioletOS emulator.command")
-        let quoted = "'" + repo.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        let python = Self.python(in: nil).map { " PYTHON='\($0)'" } ?? ""
-        try? "#!/bin/sh\ncd \(quoted) && export PATH=/opt/homebrew/bin:$PATH && make qemu-image\(python)\n".write(to: script, atomically: true, encoding: .utf8)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
-        NSWorkspace.shared.open(script)
+        guard state == .missing, !buildingImage else { return }
+        let repo = rebuildCheckout ?? AppDelegate.shared.repo
+        let log = imageBuildLog
+        let epoch = currentStopEpoch()
+        buildingImage = true
+        imageBuildError = nil
+        Task {
+            defer { buildingImage = false }
+            do {
+                let status = try await Task.detached(priority: .userInitiated) {
+                    try CheckoutImageBuild.run(repo: repo, log: log)
+                }.value
+                cachedRootComputed = false
+                guard epoch == currentStopEpoch(), state == .missing else { return }
+                guard status == 0 else {
+                    imageBuildError = "Build failed (exit \(status)). Check the build log and retry."
+                    return
+                }
+                guard resolveSource() != nil else {
+                    imageBuildError = "Build finished without a usable emulator image."
+                    return
+                }
+                start()
+            } catch {
+                imageBuildError = error.localizedDescription
+            }
+        }
     }
 
     // MARK: - Frame & Watchdog Tick
@@ -2589,6 +2671,18 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             }
             if !bootHealthyRecorded {
                 checkBootWatchdog()
+            }
+            if state == .running, let healthy = bootHealthyAtUptime,
+               let source = activeResolved, !source.usesBundledQemu,
+               let repo = source.checkoutRoot, AppDelegate.shared.hasLocalCheckout {
+                let needsUpdate = CheckoutImageBuild.needsUpdate(
+                    healthyForMs: Self.elapsedMs(from: healthy, to: .now()),
+                    displayReady: ramInspector.shmRing.isDisplayReady,
+                    guestReady: ramInspector.shmRing.isGuestReady
+                )
+                if needsUpdate != (disconnectedCheckout != nil) {
+                    disconnectedCheckout = needsUpdate ? repo : nil
+                }
             }
             maybeCaptureSnapshotAfterHealthyBoot()
 
@@ -3140,6 +3234,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     }
 
     private func teardown(deactivateHost: Bool = true) {
+        disconnectedCheckout = nil
         timer?.invalidate()
         timer = nil
         timerInterval = 0
@@ -4246,6 +4341,67 @@ extension Emulator {
             }
             return .json(try Self.encodeCapabilityJSONObject(out))
 
+        case .appApi:
+            let input = try Self.decodeCapabilityInput(AppAPIInput.self, from: argumentsData)
+            let binding: AppAPISessionBinding
+            if let captured = context.appAPISession {
+                binding = captured
+            } else {
+                binding = await MainActor.run {
+                    Self.captureAppAPISession(
+                        isEmulatorTarget: context.isEmulatorTarget,
+                        activePhoneKey: context.activePhoneKey
+                    )
+                }
+            }
+            let transport: any AppAPITransport
+            switch binding {
+            case let .unavailable(errorCode):
+                return .json(try Self.encodeCapabilityJSONObject([
+                    "ok": false,
+                    "status": "failed",
+                    "errorCode": errorCode,
+                ]))
+            case let .preview(session):
+                let shm = ramInspector.shmRing
+                guard shm.isGuestReady, shm.currentSessionId == session else {
+                    return .json(try Self.encodeCapabilityJSONObject([
+                        "ok": false,
+                        "status": "failed",
+                        "errorCode": "disconnected",
+                    ]))
+                }
+                transport = PreviewAppAPITransport(shmRing: shm, ownerSession: session)
+            case let .physical(phoneKey, epoch):
+                let tenant: AgentModel? = await MainActor.run {
+                    let host = AppDelegate.shared
+                    guard let candidate = host.tenants[phoneKey],
+                          candidate.phone?.isEmulator != true,
+                          candidate.online,
+                          candidate.phone?.key == phoneKey,
+                          candidate.linkSessionEpoch == epoch else { return nil }
+                    return candidate
+                }
+                guard let tenant else {
+                    return .json(try Self.encodeCapabilityJSONObject([
+                        "ok": false,
+                        "status": "failed",
+                        "errorCode": "disconnected",
+                    ]))
+                }
+                transport = PhysicalPhoneAppAPITransport(
+                    tenant: tenant,
+                    phoneKey: phoneKey,
+                    epoch: epoch
+                )
+            }
+            let out = try await AppAPIExecutor.execute(
+                input: input,
+                transport: transport,
+                deadlineUptimeNs: context.appAPIDeadlineUptimeNs
+            )
+            return .json(try Self.encodeCapabilityJSONObject(out))
+
         case .uiMacSendChat:
             guard let obj = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
                   let text = obj["text"] as? String else {
@@ -4506,6 +4662,107 @@ extension Emulator {
         }
     }
 
+    private struct PreviewAppAPITransport: AppAPITransport, @unchecked Sendable {
+        let shmRing: EmulatorShmRing
+        let ownerSession: UInt32
+        var maxRequestBytes: Int { AppAPIWire.maxPreviewPayloadBytes }
+
+        func isOwnerValid() async -> Bool {
+            shmRing.isGuestReady && shmRing.currentSessionId == ownerSession
+        }
+
+        private func query(
+            _ command: String,
+            timeoutMs: Int = 2500,
+            cancelLateCallStart: Bool = false
+        ) async throws -> String {
+            guard await isOwnerValid() else { return "error disconnected\n" }
+            let ring = shmRing
+            let session = ownerSession
+            let onLate: (@Sendable (ShmCmdResult) -> Void)? = cancelLateCallStart ? { @Sendable (lateRes: ShmCmdResult) in
+                guard lateRes.ok else { return }
+                let text = String(decoding: lateRes.data, as: UTF8.self)
+                if case let .started(lateID) = AppAPIWire.parseShmCall(text) {
+                    _ = ring.shellQuery("app-api cancel \(lateID)", timeoutMs: 1000, expectedSession: session)
+                }
+            } : nil
+            let res = await Task.detached(priority: .userInitiated) {
+                ring.shellQuery(command, timeoutMs: timeoutMs, expectedSession: session, onLateResponse: onLate)
+            }.value
+            if res.status == ShmCmdResult.sessionChanged.status {
+                return "error disconnected\n"
+            }
+            if res.status == -110 {
+                return "error timeout\n"
+            }
+            guard res.ok else {
+                throw CapabilityError.unavailable(res.errorMessage ?? "App API transport query failed.")
+            }
+            return String(decoding: res.data, as: UTF8.self)
+        }
+
+        func discover() async throws -> AppAPIDiscoverReply {
+            AppAPIWire.parseShmDiscover(try await query("app-api discover"))
+        }
+
+        func startCall(pid: UInt32, method: String, payloadWire: String) async throws -> AppAPICallStartReply {
+            AppAPIWire.parseShmCall(try await query("app-api call \(pid) \(method) \(payloadWire)", cancelLateCallStart: true))
+        }
+
+        func pollResult(id: UInt64) async throws -> AppAPIResultReply {
+            AppAPIWire.parseShmResult(try await query("app-api result \(id)"))
+        }
+
+        func cancel(id: UInt64) async {
+            guard await isOwnerValid() else { return }
+            let ring = shmRing
+            let session = ownerSession
+            _ = await Task.detached(priority: .userInitiated) {
+                ring.shellQuery("app-api cancel \(id)", timeoutMs: 1000, expectedSession: session)
+            }.value
+        }
+    }
+
+    private struct PhysicalPhoneAppAPITransport: AppAPITransport, @unchecked Sendable {
+        weak var tenant: AgentModel?
+        let phoneKey: String
+        let epoch: UInt64
+        var maxRequestBytes: Int { AppAPIWire.maxPhonePayloadBytes }
+
+        func isOwnerValid() async -> Bool {
+            await MainActor.run {
+                guard let tenant else { return false }
+                return tenant.online && tenant.phone?.key == phoneKey && tenant.linkSessionEpoch == epoch
+            }
+        }
+
+        private func send(_ args: [String: Any], timeout: TimeInterval = 5) async -> [String: Any] {
+            guard let tenant else { return ["status": "offline"] }
+            return await tenant.sendAppAPIVerb(args, expectedPhoneKey: phoneKey, expectedEpoch: epoch, timeout: timeout)
+        }
+
+        func discover() async throws -> AppAPIDiscoverReply {
+            AppAPIWire.parsePhoneDiscover(await send(["verb": "discover"]))
+        }
+
+        func startCall(pid: UInt32, method: String, payloadWire: String) async throws -> AppAPICallStartReply {
+            AppAPIWire.parsePhoneCall(await send([
+                "verb": "call",
+                "pid": Int(pid),
+                "method": method,
+                "payload": payloadWire,
+            ]))
+        }
+
+        func pollResult(id: UInt64) async throws -> AppAPIResultReply {
+            AppAPIWire.parsePhoneResult(await send(["verb": "result", "id": NSNumber(value: id)]))
+        }
+
+        func cancel(id: UInt64) async {
+            _ = await send(["verb": "cancel", "id": NSNumber(value: id)], timeout: 2)
+        }
+    }
+
     // MARK: - Build & Install Capability Implementations
 
     private func executeOSBuildAppBuildPhase(
@@ -4586,10 +4843,7 @@ extension Emulator {
               (parsed?["ok"] as? Bool) != false,
               var builtPath = parsed?["path"] as? String,
               !builtPath.isEmpty else {
-            let tail = Self.tailSummary(res.stderr.isEmpty ? res.stdout : res.stderr)
-            throw CapabilityError.internalError(
-                "Building built-in OS app '\(cleanName)' failed (exit \(res.exitCode))\(tail.isEmpty ? "." : ": \(tail)")"
-            )
+            throw CapabilityError.buildFailed(BuildFailure(stdout: res.stdout, stderr: res.stderr).forAgent)
         }
         if let locked {
             guard let produced = locked.lock.produced(builtPath) else { throw CapabilityError.forbidden(ChatLock.buildOutside) }
@@ -4757,10 +5011,7 @@ extension Emulator {
             environment: locked?.environment ?? env
         )
         guard let (parsed, path) = BuildCardSource.compilerResult(stdout: res.stdout, exitCode: res.exitCode) else {
-            let tail = Self.tailSummary(res.stderr.isEmpty ? res.stdout : res.stderr)
-            throw CapabilityError.internalError(
-                "Building app '\(cleanName)' failed (exit \(res.exitCode))\(tail.isEmpty ? "." : ": \(tail)")"
-            )
+            throw CapabilityError.buildFailed(BuildFailure(stdout: res.stdout, stderr: res.stderr).forAgent)
         }
         var builtPath = path
         if let locked {
@@ -4865,13 +5116,9 @@ extension Emulator {
             }.value
         } else {
             method = "ram"
-            let ok = await Task.detached(priority: .userInitiated) { [ramInspector] in
+            failure = await Task.detached(priority: .userInitiated) { [ramInspector] in
                 ramInspector.pushBundle(name: cleanName, title: cleanTitle, vbdlData: payload)
             }.value
-            failure = ok ? nil : PreviewAppStoreInventory.Diagnosis(
-                message: "Shared-RAM VBDL1 bundle push for '\(cleanName)' failed or timed out.",
-                isConflict: false
-            )
         }
         if let failure {
             throw failure.isConflict
@@ -4891,25 +5138,10 @@ extension Emulator {
         let cleanName = try CapabilityPathValidator.validateAppName(input.name)
         let pathCtx = context.pathValidatorContext
 
-        var artifactURL: URL?
-        let bundleData: Data?
-        if let bPath = input.bundlePath?.trimmingCharacters(in: .whitespacesAndNewlines), !bPath.isEmpty {
-            let url = try CapabilityPathValidator.validateReadableFile(
-                at: bPath,
-                maxBytes: 128 * 1024 * 1024,
-                context: pathCtx,
-                label: "bundlePath"
-            )
-            bundleData = try CapabilityPathValidator.readValidatedFile(
-                at: url.path,
-                maxBytes: 128 * 1024 * 1024,
-                context: pathCtx,
-                label: "bundlePath"
-            )
-            artifactURL = url
-        } else {
-            bundleData = nil
-        }
+        let ring = ramInspector.shmRing
+        let bundleSession = ring.readyGuestSession
+        let bundle = try input.openPreviewBundle(context: pathCtx, streaming: bundleSession != nil)
+        var artifactURL = bundle?.url
 
         let binaryData: Data?
         if let binPath = input.binaryPath?.trimmingCharacters(in: .whitespacesAndNewlines), !binPath.isEmpty {
@@ -4936,8 +5168,10 @@ extension Emulator {
             binaryData = nil
         }
 
+        // Compare the original artifact, before a standalone program is packed.
+        let bundleSHA256 = bundle.map { $0.payload.digest.map { String(format: "%02x", $0) }.joined() }
         if let expected = context.expectedAppSHA256,
-           AppBundleDelivery.hash(binaryData ?? bundleData ?? Data()) != expected {
+           (bundleSHA256 ?? AppBundleDelivery.hash(binaryData ?? Data())) != expected {
             throw BuildCardHistory.Failure.changedSource
         }
 
@@ -4959,7 +5193,7 @@ extension Emulator {
 
         if let resolved = resolveSource(),
            Self.isBuiltInInitfsApp(name: cleanName, initfsURL: resolved.initfs) {
-            guard let binaryData, bundleData == nil else {
+            guard let binaryData, bundle == nil else {
                 throw CapabilityError.invalidArgument(
                     "'\(cleanName)' is a built-in ROM app in initfs.cpio; provide binaryPath or use /v1/os/initfs/patch."
                 )
@@ -5018,13 +5252,10 @@ extension Emulator {
             throw CapabilityError.conflict("Emulator must be running with RAM attached to install user apps.")
         }
 
-        let payload: Data
+        let payload: PreviewInstallPayload
         let isPythonApp: Bool
-        if let bundleData {
-            guard bundleData.starts(with: Data("VBDL1\0\0\0".utf8)) else {
-                throw CapabilityError.invalidArgument("Bundle file is not a valid VBDL1 archive.")
-            }
-            payload = bundleData
+        if let bundle {
+            payload = bundle.payload
             isPythonApp = false
         } else if let binaryData {
             try EmulatorCPIO.validateAArch64ELF(binaryData)
@@ -5032,11 +5263,11 @@ extension Emulator {
             if isPythonApp {
                 try await AppDelegate.shared.ensureEmulatorPythonAndFont()
             }
-            payload = try EmulatorVBDL1.packSingleApp(
+            payload = .bytes(try EmulatorVBDL1.packSingleApp(
                 name: cleanName,
                 binaryData: binaryData,
                 manifestText: manifestText
-            )
+            ))
         } else {
             throw CapabilityError.invalidArgument("Provide either bundlePath or binaryPath/dataBase64.")
         }
@@ -5050,38 +5281,58 @@ extension Emulator {
             workspace: AgentIsolation.macBuildsDirectory(support: context.supportDirectory),
             gitExecutable: BuildCardHistory.bundledGit())
         var registered = chatInstall ? output : nil
-        if chatInstall, registered == nil, bundleData == nil, let artifactURL {
+        if chatInstall, registered == nil, bundle == nil, let artifactURL {
             let cards = await MainActor.run { ChatStore.forSupport(context.supportDirectory).current?.cards ?? [] }
             registered = PreviewToolBuild.recover(cards: cards, package: cleanName, artifact: artifactURL,
                                                   support: context.supportDirectory, history: history)
         }
         var tracked = false
         if context.verifyProjectInstall || VoiceBuildHistory.isVoiceBuilder(caller: context.caller.rawValue) {
-            tracked = try VoiceBuildHistory.requireTrackedInstall(registered, package: cleanName, bytes: binaryData ?? bundleData ?? Data(),
-                support: context.supportDirectory, history: history,
-                requiresCheckpoint: VoiceBuildHistory.authoring != nil)
+            tracked = try VoiceBuildHistory.requireTrackedInstall(registered, package: cleanName, bytes: binaryData,
+                bundleSHA256: bundleSHA256, support: context.supportDirectory, history: history,
+                requiresCheckpoint: context.verifyProjectInstall || VoiceBuildHistory.authoring != nil)
             if context.verifyProjectInstall && tracked &&
-                (registered?.artifact.standardizedFileURL.path != artifactURL?.standardizedFileURL.path || bundleData != nil) {
+                (registered?.artifact.standardizedFileURL.path != artifactURL?.standardizedFileURL.path || bundle != nil) {
                 throw VoiceBuildHistory.Failure.managedBuildRequired
             }
         }
 
         let cleanTitle = input.title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let failure: PreviewAppStoreInventory.Diagnosis?
-        if ramInspector.shmRing.isGuestReady {
-            failure = await Task.detached(priority: .userInitiated) { [ramInspector] in
-                let res = ramInspector.shmRing.installArtifact(name: cleanName, title: cleanTitle, data: payload, rawELF: false)
-                guard !res.ok else { return nil }
-                return ramInspector.shmRing.diagnoseInstallFailure(name: cleanName, payloadBytes: payload.count, result: res)
-            }.value
+        let session = ring.readyGuestSession
+        if bundle != nil, session != bundleSession {
+            throw CapabilityError.conflict("Preview restarted during bundle validation. Retry after it starts.")
+        }
+        if let session {
+            // Keep the transfer in the caller's cancellable task on the backend lane.
+            let progress = bundle.map { _ in Progress(totalUnitCount: Int64(payload.count)) }
+            var previous = -1
+            defer {
+                if let progress {
+                    DispatchQueue.main.async { [weak self] in
+                        if self?.bundleTransfer?.task === progress { self?.bundleTransfer = nil }
+                    }
+                }
+            }
+            let result = ring.installArtifact(
+                name: cleanName, title: cleanTitle, source: payload, session: session,
+                cancelled: { Task.isCancelled || progress?.isCancelled == true },
+                progress: { sent in
+                    guard let progress else { return }
+                    let percent = sent * 100 / payload.count
+                    guard percent != previous else { return }
+                    previous = percent
+                    progress.completedUnitCount = Int64(sent)
+                    DispatchQueue.main.async { [weak self] in self?.bundleTransfer = (progress, percent) }
+                })
+            failure = result.ok ? nil : ring.diagnoseInstallFailure(
+                name: cleanName, payloadBytes: payload.count, result: result)
         } else {
-            let ok = await Task.detached(priority: .userInitiated) { [ramInspector] in
-                ramInspector.pushBundle(name: cleanName, title: cleanTitle, vbdlData: payload)
-            }.value
-            failure = ok ? nil : PreviewAppStoreInventory.Diagnosis(
-                message: "Shared-RAM VBDL1 bundle push for '\(cleanName)' failed or timed out.",
-                isConflict: false
-            )
+            guard case .bytes(let data) = payload else {
+                throw CapabilityError.conflict("Preview disconnected during bundle validation. Retry after it starts.")
+            }
+            failure = ramInspector.pushBundle(name: cleanName, title: cleanTitle, vbdlData: data,
+                                             cancelled: { Task.isCancelled })
         }
         if let failure {
             throw failure.isConflict
@@ -5090,7 +5341,7 @@ extension Emulator {
         }
 
         // Both transports have acknowledged the payload. Launch is a separate operation.
-        let matched = context.isEmulatorTarget && bundleData == nil &&
+        let matched = context.isEmulatorTarget && bundle == nil &&
             registered?.matches(package: cleanName, file: artifactURL, binary: binaryData) == true
         let afterKey = await MainActor.run { AppDelegate.shared.emulatorPhone?.key }
         var installedBuild: PreviewToolBuild?
@@ -5123,6 +5374,7 @@ extension Emulator {
             title: resolvedTitle,
             workspace: retainedSource?.workspace ?? context.activeWorkspace,
             artifactURL: retainedSource?.artifact ?? artifactURL,
+            isVBDL: bundle != nil,
             bytes: installedBytes
         )
 
@@ -5390,12 +5642,6 @@ extension Emulator {
             }
         }
     }
-
-    private static func tailSummary(_ text: String, maxChars: Int = 500) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > maxChars else { return trimmed }
-        return String(trimmed.suffix(maxChars))
-    }
 }
 
 /// Preview is a local workspace. Phone changes and sending are separate, explicit actions.
@@ -5443,6 +5689,9 @@ struct PhonePanel: View {
         case .running:
             if linkNotice != nil { return "Not connected to this Mac" }
             if phoneTwin.awaitingHandsetMirror { return "Waiting for your Violet" }
+            if let transfer = emulator.bundleTransfer {
+                return transfer.percent == 100 ? "Verifying install…" : "Installing \(transfer.percent)%"
+            }
             if working { return "Updating Preview…" }
             if phoneTwin.status.pendingChange != nil { return "Changes on your phone" }
             if phoneTwin.status.lastError != nil { return "Sync paused" }
@@ -5466,7 +5715,11 @@ struct PhonePanel: View {
                 .accessibilityValue(subtitle)
                 .accessibilityIdentifier("phone_panel.status")
                 Spacer(minLength: 2)
-                if working {
+                if let transfer = emulator.bundleTransfer, transfer.percent < 100 {
+                    Button("Cancel") { transfer.task.cancel() }
+                        .buttonStyle(Pill(kind: .plain, height: 28))
+                        .accessibilityIdentifier("phone_panel.cancel_bundle_install")
+                } else if working {
                     ProgressView().controlSize(.small)
                 } else if emulator.state == .running {
                     if let pending = phoneTwin.status.pendingChange, let key = sourceKey {
@@ -6265,6 +6518,16 @@ struct EmulatorScreen: View {
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Violet.ground)
+                    } else if let repo = emulator.disconnectedCheckout {
+                        VStack(spacing: 14) {
+                            Text("Preview couldn’t connect to the display. Update this checkout and rebuild its emulator image.")
+                                .font(Violet.text(13))
+                            Text(repo.path).font(Violet.text(11)).textSelection(.enabled)
+                            Button("Rebuild and restart Preview") { emulator.rebuildDisconnectedCheckout() }
+                                .buttonStyle(Pill(kind: .raised, height: 32))
+                        }
+                        .multilineTextAlignment(.center).foregroundStyle(.white)
+                        .environment(\.colorScheme, .dark).padding(18)
                     } else if emulator.state == .running || emulator.frame != nil {
                         EmulatorSurfaceView(emulator: emulator)
                             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
@@ -6396,10 +6659,19 @@ struct EmulatorScreen: View {
                 Text("Starting VioletOS").font(Violet.text(13)).foregroundStyle(.white.opacity(0.7))
             case .missing:
                 if AppDelegate.shared.hasLocalCheckout {
-                    Text("This checkout has no emulator built. Build it once (a few minutes), or choose a VioletOS folder that has one.")
-                        .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
-                    Button("Build the emulator") { emulator.build() }.buttonStyle(Pill(kind: .raised, height: 32))
-                    Button("Choose a folder") { emulator.choose() }.buttonStyle(Pill(height: 32)).environment(\.colorScheme, .dark)
+                    if emulator.buildingImage {
+                        ProgressView().controlSize(.small)
+                        Text("Building VioletOS…").font(Violet.text(13))
+                    } else {
+                        Text(emulator.imageBuildError ?? "This checkout has no emulator built. Build it once (a few minutes), or choose a VioletOS folder that has one.")
+                            .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
+                        Button("Build the emulator") { emulator.build() }.buttonStyle(Pill(kind: .raised, height: 32))
+                        Button("Choose a folder") { emulator.choose() }.buttonStyle(Pill(height: 32)).environment(\.colorScheme, .dark)
+                    }
+                    if emulator.buildingImage || emulator.imageBuildError != nil {
+                        Button("Show build log") { NSWorkspace.shared.open(emulator.imageBuildLog) }
+                            .buttonStyle(Pill(height: 32)).environment(\.colorScheme, .dark)
+                    }
                 } else {
                     Text("The optional local emulator needs a VioletOS source folder with the emulator built. Choose that folder, or pair a VioletOS phone.")
                         .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)

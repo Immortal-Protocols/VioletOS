@@ -291,9 +291,10 @@ void fg_audio_poll(void)
                 fg_glink_advertise_ch(link->ctrl, link->tx, ADSP_FASTRPC_CHANNEL, QRTR_INTENT_BYTES, id);
         }
     }
+    static struct mic_jack jack;
+    static unsigned mic_epoch, mic_active, mic_pending, mic_slot, mic_token, mic_generation;
     if ((stats->codec_ready & 2) && read_counter() >= next_jack) {
-        unsigned value;
-        stats->jack_sample = wcd_read(0x3019, &value) ? 256 + value : 0;
+        stats->jack_sample = mic_jack_poll(&jack, mic_active && (mic_epoch & FG_HEADSET_MIC));
         unsigned irq0 = 0, irq1 = 0, irq2 = 0;
         wcd_read(0x346e, &irq0);
         wcd_read(0x346f, &irq1);
@@ -319,7 +320,7 @@ void fg_audio_poll(void)
         }
         next_jack = read_counter() + read_cntfrq() / 5;
     }
-    q[14] = stats->jack_sample;
+    q[14] = stats->jack_sample | (jack.present ? FG_HEADSET_MIC : 0);
     unsigned want_hp = q[15] && (q[14] & 0x110) == 0x100;
     static unsigned hp_on, hp_attempted;
     if (want_hp != hp_attempted) {
@@ -333,12 +334,12 @@ void fg_audio_poll(void)
         }
         stats->headphone_on = hp_on;
     }
-    static unsigned mic_epoch, mic_active, mic_pending, mic_slot, mic_token, mic_generation;
     static unsigned long mic_deadline;
     enum { STOPPED, PREPARED, RUNNING };
     static unsigned graph_state = PREPARED, graph_op, graph_token, failed_epoch;
     static unsigned long graph_deadline;
     unsigned want_mic = q[17];
+    if ((want_mic & FG_HEADSET_MIC) && !jack.present) want_mic = 0;
     if (mic_pending && read_counter() > mic_deadline) {
         stats->mic_error = 2;
         failed_epoch = mic_generation;
@@ -351,12 +352,18 @@ void fg_audio_poll(void)
     }
     if (want_mic && want_mic != failed_epoch && !mic_active && !graph_op && !mic_pending) {
         mic_epoch = want_mic;
-        mic_active = microphone_on();
+        mic_active = microphone_on(want_mic & FG_HEADSET_MIC, stats->codec_ready & FG_CODEC_SMIC5_DIV4);
         if (!mic_active) {
             failed_epoch = mic_epoch;
             microphone_off();
             stats->mic_error = 1;
         } else stats->mic_error = 0;
+    }
+    if ((want_mic & FG_HEADSET_MIC) && failed_epoch == want_mic) {
+        /* Let Audio request the phone mic. Never change a generation's source. */
+        jack.present = 0;
+        jack.probes = MIC_JACK_PROBES;
+        q[14] = stats->jack_sample;
     }
     q[25] = stats->audio_request;
     fence();
@@ -439,6 +446,12 @@ void fg_audio_poll(void)
                     stats->audio_frames += q[32 + slot];
                     q[48 + slot] = (unsigned)(read_counter() / (read_cntfrq()/16000));
                     q[58 + slot] = q[2]+1u;
+                    static unsigned last_ack;
+                    unsigned tick = q[48 + slot];
+                    if (!last_ack || tick - last_ack > 8000u) {
+                        fg_wifi_totals(stats)->voice_ack = (tick & 0xfffffu) | (q[32 + slot] << 20);
+                    }
+                    last_ack = tick;
                     unsigned peak = q[40 + slot];
                     if (peak > stats->audio_peak) stats->audio_peak = peak;
                     fence();
@@ -473,6 +486,7 @@ void fg_audio_poll(void)
                     } else if (mic_active && mic_generation == want_mic && failed_epoch != mic_generation) {
                         q[20 + mic_slot] = size / 2;
                         q[56 + mic_slot] = (unsigned)(read_counter() / (read_cntfrq()/16000));
+                        q[66 + mic_slot] = mic_generation;
                         fence();
                         ++q[18];
                         stats->mic_frames += size / 2;
@@ -868,7 +882,7 @@ void fg_audio_poll(void)
         }
     }
 
-    if (suid_ready && !stream_req_sent && ip_credit_cnt > 0u) {
+    if (suid_ready && !stream_req_sent && !fg_radio_rest() && ip_credit_cnt > 0u) {
         uint8_t pb[128], qpkt[256];
         size_t pb_len = 0;
         /* Request 25.0 Hz (IEEE-754 0x41c80000) continuous accelerometer stream on clean port 0x5003. */
@@ -879,6 +893,21 @@ void fg_audio_poll(void)
                                        ip_sent_ids, ip_sent_sizes, &ip_sent_cnt, 16u,
                                        sns_node, sns_port, 1u, 0x5003u, qpkt, (unsigned)qlen)) {
                 stream_req_sent = 1;
+            }
+        }
+    }
+    /* The screen off: nobody turns the phone's picture then, and the stream keeps the DSP and the
+     * sensor awake. The stream is asked for again, above, on the first pass after. */
+    if (stream_req_sent && accel->state == 1u && fg_radio_rest() && ip_credit_cnt > 0u) {
+        uint8_t pb[128], qpkt[256];
+        size_t pb_len = 0;
+        if (ssc_encode_stream_off_req(pb, sizeof(pb), &pb_len, &accel_suid) == SSC_OK) {
+            size_t qlen = sns_qmi_encode_client_req(qpkt, sizeof(qpkt), 0x201u, pb, pb_len);
+            qlen = qmi_append_jumbo(qpkt, qlen, sizeof(qpkt));
+            if (qlen && fg_ipcrtr_send(ctrl, tx, ip_credits, ip_credit_sizes, &ip_credit_cnt,
+                                       ip_sent_ids, ip_sent_sizes, &ip_sent_cnt, 16u,
+                                       sns_node, sns_port, 1u, 0x5003u, qpkt, (unsigned)qlen)) {
+                stream_req_sent = 0;
             }
         }
     }

@@ -161,6 +161,7 @@ pub struct Touch {
 pub struct Composer {
     /// The ring over the first words of an empty conversation (round 25: the grille and the
     /// chosen figure are gone from the agent's own screen).
+    captions: RefCell<Option<fp::words::Words>>,
     pub first_ring: std::cell::RefCell<Ring>,
     /// The ring where the answer will stand, while the agent thinks and speaks.
     pub pending_ring: std::cell::RefCell<Ring>,
@@ -280,6 +281,7 @@ impl PairView {
 impl Composer {
     pub fn new() -> Self {
         Self {
+            captions: RefCell::new(None),
             first_ring: std::cell::RefCell::new(Ring::with_glow(dust::FIRST_POINTS, fp::ring::FIRST_POINTS)),
             pending_ring: std::cell::RefCell::new(Ring::new(dust::PENDING_POINTS)),
             log: std::cell::RefCell::new(Log { scroll: fp::scroll::Scroller::new(1., 0.), height: 0., view: 0., at_end: true }),
@@ -795,6 +797,10 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
             } else {
                 let words = if *ring { y + PENDING_SIDE + tokens::space::S8 } else { y };
                 for (i, row) in rows.iter().enumerate() {
+                    if a.phone.is_some() && n+1==said.len() && !row.trim().is_empty()
+                        && words+body.line*(i+1) as f32>WINDOW_TOP && words+body.line*(i as f32)<foot {
+                        crate::standalone::timing::visible();
+                    }
                     f.label(cv, body, row, x + pad, words + body.line * i as f32, dress.ink_1);
                 }
             }
@@ -847,6 +853,7 @@ fn pending_state(a: &Agent) -> (dust::Mode, f32) {
 /// or line over the window: whole.
 fn conversation_motion(a: &Agent) -> Motion {
     let edit = &a.composer;
+    if edit.captions.borrow().as_ref().is_some_and(|words| words.moving()) { return Motion::Whole; }
     if !edit.lively() {
         return Motion::Still;
     }
@@ -917,7 +924,7 @@ pub fn motion(a: &Agent) -> Motion {
     if let Some(s) = a.sheet.as_ref() {
         return pairsheet::motion(a, s);
     }
-    if a.paired() { conversation_motion(a) } else { pairing_motion(a) }
+    if a.shows_chat() { conversation_motion(a) } else { pairing_motion(a) }
 }
 
 /// Draw only what moves (`motion` said Parts) over the last whole frame the canvas still holds,
@@ -929,7 +936,7 @@ pub fn parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Option
     if let Some(s) = a.sheet.as_ref() {
         return pairsheet::parts(a, s, cv, now);
     }
-    if a.paired() { conversation_parts(a, cv, f, now) } else { pairing_parts(a, cv, f, now) }
+    if a.shows_chat() { conversation_parts(a, cv, f, now) } else { pairing_parts(a, cv, f, now) }
 }
 
 /// A notice stands over one of these rectangles (or comes out of the island over it): the
@@ -1728,6 +1735,35 @@ fn large_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32)
     }
 }
 /// The conversation as it stands at `now` (the frame's time).
+/// While live speech plays, follow the same word positions as the island. Leave
+/// the chat history, composer and model picker alone.
+fn live_caption(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant, top: f32) -> bool {
+    let edit = &a.composer;
+    let mut captions = edit.captions.borrow_mut();
+    if !a.header_voice_active() || !(a.speaking || a.activity == Activity::Speaking)
+        || a.phone_overlay() || edit.entering() || top < 400. || a.models.open {
+        *captions = None;
+        return false;
+    }
+    let (text, count) = a.said.told();
+    if count == 0 { *captions = None; return false; }
+    let ink = if studio::on() { studio::INK } else { fp::look().opposite.ink_1 };
+    let words = captions.get_or_insert_with(|| fp::words::Words::new(fp::t().readout_md, 312.).window(3));
+    words.set_centred(if fp::look().is("talk", "column") { 0 } else { 3 });
+    words.say(f, &text, now);
+    words.until(count);
+    words.step(now);
+    let y = (top - FIRST_SIDE - words.line_height() * 3.) * 0.5;
+    let x = (tokens::device::HANDSET.width - FIRST_SIDE) * 0.5;
+    let mut ring = edit.first_ring.borrow_mut();
+    ring.step(dust::Mode::Speak, a.out_level, now);
+    ring.paint(cv, x, y, FIRST_SIDE, ink);
+    edit.first_drawn.set(Some(RingDrawn { x, y, side: FIRST_SIDE, window: (0., 0., 360., top), corners: false, word: false }));
+    edit.pending_ring.borrow_mut().hide();
+    words.draw(cv, f, 24., y + FIRST_SIDE + 24., ink, 1.);
+    true
+}
+
 fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) {
     if studio::on() {
         return studio::draw(a, cv, f, fonts, now);
@@ -1739,13 +1775,15 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
     edit.first_drawn.set(None);
     let up = edit.keyboard_at(now);
     let rows = edit.field_rows(f);
-    let top = edit.plate_y(rows.len());
+    let top = if a.phone_overlay() { crate::standalone::TRAY_TOP as f32 / fp::SCALE } else { edit.plate_y(rows.len()) };
     let tools_y = edit.tool_y();
     let field_y = edit.field_y(rows.len());
     let dress = &fp::look().opposite;
     let tone = |p: Press| if edit.press == Some(p) { dress.key_pressed } else { dress.key };
     let _ = tone;
-    if !has_talk(a) {
+    if live_caption(a, cv, f, now, top) {
+        // Keep the normal controls below the caption.
+    } else if !has_talk(a) {
         // the first screen: the agent's figure at rest, the heading, four suggestions
         let first = edit.first(f);
         let style = fp::t().readout_md;
@@ -1792,8 +1830,10 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
         cv.reset_clip();
     } else {
         edit.first_ring.borrow_mut().hide();
-        draw_log(a, cv, f, top, now);
+        draw_log(a, cv, f, if a.offline_switch() { top - 56. } else { top }, now);
     }
+    if a.phone_overlay() { return; }
+    a.draw_offline_switch(cv, f, top);
     fp::plate(cv, fp::bounds(12., top, 336., tools_y + 40. - top), fp::look().opposite.key);
     for (index, x, w) in edit.chips(f) {
         fp::plate(cv, fp::bounds(x, top + 8., w, 24.), fp::look().opposite.key_well);
@@ -1861,6 +1901,7 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
     let well = |on: bool| if on { violet::mix(dress.key_well, dress.ink_1, 0.3) } else { dress.key_well };
     let (plus, mic, send) = (edit.press == Some(Press::Plus), edit.press == Some(Press::Mic), edit.press == Some(Press::Send));
     square(cv, 20., tools_y, 32., "plus", well(plus), dress.ink_1, plus);
+    if a.phone.is_none() || !cfg!(feature = "phone-voice") {
     square(
         cv,
         272.,
@@ -1883,10 +1924,13 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
         },
         mic,
     );
+    }
     // the orange key: the accent of the agent's dress, lit from its corner and grained as
     // every accent key is (the library's surface, round 25)
     let glyph = if !edit.draft.trim().is_empty() || !edit.attachments.is_empty() {
         "arrow-up"
+    } else if a.phone.is_some() && cfg!(feature = "phone-voice") {
+        "mic"
     } else if talking(a) {
         // talking with it here: the key stops
         "stop"
@@ -1912,9 +1956,10 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
         fp::icon(cv, glyph, kx + (side - small) / 2., tools_y + (side - small) / 2., small, dress.on_accent);
     };
     popped(edit, cv, &[(key, fp::look().corner.key, fill)], (kx + side / 2., tools_y + side / 2.), pop, 1., orange);
-    if !edit.message.is_empty() {
+    if !edit.message.is_empty() && !a.offline_switch() {
         f.label(cv, fp::t().caption, &f.fit(fp::t().caption, &edit.message, 312.), 24., top - 22., fp::look().opposite.ink_2)
     }
+    a.draw_installed_shortcut(cv, f, dress.ink_1, dress.key);
     a.models.draw(cv,f,tools_y,false);
     if !edit.typing {
         fp::home_indicator(cv)
@@ -2023,7 +2068,7 @@ fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Inst
         return pairsheet::draw(a, s, cv, f, now);
     }
     let edit = &a.composer;
-    let paired = a.paired();
+    let paired = a.shows_chat();
     let mut pane = edit.pane.get();
     match edit.pane_was.replace(Some(paired)) {
         None => pane.set(if paired { 0. } else { 1. }),
@@ -2145,7 +2190,7 @@ impl Agent {
         use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
         if !matches!(event.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) { return false; }
         if event.kind == TOUCH_DOWN {
-            self.composer.emoji_gesture = self.paired() && self.composer.typing &&
+            self.composer.emoji_gesture = self.shows_chat() && self.composer.typing &&
                 self.composer.keys.emoji_open() && event.y >= violet::keyboard::TOP &&
                 !self.composer.menu && !self.composer.attachment_menu &&
                 self.composer.dictation.is_none() && self.sheet.is_none() && !self.models.open;
@@ -2164,10 +2209,10 @@ impl Agent {
             return self.sheet_down(f, x, y);
         }
         let (lx, ly) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
-        if studio::on() && self.models.begin_drag(ly) { return; }
+        if (studio::on() || self.phone.is_some()) && self.models.begin_drag(ly) { return; }
         let now = std::time::Instant::now();
         let talk = has_talk(self);
-        let paired = self.paired();
+        let paired = self.shows_chat();
         let press = if paired {
             // (round 35: no keys at the top of the conversation)
             None
@@ -2220,6 +2265,15 @@ impl Agent {
             v
         });
         edit.touch = Some(Touch { x: lx, y: ly, scrolling, caught, moved: caught, tips, sideways: false, keys, send });
+        #[cfg(feature = "phone-voice")]
+        if self.phone.is_some() && !self.models.open {
+            let hold = if in_studio && cfg!(feature = "phone-live") {
+                edit.press == Some(Press::Mic)
+            } else {
+                edit.press == Some(Press::Send) && edit.draft.trim().is_empty() && edit.attachments.is_empty()
+            };
+            if hold { self.press_phone_mic(); }
+        }
         for key in typed {
             self.typed_key(key);
         }
@@ -2277,6 +2331,9 @@ impl Agent {
         let t_us = fp::scroll::stamp(t_us, std::time::Instant::now());
         let mut log = edit.log.borrow_mut();
         if touch.moved {
+            // Stop following the newest reply as soon as the reader drags.
+            // Waiting for inertia to finish misses a tap that stops it early.
+            log.at_end = false;
             log.scroll.moved(ly, t_us);
             self.dirty = true;
         } else {
@@ -2369,6 +2426,7 @@ impl Agent {
         }
     }
     fn dictate(&mut self) {
+        if self.phone.is_some() { self.composer.message = "Dictation requires your Mac.".into(); return; }
         // the microphone key (agent.js: felt as it is let go, too)
         fp::feel::haptic("press");
         if let Some(d) = self.composer.dictation.as_mut() {
@@ -2505,6 +2563,10 @@ impl Agent {
     fn submit_handoff(&mut self, request: String) { self.submit_selected_handoff(request, None); }
     fn submit_selected_handoff(&mut self, request: String, mod_package: Option<String>) {
         self.cancel_dictation();
+        if self.phone.is_some() {
+            self.phone_send(request);
+            return;
+        }
         let previous_chat = self.chat.clone();
         let previous_lines = self.lines.clone();
         if let Err(error) = self.chat.enqueue(request.clone()) {
@@ -2638,7 +2700,11 @@ impl Agent {
     pub(crate) fn receive_timeline_live(&mut self, packet: &serde_json::Value) {
         if self.chat.timeline.is_none() || packet["id"].as_str() != Some(&self.chat.conversation) { return }
         match packet["state"].as_str() {
-            Some("writing") => { self.partial = packet["text"].as_str().map(str::to_string); self.activity = Activity::Thinking; },
+            Some("writing") => {
+                self.partial = packet["text"].as_str().map(str::to_string);
+                if self.header_voice_active() { self.said.text(self.partial.as_deref().unwrap_or_default()); }
+                self.activity = Activity::Thinking;
+            },
             Some("thinking") => self.activity = Activity::Thinking,
             Some("idle") => { self.partial = None; if self.activity == Activity::Thinking { self.activity = Activity::Listening; } },
             _ => return,
@@ -2768,7 +2834,61 @@ impl Agent {
         !was_active && self.home_session
     }
 
+    fn offline_switch(&self) -> bool {
+        self.phone.is_none() && self.paired() && self.models.models_include_phone()
+            && self.session.is_none() && !self.models.open && !self.composer.menu
+            && !self.composer.attachment_menu
+    }
+    fn offline_button(top: f32) -> violet::Rect {
+        fp::bounds(224., top - 53., 120., 44.)
+    }
+    fn draw_offline_switch(&self, cv: &mut Canvas, f: &Typography, top: f32) {
+        if !self.offline_switch() { return; }
+        let (plate, ink) = if studio::on() { (studio::TILE, studio::WHITE) }
+            else { (fp::look().opposite.key, fp::look().opposite.ink_1) };
+        fp::plate(cv, fp::bounds(10., top - 57., 340., 52.), plate);
+        let label = if self.chat.pending.is_empty() { "Mac offline" } else { "Queued for Mac" };
+        f.label(cv, fp::t().caption, label, 26., top - 40., ink);
+        fp::plate(cv, Self::offline_button(top), ink);
+        f.label_mid(cv, fp::t().caption, "Use Phone", 224., 344., top - 40., plate);
+    }
+    // A successful local build gets an optional shortcut in the empty composer.
+    // Keep it out of the transcript and share its bounds between both layouts and touch.
+    pub(crate) fn installed_shortcut(&self) -> Option<violet::Rect> {
+        let edit = &self.composer;
+        if !self.phone.as_ref().is_some_and(|phone| phone.idle()) || self.built.is_none() || self.phone_overlay()
+            || self.models.open || edit.menu || edit.attachment_menu || edit.typing
+            || !edit.draft.is_empty() || !edit.attachments.is_empty() || edit.dictation.is_some()
+        {
+            return None;
+        }
+        Some(fp::bounds(208., edit.field_y(1) - 6., 128., 32.))
+    }
+    fn draw_installed_shortcut(&self, cv: &mut Canvas, f: &Typography, ink: u32, fill: u32) {
+        if let (Some(bounds), Some((_, title))) = (self.installed_shortcut(), self.built.as_ref()) {
+            fp::plate(cv, bounds, fill);
+            let style = fp::t().caption;
+            let label = f.fit(style, &format!("Open {title}"), 110.);
+            f.label_mid(cv, style, &label, 208., 336., self.composer.field_y(1) + 1., ink);
+        }
+    }
+
     pub fn compose_tap(&mut self, x: i32, y: i32, f: &Typography) {
+        if self.offline_switch() {
+            let top = self.composer.plate_y(self.composer.field_rows(f).len());
+            if Self::offline_button(top).contains(x, y) {
+                self.phone_menu("phone");
+                return;
+            }
+        }
+        if self.installed_shortcut().is_some_and(|r| r.contains(x, y)) {
+            let (name, title) = self.built.take().unwrap();
+            if !(self.sys_hook)(&format!("open /apps/{name} explicit")).starts_with("ok") {
+                self.composer.message = format!("Couldn’t open {title}.");
+            }
+            self.dirty = true;
+            return;
+        }
         if self.model_tap(x as f32/2.,y as f32/2.,self.composer.tool_y(),studio::on()) { return }
         let edit = &mut self.composer;
         let (lx, ly) = (x as f32 / 2., y as f32 / 2.);
@@ -2823,12 +2943,19 @@ impl Agent {
                 } else if key == Some(Press::Send) && (!edit.draft.trim().is_empty() || !edit.attachments.is_empty()) {
                     self.send_draft()
                 } else if key == Some(Press::Send) && edit.dictation.is_none() {
+                    if self.phone.is_some() {
+                        #[cfg(feature = "phone-live")]
+                        self.phone_live_command(if self.phone_voice_phase() == "idle" { "talk" } else { "end" });
+                        if !cfg!(feature = "phone-voice") { self.composer.typing = true; }
+                        self.dirty = true;
+                        return;
+                    }
                     self.toggle_voice();
                     if self.home_session {
                         violet::home();
                     }
                 } else if key == Some(Press::Mic) {
-                    self.dictate()
+                    if self.phone.is_none() { self.dictate(); }
                 } else if key == Some(Press::Plus) {
                     edit.attachment_menu = true
                 } else {
@@ -2865,6 +2992,7 @@ impl Agent {
             {
                 self.send_draft()
             } else if ly >= tools_y && lx >= 306. && edit.dictation.is_none() {
+                if self.phone.is_some() { self.dirty = true; return; }
                 if self.orange_voice_tap() {
                     violet::home();
                 }
@@ -3423,6 +3551,32 @@ mod tests {
     }
 
     #[test]
+    fn mac_voice_captions_follow_playback_and_leave_the_draft_alone() {
+        let _look = classic();
+        let (mut a, _rx, ..) = crate::tests::connected_agent();
+        a.home_session = true;
+        a.muted = false;
+        a.speaking = true;
+        a.composer.draft = "still typing".into();
+        let f = Typography::load();
+        let mut cv = screen();
+        let now = Instant::now();
+        let text = "The first sentence goes here. Here is a longer response to check that the words never spill past three lines and the rest waits its turn.";
+        a.on_json(serde_json::json!({"t":"transcript","who":"agent","text":text,"final":false}));
+        assert!(!live_caption(&a, &mut cv, &f, now, 650.));
+        a.said.sound(123, 48000);
+        let mut clock = crate::voice::Timeline::default();
+        clock.push(123, 0, 48000, now, now + Duration::from_secs(2));
+        a.said.step(&clock, now + Duration::from_secs(1));
+        assert!(live_caption(&a, &mut cv, &f, now + Duration::from_secs(1), 650.));
+        assert_eq!(a.composer.captions.borrow().as_ref().unwrap().lines(), 3);
+        assert!(a.said.told().1 < text.split_whitespace().count());
+        a.handle_agent_cmd("end");
+        assert!(!live_caption(&a, &mut cv, &f, now + Duration::from_secs(2), 650.));
+        assert_eq!(a.composer.draft, "still typing");
+    }
+
+    #[test]
     fn the_ring_of_dust_stays_while_the_keyboard_is_up() {
         let _look = classic();
         // agent-app-typing: the ring at 16, 64, 128 across over "Ask," with the keyboard up
@@ -3556,6 +3710,32 @@ mod tests {
         a.let_go();
         assert!(a.composer.touch.is_none());
         assert!(!a.composer.log.borrow().scroll.tracking(), "not held when it comes back");
+    }
+
+    #[test]
+    fn catching_a_coasting_chat_keeps_the_visible_position() {
+        let _look = classic();
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let mut cv = screen();
+        let mut a = crate::test_agent();
+        a.saved.peer = Some([9; 32]);
+        a.lines = (0..60).map(|i| (i % 2 == 0, format!("line {i} of a long conversation"))).collect();
+        frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+        let bottom = a.composer.log.borrow().scroll.offset();
+        let (x, y) = (fp::px(180.), fp::px(300.));
+        a.touch_down(x, y, 1_000, &f);
+        for i in 1..6 {
+            a.touch_move(x, y + fp::px(12. * i as f32), 1_000 + 8_000 * i as u64);
+        }
+        a.touch_up(43_000);
+        assert!(a.composer.log.borrow().scroll.moving());
+        let stopped = a.composer.log.borrow().scroll.offset();
+        assert!(stopped < bottom);
+        a.touch_down(x, y, 52_000, &f);
+        a.touch_up(64_000);
+        frame_at(&a, &mut cv, &f, &fonts, Instant::now());
+        assert_eq!(a.composer.log.borrow().scroll.offset(), stopped);
     }
 
     /// (#181, PR #353 review) Delete held in the composer goes through the shared keyboard:
@@ -3913,6 +4093,26 @@ mod tests {
             let mut cv = screen();
             frame_at(&a, &mut cv, &Typography::load(), &Fonts::load(), Instant::now());
             picture(&cv, &format!("agent-send-local-echo-{form}"));
+        }
+    }
+
+    #[test]
+    fn offline_switch_preserves_mac_draft_and_does_not_submit_it() {
+        let _look = classic();
+        for form in ["faceplate", "studio"] {
+            violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", form)]));
+            let mut a = crate::test_agent();
+            a.saved.peer = Some([9; 32]);
+            a.models.offer_phone();
+            a.composer.draft = "Unsent on Mac".into();
+            let f = Typography::load();
+            let top = a.composer.plate_y(a.composer.field_rows(&f).len());
+            let r = Agent::offline_button(top);
+            assert!(a.offline_switch());
+            a.compose_tap((r.x0+r.x1)/2, (r.y0+r.y1)/2, &f);
+            assert!(a.change_route);
+            assert_eq!(a.composer.draft, "Unsent on Mac");
+            assert!(a.chat.pending.is_empty());
         }
     }
 

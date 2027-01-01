@@ -266,3 +266,61 @@ fn fogona_power_off_sets_ps_hold_and_restores_it_if_firmware_returns() {
     assert!(called);
     assert_eq!(writes, [(0x5b,1), (0x5a,0x54), (0x5b,0x81), (0x5b,1), (0x5a,0x57), (0x5b,0x81)]);
 }
+
+#[path = "../../../targets/moto-g-play-2024/telemetry.rs"]
+mod fogona_telemetry;
+
+extern "C" {
+    fn violet_fogona_osm_target(lut_len: u32, level: u32, rest: u32) -> u32;
+    fn violet_fogona_cpu_guard_due(last: u64, now: u64, hz: u64, rest_was: u32, rest: u32) -> i32;
+}
+
+/// The Moto G Play's clusters leave their top point while the phone rests:
+/// the shipped policy's snapshot, the word Power makes of it (telemetry.rs)
+/// and the supervisor's choice of point (cpu_rest.h).
+#[test]
+fn fogona_clusters_leave_the_top_point_while_the_phone_rests() {
+    let hw = Rc::new(RefCell::new(Hardware::default()));
+    let mut board = Fixture(hw.clone());
+    let mut m = Manager::new(ZONE, 0);
+    const LUT: u32 = 9;
+    let point = |m: &mut Manager, board: &mut Fixture, now: u64| {
+        m.publish(board, now);
+        let s = hw.borrow().shown;
+        unsafe { violet_fogona_osm_target(LUT, 0, u32::from(fogona_telemetry::rests(s.screen_on, s.locks))) }
+    };
+    assert_eq!(point(&mut m, &mut board, 0), LUT - 1, "awake: the top point");
+    // Audio plays with the screen off: its lock keeps the clusters fast.
+    m.lock(&mut board, 22, power::KIND_AUDIO, true, 100).unwrap();
+    assert_eq!(m.sleep(&mut board, 200), Ok(1 << power::KIND_AUDIO));
+    assert_eq!(point(&mut m, &mut board, 200), LUT - 1, "a wake lock is held");
+    m.lock(&mut board, 22, power::KIND_AUDIO, false, 300).unwrap();
+    assert_eq!(point(&mut m, &mut board, 300), 0, "the screen off and nothing held");
+    // A lock taken while it rests (a service's: an app gets none then) ends the rest.
+    m.lock(&mut board, 22, power::KIND_AUDIO, true, 400).unwrap();
+    assert_eq!(point(&mut m, &mut board, 400), LUT - 1);
+    m.lock(&mut board, 22, power::KIND_AUDIO, false, 500).unwrap();
+    assert_eq!(point(&mut m, &mut board, 500), 0);
+    assert!(m.wake(&mut board));
+    assert_eq!(point(&mut m, &mut board, 600), LUT - 1, "the screen is on again");
+
+    // Heat still wins, and a one-point table has nowhere to go.
+    for rest in [0, 1] {
+        unsafe {
+            assert_eq!(violet_fogona_osm_target(LUT, 1, rest), if rest == 0 { LUT / 2 } else { 0 });
+            assert_eq!(violet_fogona_osm_target(LUT, 2, rest), 0);
+            assert_eq!(violet_fogona_osm_target(1, 0, rest), 0);
+            assert_eq!(violet_fogona_osm_target(0, 0, rest), 0);
+        }
+    }
+    // The guard looks twice a second, and at once when the rest changes
+    // (the screen must not come on at the slow point).
+    let hz = 19_200_000u64;
+    unsafe {
+        assert_eq!(violet_fogona_cpu_guard_due(0, 5, hz, 0, 0), 1, "the first look");
+        assert_eq!(violet_fogona_cpu_guard_due(hz, hz + hz / 2 - 1, hz, 0, 0), 0);
+        assert_eq!(violet_fogona_cpu_guard_due(hz, hz + hz / 2, hz, 1, 1), 1);
+        assert_eq!(violet_fogona_cpu_guard_due(hz, hz + 1, hz, 1, 0), 1, "waking");
+        assert_eq!(violet_fogona_cpu_guard_due(hz, hz + 1, hz, 0, 1), 1, "resting");
+    }
+}

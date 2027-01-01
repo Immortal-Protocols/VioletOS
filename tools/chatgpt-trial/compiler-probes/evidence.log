@@ -1,0 +1,37 @@
+CTEST start compiling C source on Violet
+CTEST compile 0
+CTEST ELF 7f454c46 183
+GUEST-ELF-BEGIN C 1167 3645c2e92121240bb43fa5e66bedd0eb0176b46757a44f8043e029f8c76a71c7
+GUEST-ELF-END C
+CTEST DONE
+[open] started /apps/cresult/main as pid 136 in 0 ms (635524 KiB free)
+[open] cresult (pid 136) exited with status 37 (0 ms to end)
+RPROBE VERSION START
+RPROBE VERSION RC 0 STDOUT rustc 1.98.0 (88d9e12ae 2026-08-18)
+RPROBE COMPILE START
+RPROBE COMPILE RC 1 STDOUT  STDERR error: couldn't create a temp dir: No such file or directory (os error 2) at path "/data/rmetaYT39Mi"
+RPROBE DONE
+RPROBE VERSION START
+RPROBE VERSION RC 0 STDOUT rustc 1.98.0 (88d9e12ae 2026-08-18)
+RPROBE COMPILE START
+RPROBE COMPILE RC 0 STDOUT  STDERR
+RPROBE LINK START
+RPROBE LINK RC 0 STDOUT  STDERR
+GUEST-ELF-BEGIN RUST 1049 ab4e1e88da6527a1f33d20a42b7fb17a4d12e33d146cd1d14ee62955a9b00288
+GUEST-ELF-END RUST
+RPROBE DONE
+[open] rresult (pid 156) exited with status 0 (0 ms to end)
+RPROBE VERSION START
+RPROBE VERSION RC 0 STDOUT rustc 1.98.0 (88d9e12ae 2026-08-18)
+RPROBE COMPILE START
+RPROBE COMPILE RC 0 STDOUT  STDERR
+RPROBE LINK START
+RPROBE LINK RC 0 STDOUT  STDERR
+GUEST-ELF-BEGIN RUST 1211 91ee49b4a98fdc60d215df5e8cab5146ffe0ea214e5d7d97d90fc0db61e7c2e1
+GUEST-ELF-END RUST
+RPROBE DONE
+[open] started /apps/rfinal/main as pid 171 in 0 ms (605740 KiB free)
+RUST-GUEST-EXECUTION-OK
+[open] rfinal (pid 171) exited with status 37 (0 ms to end)
+PYTHON-COMPILE-OK 3.12.16 55 syntax-error-rejected
+[open] pcontrol (pid 173) exited with status 0 (0 ms to end)

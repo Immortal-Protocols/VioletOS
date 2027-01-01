@@ -81,23 +81,26 @@ pub const FSYNC: u32 = 16;
 //
 // The volume is encrypted (crypt/), and nothing is served until Storage has
 // its key. These requests carry no path; `data` starts with ENTROPY bytes
-// from the runtime's random generator (Storage has none of its own: they
-// make a new volume key, the passcode wrap's salt and, on the handset, the
-// device root key). The answer's `value` is the volume's state (OPEN ...
+// from the runtime's random generator (Storage has none of its own; it mixes
+// its seed from the hardware source into them, crypt/stir.rs: they make a new
+// volume key, the passcode wrap's salt and, on the handset, the device root key). The answer's `value` is the volume's state (OPEN ...
 // UNSURE), its data a KeyInfo (KEYINFO bytes) and, for CLOSED, why.
 
 /// Open the volume, or (once it is open) check a passcode for the lock
 /// screen. After the random bytes, the passcode secret (32 bytes) or nothing.
 pub const UNLOCK: u32 = 20;
 /// Set, change or remove the passcode (the volume must be open). After the
-/// random bytes: flags (KEY_*), the new passcode's PBKDF2 iterations (u32),
-/// its salt (16), the current secret (32) and the new one (32).
+/// random bytes: flags (KEY_*), the new passcode's cost (u32, kdf.rs
+/// `Cost::code`), its salt (16), the current secret (32) and the new one (32).
 pub const SETPIN: u32 = 21;
 pub const ENTROPY: usize = 96;
 pub const SETPIN_LEN: usize = ENTROPY + 8 + 16 + 64;
 pub const KEY_OLD: u32 = 1;
 pub const KEY_NEW: u32 = 2;
 pub const KEY_ALNUM: u32 = 4;
+/// With KEY_OLD and KEY_NEW: the same passcode, derived anew with Argon2id
+/// (crypt/keys.rs `upgrade_pin`). The random bytes are not used.
+pub const KEY_SAME: u32 = 8;
 
 // ---- the installed apps' directory (mount.rs `apps_tag`) ----
 //
@@ -138,11 +141,18 @@ pub const APPS_FIRST: u64 = 4;
 /// handset). The Open Runtime's, at any time. Reply data: 32 bytes.
 pub const DISK_INFO: u32 = 24;
 
-/// Turn USB access on or off (Settings > USB access): one byte, 1 or 0, and
-/// nothing else. Display's only, over an open volume; it is kept in the
-/// sealed key block (crypt/keys.rs). The answer is UNLOCK's: OPEN with
-/// `KeyInfo.usb` as it now is. Any other state: it may not have been kept.
-pub const USB_ACCESS: u32 = 32;
+/// Turn one thing the person allows on Display on or off: one byte, GIVE_*
+/// (off) or GIVE_* | 1 (on), and nothing else. Display's only, over an open
+/// volume; it is kept in the sealed key block (crypt/keys.rs). The answer is
+/// UNLOCK's: OPEN with `KeyInfo` as it now is. Any other state: it may not
+/// have been kept.
+pub const SET_ACCESS: u32 = 32;
+/// Settings > USB access (`KeyInfo.usb`).
+pub const GIVE_USB: u8 = 0;
+/// Settings > Fingerprint, a finger opens the phone (`KeyInfo.finger`).
+pub const GIVE_FINGER: u8 = 2;
+/// Settings > Agent > screen access (`KeyInfo.screen`).
+pub const GIVE_SCREEN: u8 = 4;
 
 /// /data is open and served (and a passcode given was right).
 pub const OPEN: u64 = 0;
@@ -170,10 +180,14 @@ pub struct KeyInfo {
     pub formatted: bool,
     /// What the metadata check found when this request opened the volume
     /// (violetfs `SealEvent`): 0 nothing, 1 checked, 2 a first integrity
-    /// record made, 3 made again after a build without integrity wrote /data.
+    /// record made. (A mismatch is CLOSED, with why.)
     pub seal: u8,
     /// USB access is on. Said with OPEN only: until then it is off.
     pub usb: bool,
+    /// Violet may see the screen. Said with OPEN only, as `usb` is.
+    pub screen: bool,
+    /// A finger opens the phone. Said with OPEN only, as `usb` is.
+    pub finger: bool,
     pub failures: u32,
     pub iterations: u32,
     pub wait: u32,
@@ -181,7 +195,7 @@ pub struct KeyInfo {
 }
 impl KeyInfo {
     pub fn encode(&self, out: &mut [u8]) {
-        let flags = self.pin_set as u32 | (self.alnum as u32) << 1 | (self.formatted as u32) << 2 | ((self.seal & 3) as u32) << 3 | (self.usb as u32) << 12;
+        let flags = self.pin_set as u32 | (self.alnum as u32) << 1 | (self.formatted as u32) << 2 | ((self.seal & 3) as u32) << 3 | (self.usb as u32) << 12 | (self.finger as u32) << 13 | (self.screen as u32) << 14;
         put32(out, 0, flags);
         put32(out, 4, self.failures);
         put32(out, 8, self.iterations);
@@ -200,6 +214,8 @@ impl KeyInfo {
             formatted: flags & 4 != 0,
             seal: (flags >> 3 & 3) as u8,
             usb: state == OPEN && flags & 1 << 12 != 0,
+            screen: state == OPEN && flags & 1 << 14 != 0,
+            finger: state == OPEN && flags & 1 << 13 != 0,
             failures: le32(b, 4),
             iterations: le32(b, 8),
             wait: le32(b, 12),

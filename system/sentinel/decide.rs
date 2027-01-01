@@ -55,15 +55,11 @@ impl Profile {
         if origin == Origin::Other {
             return p;
         }
+        p.caps = super::common::declared_caps(text);
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("");
             let Some((key, rest)) = line.split_once(':') else { continue };
             match key.trim() {
-                "caps" => {
-                    for c in rest.split(|c: char| c.is_whitespace() || c == ',').filter_map(Cap::parse) {
-                        p.caps |= c.bit();
-                    }
-                }
                 "data" if origin == Origin::Image => {
                     for n in rest.split(|c: char| c.is_whitespace() || c == ',').filter(|n| share_name(n)) {
                         if p.shared.len() < 8 && !p.shared.iter().any(|s| s == n) {
@@ -182,7 +178,7 @@ pub fn ask(profile: &Profile, grants: &Grants, owner: &str, cap: Cap) -> Decisio
         return Decision::Deny;
     }
     match profile.origin {
-        Origin::Image if !matches!(cap, Cap::Location | Cap::UsbSerial) => Decision::Allow,
+        Origin::Image if !image_consent(cap, profile.has(Cap::Location)) => Decision::Allow,
         Origin::Installed if bit & PRIVILEGED != 0 => Decision::Deny,
         Origin::Installed if bit & CONSENT == 0 => Decision::Allow,
         Origin::Image | Origin::Installed => match grants.answer(owner, cap) {
@@ -213,20 +209,34 @@ pub fn device_cap(path: &str) -> Result<Option<Cap>, ()> {
     }
 }
 
-/// The capability a /dev/violet/sys command needs; None for the commands
-/// every app may use (home, status, get, set, log, time, wakelock, ...).
+/// The capability a /dev/violet/sys command needs. None is only for the
+/// commands named here: the public ones (abi.rs `SYS_COMMANDS`), what the
+/// app library uses, and those whose callers hold no capability for them
+/// (sysui.rs `may` then says which app may give them, or that only the cable
+/// may). Any other command, a new one or a typo, needs `system`, and so
+/// does a line with no word in it, which names no command.
 pub fn sys_cap(line: &str) -> Option<Cap> {
     let mut w = line.split_whitespace();
-    match (w.next()?, w.next()) {
+    match (w.next().unwrap_or(""), w.next()) {
         ("open" | "launch" | "install" | "uninstall" | "shield-agent" | "shield-link" | "shield-mode" | "shield-release" | "update" | "consents" | "consent-set" | "twin-state" | "twin-apps" | "twin-prefs", _) => Some(Cap::System),
-        ("wifi", Some("join" | "leave" | "resume" | "forget")) | ("relay", Some(_)) | ("cellular", Some("on" | "off" | "probe" | "apn" | "pin")) => Some(Cap::WifiAdmin),
+        ("radios", _) => Some(Cap::System),
+        ("wifi", Some("join" | "leave" | "resume" | "forget")) | ("cellular", Some("on" | "off" | "probe" | "apn" | "pin")) => Some(Cap::WifiAdmin),
         ("vpn", _) | ("app-api", Some("discover" | "call" | "result" | "cancel" | "disconnect")) => Some(Cap::System),
         ("diary", _) => Some(Cap::PhoneData),
         ("install-app", _) => Some(Cap::InstallApps),
         ("mic", _) => Some(Cap::Mic),
         ("location", _) => Some(Cap::Location),
         ("sound" | "volume", _) => Some(Cap::AudioOut),
-        _ => None,
+        ("api" | "consent" | "device" | "get" | "haptic" | "home" | "log" | "multitouch" | "python-fault" | "running" | "set" | "time" | "top", _) => None,
+        ("app-api" | "get-prefix" | "status" | "memory" | "wakelock" | "notify" | "usb" | "passcode", _) => None,
+        ("wifi", None) => None,
+        // The networks in reach say where the phone is. (Settings lists them to join one: manifest.rs `sys_refused`.)
+        ("wifi", Some("scan" | "list")) => Some(Cap::Location),
+        ("installed" | "power" | "audio" | "storage" | "store-status" | "store-target" | "store-fit" | "store-artifacts" | "store-verdicts" | "screen-access" | "screen-share", _) => None,
+        ("open-here" | "picture" | "apps" | "lock", _) => None,
+        // The cable's: checked against the app in front, which is not who asks.
+        ("bench" | "bt" | "frames" | "wakelocks" | "meter" | "loop", _) => None,
+        _ => Some(Cap::System),
     }
 }
 

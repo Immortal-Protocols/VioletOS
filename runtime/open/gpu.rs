@@ -20,7 +20,7 @@ use super::syscall::{EACCES, EAGAIN, EBUSY, EFAULT, EINVAL, ENODEV, ENOMEM, ENOT
 use super::vma::Va;
 use super::Runtime;
 use alloc::vec::Vec;
-#[cfg(all(target_os = "none", not(small_catalog)))]
+#[cfg(all(target_os = "none", not(any(small_catalog, moto_board))))]
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -60,6 +60,7 @@ pub trait Link {
 
 #[cfg(target_os = "none")]
 mod wire {
+    use super::super::services::{self, Service};
     use super::super::{scanout, sys};
     use super::{proto, Link};
 
@@ -68,17 +69,17 @@ mod wire {
     impl Link for Wire {
         fn lifetime_protocol(&self)->bool{cfg!(fogona_vulkan)}
         fn probe(&mut self) -> bool {
-            #[cfg(not(small_catalog))]
+            #[cfg(not(any(small_catalog, moto_board)))]
             {
                 sys::gpu_probe()
             }
-            #[cfg(small_catalog)]
+            #[cfg(any(small_catalog, moto_board))]
             {
                 false
             }
         }
         fn call(&mut self, m: crate::protocol::Message) -> crate::protocol::Message {
-            m.call(sys::SLOT_GPU)
+            services::call(Service::Gpu, m)
         }
         fn window(&mut self) -> &mut [u8] {
             unsafe { core::slice::from_raw_parts_mut(sys::GPU_WINDOW as *mut u8, proto::WINDOW_BYTES) }
@@ -298,17 +299,17 @@ fn ask(op: u32, key: u32, value: u32, arg: u32) -> crate::protocol::Message {
     with_link(|l| l.call(crate::protocol::Message::new(op, key, value).with_arg(arg)))
 }
 
-#[cfg(all(target_os = "none", not(small_catalog)))]
+#[cfg(all(target_os = "none", not(any(small_catalog, moto_board))))]
 static PRESENT: AtomicBool = AtomicBool::new(false);
 
 /// Probe `SLOT_GPU` once at Open Runtime startup. Returns true only when the
 /// optional GPU service (component 30) is wired and reports an active GPU.
 pub fn probe() -> bool {
-    #[cfg(small_catalog)]
+    #[cfg(any(small_catalog, moto_board))]
     {
         false
     }
-    #[cfg(not(small_catalog))]
+    #[cfg(not(any(small_catalog, moto_board)))]
     {
         let ok = with_link(|l| {
             if !l.probe() {
@@ -332,15 +333,15 @@ pub fn probe() -> bool {
 
 #[inline(always)]
 pub fn present() -> bool {
-    #[cfg(small_catalog)]
+    #[cfg(any(small_catalog, moto_board))]
     {
         false
     }
-    #[cfg(all(target_os = "none", not(small_catalog)))]
+    #[cfg(all(target_os = "none", not(any(small_catalog, moto_board))))]
     {
         PRESENT.load(Ordering::Relaxed)
     }
-    #[cfg(all(not(target_os = "none"), not(small_catalog)))]
+    #[cfg(all(not(target_os = "none"), not(any(small_catalog, moto_board))))]
     {
         host::get_present()
     }
@@ -361,14 +362,14 @@ fn take_client_id(next: &AtomicU32) -> Option<u32> {
 }
 
 fn alloc_client_id() -> Option<u32> {
-    #[cfg(all(target_os = "none", not(small_catalog)))]
+    #[cfg(all(target_os = "none", not(any(small_catalog, moto_board))))]
     {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         take_client_id(&NEXT)
     }
-    #[cfg(all(target_os = "none", small_catalog))]
+    #[cfg(all(target_os = "none", any(small_catalog, moto_board)))]
     {
-        // The small catalog has no GPU service and never opens this device.
+        // No GPU service here (the 32-bit QEMU image, the Moto G Pure): nothing opens this device.
         None
     }
     #[cfg(not(target_os = "none"))]

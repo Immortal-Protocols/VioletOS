@@ -33,6 +33,16 @@ pub fn parse(blob: &[u8]) -> Option<RootKey> {
     Some(RootKey::new(key))
 }
 
+/// The blob of a key.
+pub fn blob(key: &[u8; 32]) -> [u8; BLOB_LEN] {
+    let mut b = [0u8; BLOB_LEN];
+    b[..8].copy_from_slice(b"VRK1\x01\0\0\0");
+    b[8..40].copy_from_slice(key);
+    let sum = sha256(&[&b[..40]]);
+    b[40..64].copy_from_slice(&sum[..24]);
+    b
+}
+
 /// Read the blob from a mapped page. The page is left as it is: Storage may
 /// be restarted and must find the key again, as it would ask hardware again.
 ///

@@ -966,6 +966,8 @@ enum { WMI_SCAN_REQUESTOR = 0xa001 };
 static unsigned wmi_scan_id = WMI_SCAN_REQUESTOR;
 #ifdef FOGONA_RADIO
 static unsigned keepalive_supported, keepalive_configured, no_ack_streak;
+static unsigned power_save; /* as FgRestHandoff.power_save: what the station was last told */
+static unsigned idle_save_sent, save_delay_sent;
 static struct FgScanTiming scan_timing;
 extern uint8_t fg_station_scan_result_count(void);
 static unsigned wlan_vdev_created, wlan_scan_requested, wlan_scan_failed, station_stopped, stop_pending;
@@ -2853,7 +2855,7 @@ static void fg_modem_teardown_transport(volatile struct FgWlanHandoff *status, u
     discovery.running = 0;
     wlfw_stage = WLFW_FAILED;
 #ifdef FOGONA_RADIO
-    keepalive_configured = no_ack_streak = 0;
+    keepalive_configured = no_ack_streak = power_save = 0;
     peer_authorized = 0;
     supplicant_state = 0;
     station_stage = JOIN_FAILED;
@@ -2957,13 +2959,16 @@ int fg_driver_start(void)
     supplicant_state = 0;
     peer_authorized = 0;
     station_selected = 0;
-    keepalive_configured = no_ack_streak = 0;
+    keepalive_configured = no_ack_streak = power_save = idle_save_sent = save_delay_sent = 0;
     fg_radio_log_pin_crash(0);
     fg_glink_reasm_reset();
     fg_tftp_queues_reset();
     fg_cell_qmi_reset();
     fg_cell_qmi_set_logger(fg_radio_log);
-    fg_cell_ipa_init_default(FG_WLAN_HANDOFF);
+    if (fg_cell_ipa_init_default(FG_WLAN_HANDOFF) == -2)
+        fg_radio_log("cellular: IPA off, SMMU not confined; loader status ",
+                     ((const volatile struct FgIpaSmmuHandoff *)(uintptr_t)
+                      (FG_WLAN_HANDOFF + FG_IPA_SMMU_HANDOFF_OFFSET))->status);
     fg_cell_set_modem_resetting(0);
     fogona_modem_glink(fg_radio_log);
     return discovery.running;
@@ -2986,6 +2991,8 @@ int fg_driver_rx_ready(void)
     return discovery.running && fg_ce_rx_ready((const volatile uint8_t *)(uintptr_t)WLAN_DMA_PA,
                                                ce_receive, ce_read_index);
 }
+
+int fg_radio_rest(void) { return fg_rest_handoff((void *)(uintptr_t)FG_WLAN_HANDOFF)->rest == 1u; }
 
 void fg_driver_poll(void)
 {
@@ -3039,6 +3046,36 @@ void fg_driver_poll(void)
             FG_WIFI_METRICS->keepalive_interval = 30;
         }
     }
+    // WMI_PDEV_SET_PARAM_CMDID, IDLE_PS_CONFIG (44): the chip sleeps while no
+    // station needs it. Once per start of the firmware, as Linux does it.
+    if (running && htt_aggregation_sent && wmi_scan_stage && !idle_save_sent) {
+        uint8_t command[20] = {0};
+        wlfw_put(command, 0x4003, 4);
+        wlfw_put(command + 4, (0x52u << 16) | 12, 4);
+        wlfw_put(command + 12, 44, 4);
+        wlfw_put(command + 16, 1, 4);
+        idle_save_sent = wlan_htc_send(wmi_endpoint, command, sizeof(command));
+    }
+    // WMI_STA_POWERSAVE_PARAM_CMDID, VDEV 0, INACTIVITY_TIME (3): asleep again
+    // 100 ms after the last frame.
+    if (running && wlan_vdev_created && !save_delay_sent) {
+        uint8_t command[20] = {0};
+        wlfw_put(command, 0x9002, 4);
+        wlfw_put(command + 4, (0x6du << 16) | 12, 4);
+        wlfw_put(command + 12, 3, 4);
+        wlfw_put(command + 16, 100, 4);
+        save_delay_sent = wlan_htc_send(wmi_endpoint, command, sizeof(command));
+    }
+    // WMI_STA_POWERSAVE_MODE_CMDID, VDEV 0 (memory.h `fg_wifi_save`).
+    unsigned save = fg_wifi_save(vdev_started, peer_authorized && station_stage == JOIN_ASSOCIATED, fg_radio_rest());
+    if (running && wlan_vdev_created && power_save != save) {
+        uint8_t command[16] = {0};
+        wlfw_put(command, 0x9001, 4);
+        wlfw_put(command + 4, (0x6cu << 16) | 8, 4);
+        wlfw_put(command + 12, save == 1u, 4);
+        if (wlan_htc_send(wmi_endpoint, command, sizeof(command))) power_save = save;
+    }
+    fg_rest_handoff(status)->power_save = power_save;
     if (!running) {
         fg_modem_teardown_transport(status, (status->modem_state & 1u)
                                             ? FG_CRASH_FLAG_SMP2P_FATAL
@@ -3105,7 +3142,7 @@ int fg_driver_leave_step(void)
     if (!leaving) {
         leaving = 1;
         fg_gtk_left(&gtk_witness);
-        keepalive_configured = no_ack_streak = 0;
+        keepalive_configured = no_ack_streak = power_save = 0;
         FG_WIFI_METRICS->keepalive_interval = 0;
         peer_authorized = 0;
         supplicant_state = 3;

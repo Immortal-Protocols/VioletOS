@@ -2,29 +2,17 @@
 //! and the wipes. Unlike ../sha256.rs, which hashes public boot images, the
 //! state here holds key material, so it is zeroed when dropped. The round
 //! constants are indexed by the round number only.
-use core::ptr::write_volatile;
-use core::sync::atomic::{compiler_fence, Ordering};
-
-/// Zero memory in a way the compiler may not drop as a dead store.
-pub fn wipe(b: &mut [u8]) {
-    for x in b.iter_mut() {
-        unsafe { write_volatile(x, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-pub fn wipe_words(b: &mut [u32]) {
-    for x in b.iter_mut() {
-        unsafe { write_volatile(x, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
-}
+#[path = "wipe.rs"]
+mod wiping;
+#[allow(unused_imports)]
+pub use wiping::{wipe, wipe_words};
 
 /// Equality without an early exit: the time does not say where they differ.
 pub fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-const K: [u32; 64] = [
+pub(super) const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
     0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
@@ -38,7 +26,7 @@ pub const H0: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e
 
 /// One block into the state `h` (FIPS 180-4 6.2.2). The message schedule and
 /// working variables are wiped afterwards; kdf.rs calls this on midstates.
-pub fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
+pub fn compress(h: &mut [u32; 8], block: &[u8; 64]) { #[cfg(all(test, host_aes))] if super::fast_sha(h, block) { return; } // one line: package line numbers stay
     let mut w = [0u32; 64];
     for i in 0..16 {
         w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);

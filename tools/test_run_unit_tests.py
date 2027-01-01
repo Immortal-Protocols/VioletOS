@@ -163,7 +163,7 @@ class PresubmitRules(unittest.TestCase):
             dag = runner.DAGRunner(1)
             core = ({f"run:swift:{name}Host" for name in runner.MAC_CORE} if swift else
                     {f"run:{name}" for name in runner.HOST_CORE} | {f"py:test_{name}" for name in runner.PACKAGE_CORE})
-            self.assertEqual(len(core), 9 if swift else 19)
+            self.assertEqual(len(core), 9 if swift else 22)
             for name in core:
                 dag.add(name, lambda: None)
             dag.add("prepare", lambda: None)
@@ -175,6 +175,57 @@ class PresubmitRules(unittest.TestCase):
     def test_missing_required_group_fails(self):
         with self.assertRaisesRegex(SystemExit, "Missing required presubmit"):
             self.select(runner.DAGRunner(1), True)
+
+
+class SplitRun(unittest.TestCase):
+    """split_run hands every case of a libtest binary to exactly one process."""
+
+    FAKE = """#!/usr/bin/env python3
+import os, sys
+cases = ["mod::a", "mod::b", "c", "d", "e"]
+if "--list" in sys.argv:
+    print("".join(c + ": test\\n" for c in cases) + "\\n%d tests, 0 benchmarks" % (len(cases) + int(os.environ.get("ODD", 0))))
+    sys.exit()
+mine = sys.argv[2:] if sys.argv[1:2] == ["--exact"] else cases
+if os.environ.get("LOSE") in mine:
+    mine.remove(os.environ["LOSE"])
+print("running %d test%s" % (len(mine), "" if len(mine) == 1 else "s"))
+with open(os.environ["RAN"], "a") as f:
+    f.write(" ".join([os.environ["RUST_TEST_THREADS"], *mine]) + "\\n")
+sys.exit(os.environ.get("FAIL") in mine)
+"""
+
+    def run_fake(self, groups, **env):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe, ran = Path(tmp) / "fake", Path(tmp) / "ran"
+            exe.write_text(self.FAKE)
+            exe.chmod(0o755)
+            ok, out = runner.split_run(str(exe), groups, 1, env={"RAN": str(ran), **env})
+            return ok, out, sorted(line.split()[1:] for line in ran.read_text().splitlines())
+
+    def test_every_case_runs_once(self):
+        self.assertEqual(self.run_fake(2), (True, "", [["mod::a", "c", "e"], ["mod::b", "d"]]))
+        self.assertEqual(sum(self.run_fake(12)[2], []), ["c", "d", "e", "mod::a", "mod::b"])
+        self.assertEqual(self.run_fake(1)[2], [["mod::a", "mod::b", "c", "d", "e"]])
+
+    def test_a_listing_that_does_not_add_up_runs_everything_at_once(self):
+        self.assertEqual(self.run_fake(3, ODD="1")[2], [["mod::a", "mod::b", "c", "d", "e"]])
+
+    def test_cases_for_later_are_left_out_and_must_exist_then(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe, ran = Path(tmp) / "fake", Path(tmp) / "ran"
+            exe.write_text(self.FAKE)
+            exe.chmod(0o755)
+            self.assertTrue(runner.split_run(str(exe), 2, 1, env={"RAN": str(ran)}, later=("c",))[0])
+            self.assertEqual(sorted(sum((line.split()[1:] for line in ran.read_text().splitlines()), [])), ["d", "e", "mod::a", "mod::b"])
+            self.assertTrue(runner.run_cases(str(exe), ["c"], 1, env={"RAN": str(ran)})[0])
+            self.assertFalse(runner.run_cases(str(exe), ["c"], 1, env={"RAN": str(ran), "LOSE": "c"})[0], "renamed or gone")
+
+    def test_a_failed_or_missing_case_fails(self):
+        self.assertFalse(self.run_fake(3, FAIL="d")[0])
+        ok, out, _ = self.run_fake(3, LOSE="d")
+        self.assertFalse(ok)
+        self.assertIn("2 tests were asked for: running 1 test", out)
 
 
 if __name__ == "__main__":

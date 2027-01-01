@@ -4,6 +4,14 @@
 #include "mcs.h"
 #include "watch.h"
 
+/* Seconds since 1970 when this image was built (image/packages/build.py): the
+   commit's time. Here and not in the Rust, so that a new commit relinks the
+   Open Runtime instead of compiling it again. */
+#ifndef VIOLET_BUILD_EPOCH
+#define VIOLET_BUILD_EPOCH 1795000000ull
+#endif
+unsigned long long open_build_epoch(void) { return VIOLET_BUILD_EPOCH; }
+
 int open_retype(unsigned untyped, unsigned type, unsigned bits, unsigned root, unsigned slot) {
   return seL4_Untyped_Retype(untyped, type, bits, root, 0, 0, slot, 1);
 }
@@ -224,16 +232,6 @@ static seL4_MessageInfo_t load64(const seL4_Word *mrs, unsigned length) {
 void open_reply64(const seL4_Word *mrs, unsigned length) { IPC_REPLY(REPLY_SLOT, load64(mrs, length)); }
 void open_send64(unsigned cap, const seL4_Word *mrs, unsigned length) { seL4_Send(cap, load64(mrs, length)); }
 #endif
-
-/* Write back the data cache over [start, end) of the Open Runtime's own
-   address space; the range must lie within one page. */
-int open_clean(unsigned pd, unsigned start, unsigned end) {
-#if defined(__aarch64__)
-  return seL4_ARM_VSpace_Clean_Data(pd, start, end);
-#else
-  return seL4_ARM_PageDirectory_Clean_Data(pd, start, end);
-#endif
-}
 
 /* Copy n bytes (a multiple of 4, both pointers 4-byte aligned): 32 bytes per
    ldm/stm pair, prefetching ahead. The Open Runtime is built for size, and

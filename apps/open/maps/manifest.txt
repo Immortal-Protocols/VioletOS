@@ -1,3 +1,4 @@
-caps: location
+caps: location net
 data: lastbook-map.vmap
 tmp: .faceplate-target .faceplate-open .faceplate-ask
+why: Maps shows your location even offline. When you use online maps, OpenFreeMap receives your IP address and the area you view.

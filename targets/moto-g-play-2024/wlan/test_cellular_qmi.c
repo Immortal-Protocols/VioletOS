@@ -1499,6 +1499,59 @@ static void test_qmi_fsm_end_to_end(void)
     assert(st.ipv6_prefix_len == 0u && st.pco_nat64_valid == 0u);
     assert(st.mtu == 1420u); /* 1440u WDS MTU clamped to T-Mobile LTE 1420 */
 
+    /* Wi-Fi's power save: a station that is not started always, a joined one at rest, and never
+     * one that is joining or in use. */
+    assert(fg_wifi_save(0, 0, 0) == 1u && fg_wifi_save(0, 0, 1) == 1u);
+    assert(fg_wifi_save(1, 1, 1) == 1u && fg_wifi_save(1, 1, 0) == 2u);
+    assert(fg_wifi_save(1, 0, 1) == 2u && fg_wifi_save(1, 0, 0) == 2u);
+
+    /* The screen off: ten minutes with few questions, and the answers wanted again at once after. */
+    pump_fsm(60u, 1000u);
+    unsigned awake = st.qmi_tx_count;
+    assert(fg_cell_qmi_status(&st));
+    awake = st.qmi_tx_count - awake;
+    assert(awake > 60u); /* more than one a second */
+    fg_cell_qmi_set_rest(1);
+    pump_fsm(60u, 1000u); /* what was already due */
+    assert(fg_cell_qmi_status(&st));
+    unsigned before = st.qmi_tx_count;
+    pump_fsm(600u, 1000u);
+    assert(fg_cell_qmi_status(&st));
+    assert(st.qmi_tx_count - before <= 6u * 21u); /* six kinds, each half a minute */
+    assert(st.wds_up == 1u && st.nas_registered == 1u);
+    before = st.qmi_tx_count;
+    fg_cell_qmi_set_rest(0);
+    pump_fsm(10u, 100u);
+    assert(fg_cell_qmi_status(&st) && st.qmi_tx_count - before >= 5u);
+
+    /* The screen off on Wi-Fi: the data session is given up after half a minute, the modem stays
+     * registered, and the session is back within seconds of the wake or of Wi-Fi going. */
+    for (unsigned wake = 0; wake < 2u; ++wake) {
+        unsigned stops = fake_modem.wds_stop_tx;
+        fg_cell_qmi_set_wifi(1);
+        pump_fsm(120u, 1000u); /* the screen on: kept */
+        assert(fg_cell_qmi_status(&st) && st.wds_up == 1u && fake_modem.wds_stop_tx == stops);
+        fg_cell_qmi_set_rest(1);
+        pump_fsm(20u, 1000u);
+        fg_cell_qmi_set_wifi(0); /* Wi-Fi came and went: the time starts over */
+        pump_fsm(1u, 1000u);
+        fg_cell_qmi_set_wifi(1);
+        pump_fsm(20u, 1000u);
+        assert(fg_cell_qmi_status(&st) && st.wds_up == 1u && fake_modem.wds_stop_tx == stops);
+        pump_fsm(20u, 1000u);
+        assert(fg_cell_qmi_status(&st) && st.wds_up == 0u && st.ipv4_addr == 0u);
+        assert(fake_modem.wds_stop_tx == stops + 1u && st.nas_registered == 1u && st.enabled == 1u);
+        unsigned starts = fake_modem.wds_start_tx;
+        pump_fsm(600u, 1000u); /* and stays so */
+        assert(fg_cell_qmi_status(&st) && st.wds_up == 0u && fake_modem.wds_start_tx == starts);
+        if (wake) fg_cell_qmi_set_rest(0);
+        else fg_cell_qmi_set_wifi(0);
+        pump_fsm(5u, 1000u);
+        assert(fg_cell_qmi_status(&st) && st.wds_up == 1u && st.ipv4_addr == 0x0a2b0c01u);
+        fg_cell_qmi_set_rest(0);
+        fg_cell_qmi_set_wifi(0);
+    }
+
     /* Scenario E: QRTR_DEL_SERVER teardown */
     fg_cell_qmi_on_service(QMI_SVC_WDS, 1u, 0u, 0x2001u, 0);
     fg_cell_qmi_on_service(QMI_SVC_NAS, 1u, 0u, 0x2003u, 0);

@@ -188,12 +188,12 @@ class Format(unittest.TestCase):
             inspect(self.keys.dev.sign(body[:HEADER] + b"\0" + body[HEADER + 1 :], 1))
         # Window limits: the trailer does not count against the image. Services
         # with their own stack (Radio 7, Touch 4, ...) get 0x80000, the Open
-        # Runtime 0xC0000; Runtime 0x38000; the launcher and catalog apps 0x3E000.
+        # Runtime 0xD0000; Runtime 0x38000; the launcher and catalog apps 0x3E000.
         self.assertEqual(inspect(self.keys.dev.sign(unsigned(7, size=0x80000), 1)), 7)
         self.assertEqual(inspect(self.keys.dev.sign(unsigned(4, size=0x80000), 1)), 4)
-        self.assertEqual(inspect(self.keys.dev.sign(unsigned(24, size=0xC0000), 1)), 24)
+        self.assertEqual(inspect(self.keys.dev.sign(unsigned(24, size=0xD0000), 1)), 24)
         self.assertEqual(inspect(self.keys.dev.sign(unsigned(1, size=0x3E000), 1)), 1)
-        for identity, size in [(7, 0x81000), (4, 0x81000), (1, 0x3F000), (3, 0x39000), (24, 0xC1000)]:
+        for identity, size in [(7, 0x81000), (4, 0x81000), (1, 0x3F000), (3, 0x39000), (24, 0xD1000)]:
             with self.assertRaises(ValueError):
                 inspect(self.keys.dev.sign(unsigned(identity, size=size), 1))
         # The handset's Radio is ABI 3 (128 KiB of private RAM) or ABI 4 (192 KiB); nothing else is.
@@ -296,6 +296,23 @@ class Format(unittest.TestCase):
         with self.assertRaises(ValueError):
             package_format.selected_arch("arm64")
 
+    def test_vlz1_only_changes_the_aarch64_pure_open_runtime_abi(self):
+        abi = package_format.package_abi(24, "aarch64", "moto")
+        self.assertEqual(abi, 0x64000007)
+        self.assertEqual(package_format.package_abi(24, "aarch32", "moto"), 1)
+        for target in ("qemu", "fogona"):
+            self.assertEqual(package_format.package_abi(24, "aarch64", target), 0x64000001)
+        moto = sign.Signer("moto", 2, self.keys.points, private=self.keys.developer)
+        current = moto.sign(unsigned(24, abi=abi), 2)
+        # Catalog readers can still inspect a previous boot image.
+        legacy = moto.sign(unsigned(24, arch="aarch64"), 2)
+        for record in (legacy, current):
+            self.assertEqual(inspect(record, self.keys.points, "moto", arch="aarch64"), 24)
+            self.assertEqual(inspect(record, arch="aarch64"), 24)
+        for wrong in (self.keys.dev.sign(unsigned(24, abi=abi), 2), moto.sign(unsigned(5, abi=abi), 2)):
+            with self.assertRaisesRegex(ValueError, "ABI"):
+                inspect(wrong, arch="aarch64")
+
     def test_touch_board_asset_contract(self):
         for arch in ("aarch32", "aarch64"):
             abi = package_format.touch_assets_abi(arch)
@@ -395,12 +412,14 @@ class Format(unittest.TestCase):
                           package_format.catalog_limit("qemu", "aarch64")),
                          (package_format.HANDSET_LIMIT, package_format.QEMU_LIMIT, package_format.QEMU_LIMIT))
         self.assertLessEqual(2 * (512 + package_format.QEMU_LIMIT), 4 << 20)
-        # A 64-bit image's factory catalog is not in a bank and has one bound on every board;
-        # on QEMU it must also fit a bank, as the first install writes all of it to one.
+        # A 64-bit factory catalog lives in the independently bounded root image.
+        # Installed-bank limits remain smaller and still guard service updates.
         self.assertEqual([package_format.factory_limit(t, "aarch64") for t in ("qemu", "moto", "fogona")],
                          [package_format.FACTORY_LIMIT] * 3)
         self.assertEqual(package_format.factory_limit("moto", "aarch32"), package_format.HANDSET_LIMIT)
-        self.assertLessEqual(package_format.FACTORY_LIMIT, package_format.QEMU_LIMIT)
+        self.assertEqual(package_format.FACTORY_LIMIT, 0x200000)
+        self.assertEqual(package_format.QEMU_LIMIT, 0x1f0000)
+        self.assertLess(package_format.FACTORY_LIMIT, (3 << 20) - 8192)
         handset = pack(big + [self.keys.dev.sign(unsigned(3), 1)], limit=package_format.HANDSET_LIMIT)
         self.assertGreater(len(handset), package_format.LIMIT)
         self.assertEqual(sorted(unpack(handset, package_format.HANDSET_LIMIT)), [1, 3, 4, 5, 6, 7])

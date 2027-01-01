@@ -13,7 +13,7 @@ Bluetooth is part of the MT6765 connectivity subsystem that Radio already starts
   - It hands H4 packets to the Open Runtime through two shared pages. `/dev/violet/hci` exposes them ([runtime/open/hci.rs](../../runtime/open/hci.rs)).
   - A third page, Radio's alone, holds the STP frame being received. Radio's own RAM had only about 1.8 KiB to spare.
 - Radio turns Bluetooth on right after WMT, and before the WLAN download, whenever it starts the chip. It sets the radio with MediaTek's HAL defaults (`FC79`, `FC93`, `FC7A`, from `stBtDefault_connac_soc_1_0` via `radiomod.c`), then resets the controller and reads its address and version.
-- Bluetooth goes off when Radio stops the chip. So for now **Bluetooth runs while Wi-Fi is joined** (or Phone Internet is hosted).
+- Bluetooth goes off when Radio stops the chip. So for now **Bluetooth runs while Wi-Fi is joined**.
 
 ## What the phone showed
 

@@ -61,6 +61,10 @@ impl TestDisk {
     pub fn image(&self) -> Vec<u8> {
         self.0.borrow().image.clone()
     }
+    /// Part of the image, without copying the rest (16 MiB, for each image of a sweep).
+    pub fn bytes(&self, range: std::ops::Range<usize>) -> Vec<u8> {
+        self.0.borrow().image[range].to_vec()
+    }
     fn step(s: &mut State) -> Result<(), ()> {
         if s.fail_at.is_some_and(|at| s.ops >= at) {
             return Err(());
@@ -129,93 +133,125 @@ pub fn seeds() -> u64 {
     std::env::var("STORAGE_CRASH_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
 }
 
-fn put(image: &mut [u8], lba: u64, sector: &[u8]) {
-    let at = lba as usize * 512;
-    image[at..at + 512].copy_from_slice(sector);
+/// The medium at rest: its bytes, and a mix of each of its sectors, so that
+/// what a cut leaves of it is told from the sectors that differ.
+#[derive(Clone)]
+struct Medium {
+    bytes: Vec<u8>,
+    mixes: Vec<u128>,
+    all: u128,
 }
-/// A torn sector: the first `split` bytes new, the rest as they were.
-fn tear(image: &mut [u8], lba: u64, sector: &[u8], split: usize) {
-    let at = lba as usize * 512;
-    image[at..at + split].copy_from_slice(&sector[..split]);
+impl Medium {
+    fn new(bytes: Vec<u8>) -> Self {
+        let mixes: Vec<u128> = bytes.chunks(512).enumerate().map(|(k, s)| mix(k, s)).collect();
+        let all = mixes.iter().fold(0, |a, m| a ^ m);
+        Medium { bytes, mixes, all }
+    }
+    fn apply(&mut self, op: &(u64, &[u8])) {
+        let at = op.0 as usize;
+        self.bytes[at * 512..at * 512 + op.1.len()].copy_from_slice(op.1);
+        for (k, sector) in op.1.chunks(512).enumerate() {
+            let m = mix(at + k, sector);
+            self.all ^= self.mixes[at + k] ^ m;
+            self.mixes[at + k] = m;
+        }
+    }
+}
+/// 128 bits for sector `k` with these contents.
+fn mix(k: usize, sector: &[u8]) -> u128 {
+    let (mut a, mut b) = (k as u64 ^ 0x9e37_79b9_7f4a_7c15, !(k as u64));
+    for w in sector.chunks(8) {
+        let w = u64::from_le_bytes(w.try_into().unwrap());
+        a = (a ^ w).wrapping_mul(0xff51_afd7_ed55_8ccd).rotate_left(29);
+        b = (b.rotate_left(23) ^ w).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    }
+    let end = |x: u64| {
+        let x = (x ^ (x >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        x ^ (x >> 32)
+    };
+    (end(a ^ b.rotate_left(32)) as u128) << 64 | end(b) as u128
 }
 
-fn apply(image: &mut [u8], op: &(u64, &[u8])) {
-    let at = op.0 as usize * 512;
-    image[at..at + op.1.len()].copy_from_slice(op.1);
+/// What a power cut may leave: the medium at rest, and what reached it since.
+/// Most are never looked at, or are the same as one before, so the image is
+/// only made when somebody asks for it.
+pub struct Cut<'a> {
+    durable: &'a Medium,
+    /// Where on the medium, and the bytes there now; a later one over an earlier.
+    since: Vec<(usize, &'a [u8])>,
+}
+impl<'a> Cut<'a> {
+    fn put(&mut self, lba: u64, sector: &'a [u8]) {
+        self.since.push((lba as usize * 512, sector));
+    }
+    /// A torn sector: the first `split` bytes new, the rest as they were.
+    fn tear(&mut self, lba: u64, sector: &'a [u8], split: usize) {
+        self.since.push((lba as usize * 512, &sector[..split]));
+    }
+    pub fn image(&self) -> Vec<u8> {
+        let mut image = self.durable.bytes.clone();
+        for (at, new) in &self.since {
+            image[*at..at + new.len()].copy_from_slice(new);
+        }
+        image
+    }
+    /// 128 bits that tell this image from the others of its size.
+    pub fn fingerprint(&self) -> u128 {
+        let mut now = std::collections::HashMap::new();
+        for &(at, new) in &self.since {
+            for (k, part) in new.chunks(512).enumerate() {
+                let at = at / 512 + k;
+                let sector = now.entry(at).or_insert_with(|| <[u8; 512]>::try_from(&self.durable.bytes[at * 512..][..512]).unwrap());
+                sector[..part.len()].copy_from_slice(part);
+            }
+        }
+        now.iter().fold(self.durable.all, |all, (&at, sector)| all ^ self.durable.mixes[at] ^ mix(at, sector))
+    }
 }
 
 fn emit_cut<'a>(
-    durable: &[u8],
+    durable: &'a Medium,
     pending: &[(u64, &'a [u8])],
     log_cut: Option<&'a Op>,
     cut: usize,
     rng: &mut Rng,
-    dry_run: bool,
-    mut check: impl FnMut(usize, Vec<u8>),
+    mut check: impl FnMut(usize, Cut),
 ) -> usize {
     let n_seeds = seeds();
     let mut images = 0;
-    let mut emit = |image: Option<Vec<u8>>| {
+    let mut emit = |c: Cut| {
         images += 1;
-        if let Some(img) = image {
-            check(cut, img);
-        }
+        check(cut, c);
     };
-    let build_all = || {
-        let mut all = durable.to_vec();
-        for op in pending {
-            apply(&mut all, op);
-        }
-        all
-    };
-    emit((!dry_run).then(|| durable.to_vec()));
-    let all = if !dry_run && (!pending.is_empty() || matches!(log_cut, Some(Op::Write { .. }))) {
-        Some(build_all())
-    } else {
-        None
-    };
+    let at_rest = || Cut { durable, since: Vec::new() };
+    let all = || Cut { durable, since: pending.iter().map(|&(lba, data)| (lba as usize * 512, data)).collect() };
+    emit(at_rest());
     if !pending.is_empty() {
-        emit(all.clone());
+        emit(all());
     }
     if let Some(Op::Write { lba, data }) = log_cut {
         let n = data.len() / 512;
         for seed in 0..n_seeds {
             let whole = rng.below(n as u64 + 1) as usize;
-            let tear_prefix = (whole < n && seed % 2 == 0).then(|| rng.below(512) as usize);
-            if let Some(ref base_all) = all {
-                let mut image = base_all.clone();
-                for k in 0..whole {
-                    put(&mut image, lba + k as u64, &data[k * 512..][..512]);
-                }
-                if let Some(split) = tear_prefix {
-                    tear(&mut image, lba + whole as u64, &data[whole * 512..][..512], split);
-                }
-                emit(Some(image));
-            } else {
-                emit(None);
+            let mut c = all();
+            for k in 0..whole {
+                c.put(lba + k as u64, &data[k * 512..][..512]);
             }
+            if whole < n && seed % 2 == 0 {
+                c.tear(lba + whole as u64, &data[whole * 512..][..512], rng.below(512) as usize);
+            }
+            emit(c);
             let torn = rng.below(n as u64) as usize;
-            if let Some(ref base_all) = all {
-                let mut image = base_all.clone();
-                for k in 0..n {
-                    let sector = &data[k * 512..][..512];
-                    if k == torn {
-                        tear(&mut image, lba + k as u64, sector, rng.below(512) as usize);
-                    } else if rng.below(2) == 0 {
-                        put(&mut image, lba + k as u64, sector);
-                    }
+            let mut c = all();
+            for k in 0..n {
+                let sector = &data[k * 512..][..512];
+                if k == torn {
+                    c.tear(lba + k as u64, sector, rng.below(512) as usize);
+                } else if rng.below(2) == 0 {
+                    c.put(lba + k as u64, sector);
                 }
-                emit(Some(image));
-            } else {
-                for k in 0..n {
-                    if k == torn {
-                        let _ = rng.below(512);
-                    } else {
-                        let _ = rng.below(2);
-                    }
-                }
-                emit(None);
             }
+            emit(c);
         }
     }
     if pending.len() > 1 {
@@ -223,53 +259,27 @@ fn emit_cut<'a>(
         for seed in 0..n_seeds {
             let keep = 1 + rng.below(3);
             let torn = rng.below(sectors as u64) as usize;
-            if dry_run {
-                let mut at = 0;
-                for (_, data) in pending {
-                    for _ in 0..data.len() / 512 {
-                        if at == torn && seed % 2 == 0 {
-                            let _ = rng.below(512);
-                        } else {
-                            let _ = rng.below(4);
-                        }
-                        at += 1;
+            let mut c = at_rest();
+            let mut at = 0;
+            for &(lba, data) in pending {
+                for k in 0..data.len() / 512 {
+                    let sector = &data[k * 512..][..512];
+                    if at == torn && seed % 2 == 0 {
+                        c.tear(lba + k as u64, sector, rng.below(512) as usize);
+                    } else if rng.below(4) < keep {
+                        c.put(lba + k as u64, sector);
                     }
+                    at += 1;
                 }
-                emit(None);
-            } else {
-                let mut image = durable.to_vec();
-                let mut at = 0;
-                for (lba, data) in pending {
-                    for k in 0..data.len() / 512 {
-                        let sector = &data[k * 512..][..512];
-                        if at == torn && seed % 2 == 0 {
-                            tear(&mut image, lba + k as u64, sector, rng.below(512) as usize);
-                        } else if rng.below(4) < keep {
-                            put(&mut image, lba + k as u64, sector);
-                        }
-                        at += 1;
-                    }
-                }
-                emit(Some(image));
             }
+            emit(c);
         }
         if matches!(log_cut, Some(Op::Flush)) {
             for skip in 0..pending.len() {
-                if dry_run {
-                    emit(None);
-                    emit(None);
-                } else {
-                    let mut image = durable.to_vec();
-                    for (k, op) in pending.iter().enumerate() {
-                        if k != skip {
-                            apply(&mut image, op);
-                        }
-                    }
-                    emit(Some(image));
-                    let mut image = durable.to_vec();
-                    apply(&mut image, &pending[skip]);
-                    emit(Some(image));
-                }
+                let mut c = all();
+                let only = c.since.remove(skip);
+                emit(c);
+                emit(Cut { durable, since: vec![only] });
             }
         }
     }
@@ -287,17 +297,21 @@ fn emit_cut<'a>(
 ///   - when the operation in flight is a flush: all unflushed writes but
 ///     one, and only one of them, for each of them in turn
 pub fn sweep(base: &[u8], log: &[Op], mut check: impl FnMut(usize, Vec<u8>)) -> usize {
-    let mut durable = base.to_vec();
+    sweep_cuts(base, log, |cut, c| check(cut, c.image()))
+}
+/// `sweep`, for a check that does not need every image.
+pub fn sweep_cuts(base: &[u8], log: &[Op], mut check: impl FnMut(usize, Cut)) -> usize {
+    let mut durable = Medium::new(base.to_vec());
     let mut pending: Vec<(u64, &[u8])> = Vec::new();
     let mut rng = Rng(0x9e3779b97f4a7c15);
     let mut images = 0;
     for cut in 0..=log.len() {
-        images += emit_cut(&durable, &pending, log.get(cut), cut, &mut rng, false, &mut check);
+        images += emit_cut(&durable, &pending, log.get(cut), cut, &mut rng, &mut check);
         match log.get(cut) {
             Some(Op::Write { lba, data }) => pending.push((*lba, data)),
             Some(Op::Flush) => {
                 for op in pending.drain(..) {
-                    apply(&mut durable, &op);
+                    durable.apply(&op);
                 }
             }
             None => {}
@@ -309,14 +323,18 @@ pub fn sweep(base: &[u8], log: &[Op], mut check: impl FnMut(usize, Vec<u8>)) -> 
 /// Parallel form of `sweep`, sharding `0..=log.len()` across host threads while
 /// emitting the exact same `(cut, image)` set and RNG sequence as `sweep`.
 pub fn sweep_par(base: &[u8], log: &[Op], check: impl Fn(usize, Vec<u8>) + Sync) -> usize {
+    sweep_cuts_par(base, log, |cut, c| check(cut, c.image()))
+}
+/// `sweep_par`, for a check that does not need every image.
+pub fn sweep_cuts_par(base: &[u8], log: &[Op], check: impl Fn(usize, Cut) + Sync) -> usize {
     let total_cuts = log.len() + 1;
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16).min(total_cuts).max(1);
     if workers <= 1 || total_cuts < 8 {
-        return sweep(base, log, |c, img| check(c, img));
+        return sweep_cuts(base, log, check);
     }
     let chunk = (total_cuts + workers - 1) / workers;
-    let mut slices: Vec<(usize, usize, Vec<u8>, Vec<(u64, &[u8])>, u64)> = Vec::with_capacity(workers);
-    let mut durable = base.to_vec();
+    let mut slices: Vec<(usize, usize, Medium, Vec<(u64, &[u8])>, u64)> = Vec::with_capacity(workers);
+    let mut durable = Medium::new(base.to_vec());
     let mut pending: Vec<(u64, &[u8])> = Vec::new();
     let mut rng = Rng(0x9e3779b97f4a7c15);
     for cut in 0..=log.len() {
@@ -324,12 +342,12 @@ pub fn sweep_par(base: &[u8], log: &[Op], check: impl Fn(usize, Vec<u8>) + Sync)
             let end = (cut + chunk).min(total_cuts);
             slices.push((cut, end, durable.clone(), pending.clone(), rng.0));
         }
-        emit_cut(&durable, &pending, log.get(cut), cut, &mut rng, true, |_, _| {});
+        emit_cut(&durable, &pending, log.get(cut), cut, &mut rng, |_, _| {});
         match log.get(cut) {
             Some(Op::Write { lba, data }) => pending.push((*lba, data)),
             Some(Op::Flush) => {
                 for op in pending.drain(..) {
-                    apply(&mut durable, &op);
+                    durable.apply(&op);
                 }
             }
             None => {}
@@ -344,12 +362,12 @@ pub fn sweep_par(base: &[u8], log: &[Op], check: impl Fn(usize, Vec<u8>) + Sync)
                     let mut r = Rng(r0);
                     let mut count = 0;
                     for cut in start..end {
-                        count += emit_cut(&d, &p, log.get(cut), cut, &mut r, false, |c, img| check_ref(c, img));
+                        count += emit_cut(&d, &p, log.get(cut), cut, &mut r, check_ref);
                         match log.get(cut) {
                             Some(Op::Write { lba, data }) => p.push((*lba, data)),
                             Some(Op::Flush) => {
                                 for op in p.drain(..) {
-                                    apply(&mut d, &op);
+                                    d.apply(&op);
                                 }
                             }
                             None => {}

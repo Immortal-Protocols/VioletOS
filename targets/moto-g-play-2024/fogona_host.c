@@ -128,6 +128,7 @@ static int dump_req(libusb_device_handle *h, uint8_t req) {
 #define SAY_FINGERS "Fingerprints are added and removed on the phone: Settings, Fingerprint."
 #define SAY_SET_UP "This phone is already set up or has a key. On the phone: Settings, USB access, then Allow. Then try again."
 #define SAY_STARTING "The phone is still starting. Wait for Home, then try again."
+#define SAY_KEYS "Or start Fastboot by the buttons: hold Power and Volume Down until the phone restarts into it."
 #define SAY_AGAIN "The phone refused that just now. Try again."
 
 enum ask { ASK_ANY, ASK_GLASS, ASK_FINGERS, ASK_KEY, ASK_BENCH };
@@ -344,6 +345,36 @@ int main(int argc, char **argv) {
     } else if ((!strcmp(cmd, "screenshot") || !strcmp(cmd, "screenshot-full")) && argi + 1 < argc) {
         ask = ASK_GLASS;
         rc = screenshot(h, argv[argi + 1], !strcmp(cmd, "screenshot-full"));
+    } else if (!strcmp(cmd, "bundle-digest") && argi + 1 < argc) {
+        const char *name = argv[argi + 1];
+        size_t n = strlen(name);
+        if (!n || n > 24 || strspn(name,"abcdefghijklmnopqrstuvwxyz0123456789-_") != n) {
+            fprintf(stderr,"Invalid bundle name\n"); rc = LIBUSB_ERROR_INVALID_PARAM;
+        } else {
+            unsigned char state[108] = {0}, commit[200] = {0};
+            int got = libusb_control_transfer(h,0xc0,0x48,0,0,state,12,3000);
+            if (got != 12) rc = got < 0 ? got : LIBUSB_ERROR_IO;
+            else {
+                uint32_t serial; memcpy(&serial,state,4); serial++;
+                int fl = snprintf((char *)commit+8,sizeof(commit)-8,"bundle-digest/%s",name);
+                got = libusb_control_transfer(h,0x40,0x49,0,0,commit,(uint16_t)(8+fl),3000);
+                if (got != 8+fl) rc=got<0?got:LIBUSB_ERROR_IO;
+                else for (unsigned tries=0;;tries++) {
+                    got=libusb_control_transfer(h,0xc0,0x48,1,0,state,sizeof(state),3000);
+                    if (got<0) {rc=got;break;}
+                    uint32_t done=0,result=0;memcpy(&done,state+4,4);memcpy(&result,state+8,4);
+                    if (got>=12 && done==serial) {
+                        if (result==2) rc=LIBUSB_ERROR_PIPE;
+                        else if (result || got!=108 || !memchr(state+12,0,96)) {
+                            fprintf(stderr,"Phone needs offline support identity query capability\n"); rc=LIBUSB_ERROR_IO;
+                        } else { puts((char *)state+12);rc=0; }
+                        break;
+                    }
+                    if (tries>5000) {rc=LIBUSB_ERROR_TIMEOUT;break;}
+                    usleep(1000);
+                }
+            }
+        }
     } else if (!strncmp(cmd, "bundle-push=", 12) || !strncmp(cmd, "data-push=", 10)) {
         /* bundle-push=NAME[:TITLE] < FILE.vbdl or data-push=RELPATH < FILE, as
          * moto-package's: each 64 KiB block as one bulk transfer on EP1 OUT
@@ -452,6 +483,10 @@ int main(int argc, char **argv) {
         else if (rc >= 0) printf("\nInstalled bundle /apps/%.*s (%zu bytes in %.1f s, %.2f MB/s).\n",
                             colon ? (int)(colon - spec) : (int)strlen(spec), spec, total, secs, secs > 0 ? total / secs / 1e6 : 0);
         if (bulk) libusb_release_interface(h, 0);
+    } else if (strcmp(cmd, "on-battery") == 0 && argi + 1 < argc) {
+        /* Seconds (0 ends it): the charger's input off, the cable's data on. */
+        ask = ASK_BENCH;
+        rc = libusb_control_transfer(h, 0x40, 0x5d, (uint16_t)atoi(argv[argi + 1]), 0, NULL, 0, 1000);
     } else if (strcmp(cmd, "reboot-bootloader") == 0) {
         rc = libusb_control_transfer(h, 0x40, 0x5e, 0, 0, NULL, 0, 500);
         if (rc == 0) fprintf(stderr, "Sent reboot-bootloader (0x5e)\n");
@@ -460,12 +495,12 @@ int main(int argc, char **argv) {
         if (rc == 0) fprintf(stderr, "Sent reboot (0x5f)\n");
     } else {
         rc = LIBUSB_ERROR_INVALID_PARAM;
-        fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|all|touch X Y DOWN|power-key DOWN|gpu-fault MODE DELAY|fp ...|screenshot OUT|screenshot-full OUT|bundle-push=NAME[:TITLE] < FILE|data-push=RELPATH < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|all|bundle-digest NAME|touch X Y DOWN|power-key DOWN|gpu-fault MODE DELAY|fp ...|screenshot OUT|screenshot-full OUT|bundle-push=NAME[:TITLE] < FILE|data-push=RELPATH < FILE|mic-record|mic-stop|mic-play|on-battery SECONDS|reboot-bootloader|reboot]\n", argv[0]);
     }
 
     /* Nothing refuses `status`: a stall there is a fault of the cable or the phone. */
     const char *refused = rc == LIBUSB_ERROR_PIPE && strcmp(cmd, "status") ? why_refused(h, ask) : NULL;
-    if (refused) fprintf(stderr, "%s\n", refused);
+    if (refused) fprintf(stderr, "%s\n%s", refused, strcmp(cmd, "reboot-bootloader") ? "" : SAY_KEYS "\n");
     else if (rc < 0) fprintf(stderr, "%s: %s\n", cmd, libusb_error_name(rc));
     libusb_close(h);
     libusb_exit(ctx);

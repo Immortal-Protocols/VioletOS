@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-def build(source, output, toolchain, renderer_lib=None):
+def build(source, output, toolchain, renderer_lib=None, *, symbols_root=None):
     source, output, tc = (Path(p).resolve() for p in (source, output, toolchain))
     library = Path(renderer_lib).resolve() if renderer_lib else tc / "lib/roadkill-renderer.a"
     if renderer_lib:
@@ -26,12 +26,17 @@ def build(source, output, toolchain, renderer_lib=None):
         if p.is_symlink() or not p.is_file() or p.stat().st_size > 16 << 20:
             raise ValueError("Roadkill source must contain regular files")
     output.mkdir(parents=True, exist_ok=True)
-    payload = b"".join((source / name).read_bytes() for name in names[:3])
+    parts = [(name, (source / name).read_bytes()) for name in names[:3]]
+    payload = b"".join(data for _, data in parts)
+    if symbols_root is not None:
+        import violet_symbols
+        violet_symbols.javascript_map(parts, root=symbols_root)
     header = output / "embedded-target.h"
     header.write_text("static const unsigned char embedded[]={" + ",".join(map(str,payload)) +
                       ",0};\nstatic const unsigned int embedded_len=" + str(len(payload)) + ";\n")
     sysroot = tc / "sysroot/aarch64-unknown-linux-musl"
-    flags = ["--target=aarch64-linux-musl", "--sysroot="+str(sysroot), "-O2", "-ffreestanding",
+    debug = ["-gline-tables-only", "-ffile-prefix-map=" + str(output) + "=/out"] if symbols_root else []
+    flags = [*debug, "--target=aarch64-linux-musl", "--sysroot="+str(sysroot), "-O2", "-ffreestanding",
              "-fPIE", "-funsigned-char", "-fwrapv", "-D_GNU_SOURCE", '-DCONFIG_VERSION="2026-06-04"',
              "-I"+str(source/"compat"), "-I"+str(source/"quickjs"), "-I"+str(output),
              "-ffile-prefix-map="+str(source)+"=/src/roadkill"]
@@ -45,7 +50,7 @@ def build(source, output, toolchain, renderer_lib=None):
         objects.append(str(obj))
     elf = output/"roadkill-aarch64.elf"
     subprocess.run([str(tc/"bin/clang"),"--target=aarch64-linux-musl","--sysroot="+str(sysroot),
-                    "-fuse-ld=lld","-static-pie","-nostdlib","-Wl,--gc-sections","-s",str(sysroot/"lib/rcrt1.o"),
+                    "-fuse-ld=lld","-static-pie","-nostdlib","-Wl,--gc-sections",*([] if symbols_root else ["-s"]),str(sysroot/"lib/rcrt1.o"),
                     str(sysroot/"lib/crti.o"),str(sysroot/"relro-seal.o"),*objects,str(library),
                     "-lc","-lm","-lpthread","-ldl","-lrt","-lutil",str(sysroot/"lib/crtn.o"),
                     "-o",str(elf)],check=True,env=env)

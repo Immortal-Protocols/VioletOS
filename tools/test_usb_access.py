@@ -26,9 +26,15 @@ import moto  # noqa: E402
 import usb_access as say  # noqa: E402
 import violet_dev  # noqa: E402
 
-loader = importlib.machinery.SourceFileLoader("violet_moto", str(ROOT / "violet-moto"))
-violet_moto = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-loader.exec_module(violet_moto)
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(module)
+    return module
+
+
+violet_moto = load("violet_moto", ROOT / "violet-moto")
 
 ADAPTER = ROOT / "services/usb-diagnostics/host/provision-publisher"
 KEY = "0123456789abcdef" * 2 + "." + "fedcba9876543210" * 2
@@ -80,10 +86,32 @@ class FogonaHost(unittest.TestCase):
         self.assertEqual((done.returncode, done.said), (say.REFUSED, [sentence]), args)
         return done
 
+    def test_bundle_digest_is_read_only_and_requires_supported_owner_usb_access(self):
+        pin="ab"*32
+        got=Phone(ON,bundle_digest=pin).run(FOGONA,"bundle-digest","vvo123456789")
+        self.assertEqual(got.returncode,0,got.said)
+        self.assertEqual(got.stdout.strip(),("ok "+pin).encode())
+        self.assertFalse(any("data/" in row or "bundle/" in row for row in got.requests))
+        got=Phone(ON,bundle_digest="missing").run(FOGONA,"bundle-digest","agent-zoey")
+        self.assertEqual(got.stdout.strip(),b"error bundle not installed")
+        got=Phone(ON,old="1").run(FOGONA,"bundle-digest","agent-zoey")
+        self.assertNotEqual(got.returncode,0)
+        self.assertNotIn(b"error bundle not installed",got.stdout)
+        self.assertNotEqual(Phone(OFF).run(FOGONA,"bundle-digest","agent-zoey").returncode,0)
+
     def test_finding_and_restarting_the_phone_never_need_it(self):
         for phone in (Phone(OFF), Phone(STARTING, 0), Phone(LOCKED)):
-            for command in ("list", "reboot", "reboot-bootloader"):
+            for command in ("list", "reboot"):
                 self.assertEqual(phone.run(FOGONA, command).returncode, 0, command)
+
+    def test_fastboot_and_the_battery_run_are_for_an_unlocked_phone_with_it_on(self):
+        for word, sentence in ((OFF, say.OFF), (NEW, say.OFF), (STARTING, say.OFF), (LOCKED, say.LOCKED)):
+            done = Phone(word).run(FOGONA, "reboot-bootloader")
+            self.assertEqual((done.returncode, done.said), (say.REFUSED, [sentence, say.KEYS]))
+            self.refused(sentence, Phone(word), "on-battery", "60")
+        for word in (ON, PAD):
+            for args in (["reboot-bootloader"], ["on-battery", "60"]):
+                self.assertEqual(Phone(word).run(FOGONA, *args).returncode, 0, args)
 
     def test_status_is_the_health_text_and_what_to_turn_on(self):
         done = Phone(OFF).run(FOGONA, "status")
@@ -298,6 +326,10 @@ class MotoPackage(unittest.TestCase):
             done = phone(ON).run(PACKAGE, *args, data=b"x" * 100)
             self.assertEqual(done.returncode, 0, (args, done.said))
         self.assertEqual(phone(OFF).run(PACKAGE, "reboot").returncode, 0)
+        for word, sentence in ((OFF, say.OFF), (LOCKED, say.LOCKED)):
+            done = phone(word).run(PACKAGE, "reboot-bootloader")
+            self.assertEqual((done.returncode, done.said), (say.REFUSED, [sentence, say.KEYS]))
+        self.assertEqual(phone(ON).run(PACKAGE, "reboot-bootloader").returncode, 0)
         self.assertEqual(phone(PAD).run(PACKAGE, "screenshot").said, [say.PRIVATE])
         # Display's frame counters are zeros, and not from an old image
         for word, sentence in ((OFF, say.OFF), (LOCKED, say.LOCKED), (PAD, say.PRIVATE)):
@@ -313,6 +345,29 @@ class MotoPackage(unittest.TestCase):
         for push in ("data-push=music/a.mp3", "bundle-push=notes"):
             done = phone(ON, off_at="49:2").run(PACKAGE, push, data=b"x" * 100000)
             self.assertEqual((done.returncode, done.stderr.decode().split("\n")[-2]), (say.REFUSED, say.OFF))
+
+
+    def test_moto_flash_goes_on_only_when_the_phone_lets_it(self):
+        flash = load("moto_flash", ROOT / "services/usb-diagnostics/host/moto-flash")
+        def to_fastboot(word):
+            asked = []
+            def ok(tool, *args, **_):
+                asked.append(args)
+                done = Phone(word, product="VioletOS Diagnostics").run(PACKAGE, *args)
+                return subprocess.CompletedProcess(args, done.returncode, "", done.stderr.decode())
+            at = iter(["violet", "fastboot"])
+            with mock.patch.object(flash, "ok", ok), contextlib.redirect_stdout(io.StringIO()), \
+                    mock.patch.object(flash, "wait_for", lambda *a: next(at)):
+                try:
+                    flash.to_fastboot(8)
+                except SystemExit as stopped:
+                    return asked, str(stopped)
+            return asked, None
+        self.assertEqual(to_fastboot(ON), ([("reboot-bootloader",)], None))
+        for word, sentence in ((OFF, say.OFF), (LOCKED, say.LOCKED)):
+            asked, stopped = to_fastboot(word)
+            self.assertEqual(asked, [("reboot-bootloader",)], "it must not restart the phone over and over")
+            self.assertTrue(stopped.startswith(f"{sentence}\n{say.KEYS}\n"), stopped)
 
 
 class DeveloperTools(unittest.TestCase):

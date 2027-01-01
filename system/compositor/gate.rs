@@ -10,7 +10,7 @@
 //! touched. Below is what is refused from everyone else on top of that:
 //! nothing else comes to the front, only the Open Runtime draws or uses
 //! sound, and the processes that are not on screen do not change what is
-//! installed or Phone Internet. Reading (GET), files, the radio switch (the
+//! installed. Reading (GET), files, the radio switch (the
 //! launcher's saved-choice restore and USB Wi-Fi jobs, which show nothing and
 //! are not retried) and sleep and wake are not refused.
 
@@ -21,7 +21,6 @@ pub const OPEN: u32 = 4;
 pub const QUIT: u32 = 10;
 pub const INSTALL: u32 = 17;
 pub const REMOVE: u32 = 18;
-pub const RELAY: u32 = 29;
 pub const PRESENT: u32 = 6;
 pub const VOLUME: u32 = 30;
 pub const PLAYBACK: u32 = 31;
@@ -40,10 +39,9 @@ pub fn locked_refuses(op: u32, key: u32, from_open: bool) -> bool {
         // Nothing moves the focus, whoever asks.
         OPEN | QUIT => true,
         // The Open Runtime's own requests under these keys are the lock
-        // screen's drawing, a full-system update's check (INSTALL) and Phone
-        // Internet (RELAY). From anyone else they are refused even if the
+        // screen's drawing and a full-system update's check (INSTALL). From anyone else they are refused even if the
         // focus rule failed.
-        PRESENT | VOLUME | PLAYBACK | MICROPHONE | INSTALL | REMOVE | RELAY => !from_open,
+        PRESENT | VOLUME | PLAYBACK | MICROPHONE | INSTALL | REMOVE => !from_open,
         _ => false,
     }
 }

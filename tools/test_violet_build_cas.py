@@ -3,7 +3,6 @@
 import hashlib
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -150,6 +149,19 @@ class VioletBuildCasTests(unittest.TestCase):
 
             hdr.write_text("/* mutated */\n")
             self.assertFalse(cas.verify_closure(closure, root, out=out_dir))
+
+    def test_env_deps_name_what_a_compile_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dep = Path(tmp) / "x.d"
+            dep.write_text("x.a: x.rs\n\nx.rs:\n\n# env-dep:EPOCH=1795000000\n# env-dep:UNSET\n"
+                           "# env-dep:ODD=a=b\\\\c\\nd\n")
+            read = cas.parse_env_deps(dep)
+        self.assertEqual(read, {"EPOCH": "1795000000", "UNSET": None, "ODD": "a=b\\c\nd"})
+        same = {"EPOCH": "1795000000", "ODD": "a=b\\c\nd", "OTHER": "anything"}
+        self.assertTrue(cas.verify_env(read, same))
+        self.assertFalse(cas.verify_env(read, dict(same, EPOCH="1795000001")))
+        self.assertFalse(cas.verify_env(read, dict(same, UNSET="")))
+        self.assertTrue(cas.verify_env({}, {}))
 
     def test_apfs_clone_and_lock(self):
         with tempfile.TemporaryDirectory() as tmp:

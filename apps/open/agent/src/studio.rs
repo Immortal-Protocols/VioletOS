@@ -4,8 +4,8 @@
 //! phone; the ring above the text"): a black page set as ChatGPT sets a conversation. Empty, the
 //! ring over "What should we make?" in the middle, suggestions in tiles that scroll sideways,
 //! the composer at the foot ("Ask Violet", +, the microphone, the white round key). Talking, your
-//! words in a tile at the right, its words as the page's text with the ring above the newest and
-//! three small keys under it (copy, hear, again); while it thinks, "Thinking" beside the ring.
+//! words in a tile at the right, its words as the page's text with the ring above the newest;
+//! while it thinks, "Thinking" beside the ring.
 //!
 //! Measured on handoff/screens/owner-agent.json, owner-agent-typing.json, studio-agent-talk,
 //! studio-agent-thinking and studio-agent-talking. Lengths are logical points (360 × 800). The
@@ -70,9 +70,6 @@ const YOU_MAX: f32 = 0.82 * 336.;
 const YOU_PAD: (f32, f32) = (12., 18.);
 const YOU_R: f32 = 22.;
 /// The three keys under the newest answer: 36 across, 2 apart, from 24; their pictures 20.
-const ACT: f32 = 36.;
-const ACTS: [&str; 3] = ["copy", "volume", "refresh"];
-const ACTS_X: f32 = 24.;
 const GAP: f32 = 24.;
 
 /// The suggestions as Studio sets them (agent.js TIP2): what to do, then a soft second line.
@@ -109,12 +106,28 @@ fn wrap(f: &Typography, style: fp::Style, text: &str, width: f32) -> Vec<String>
         let mut line = String::new();
         for word in p.split_whitespace() {
             let next = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if !line.is_empty() && f.width(style, &next) > width {
-                out.push(std::mem::take(&mut line));
-                line = word.into()
-            } else {
-                line = next
+            if f.width(style, &next) <= width {
+                line = next;
+                continue;
             }
+            if !line.is_empty() {
+                out.push(std::mem::take(&mut line));
+            }
+            if f.width(style, word) <= width {
+                line.push_str(word);
+                continue;
+            }
+            // Split long URLs at glyph boundaries without changing the message.
+            let mut start = 0;
+            f.steps(style, word, |end, _| {
+                let previous = line.len();
+                line.push_str(&word[start..end]);
+                if previous > 0 && f.width(style, &line) > width {
+                    let rest = line.split_off(previous);
+                    out.push(std::mem::replace(&mut line, rest));
+                }
+                start = end;
+            });
         }
         out.push(line)
     }
@@ -220,10 +233,12 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     edit.first_drawn.set(None);
     let up = edit.keyboard_at(now);
     let rows = edit.field_rows(f);
-    let top = edit.plate_y(rows.len());
+    let top = if a.phone_overlay() { crate::standalone::TRAY_TOP as f32 / fp::SCALE } else { edit.plate_y(rows.len()) };
     let tools_y = edit.tool_y();
     let field_y = edit.field_y(rows.len());
-    if !has_talk(a) {
+    if live_caption(a, cv, f, now, top) {
+        // Keep the normal controls below the caption.
+    } else if !has_talk(a) {
         let h = hello(top);
         let window = (0., LOG_TOP, tokens::device::HANDSET.width, (h.foot - LOG_TOP).max(0.));
         cv.set_clip(fp::bounds(window.0, window.1, window.2, window.3));
@@ -257,8 +272,10 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
         cv.reset_clip();
     } else {
         edit.first_ring.borrow_mut().hide();
-        draw_log(a, cv, f, top, now);
+        draw_log(a, cv, f, if a.offline_switch() { top - 56. } else { top }, now);
     }
+    if a.phone_overlay() { return; }
+    a.draw_offline_switch(cv, f, top);
     // the composer
     cv.round_rect(fp::studio::rect(PLATE_X, top, PLATE_W, tools_y + KEY_SIDE + KEY_INSET - top), PLATE_R * fp::SCALE, TILE);
     for (index, x, w) in edit.chips(f) {
@@ -295,11 +312,15 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     if edit.dictation.is_some() {
         round_key(cv, MIC_X, tools_y, if mic { WHITE_PRESSED } else { WHITE }, "check", BLACK, mic, 1.);
     } else {
-        round_key(cv, MIC_X, tools_y, grey(mic), "mic", WHITE, mic, 1.);
+        if a.phone.is_none() || cfg!(feature = "phone-live") {round_key(cv, MIC_X, tools_y, grey(mic), "mic", WHITE, mic, 1.);}
     }
     // the white key: sends what is written, or speaks; while you talk here it stops
     let glyph = if !edit.draft.trim().is_empty() || !edit.attachments.is_empty() {
         "arrow-up"
+    } else if a.phone.is_some() && cfg!(feature = "phone-live") {
+        if a.phone_voice_phase() == "idle" { "wave" } else { "stop" }
+    } else if a.phone.is_some() {
+        if cfg!(feature = "phone-voice") { "mic" } else { "arrow-up" }
     } else if talking(a) {
         "stop"
     } else {
@@ -312,9 +333,10 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     let pop = edit.key_pop.get().1.map_or(1., |at| motion::key_pop(now.saturating_duration_since(at).as_secs_f32()));
     round_key(cv, SEND_X, tools_y, if send { WHITE_PRESSED } else { WHITE }, glyph, BLACK, send, pop);
     edit.grain_drawn.set(fp::parts::grain_step());
-    if !edit.message.is_empty() {
+    if !edit.message.is_empty() && !a.offline_switch() {
         f.label(cv, fp::t().caption, &f.fit(fp::t().caption, &edit.message, 312.), 24., top - 22., DIM)
     }
+    a.draw_installed_shortcut(cv, f, INK, KEY);
     a.models.draw(cv,f,tools_y,true);
     // the system's keyboard in its own (Studio) dress; under the agent's screen nothing of the
     // agent's edge goes round it (the owner, 8 Dec)
@@ -344,7 +366,7 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
 
 /// The conversation in Studio: your words in a tile at the right, its words as the page's text;
 /// the ring above the newest answer (alone where the answer will be while it thinks, with
-/// "Thinking" beside it), and the three keys under that answer once it is said. Short, it rests
+/// "Thinking" beside it). Short, it rests
 /// at its foot over the composer; long, it scrolls and stays at its end while words come.
 fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) {
     let body = body();
@@ -362,11 +384,9 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
         Some(i) => Some(i),
         None => newest,
     };
-    let acts = if thinking || speaking { None } else { newest };
     struct Item<'a> {
         you: bool,
         ring: bool,
-        acts: bool,
         rows: Vec<String>,
         /// A mission's brief, shown as its card (faceplate.rs `MissionCard`).
         card: Option<MissionCard<'a>>,
@@ -377,9 +397,9 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
         .map(|(i, &(you, text))| {
             let card = if you { MissionCard::from_brief(text) } else { None };
             let rows = if card.is_some() { Vec::new() } else { wrap(f, body, text, if you { YOU_MAX - 2. * YOU_PAD.1 } else { WORDS_W }) };
-            Item { you, ring: ringed == Some(i), acts: acts == Some(i), rows, card }
+            Item { you, ring: ringed == Some(i), rows, card }
         })
-        .chain(std::iter::once(Item { you: false, ring: true, acts: false, rows: Vec::new(), card: None }).filter(|_| ringed == Some(said.len())))
+        .chain(std::iter::once(Item { you: false, ring: true, rows: Vec::new(), card: None }).filter(|_| ringed == Some(said.len())))
         .collect();
     let high = |it: &Item| {
         if it.card.is_some() {
@@ -392,9 +412,6 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
             let mut h = words;
             if it.ring {
                 h += RING + if it.rows.is_empty() { 0. } else { 10. };
-            }
-            if it.acts {
-                h += 10. + ACT;
             }
             h
         }
@@ -464,13 +481,12 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
             } else {
                 let words = if it.ring { y + RING + 10. } else { y };
                 for (i, row) in it.rows.iter().enumerate() {
-                    f.label(cv, body, row, WORDS_X, words + body.line * i as f32, INK);
-                }
-                if it.acts {
-                    let ay = words + body.line * it.rows.len() as f32 + 10.;
-                    for (k, icon) in ACTS.iter().enumerate() {
-                        fp::icon(cv, icon, ACTS_X + k as f32 * (ACT + 2.) + 8., ay + 8., 20., DIM);
+                    let top = words + body.line * i as f32;
+                    if a.phone.is_some() && n + 1 == said.len() && !row.trim().is_empty()
+                        && top + body.line > LOG_TOP && top < foot {
+                        crate::standalone::timing::visible();
                     }
+                    f.label(cv, body, row, WORDS_X, words + body.line * i as f32, INK);
                 }
             }
         }
@@ -694,6 +710,23 @@ pub(super) fn pair_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_links_fit_both_sides_of_chat_without_losing_text() {
+        let _look = crate::faceplate::classic();
+        let f = Typography::load();
+        let url = format!("https://example.com/{}?a=1&b=2", "café-東京-".repeat(20));
+        for width in [WORDS_W, YOU_MAX - 2. * YOU_PAD.1] {
+            let rows = wrap(&f, body(), &url, width);
+            assert!(rows.len() > 1);
+            assert_eq!(rows.concat(), url);
+            assert!(rows.iter().all(|r| !r.is_empty() && f.width(body(), r) <= width));
+            let message = format!("See this\n\n{url} later");
+            let rows = wrap(&f, body(), &message, width);
+            assert_eq!(&rows[..2], ["See this", ""]);
+            assert!(rows.iter().all(|r| f.width(body(), r) <= width));
+        }
+    }
 
     fn near(port: f32, design: f32, what: &str) {
         assert!((port - design).abs() < 0.6, "{what}: {port} against the design's {design}");

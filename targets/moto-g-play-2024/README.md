@@ -107,6 +107,10 @@ build/sel4/fogona/fogona-host status
 Wi-Fi counters below. When an image does not reach Home, where that is turned on,
 build it as a [test image](#usb-access) to read its log and faults.
 
+`fogona-host on-battery SECONDS` measures the phone's own draw with the cable in
+(0 ends it; it takes USB access and an unlocked phone to start, and goes on when the
+phone locks; [what it found](../../services/power/README.md#the-moto-g-play-2024-with-the-screen-off)).
+
 For Wi-Fi trials, use `fogona-host wifi-health`. It requests only the radio
 stage, last AP disconnect reason, modem state change count, packet counters, per-boot totals for each event type, and
 the last 16 Wi-Fi events. Totals continue accumulating after older events
@@ -187,6 +191,10 @@ The expected size is `0x1f400000`. Check the resulting extents in Android
 before the first VioletOS boot. A future Android OTA or factory restore may
 reclaim this space. Host integration tests exercise fragmented allocations,
 conflicting slot maps, missing backup metadata and damaged checksums.
+
+### The root key
+
+Each phone has its own root key, random and kept on its flash. Phones that ran an earlier image have data under a key every G Play shared; the first boot that opens `/data` moves it, and USB status (with USB access on) shows `root_key` 0x3 when it is done (0x1 or 0x2: not yet, tried again at the next boot). See [encryption at rest](../../docs/encryption-at-rest.md#the-moto-g-play-2024-from-a-shared-key-to-its-own).
 
 ### VioletOS-only first install on a 64 GB G Play
 
@@ -473,7 +481,35 @@ Measured on November 30, 2026 on ZY22N3S4JG (RAM trials with `fastboot boot`), a
 - **Window.** Open apps' sockets have 64 KiB receive rings here too (`wide_sockets` in [net.rs](../../runtime/open/net.rs), `VIOLET_WIDE_SOCKETS` for Radio's [sockets.c](../moto-g-pure/ip/sockets.c) and lwIP's window). The 0x24d000-byte region sits in clean DRAM at `0xc4000000` (`FG_PA_NET`, below the scratch region), mapped by the first rows of `fg_ram_devices`, and the [loader](loader/loader.c) zeroes it at every boot so no slot of an earlier boot survives. With it the round trip grows to 10-15 ms with no loss: frames now queue in Radio's own receive path rather than on the air.
 - **802.11n** (HT20 in the vdev's channel and the peer's WMI_PEER_ASSOC: QoS and HT flags, MCS 0-7, the short guard interval, values from Linux's ath10k) was tried at both windows: 21.7-23.8 Mbps at 16 KiB and 36.7-37.0 Mbps at 64 KiB, below legacy rates each time, so it is not in this build. The firmware handles block-ack sessions itself.
 
+### IPA SMMU confinement
+
+The cellular data engine (IPA) has three `apps_smmu` streams. The loader puts each one behind its own Stage-1 context bank ([ipa_smmu.h](loader/ipa_smmu.h)). No stream is left in bypass.
+
+| Stream | Stock DT node | Mapped | Evidence |
+| --- | --- | --- | --- |
+| `0x140` | `ipa_smmu_ap` | IMEM `0x0c123000`+8 KiB 1:1; IOVA `0x10000000`+512 KiB to `0xc6980000`; read/write, never executable | DT `qcom,additional-mapping`; every ring, buffer and table address in [ipa_gsi.c](wlan/ipa_gsi.c) is an IOVA in that window |
+| `0x141` | `ipa_smmu_wlan` | nothing | The DT node has no pool and no fixed mapping. Linux maps into it only for WLAN offload (WDI) pipes, which Violet does not use. Wi-Fi DMA uses streams `0x1a0`/`0x1a1`. |
+| `0x142` | `ipa_smmu_uc` | nothing | The DT node has only an IOVA pool (`0x40400000`+`0x1fc00000`), filled only for uC offloads Violet does not use. `QMI_IPA_INIT_DRIVER` carries IPA SRAM offsets only. `ipa_fws` loads into GSI IRAM (`0x05808000`) and sequencer RAM (`0x0585e000`), not DDR. |
+
+If the loader cannot confine all three streams, it undoes everything it wrote and leaves the streams unmatched (`sCR0.USFCFG` faults them). It does not start `ipa_fws`. Radio then refuses to start the IPA and logs `cellular: IPA off, SMMU not confined`. Cellular data stays off; Wi-Fi is unaffected.
+
+`fogona-host status` reports:
+
+- `ipa_smmu`: the banks (`0x140 | 0x141 << 8 | 0x142 << 16`) in the high word and the status in the low word. 1 means confined; 2 to 7 are the failure reasons in `FgIpaSmmuStatus`, [memory.h](wlan/memory.h).
+- `ipa_cb_14N`: one line per stream, holding the bank, the FSR and FSYNR0.
+- `ipa_far_14N`: the first faulting IOVA, present only when that FSR is nonzero.
+
+Any fault on `0x141` or `0x142`, or on `0x140` outside its two windows, names a missing range. The supervisor maps context banks 4 to 47 read-only for this.
+
 ### Kernel console freeze
+
+The kernel in every image is now built without a console
+(`KernelPrinting=OFF`), so `seL4_DebugPutChar` does nothing and no
+character can reset the phone or dump its timers. The loader and the
+supervisor write the RAM console themselves (`fg_ring_putc` in
+[reset_trace.h](reset_trace.h)). The supervisor restarts the phone through its own
+secure-monitor capability (`fg_system_reset`). What follows is about the
+earlier kernels and any bench kernel built with a console.
 
 The Fogona RAM console occupies 64 KiB at `0xaf000000`. The kernel
 inherited a 4 KiB mapping from the serial UART device rule. With its
@@ -571,11 +607,12 @@ keeps it in the sealed key block ([crypt](../../services/storage/README.md)),
 so after a restart it counts once `/data` is open. While it is on the status
 band shows a USB mark.
 
-| | Off, or not known yet | On | On, with a passcode pad or a system question up |
+| | Off, or not known yet | On | On, with a passcode pad or private sheet up |
 |---|---|---|---|
-| Finding the phone, restart, restart to bootloader (0x5e, 0x5f) | yes | yes | yes |
+| Finding the phone, restart (0x5f) | yes | yes | yes |
+| Restart to bootloader Fastboot (0x5e), running from the battery (0x5d) | no, see below | yes | yes |
 | Status (0x51) | a short health text | all of it | all but touch, motion, microphone and the display's frame counters |
-| Wi-Fi counters (0x57), kernel log (0x52) | no | yes | yes |
+| Wi-Fi counters (0x57), loader and supervisor log (0x52) | no | yes | yes |
 | Installing apps and files (0x48–0x4b) | no, see below | yes | yes |
 | Audio bench (0x4e), fingerprint service (0x56) | no | yes | yes |
 | The screen (0x55) and touches (0x54) | no | yes | no |
@@ -584,7 +621,7 @@ band shows a USB mark.
 With a passcode, a locked phone counts as off until it is unlocked; without one
 the phone never locks. The short status has `usb_access` (0 off or not known, 1
 on, 2 on and waiting for the phone to be unlocked), `usb_private` (1 while a
-system question is up), `healthy` (the supervisor's first health check passed)
+private screen is up), `healthy` (the supervisor's first health check passed)
 and `usb_test_image`.
 
 A phone nobody has set up (no passcode, no paired Mac, `/data` open) takes its
@@ -594,6 +631,10 @@ so a station can provision it before it is handed over. Right after a flash
 `fogona-host` waits for the phone to start, for at most a minute. A phone that is
 set up, or has a key, takes a new one only with USB access on.
 
+Fastboot can write the phone, so only its owner's computer gets there over the cable:
+USB access on, and the phone unlocked. By hand it always works, whatever state the
+system is in: hold Power and Volume Down until the phone restarts into Fastboot.
+
 When the phone refuses, `fogona-host` ends with **exit code 4** and says what to do:
 
 | Standard error | When |
@@ -601,6 +642,7 @@ When the phone refuses, `fogona-host` ends with **exit code 4** and says what to
 | `USB access is off. On the phone: Settings, USB access, then Allow. If it is on already, unlock the phone once.` | off, or on and not unlocked since the phone started |
 | `The phone is locked. Unlock it and try again.` | on, with a passcode, locked |
 | `The phone is showing its passcode pad or a question. Answer it on the phone first.` | `touch`, `screenshot` |
+| the first or second line, then `Or start Fastboot by the buttons: hold Power and Volume Down until the phone restarts into it.` | `reboot-bootloader` |
 | `Fingerprints are added and removed on the phone: Settings, Fingerprint.` | `fp enrol`, `fp delete`, `fp clear` |
 | `This phone is already set up or has a key. …` / `The phone is still starting. …` | a publishing key |
 | `The phone refused that just now. Try again.` | it changed while the request ran |
@@ -616,14 +658,11 @@ answers everything, as it did. After a restart `tools/moto.py` and
 they may not read the log, and say that Home was not checked. `tools/moto.py install`
 then writes the image only with `--seen-home`: you saw Home on the phone.
 
-Home and Settings also have keys of their own about the system: **Install** and
-**Try it first** on an offer, the official update, **Keep** and **Go back**. None is
-accepted within a minute of a touch from the cable, or of the cable letting go of
-a finger it held (`error touch the phone`); the app then asks for a tap by hand a
-minute later, on the card that was tapped or, in Settings, by the key’s name. **Go back now**, for a system that is only tried, says the same,
-though it is an ordinary restart, which a computer may ask for anyway. What
-Display asks afterwards, to install, try, keep or go back, the cable neither
-sees nor answers.
+After the owner enables USB access, a connected computer can see and answer
+permission and OS approval prompts while the phone is unlocked. There is no
+cooldown after USB input. Passcodes, enabling USB itself and the separate
+snapshot consent sheet stay on the handset. Turning access off takes effect
+on the next request.
 
 The USB worker makes one check for every vendor request
 ([usb_access.h](usb_access.h)), against a word Display writes in its status
@@ -634,8 +673,8 @@ and a supervisor that is stopping all mean off. The host tests are
 [usb_access.rs](../../tests/integration/scenarios/usb_access.rs).
 
 **Test images only.** `VIOLET_TEST_USB_PROMPTS=1` builds an image in which, with
-USB access on, a computer can also see and answer the phone's own questions and
-its passcode pad. The build says so, the status says `usb_test_image 0x1`, and
+USB access on, a computer can also see and interact with private screens including
+the passcode pad. The build says so, the status says `usb_test_image 0x1`, and
 the build refuses it with `VIOLET_RELEASE=1`. The image carries a mark: the
 release key does not sign it ([ota_bundle.py](../../tools/ota_bundle.py)), and
 `tools/publish_ota.py` puts it on no channel but `test`. `./violet-moto` builds one
@@ -752,7 +791,8 @@ serving diagnostics. In `fogona-host status`, `reboot_error` is 1 when Power
 is unavailable and 2 when the preparation call fails.
 
 To verify a temporary build, boot it with Fastboot, wait for Home in
-`fogona-host status` (for `healthy 0x1` while USB access is off), then run `fogona-host reboot-bootloader`. Confirm the
+`fogona-host status`, then run `fogona-host reboot-bootloader`. It needs
+[USB access](#usb-access) and an unlocked phone; without them, hold Power and Volume Down. Confirm the
 same handset returns in `fastboot devices` and answers `getvar product` with
 `fogona`. The USB acknowledgment alone establishes only that the command
 reached the handset.
@@ -1045,6 +1085,32 @@ and to the built-in speakers when unplugged. On the XT2413-2, both reference
 notes were audible through wired headphones. The playback graph uses the
 primary render port for the 48 kHz stereo codec DMA endpoint and a separate
 port for the speakers. The WCD937x headphone amplifiers run in Class AB mode.
+
+**Wired microphone.** Auto keeps the onboard mic.
+Radio checks a plug using the WCD937x [accessory ADC](https://github.com/MotorolaMobilityLLC/vendor-qcom-opensource-audio-kernel/blob/MMI-U1TFS34.100-35-14-1-21/asoc/codecs/wcd-mbhc-adc.c#L122-L170)
+with the [Fogona bias voltage](https://github.com/MotorolaMobilityLLC/kernel-audio-devicetree/blob/MMI-U1TFS34.100-35-14-1-21/bengal-fogona-audio-overlay.dtsi#L108-L112).
+This measures the mic contact without starting a recording. Selecting a
+detected headset feeds INP2 through ADC2, SoundWire TX2 channel 2 and
+SWR_MIC5 into the same 16 kHz mono graph. See the Fogona
+[`amic2` mixer route](https://github.com/marcost2/fogona_dump/blob/131ebda4efb926ce711d46793b82237729f6ccd1/vendor/etc/mixer_paths_bengal_idp.xml#L2529-L2539)
+and [SoundWire port parameters](https://github.com/MotorolaMobilityLLC/kernel-audio-devicetree/blob/MMI-U1TFS34.100-35-14-1-21/bengal-audio-overlay.dtsi#L125-L140).
+The loader [reads the VA core ID](https://github.com/MotorolaMobilityLLC/vendor-qcom-opensource-audio-kernel/blob/53a51188ada7d65f822b2e184386be826b5830ab/asoc/codecs/bolero/bolero-cdc.c#L1235-L1248)
+because Bolero 2.1 and 2.2 use different [SWR_MIC5 input and clock settings](https://github.com/MotorolaMobilityLLC/vendor-qcom-opensource-audio-kernel/blob/53a51188ada7d65f822b2e184386be826b5830ab/asoc/codecs/bolero/tx-macro.c#L663-L681).
+The [MICB2 setup](https://github.com/MotorolaMobilityLLC/vendor-qcom-opensource-audio-kernel/blob/53a51188ada7d65f822b2e184386be826b5830ab/asoc/codecs/wcd937x/wcd937x.c#L190-L201)
+applies to both. Inline remote buttons are outside this capture path.
+
+Check on an XT2413-2 with a temporary boot and low playback volume.
+
+1. Connect ordinary three-pole headphones. In Settings → Sound → Audio
+   (Sound and touch → Audio in Faceplate), verify
+   headphones are available and the headset mic is unavailable. Swap to
+   a four-pole CTIA headset and confirm both become available.
+2. In Recorder, try each microphone with both Speaker and Headphones.
+   Speak close to each mic in turn, naming it. Play each clip back and
+   check that the chosen mic is louder and only the chosen output plays.
+3. During a live voice session with Headset mic selected, unplug the headset.
+   Verify the phone mic takes over. Reconnect and confirm the headset mic
+   returns in the same session. Check that both choices survive a reboot.
 
 For bench builds, add `--audio-bench` to the handset build command. The USB
 host tool then accepts `mic-record` (up to four seconds), `mic-stop`,

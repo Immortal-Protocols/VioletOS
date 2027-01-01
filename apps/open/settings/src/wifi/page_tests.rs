@@ -61,7 +61,6 @@ fn words(app: &App) -> Vec<String> {
                     let says = if r.value.is_empty() && r.line.is_empty() { String::new() } else { format!(": {}{}", r.value, r.line) };
                     format!("{}{says}{end}{}", r.name, if r.leads { " >" } else { "" })
                 }
-                Piece::Code { code, line, .. } => format!("{code}: {line}"),
                 Piece::Note(text) | Piece::Fault(text) => text.clone(),
                 _ => return None,
             })
@@ -90,10 +89,10 @@ fn the_network_one_is_in_has_a_page_of_its_own() {
         studio(dark);
         let name = |n: &str| format!("{n}{}", if dark { "-dark" } else { "" });
         let mut app = lab();
-        app.sees = Sees { relay: "off".into(), vpn: "off".into(), code: "3FA94C0B17DE".into(), ..Sees::default() };
+        app.sees = Sees { vpn: "off".into(), ..Sees::default() };
         app.saved.0.push((b"VIOLET HOME".to_vec(), Secret::Psk([1; 32])));
         shot(&drawn(&app), &name("wifi-full"));
-        assert_eq!(words(&app), ["Wi-Fi (on)", "[Connected]", "VIOLET LAB >", "[Networks]", "VIOLET HOME: Saved", "GUEST WIFI", "STUDIO 4", "[Other ways to be online]", "Your iPhone\u{2019}s internet: Off >", "VPN: Off >"]);
+        assert_eq!(words(&app), ["Wi-Fi (on)", "[Connected]", "VIOLET LAB >", "[Networks]", "VIOLET HOME: Saved", "GUEST WIFI", "STUDIO 4", "[Other ways to be online]", "VPN: Off >"]);
         touch(&mut app, |a| matches!(a, Act::Choose(n) if n.name() == "VIOLET LAB"));
         assert!(app.pages.over() && app.pages.take_slide() == Some(true));
         shot(&rest(&mut app), &name("wifi-network"));
@@ -233,7 +232,7 @@ fn a_network_that_asks_for_a_password_gets_it() {
     look::wear(look::Settings::default());
 }
 
-/// The iPhone's internet has a page over the networks; the VPN is turned off where it stands, and that asks first.
+/// The VPN is turned off where it stands, and that asks first.
 #[test]
 fn the_other_ways_to_be_online_stand_under_the_networks() {
     let _held = look::hold_worn();
@@ -241,20 +240,8 @@ fn the_other_ways_to_be_online_stand_under_the_networks() {
         studio(dark);
         let name = |n: &str| format!("{n}{}", if dark { "-dark" } else { "" });
         let mut app = lab();
-        app.sees = Sees { relay: "off".into(), vpn: "routing".into(), code: "3FA94C0B17DE".into(), ..Sees::default() };
-        touch(&mut app, |a| matches!(a, Act::OpenRelay));
-        assert!(app.pages.over() && app.pages.take_slide() == Some(true));
-        shot(&drawn(&app), &name("relay"));
-        assert_eq!(words(&app), ["Go online through my iPhone (off)", "3FA9 4C0B 17DE: Open Violet Relay on your iPhone and type this code there.", "New code"]);
-        touch(&mut app, |a| matches!(a, Act::NewCode));
-        assert_eq!(app.wants.take(), Some(Action::NewCode));
-        touch(&mut app, |a| matches!(a, Act::Relay(true)));
-        assert_eq!(app.wants.take(), Some(Action::Relay(true)));
-        (app.sees.relay, app.sees.relay_on) = ("waiting".into(), true);
-        shot(&rest(&mut app), &name("relay-on"));
-        assert_eq!(words(&app)[1], "3FA9 4C0B 17DE: Waiting for your iPhone");
-        app.left();
-        assert!(!app.pages.over() && matches!(app.page, Page::List));
+        app.sees = Sees { vpn: "routing".into(), ..Sees::default() };
+        assert!(!words(&app).iter().any(|w| w.contains("iPhone")), "no Phone Internet");
         shot(&drawn(&app), &name("wifi-vpn"));
         touch(&mut app, |a| matches!(a, Act::AskVpnOff));
         assert!(app.pages.asks() && app.wants.is_none(), "asked first");
@@ -281,16 +268,11 @@ fn wifi_says_what_it_is_when_there_is_nothing_or_too_much() {
         long.joining = Some(Joining { net: long.nets[1].clone(), key: Secret::Open, typed: None, form: None });
         shot(&drawn(&long), &name("wifi-long"));
         let mut off = App { off: true, ..lab() };
-        off.sees = Sees { relay: "off".into(), vpn: "off".into(), ..Sees::default() };
+        off.sees = Sees { vpn: "off".into(), ..Sees::default() };
         shot(&drawn(&off), &name("wifi-off"));
         assert_eq!(words(&off), ["Wi-Fi (off)"], "off: its switch alone");
         off.sees.vpn = "routing".into();
         assert_eq!(words(&off), ["Wi-Fi (off)", "[Other ways to be online]", "VPN (Turn off)"], "but for what is on all the same");
-        let mut hosts = lab();
-        (hosts.state.hosting, hosts.state.connected) = (true, 0);
-        hosts.sees = Sees { relay: "online".into(), relay_on: true, ..Sees::default() };
-        assert_eq!(words(&hosts), ["Wi-Fi (on)", "[Connected]", "Your iPhone\u{2019}s internet: Connected >"], "its radio is the iPhone's then");
-        shot(&drawn(&hosts), &name("wifi-iphone"));
     }
     look::wear(look::Settings::default());
 }
@@ -401,7 +383,7 @@ fn films() {
         for (name, begins, steps) in films {
             let mut app = lab();
             app.saved.0.push((b"STUDIO 4".to_vec(), Secret::Psk([1; 32])));
-            app.sees = Sees { relay: "off".into(), vpn: "off".into(), ..Sees::default() };
+            app.sees = Sees { vpn: "off".into(), ..Sees::default() };
             begins(&mut app);
             let start = Instant::now();
             let (mut c, last) = (Canvas::new(violet::W, violet::H), steps.last().unwrap().0);
@@ -417,5 +399,41 @@ fn films() {
             violet::frame::stands_at(None);
         }
     }
+    look::wear(look::Settings::default());
+}
+
+/// The keyboard has its fingers itself here too: letters are written as they lift, the key at the foot joins, its menu comes and goes, and a held space bar leads the caret.
+#[test]
+fn the_keyboard_of_a_password_is_the_one_of_every_page() {
+    let _look = look::hold_worn();
+    look::wear(look::settings_from(look::PHONE_BASE));
+    let mut app = lab();
+    let net = at(7, "VIOLET HOME", -50, Security::Wpa2);
+    app.ask_password(net, "blue lamp".into(), None);
+    rest(&mut app);
+    let text = |app: &App| if let Page::Password { text, .. } = &app.page { text.clone() } else { panic!("the password page") };
+    let mut poll = Instant::now() + Duration::from_secs(60);
+    let mut goes = |app: &mut App, ms: u64| { let end = Instant::now() + Duration::from_millis(ms); while Instant::now() < end { app.tick(&mut poll); std::thread::sleep(Duration::from_millis(8)); } };
+    let px = |v: f32| (v * fp::SCALE) as i32;
+    let top = keyboard::TOP as f32 / fp::SCALE;
+    app.touch(TOUCH_DOWN, px(22.0), px(top + 65.0), 0);
+    app.touch(TOUCH_UP, px(22.0), px(top + 65.0), 0);
+    assert_eq!(text(&app), "blue lampq");
+    app.touch(TOUCH_DOWN, px(322.0), px(764.0), 0);
+    app.touch(TOUCH_UP, px(322.0), px(764.0), 0);
+    goes(&mut app, 700);
+    assert!(app.keyboard.reaches_over());
+    app.touch(TOUCH_DOWN, px(60.0), px(200.0 + keyboard::BELOW), 0);
+    app.touch(TOUCH_UP, px(60.0), px(200.0 + keyboard::BELOW), 0);
+    goes(&mut app, 700);
+    drawn(&app);
+    assert!(!app.keyboard.reaches_over());
+    app.touch(TOUCH_DOWN, px(180.0), px(top + 211.0), 0);
+    goes(&mut app, 650);
+    app.touch(TOUCH_MOVE, px(130.0), px(top + 211.0), 0);
+    goes(&mut app, 60);
+    app.touch(TOUCH_UP, px(130.0), px(top + 211.0), 0);
+    goes(&mut app, 300);
+    assert!(app.field.at(&text(&app)) < 8 && text(&app) == "blue lampq", "{}", app.field.at(&text(&app)));
     look::wear(look::Settings::default());
 }

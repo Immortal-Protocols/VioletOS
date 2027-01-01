@@ -151,7 +151,7 @@ fn limits_from_signal_rs_hold_where_the_runtime_applies_them() {
 #[test]
 fn a_hidden_interpreter_answers_like_a_missing_one() {
     // charden: a script whose "#!" names a file the app may not see is
-    // ENOENT, the same as one that does not exist (manifest.rs path_allowed
+    // ENOENT, the same as one that does not exist (manifest.rs `see`
     // on the interpreter, syscall.rs execve).
     let mut w = World::boot(Image::new().app("charden", "").app("victim", ""));
     let victim = w.open_app("victim");
@@ -160,8 +160,42 @@ fn a_hidden_interpreter_answers_like_a_missing_one() {
     for (script, interp) in [(&b"#!/data/victim\n"[..], "/data/victim"), (&b"#!/data/nothing\n"[..], "/data/nothing")] {
         let (interpreter, _) = signal::shebang(script).unwrap().unwrap();
         assert_eq!(interpreter, interp);
-        assert_eq!(w.rt.path_allowed(i, interpreter, false), Err(ENOENT), "{interp}");
+        assert_eq!(w.rt.see(i, interpreter).err(), Some(ENOENT), "{interp}");
     }
+}
+
+#[test]
+fn the_interval_timer_is_an_aarch32_record_and_an_aarch64_program_has_none() {
+    // decode.rs `itimerval` and `put_itimerval` hold the AArch32 record only
+    // (four 32-bit words). An AArch64 program's record (four 64-bit fields)
+    // never reaches them: enter64.rs `translate` answers its getitimer (102)
+    // and setitimer (103) ENOSYS, before the dispatch. (The dispatch of the
+    // AArch32 numbers 104 and 105 is syscall.rs `itimer`, which the host
+    // does not build.)
+    use crate::open::arch::enter64::{translate, unconverted, Entry};
+    use crate::open::decode;
+    use crate::open::syscall::ENOSYS;
+    const S: u64 = 1_000_000_000;
+    let le = |words: [u32; 4]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    // The AArch32 record: every 1 s, first in 5.25 s. What is written back reads as it was.
+    assert_eq!(decode::itimerval(&le([1, 0, 5, 250_000])), Some((S, 5 * S + 250_000_000)));
+    assert_eq!(decode::put_itimerval(S, 5 * S + 250_000_000)[..], le([1, 0, 5, 250_000])[..]);
+    // By the AArch64 numbers, with any arguments: answered, never dispatched.
+    let mut w = World::boot(Image::new().app("probe", ""));
+    let i = w.open_app("probe");
+    let mut p = w.app(i);
+    let (new, old) = (p.string(0x100, ""), p.string(0x200, ""));
+    let mut record = [0u8; 32];
+    record[..8].copy_from_slice(&1u64.to_le_bytes());
+    record[16..24].copy_from_slice(&5u64.to_le_bytes());
+    p.write_mem(new, &record);
+    p.write_mem(old, &[0xaa; 32]);
+    for (n, a) in [(103u64, [0, u64::from(new), u64::from(old), 0, 0, 0]), (102, [0, u64::from(old), 0, 0, 0, 0])] {
+        assert_eq!(translate(n, a), Entry::Answer(ENOSYS), "{n}");
+        assert!(unconverted(n), "{n}: named as a call whose structures nothing converts");
+        assert_eq!(p.syscall64(n, a), i64::from(ENOSYS), "{n}");
+    }
+    assert_eq!(p.read_mem(old, 32), [0xaa; 32], "nothing is written in another layout");
 }
 
 #[test]
@@ -201,4 +235,18 @@ fn an_aarch64_program_meets_the_same_policy_through_its_own_numbers() {
     assert_eq!(p.syscall64(57, [0xffff_fff7, 0, 0, 0, 0, 0]), i64::from(crate::open::syscall::EBADF));
     assert_eq!(p.syscall64(63, [0xffff_fff7, u64::from(mic), 4, 0, 0, 0]), i64::from(crate::open::syscall::EBADF));
     assert!(w.running(i));
+}
+
+/// The API level (abi.rs `API_LEVEL`): any app reads it from /dev/violet/sys,
+/// and an app whose manifest asks for a higher one ("min-api:") is not started.
+#[test]
+fn an_app_that_needs_a_newer_system_is_not_started() {
+    use crate::open::abi::API_LEVEL;
+    let newer = format!("min-api: {}\n", API_LEVEL + 1);
+    let mut w = World::boot(Image::new().app("fits", &format!("min-api: {API_LEVEL}\n")).app("plain", "").app("newer", &newer));
+    let fits = w.open_app("fits");
+    assert_eq!(w.app(fits).sys("api"), format!("level={API_LEVEL}"));
+    w.open_app("plain");
+    let refused = w.start("/apps/newer", None).unwrap_err();
+    assert_eq!(refused, format!("/apps/newer needs API level {}; this system has {API_LEVEL}", API_LEVEL + 1));
 }

@@ -954,6 +954,12 @@ impl Gpu {
         }
     }
 
+    /// Everything submitted has been read and no unit has work: asked once,
+    /// with nothing waited for (gpu_governor.rs `rest`).
+    #[cfg(fogona_gpu_governor)]
+    fn at_rest(&self) -> bool {
+        mmio_r32(A6XX_CP_RB_RPTR) & RB_MASK == self.wptr && mmio_r32(A6XX_RBBM_STATUS) & !1 == 0
+    }
     fn is_wedged(&mut self) -> bool {
         self.rearm_err_irqs_if_idle();
         self.err_masked != 0

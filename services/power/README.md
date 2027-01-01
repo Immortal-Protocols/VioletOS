@@ -18,7 +18,7 @@ A holder asks Power to keep the CPU awake after the screen goes off. Open apps w
 
 When Runtime asks for sleep while a lock is held, the screen stays off and Power postpones the suspend. Its answer names the kinds of lock in the way, and the suspend follows when the last one is released, lapses or its owner exits. With the timekeeper Power looks again every second while a lock is held, so a lapse is acted on within a second (not ten times a second: a release is a request and is acted on at once); without it, at the next request that reaches Power. With no lock held, sleep behaves as it did before.
 
-A held lock also keeps its holder running behind ([runtime/open/powerctl.rs](../../runtime/open/powerctl.rs) `facts`, [lifecycle.rs](../../runtime/open/lifecycle.rs)): without one an app is frozen fifteen seconds after it leaves the screen. It keeps the app Cached, not Visible: taking a lock needs no capability, so it gives no rank for memory. Under Low pressure the holder is frozen like any cached app, and under Critical pressure, or for a background app's page fault, it can be closed. Power's OK to a take carries the lock's expiry (arg, in ms: ten minutes, or the screen-off bound if that is sooner), and the Open Runtime's record ends then, with no further request. It also ends when the app releases the lock, when Power refuses a renewal, or when the app exits. Any app can still keep itself running behind while it renews with the screen on; `wakelocks` shows who does and for how long. A capability for `wakelock 1` would be the policy engine's to add.
+A held lock also keeps its holder running behind ([runtime/open/powerctl.rs](../../runtime/open/powerctl.rs) `facts`, [lifecycle.rs](../../runtime/open/lifecycle.rs)): without one an app is frozen fifteen seconds after it leaves the screen, or after the screen goes off with it in front. It keeps the app Cached, not Visible: taking a lock needs no capability, so it gives no rank for memory. Under Low pressure the holder is frozen like any cached app, and under Critical pressure, or for a background app's page fault, it can be closed. Power's OK to a take carries the lock's expiry (arg, in ms: ten minutes, or the screen-off bound if that is sooner), and the Open Runtime's record ends then, with no further request. It also ends when the app releases the lock, when Power refuses a renewal, or when the app exits. Any app can still keep itself running behind while it renews with the screen on; `wakelocks` shows who does and for how long. A capability for `wakelock 1` would be the policy engine's to add.
 
 What this does not do: the handset does not suspend by itself yet (its sleep command blanks the screen and holds the CPU at its slowest point; suspend to RAM, below, is off by default and comes back only on a one-core bring-up image), so on the handset a wake lock keeps the app running and lets the frequency governor follow the load with the screen off; without one the CPU stays at 0.9 GHz however busy it is. Time is counted, not energy. Audio streams and downloads do not take a lock by themselves.
 
@@ -84,6 +84,77 @@ Not yet done or hand-checked: a physical power-key wake (needs a hand on the pho
 `moto-package`'s `counter_ms` (and Power's record times) are the counter's low 32 bits in ms: they wrap every 330 s (2^32 ticks at 13 MHz) without a reset; a reset shows as USB gone and the counter back near 10 s.
 
 **Automatic sleeps** (`power suspend auto on|off|force`, services/power/suspend.rs `Auto`): at boot, `Hardware::start()` calls `suspend::start()` to start the SPM's resident firmware (`SUSPEND_SPM_START`) and, when that succeeds, enables `Mode::On`. On, the handset sleeps whenever `policy.rs` has decided to suspend (the screen off, no wake lock) and no cable is in (MT6357 `CHR_CON0` bit 4, the factory kernel's `chrdet`: on USB the phone stays awake, so the Mac's tools keep reaching USB Diagnostics); after a wake that is not the user's it stays up five seconds, then sleeps again. Each sleep lasts until Power's wake alarm, at most 25 s (covered by the 31 s watchdog), and pauses background polling loops (Audio, Camera, Launcher, Open Runtime) rather than deferring on their timekeeper deadlines — anything that needs the CPU awake holds a wake lock. `force` sleeps on the cable too (a test). `power suspend auto on|force` is accepted whenever the SPM firmware is running (`SPM 0x13c != 0`). The wake sources: the SPM's timer, the power key (the PMIC's interrupt on EINT 144) and the connectivity chip (the SPM's CONN2AP).
+
+## The Moto G Play 2024 with the screen off
+
+Nothing on this board suspends: `Board::SUSPENDS` is false, the kernel's idle thread is a WFI, no core is turned off, and Power has no operating points. Sleep is the screen blanked, the backlight at level 0, the panel and its scan off, and the lock. What the phone draws then is what still runs.
+
+What is done when the screen goes off:
+
+- **Every process that sleeps can.** Fingerprint (process 30) is past the timekeeper's 27 client indexes, so it was started without a page and each `delay_ms` of its sensor loop was a loop of yields ([runtime/transport.c](../../runtime/transport.c)): one big core never reached the idle thread, screen on or off. It now takes the index of USB Diagnostics, which this board has no process for ([timekeeper_thread.h](../../system/supervisor/timekeeper_thread.h) `timekeeper_attach_all`; the capability verifier checks the page, the wait and the kick are its alone).
+- **The CPU clusters go to their lowest point.** The supervisor holds both clusters at the top of the OSM's table while they are cool. Power writes one word of the page it shares with the supervisor, 1 while the screen is off and no wake lock is held ([telemetry.rs](../../targets/moto-g-play-2024/telemetry.rs) `REST`, from `publish`), and the supervisor's guard then takes the lowest point, and the top one again on its next pass once the word clears ([cpu_rest.h](../../targets/moto-g-play-2024/cpu_rest.h)). Audio holds a lock while it plays, so music with the screen off keeps the top point. `cpu_rest` in the USB status says which it is; everything below that is said to happen "at rest" follows the same word.
+- **The panel and its scan stop.** After the black frame Display tells the panel to stop driving its pixels (DCS 0x28) and stops the DSI timing engine, which read the black frame from memory sixty times a second ([services/display/process.rs](../display/process.rs) `set_panel`, `fg_scan`); on the wake the engine runs before the panel is lit. `disp_panel` in the status: bit 0 lit, bit 1 the engine did as asked, bit 13 the command was sent. Never sleep-in (0x10): the panel's chip is the touch controller too, and its firmware, loaded at boot, is not known to outlive it.
+- **Wi-Fi sleeps.** The firmware is told once that the chip may sleep when no station needs it, and the station's power save is on while it is not joined, and at rest while it is ([wlan/memory.h](../../targets/moto-g-play-2024/wlan/memory.h) `fg_wifi_save`, the commands Linux's ath10k sends the same firmware). Without them a phone with Wi-Fi on and no network drew more than a joined one. `wifi_power_save`: 1 on, 2 off.
+- **The modem is asked less.** Signal, band, rate, serving cell, mode and the SIM card were asked for more than once a second, all night, for icons nobody saw; at rest every 30 s, or 10 without service, and all at once on the wake (wlan/qmi_cellular.c `cell_poll_ms`).
+- **The LTE data session is given up while Wi-Fi carries everything.** Whatever the network sends to the phone's cellular addresses wakes the modem, and with Wi-Fi joined the default route is not there. Thirty seconds into rest with a Wi-Fi address the data sessions are stopped, and they are started again on the wake or as soon as Wi-Fi goes; the modem stays registered (wlan/qmi_cellular.c `cell_tick_park`). `cell_state` 4 instead of 5 in the status at rest is this.
+- **The accelerometer's stream ends** at rest and is asked for again on the wake (wlan/audio_transport.c).
+- **Fewer wake-ups.** Audio, the launcher and Camera share one every 40 ms (`tk_rest`); Radio looks every 10 ms once nothing has moved for 50 (`Pace`); the USB worker every 40 ms while no computer talks; the Open Runtime does its apps' timeouts and sockets together every 20 ms, unless an app that runs has sound, the microphone, the camera, Bluetooth, an upload or a wake lock (`dozes`); and an idle core's tick is 128 ms instead of 2 ([fogona-idle-tick.patch](../../targets/moto-g-play-2024/fogona-idle-tick.patch)).
+- **The app in front is frozen like one behind Home**: five seconds of grace from the moment the screen went off, ten cached, then its threads are suspended, with its other processes ([lifecycle.rs](../../runtime/open/lifecycle.rs) `in_front`). Home, the agent, an app with audio, the microphone or Bluetooth open, an upload in progress and a wake lock's holder run on, as behind Home. It is thawed on the pass the screen comes on.
+- **The Open Runtime's loop slows.** Its Runtime poll (focus, Wi-Fi, Bluetooth and USB housekeeping) runs 20 times a second instead of 62, it tells Display the screen is off once and then ten times a second (before: on every poll, and with a passcode set on every pass), and the power key is still read every 40 ms (no press is latched on this board, and Audio reads the volume keys from the same reading).
+- **The launcher no longer asks Power for its state** ten times a second (each answer read the fuel gauge over I2C; this board's Power never asks for sleep or wake).
+
+### Measured
+
+`fogona-host on-battery SECONDS` has Power stop drawing from the cable for that long (two hours at most, not below 20 %, and it ends by itself; to start it the phone is unlocked and has USB access on, and it goes on once the phone locks), so the gauge measures the phone's own draw with the cable in; `battery_ma`, `battery_mah` and `tk_kicks_NN` (each process's wake-ups) are in the status. The cable's own PHY is on in all of these. One phone, December 29, 2026, screen off:
+
+| Image | mean | median | timekeeper wake-ups a second |
+| --- | --- | --- | --- |
+| main | 479 mA | 487 mA | 4,200 |
+| The first five fixes (frozen app, slower loops, `cpu_rest`) | 356 mA | 336 mA | 4,270 |
+| All of the above | 310 mA | 294 mA | 930 |
+
+These are runs of minutes, with cellular on a weak signal, whose bursts move a run by 30 mA or more. 
+On a second phone the same day, over longer runs (cable in, drawing from the battery, screen off, never woken):
+
+| Image | length | mean | median | battery used |
+| --- | --- | --- | --- | --- |
+| main before those fixes | 30 min | 371 mA | 371 mA | 180 mAh, or 360 an hour |
+| All of the above | 60 min | 211 mA | 205 mA | 160 mAh |
+| With the storage link and GPU clock below | 20 min | 115 mA | 110 mA | 38 mAh, or 114 an hour |
+
+
+What each part costs was found by leaving it out. These pairs differ in one thing, and without the radio the gauge is steady to 2 mA:
+
+| | before | after |
+| --- | --- | --- |
+| Scan stopped (no radio) | 196 mA | 184 mA |
+| CPU clusters at the lowest point, not the middle one (no radio) | 184 mA | 168 mA |
+| Wi-Fi on but not joined, no cellular: idle power save | 284 mA | 239 mA |
+| Wi-Fi joined, no cellular: the same | 266 mA | 246 mA |
+
+What the storage link and the GPU's clock cost was measured on that second phone, one minute or more a figure, medians:
+
+| | before | after |
+| --- | --- | --- |
+| Storage link asleep after 150 ms without a request (`hibernate` in [ufs.rs](../../targets/moto-g-play-2024/ufs.rs)): two boots, one setting apart | 208 mA | 122 mA |
+| GPU core clock closed while its service has nothing to do (`rest` in [gpu_governor.rs](../../targets/moto-g-play-2024/gpu_governor.rs)): alternating within one run | 120 mA | 111 mA |
+| The same with the GPU's PLL stopped too | 111 mA | 111 mA |
+| Seven of eight cores powered off, or a whole cluster, instead of WFI: alternating within one run | 119 mA | 117-118 mA |
+| The GPU's DDR and bus votes given back after a game: alternating within one run | 116 mA | 116 mA |
+
+The first read after the link has slept takes 1.2 ms at most instead of 0.2. Forty rounds of reading the same megabyte after a sleep each gave the same bytes.
+
+Wake-ups are down from 4,200 a second to about 900, which by itself changed the draw by less than the gauge can show.
+
+### What still draws
+
+- **The modem on a weak signal**, the largest and the least steady: 60 mA on average where this was measured (-106 to -120 dBm), in bursts of 100 to 150 mA that follow the network, not anything the phone asks. Cellular off in Settings ends it.
+- **The modem's and the DSP's firmware being loaded at all**: about 70 mA over an image without the radio, with Wi-Fi, cellular, the sensor and the audio graph all quiet. Why they do not sleep is not known.
+- **The rest of the phone.** The storage link was most of what earlier versions of this list put down to cores, DDR and USB. What is left has not been split up: the display controller and its DSI link are still clocked while the screen is off, and the USB PHY is on in every figure here.
+- **Not the cores.** A build that powered them off with PSCI CPU_SUSPEND worked, and saved 1 or 2 mA, so it was not kept: it needs its own save and restore in the kernel.
+- **Not the GPU's supply votes.** They stay at its top level for the boot once a game has asked, which costs nothing that shows here. Do not turn on `VIOLET_GPU_VOTE_RELEASE` for this: it sends Radio's own last votes, which are zero for the two chip rails if Radio never made any. The one boot tried with it, asking and giving back every minute, reset the phone before it was up.
+- The IPA's clock and bus votes are held while cellular data is on; leaving the bus votes out changed nothing measurable.
+- A saved Bluetooth headset keeps the controller on, and Radio at 1 ms.
 
 ## Idle
 

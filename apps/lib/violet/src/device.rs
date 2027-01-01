@@ -279,6 +279,10 @@ impl Event {
     pub fn focus_gained(&self) -> bool {
         self.kind == LIFECYCLE && self.value == FOCUS_GAINED
     }
+    /// Another application is in front now.
+    pub fn focus_lost(&self) -> bool {
+        self.kind == LIFECYCLE && self.value == FOCUS_LOST
+    }
     pub fn config_changed(&self) -> bool {
         self.kind == LIFECYCLE && self.value == CONFIG_CHANGED
     }
@@ -418,16 +422,13 @@ pub(crate) mod glass {
     }
 }
 
-/// The answer to "update hand", and to what starts an install, when the last touch came from a
-/// computer on the cable (runtime/open/sysui.rs `needs_a_hand`).
+/// A refusal from a direct diagnostic command. Never restrict later screen taps.
 pub const TOUCH_THE_PHONE: &str = "error touch the phone";
-/// How long that lasts yet. (A phone that does not say: the whole minute.)
-pub fn hand_wait() -> std::time::Duration {
-    std::time::Duration::from_secs(fields(&sys("usb")).get("wait").and_then(|s| s.parse().ok()).unwrap_or(60))
-}
+/// Display duration for a refusal notice. Input remains available immediately.
+pub const HAND_NOTICE: std::time::Duration = std::time::Duration::from_secs(3);
 /// What an app says then: a title and the line under it, or both in one.
-pub const A_HAND_LINES: (&str, &str) = ("A computer tapped this", "Wait a minute, then tap again");
-pub const A_HAND: &str = "A computer tapped this. Wait a minute, then tap again";
+pub const A_HAND_LINES: (&str, &str) = ("A computer tapped this", "Tap on the phone");
+pub const A_HAND: &str = "A computer tapped this. Tap on the phone";
 
 /// For a test: what a phone that is not there says to a command.
 type Answers = Box<dyn Fn(&str) -> String + Send + Sync>;
@@ -463,6 +464,20 @@ pub fn fields(answer: &str) -> std::collections::HashMap<String, String> {
         .filter_map(|w| w.split_once('='))
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
+}
+
+/// The lowest API level this version of the crate needs from the system
+/// (runtime/open/abi.rs `API_LEVEL`). An app built with it says so in its
+/// manifest (`min-api: 1`), and a system below that level does not start it.
+pub const MIN_API_LEVEL: u32 = 1;
+
+/// The system's API level: one number for everything an app may count on
+/// from it, which only goes up. 0 on a system from before API levels.
+pub fn api_level() -> u32 {
+    api_level_in(&sys("api"))
+}
+fn api_level_in(answer: &str) -> u32 {
+    fields(answer).get("level").and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
 /// Back to the Home screen.
@@ -745,5 +760,23 @@ mod pinch_tests {
             p.touch(MT_MOVE, 1, 145.0, 100.0),
             Some(PinchEvent::Move { cx: 122.5, cy: 100.0, dx: 7.5, dy: 0.0, scale: 1.5, span: 45.0 })
         );
+    }
+}
+
+#[cfg(test)]
+mod api_level_tests {
+    use super::api_level_in;
+
+    #[test]
+    fn the_level_the_system_says() {
+        assert_eq!(api_level_in("level=3"), 3);
+    }
+
+    /// A system from before API levels does not know the line.
+    #[test]
+    fn an_older_system_is_level_zero() {
+        for said in ["", "error unknown command", "level=", "level=x"] {
+            assert_eq!(api_level_in(said), 0, "{said}");
+        }
     }
 }

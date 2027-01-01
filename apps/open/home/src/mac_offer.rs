@@ -91,13 +91,28 @@ pub struct Offer {
     pub as_try: bool,
 }
 
-/// (25 Dec) The same at the phone's top edge, as far as it is Home's to say. That one is offered, and how far it is, the
-/// Agent says (its edge.rs); here is what came of it, with the key the card had. Answers come back under "offer".
+/// A ready app needs an explicit answer, just like the card on phones without a top edge.
+/// Keep app answers separate from the system confirmation sheet and from replaced offers.
+pub fn edge_key(o: &Offer) -> String {
+    if o.kind == OfferKind::App && o.state == OfferState::Ready {
+        if (1..=64).contains(&o.offer_id.len()) && o.offer_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            return format!("app-offer-{}", o.offer_id);
+        }
+        return "app-offer".into();
+    }
+    "offer".into()
+}
+
 pub fn at_the_edge(o: &Offer) -> Option<violet::top::Say> {
     use violet::top::Say;
     let name = &o.title;
     let sign = if o.kind == OfferKind::Os { "system".to_string() } else { "ring".to_string() };
     Some(match o.state {
+        OfferState::Ready => {
+            let from = if o.mac_name.is_empty() { "From your computer".into() } else { format!("From {}", o.mac_name) };
+            let yes = if o.kind == OfferKind::App { "Install" } else { "Look" };
+            Say::ask(&format!("Install {name}?"), &from, "No", yes).sign(&sign)
+        }
         OfferState::Restart if o.as_try => Say::ask(&format!("Try {name}?"), "Your phone restarts. The next restart goes back.", "Later", "Restart").sign(&sign),
         OfferState::Restart => Say::ask(&format!("{name} is ready"), "Your phone restarts once.", "Later", "Restart").sign(&sign),
         OfferState::Trying(true) => Say::note(name, "Until you restart").sign(&sign).key("Keep"),
@@ -110,14 +125,18 @@ pub fn at_the_edge(o: &Offer) -> Option<violet::top::Say> {
 }
 /// Said when it is another thing than before, and taken back when it is over.
 pub fn tell_the_edge(was: Option<&Offer>, now: Option<&Offer>) {
-    let said = |o: Option<&Offer>| o.and_then(at_the_edge).map(|s| s.wire());
-    if said(was) != said(now) {
-        match now.and_then(at_the_edge) {
-            Some(s) => {
-                violet::top::say("offer", &s);
-            }
-            None => violet::top::hush("offer"),
+    let message = |o: &Offer| at_the_edge(o).map(|say| (edge_key(o), say));
+    let (before, after) = (was.and_then(message), now.and_then(message));
+    if before == after {
+        return;
+    }
+    if let Some((key, _)) = before {
+        if after.as_ref().is_none_or(|(next, _)| *next != key) {
+            violet::top::hush(&key);
         }
+    }
+    if let Some((key, say)) = after {
+        violet::top::say(&key, &say);
     }
 }
 
@@ -285,7 +304,13 @@ impl Offer {
 
     /// Read the active offer from `agent.offer` + `/tmp/.agent-offer.json`.
     pub fn read() -> Option<Self> {
-        Self::from_setting(&violet::sys("get agent.offer"), |path| std::fs::read_to_string(path).ok())
+        let raw = violet::sys("get agent.offer");
+        // The in-memory phone must never pick up the host's /tmp/.agent-offer.json.
+        #[cfg(test)]
+        if crate::phone::edge().is_some() {
+            return Self::from_setting(&raw, |_| Some(r#"{"offer_id":"chess-1"}"#.into()));
+        }
+        Self::from_setting(&raw, |path| std::fs::read_to_string(path).ok())
     }
 
     /// The offer the setting says, with what its file (`read`) has more of it.
@@ -845,12 +870,12 @@ mod tests {
     use super::*;
 
     /// (25 Dec) No white card over the tiles any more: the top edge says what came of it, and has the card's keys. What the
-    /// Agent says itself (that it is offered, how far it is) is not said twice.
+    /// Agent says about build progress is not said twice.
     #[test]
     fn the_top_edge_says_what_the_card_said() {
         use violet::top::What;
         let offer = |setting: &str| Offer::parse_setting(setting).unwrap();
-        for quiet in ["app|building|20|Pomodoro", "app|ready|0|Pomodoro", "app|installing|20|Pomodoro", "os|approving|0|Night", "os|verifying|40|Night", "os|trying|0|Night"] {
+        for quiet in ["app|building|20|Pomodoro", "app|installing|20|Pomodoro", "os|approving|0|Night", "os|verifying|40|Night", "os|trying|0|Night"] {
             assert_eq!(at_the_edge(&offer(quiet)), None, "{quiet}");
         }
         let said = |o: &Offer| match at_the_edge(o).unwrap().what {
@@ -859,6 +884,10 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let words = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+        let app = Offer { offer_id: "chess-1".into(), ..offer("app|ready|0|Blindfold~Chess") };
+        assert_eq!(said(&app), words("Install Blindfold Chess?", "From your computer", "Install"));
+        assert_ne!(edge_key(&app), edge_key(&Offer { offer_id: "chess-2".into(), ..app.clone() }));
+        assert_eq!(said(&Offer { mac_name: "Studio Mac".into(), ..offer("os|ready|0|Night") }), words("Install Night?", "From Studio Mac", "Look"));
         assert_eq!(said(&offer("os|restart_ready|100|Night")), words("Night is ready", "Your phone restarts once.", "Restart"));
         assert_eq!(said(&Offer { as_try: true, ..offer("os|restart_ready|100|Night") }).0, "Try Night?");
         assert_eq!(said(&offer("os|trying|100|Night")), words("Night", "Until you restart", "Keep"));

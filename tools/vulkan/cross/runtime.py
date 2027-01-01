@@ -1,5 +1,5 @@
 from pathlib import Path
-import subprocess,sys,os
+import subprocess,sys
 ROOT=Path(__file__).resolve().parents[3];sys.path.insert(0,str(ROOT/'tools/vulkan'));import repo_paths;base=ROOT/'build/vulkan-cross/runtime';ndk=Path.home()/'Library/Android/sdk/ndk/28.2.13676358';llvm=ndk/'toolchains/llvm/prebuilt/darwin-x86_64';sysroot=repo_paths.musl_sysroot('aarch64',ROOT);cmake=Path.home()/'Library/Android/sdk/cmake/3.22.1/bin/cmake';ninja=ROOT/'build/turnip-tools/.venv/bin/ninja'
 toolchain=f'''set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR aarch64)

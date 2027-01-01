@@ -26,7 +26,7 @@ enum {
   FG_USB_TAG = 0x55534200u,
   FG_USB_ON = 1u,       /* turned on, and /data is open */
   FG_USB_UNLOCKED = 2u, /* not locked behind a passcode */
-  FG_USB_CLEAR = 4u,    /* no passcode pad and no question on the glass */
+  FG_USB_CLEAR = 4u,    /* Display permits viewing and tapping this screen */
   FG_USB_SETUP = 8u,    /* not set up yet: no passcode, /data open */
 };
 /* The word of the install control page that counts injected touches: the Open
@@ -62,15 +62,19 @@ static inline enum fg_usb_answer fg_usb_may(unsigned bmReq, unsigned bReq, unsig
     case 0x55: ok = glass; break; /* the screen */
   }
   if (bmReq == 0x40u) switch (bReq) {
-    case 0x5e: case 0x5f: ok = 1; break; /* restart: holding the keys does the same */
+    case 0x5f: ok = 1; break; /* restart: holding the power key does the same */
+    /* Restart into Fastboot, where the cable may write the phone: for its owner. By hand it is
+     * Power and Volume Down, which needs nothing of this system. (A test image that never got
+     * as far as Display can still be left over the cable.) */
+    case 0x5e: ok = on || (test && fg_usb_silent(word)); break;
     case 0x49: case 0x4a: case 0x4b: ok = on || setup; break; /* installs: the Open Runtime asks again */
     case 0x4e: ok = on; break; /* the audio bench */
+    case 0x5d: ok = on; break; /* run from the battery for a while (charger.rs OnBattery) */
     case 0x54: ok = glass; break; /* a touch */
     case 0x53: ok = on && test; break; /* the power key, a failing draw */
-    case 0x56: /* the fingerprint service; 2, 6 and 7 say whose finger opens the phone */
-      ok = wVal == 2u || wVal == 6u || wVal == 7u ? on && test
-         : on && (wVal == 1u || (wVal >= 3u && wVal <= 5u) || wVal == 8u || wVal == 9u);
-      break;
+    /* The fingerprint service. Not 2, 6 and 7, which say whose finger opens the phone: those
+     * it takes from Display alone, after the passcode (services/fingerprint/orders.rs). */
+    case 0x56: ok = on && (wVal == 1u || (wVal >= 3u && wVal <= 5u) || wVal == 8u || wVal == 9u); break;
   }
   return ok ? FG_USB_YES : FG_USB_REFUSE;
 }
@@ -140,7 +144,8 @@ static unsigned fg_usb_lines(unsigned char *dst, unsigned p, unsigned cap, unsig
   X("mark_attempts ", mark_attempts) X("mark_result ", mark_result) X("watchdog_on ", watchdog_on) \
   X("slot_trial ", slot_trial)
 #define FG_USB_HEALTH_BATTERY(X) \
-  X("battery_sample ", battery_sample) X("battery_temp ", battery_temp) X("battery_ma   ", battery_ma)
+  X("battery_sample ", battery_sample) X("battery_temp ", battery_temp) X("battery_ma   ", battery_ma) \
+  X("battery_mah  ", battery_mah) X("on_battery_s ", on_battery_s)
 #define FG_USB_HEALTH_HEAT(X) X("tsens_big_mc   ", tsens_big_mc) X("tsens_little_mc ", tsens_little_mc)
 #define FG_USB_HEALTH_NOW(X) \
   X("reboot_error ", reboot_error) X("wire_stage   ", wire_stage) X("tk_ready     ", tk_ready) \

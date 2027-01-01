@@ -1,5 +1,5 @@
 //! Wi-Fi's pages in Studio (850 and 851 of the canvas): its switch; the network the phone is in; the others near; the other ways to be online. What there is to know and to do about the network
-//! one is in is on a page of its own, and so are the iPhone's internet, a network's password and the sign-in of a company's. What they are made of (sheet.rs) and what a touch on them does;
+//! one is in is on a page of its own, and so are a network's password and the sign-in of a company's. What they are made of (sheet.rs) and what a touch on them does;
 //! joining itself is wifi.rs, the same for both forms. It looks for networks by itself as long as the first page is open.
 //!
 //! (The owner, 27 December: "the big Wi-Fi at the top, the spacing is weird and just doesn't look neat and good … please don't overcomplicate that". So there is no box any more with the
@@ -17,10 +17,6 @@ use crate::{
 /// What the menu knows of the other ways to be online, and of the test (main.rs `see`).
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Sees {
-    pub relay: String,
-    pub relay_on: bool,
-    pub relay_failed: bool,
-    pub code: String,
     pub vpn: String,
     pub net: nettest::Outcome,
 }
@@ -29,8 +25,6 @@ pub struct Sees {
 pub(super) struct Own {
     /// The connection was tested on the page that is open.
     tested: bool,
-    /// The page of the iPhone's internet lies over the networks.
-    relay: bool,
     asks: Option<Asks>,
     pub looked: Option<Instant>,
     /// What was asked for while it looked for what is near. The radio does one thing at a time: this is next.
@@ -55,9 +49,6 @@ pub(super) enum Act {
     Copy(String),
     Test,
     AskForget(Network),
-    OpenRelay,
-    Relay(bool),
-    NewCode,
     Vpn,
     AskVpnOff,
     Show,
@@ -69,7 +60,6 @@ pub(super) enum Act {
 
 /// How often it looks again for what is near.
 const LOOKS: Duration = Duration::from_secs(20);
-pub const RELAY: &str = "Your iPhone\u{2019}s internet";
 
 type P = Piece<Act>;
 
@@ -79,7 +69,7 @@ impl App {
     /// The network the phone is in, as the last look around found it, or as the radio tells of it.
     fn joined(&self) -> Option<Network> {
         let of = |s: &wifi::State| Network { id: s.connected, channel: s.channel, rssi: None, security: Security::Wpa2, ssid: s.ssid.clone() };
-        let there = self.state.connected != 0 && !self.state.hosting;
+        let there = self.state.connected != 0;
         there.then(|| self.nets.iter().find(|n| self.state.is_joined(n)).cloned().unwrap_or_else(|| of(&self.state)))
     }
     /// How well that is received (dBm).
@@ -95,14 +85,12 @@ impl App {
             out.push(Piece::Label { key, text: text.into(), going });
             out.extend(rows.into_iter().map(Piece::Row));
         };
-        // (its radio is the iPhone's while that goes online through the phone: there is nothing else to be in then)
-        let hosts = on && self.state.hosting;
         let top = here.as_ref().map(|h| h.1.key.clone());
         if let Some((text, row)) = here {
             group("here", text, false, vec![row]);
         }
         let mut none = false;
-        if on && !hosts {
+        if on {
             let looks = self.scanning || self.state.busy.as_deref() == Some("scanning");
             let near: Vec<Row<Act>> = self.nets.iter().filter(|n| Some(key_of(&n.ssid)) != top).map(|n| self.near(n)).collect();
             none = near.is_empty() && !looks;
@@ -112,7 +100,7 @@ impl App {
             out.push(Piece::Note("None near.".into()));
         }
         // (off, only what is going on all the same)
-        let ways: Vec<P> = [self.relay_row().filter(|_| !hosts && (on || self.sees.relay_on)), self.vpn_row().filter(|_| on || self.sees.vpn != "off")].into_iter().flatten().map(Piece::Row).collect();
+        let ways: Vec<P> = self.vpn_row().filter(|_| on || self.sees.vpn != "off").into_iter().map(Piece::Row).collect();
         if !ways.is_empty() {
             out.push(Piece::label("Other ways to be online"));
             out.extend(ways);
@@ -123,9 +111,6 @@ impl App {
     fn here(&self) -> Option<(&'static str, Row<Act>)> {
         if let Some(j) = &self.joining {
             return Some(("Connecting", Row::new(j.net.name()).key(key_of(&j.net.ssid)).end(End::Going)));
-        }
-        if self.state.hosting {
-            return Some((if self.sees.relay == "online" { "Connected" } else { "Connecting" }, self.relay_row()?));
         }
         let net = self.joined()?;
         let row = Row::new(net.name()).key(key_of(&net.ssid));
@@ -139,18 +124,6 @@ impl App {
             Security::Other => row.value("Not supported").off(true),
             security => row.value(if saved { "Saved" } else { "" }).end(End::Air(bows(net.rssi), !saved && security != Security::Open)),
         }
-    }
-    /// The iPhone's internet, where the phone can have it.
-    fn relay_row(&self) -> Option<Row<Act>> {
-        let now = match self.sees.relay.as_str() {
-            "" | "unavailable" => return None,
-            _ if !self.sees.relay_on => "Off",
-            "online" => "Connected",
-            "joined" | "waiting" => "Waiting",
-            _ if self.sees.relay_failed => "Did not start",
-            _ => "Starting",
-        };
-        Some(Row::new(RELAY).key("relay").value(now).leads(Act::OpenRelay))
     }
     fn vpn_row(&self) -> Option<Row<Act>> {
         let row = Row::new("VPN").key("vpn");
@@ -178,31 +151,6 @@ impl App {
         out
     }
 
-    fn relay_says(&self) -> &'static str {
-        match self.sees.relay.as_str() {
-            "online" => "Connected",
-            "joined" => "Your iPhone has joined",
-            "waiting" => "Waiting for your iPhone",
-            _ if self.sees.relay_failed => "It could not start",
-            _ => "Starting",
-        }
-    }
-    fn relay_pieces(&self) -> Vec<P> {
-        const HOW: &str = "Open Violet Relay on your iPhone and type this code there.";
-        let (on, there) = (self.sees.relay_on, self.sees.relay == "online");
-        let code: Vec<String> = self.sees.code.as_bytes().chunks(4).map(|g| String::from_utf8_lossy(g).into_owned()).collect();
-        let mut out = vec![
-            Piece::Row(Row::new("Go online through my iPhone").end(End::Switch(on)).act(Act::Relay(!on))),
-            Piece::Code { code: if code.len() == 3 { code.join(" ") } else { "\u{2013}".into() }, line: if on { self.relay_says().into() } else { HOW.into() }, going: on && !there && !self.sees.relay_failed },
-        ];
-        if !on {
-            // (the code is the radio's while it is on)
-            out.push(Piece::Row(Row::new("New code").act(Act::NewCode)));
-        } else if !there {
-            out.push(Piece::Note(HOW.into()));
-        }
-        out
-    }
 
     /// What is said of a password: what went wrong, or what is still missing.
     fn hint(net: &Network, text: &str, error: Option<&str>) -> Option<P> {
@@ -245,7 +193,6 @@ impl App {
         let foot = if self.typing() { 800.0 - keys + s::APART } else { sheet::FOOT };
         let joining = self.joining.is_some();
         match &self.page {
-            _ if self.own.relay && !under => Sheet::lay(f, RELAY, self.relay_pieces(), sheet::FOOT),
             Page::Password { net, text, show, error } if !under => {
                 let field = Piece::Field {
                     name: String::new(),
@@ -279,24 +226,17 @@ impl App {
     /// The networks again.
     pub(super) fn close(&mut self) {
         self.page = Page::List;
-        self.own.relay = false;
         self.pages.go(0);
     }
     /// The page over them was drawn away.
     pub fn left(&mut self) {
         self.page = Page::List;
-        self.own.relay = false;
         self.pages.left(0);
     }
-    /// What was looked for: the page of the iPhone's internet, or a row that is lit.
+    /// What was looked for: a row that is lit.
     pub fn find(&mut self, name: &str) {
-        if name == RELAY {
-            self.own.relay = true;
-            self.pages.left(1);
-        } else {
-            let sheet = self.sheet(false);
-            self.pages.light(&sheet, name);
-        }
+        let sheet = self.sheet(false);
+        self.pages.light(&sheet, name);
     }
 
     // ------------------------------------------------------------ how it looks
@@ -322,7 +262,7 @@ impl App {
         self.pages.lively(&self.sheet(false)).into_iter().chain(self.written().map(|w| self.field.lives(w.0)).unwrap_or_default()).collect()
     }
     /// What is typed on the page in view, and whether it is a secret.
-    fn written(&self) -> Option<(&str, Kind)> {
+    pub(super) fn written(&self) -> Option<(&str, Kind)> {
         match &self.page {
             _ if self.joining.is_some() => None,
             Page::Password { text, show, .. } => Some((text, if *show { Kind::Shown } else { Kind::Secret })),
@@ -370,19 +310,24 @@ impl App {
 
     /// One turn of the loop: true when it is to be drawn again.
     pub(super) fn tick_studio(&mut self) -> bool {
-        let idle = matches!(self.page, Page::List) && !self.own.relay && !self.off && !self.state.hosting && !self.busy() && !self.sees.net.running;
+        let idle = matches!(self.page, Page::List) && !self.off && !self.busy() && !self.sees.net.running;
         let looks = idle && self.own.looked.is_none_or(|at| at.elapsed() > LOOKS);
         if looks {
             self.scan();
         }
-        let written = self.written().is_some_and(|w| self.field.step(w.0, &self.keyboard));
+        // (the keyboard's own time: a key that is held, its menus)
+        let (keys, again) = if self.types() { self.keyboard.tick() } else { Default::default() };
+        let typed = again || !keys.is_empty();
+        self.keyed(keys);
+        let written = self.written().is_some_and(|w| self.field.step(w.0, &self.keyboard)) | typed;
         if self.field.took() {
             self.pages.cancel();
         }
         self.pages.tick(&self.sheet(false)) | written | looks
     }
     pub fn wait(&self) -> Option<Duration> {
-        self.pages.wait().into_iter().chain(self.written().and_then(|_| self.field.due())).min()
+        let keys = self.keyboard.next_tick().filter(|_| self.types()).map(|at| at.saturating_duration_since(Instant::now()));
+        self.pages.wait().into_iter().chain(self.written().and_then(|_| self.field.due())).chain(keys).min()
     }
 
     // ------------------------------------------------------------ a finger
@@ -405,7 +350,6 @@ impl App {
 
     fn follow(&mut self, did: Did<Act>) {
         let act = match did {
-            Did::Back if self.own.relay => return self.close(),
             Did::Back => return self.activate(Hit::Home),
             Did::Yes => match self.own.asks.take() {
                 Some(Asks::Forget(net)) => {
@@ -436,12 +380,6 @@ impl App {
                 self.own.tested = true;
                 self.wants = Some(Action::NetTest);
             }
-            Act::OpenRelay => {
-                self.own.relay = true;
-                self.pages.go(1);
-            }
-            Act::Relay(on) => self.wants = Some(Action::Relay(on)),
-            Act::NewCode => self.wants = Some(Action::NewCode),
             Act::Vpn => self.wants = Some(Action::VpnOpen),
             Act::AskVpnOff => {
                 self.pages.ask("Turn off the VPN?", "The phone goes online without it.", "Turn off");

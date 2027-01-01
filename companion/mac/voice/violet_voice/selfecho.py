@@ -124,12 +124,6 @@ def _char_sim(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
-def _garbled(a: str, b: str) -> bool:
-    """One word misheard as the other ("Sam" / "Pam", "Oren" / "Aaron"), not another word ("mom" / "dad")."""
-
-    return _word_cost(a, b) <= 1.0
-
-
 def _word_cost(w: str, s: str, *, guard_numbers: bool = True) -> float:
     """Graded substitution cost: 0 exact, 0.5 homophone/inflection, 0.75 close garble,
     1.0 moderate garble, 3.0 distinct word."""

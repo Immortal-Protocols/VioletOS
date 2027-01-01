@@ -14,6 +14,9 @@ mod engine;
 use engine::decide as policy;
 #[path = "../fs.rs"]
 mod fs;
+#[allow(dead_code)]
+#[path = "../abi.rs"]
+mod abi;
 #[path = "../sysui.rs"]
 mod sysui;
 /// The errors fs.rs names (runtime/open/syscall.rs).
@@ -262,14 +265,28 @@ fn devices_and_commands() {
     }
     assert_eq!(sys_cap("wifi join 3 abcd"), Some(Cap::WifiAdmin));
     assert_eq!(sys_cap("wifi leave"), Some(Cap::WifiAdmin));
+    assert_eq!(sys_cap("radios wifi off"), Some(Cap::System));
+    assert_eq!(sys_cap("radios bluetooth on"), Some(Cap::System));
     assert_eq!(sys_cap("wifi forget"), Some(Cap::WifiAdmin));
-    assert_eq!(sys_cap("relay on 1234"), Some(Cap::WifiAdmin));
-    assert_eq!(sys_cap("relay off"), Some(Cap::WifiAdmin));
+    // Phone Internet's command is gone: like any unknown word, it needs `system`.
+    assert_eq!(sys_cap("relay on 1234"), Some(Cap::System));
+    assert_eq!(sys_cap("relay off"), Some(Cap::System));
     assert_eq!(sys_cap("mic record"), Some(Cap::Mic));
     assert_eq!(sys_cap("sound chime"), Some(Cap::AudioOut));
     assert_eq!(sys_cap("volume up"), Some(Cap::AudioOut));
-    for line in ["home", "status", "get city", "set city Tokyo", "log hi", "time", "wakelock 1", "wifi", "wifi scan", "wifi list", "relay", "running", "installed", "shield", "shield-local", "audio", "  "] {
+    for line in ["home", "status", "get city", "set city Tokyo", "log hi", "time", "wakelock 1", "wifi", "running", "installed", "audio"] {
         assert_eq!(sys_cap(line), None, "{line}");
+    }
+    // A line with no word names no command: like any unknown word, it needs `system`.
+    assert_eq!((sys_cap(""), sys_cap("  "), sys_cap("\t\n")), (Some(Cap::System), Some(Cap::System), Some(Cap::System)));
+    assert_eq!((sys_cap("wifi scan"), sys_cap("  wifi   list ")), (Some(Cap::Location), Some(Cap::Location)));
+    // The public commands: a capability only for the one that always had it.
+    for verb in abi::SYS_COMMANDS {
+        assert_eq!(sys_cap(verb), (*verb == "location").then_some(Cap::Location), "{verb}");
+    }
+    // Deny by default: what is not named needs `system`, a word nobody knows too.
+    for line in ["relay", "relay on", "shield", "shield-local", "cellular", "bluetooth", "auto-internet", "ui-tree", "overlay status", "support-package x", "camera flip", "sudo", "Set x y", "wifi scann"] {
+        assert_eq!(sys_cap(line), Some(Cap::System), "{line}");
     }
 }
 
@@ -487,7 +504,7 @@ fn built_in_manifests_grant_what_the_apps_use() {
     let m = |text: &str| image(text);
     let settings = m(include_str!("../../../apps/open/settings/manifest.txt"));
     assert_eq!(settings.caps, Cap::Net.bit() | Cap::WifiAdmin.bit() | Cap::System.bit() | Cap::AudioOut.bit() | Cap::Bluetooth.bit() | Cap::Biometrics.bit());
-    assert_eq!(settings.shared, ["networks", "relay", "certificates"]);
+    assert_eq!(settings.shared, ["networks", "certificates"]);
     let home = m(include_str!("../../../apps/open/home/manifest.txt"));
     assert_eq!(home.caps, Cap::Net.bit() | Cap::System.bit());
     let agent = m(include_str!("../../../apps/open/agent/manifest.txt"));
@@ -495,10 +512,27 @@ fn built_in_manifests_grant_what_the_apps_use() {
         assert!(agent.has(c), "{:?}", c);
     }
     assert!(!agent.has(Cap::WifiAdmin) && !home.has(Cap::WifiAdmin));
+    let edge = m(include_str!("../../../apps/open/topedge/manifest.txt"));
+    assert!(edge.has(Cap::System) && !edge.has(Cap::WifiAdmin));
+    assert_eq!(path_rule("topedge", &edge, "/data/.wifi-power", true), Err(ENOENT));
     assert!(m(include_str!("../../../apps/open/bitchat/manifest.txt")).has(Cap::Hci));
     assert_eq!(m(include_str!("../../../apps/open/music/manifest.txt")).caps, Cap::Net.bit() | Cap::AudioOut.bit());
     assert_eq!(m(include_str!("../../../apps/open/ladybird/manifest.txt")).caps, Cap::Net.bit() | Cap::AudioOut.bit());
     // Settings reaches its saved networks; Home does not.
     assert_eq!(path_rule("settings", &settings, "/data/networks", true), Ok(()));
     assert_eq!(path_rule("home", &home, "/data/networks", false), Err(ENOENT));
+}
+
+/// "min-api:" is read as the other manifest lines are; an app that names no
+/// level, or not a number, runs on any system (manifest.rs `fits_api_level`).
+#[test]
+fn a_manifest_names_the_lowest_api_level_it_needs() {
+    assert_eq!(sysui::manifest_min_api("caps: net\nmin-api: 2\n"), 2);
+    assert_eq!(sysui::manifest_min_api("min-api:7 # the camera call\ncaps: net\n"), 7);
+    assert_eq!(sysui::manifest_min_api("  min-api : 3\n"), 3);
+    for none in ["", "caps: net\n", "min-api:\n", "min-api: two\n", "# min-api: 9\n", "min-api 4\n", "min-api: -1\n"] {
+        assert_eq!(sysui::manifest_min_api(none), 0, "{none:?}");
+    }
+    // The Sentinel ignores the line: it adds no power.
+    assert_eq!(installed("caps: net\nmin-api: 2\n").caps, installed("caps: net\n").caps);
 }

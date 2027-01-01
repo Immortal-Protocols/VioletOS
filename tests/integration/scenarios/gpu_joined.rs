@@ -191,7 +191,17 @@ struct Service {
 }
 impl Service {
     fn turn(&mut self, badge: u32, m: &Message) -> Option<Message> {
+        // As process.rs `run` does around its receive. The 5 us a wake takes
+        // are kept out of the times these tests compare.
+        #[cfg(fogona_gpu_governor)]
+        {
+            let now = clock::now_ns();
+            Gpu::wake();
+            clock::set_ns(now);
+        }
         let reply = self.turns.turn(&mut self.gpu, badge, m);
+        #[cfg(fogona_gpu_governor)]
+        self.gpu.rest();
         if self.gpu.signals != self.signals {
             self.signals = self.gpu.signals;
             self.badge |= !self.lose_badges;
@@ -1057,6 +1067,7 @@ fn a_closed_game_and_a_new_service_are_at_the_base() {
     // The service dies here, and its successor has read no ceiling yet.
     hw(|h| h.ceiling = [0; 16]);
     p.s.borrow_mut().gpu.governor = gpu_governor::Board::new();
+    Gpu::wake();
     p.s.borrow_mut().gpu.governor_start();
     assert_eq!(steps(), (0, 0));
     p.frames(40, 2);
@@ -1065,6 +1076,25 @@ fn a_closed_game_and_a_new_service_are_at_the_base() {
     p.w.app(p.game.app).close(p.game.fd);
     assert_eq!(p.count(proto::OP_3D_DESTROY_CLIENT), 1);
     assert_eq!(steps(), (0, 0));
+}
+/// The core's clock is closed while the service sleeps with nothing to do, and
+/// never while a draw is out or a game holds a faster step. (That nothing is
+/// read of the GPU meanwhile, the model checks in every test here.)
+#[cfg(fogona_gpu_governor)]
+#[test]
+fn an_idle_gpu_has_its_clock_closed() {
+    let fed = || hw(|h| h.clocks.fed == [1; 2]);
+    let mut p = Phone::new();
+    let thread = p.draw();
+    assert!(fed(), "a draw is out");
+    assert_eq!(p.wait_for(thread).1, 0);
+    p.poke();
+    assert!(!fed(), "nothing left to do");
+    hw(|h| h.work = Some((4_000, 20_000)));
+    p.frames(40, 2);
+    assert_eq!((steps(), fed()), ((2, 2), true));
+    p.w.app(p.game.app).close(p.game.fd);
+    assert_eq!((steps(), fed()), ((0, 0), false));
 }
 /// An error interrupt with no draw out: the clock comes down although the GPU
 /// is idle and well again by the time anyone looks.

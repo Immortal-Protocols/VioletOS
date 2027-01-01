@@ -26,7 +26,7 @@ enum VoiceBuildHistory {
     /// Check before an install side effect. Never infer compiled source from
     /// today's files or manufacture a checkpoint after an arbitrary shell build.
     @discardableResult
-    static func requireTrackedInstall(_ build: PreviewToolBuild?, package: String, bytes: Data,
+    static func requireTrackedInstall(_ build: PreviewToolBuild?, package: String, bytes: Data?, bundleSHA256: String? = nil,
                                       support: URL, history: BuildCardHistory, requiresCheckpoint: Bool = false) throws -> Bool {
         let file = support.standardizedFileURL.appendingPathComponent("project-history/catalog.json")
         guard FileManager.default.fileExists(atPath: file.path) else {
@@ -42,7 +42,7 @@ enum VoiceBuildHistory {
             return false
         }
         guard let build, build.projectID == project.id,
-              build.verified(package: package, bytes: bytes, history: history)
+              build.verified(package: package, bytes: bytes, bundleSHA256: bundleSHA256, history: history)
         else { throw Failure.managedBuildRequired }
         return true
     }
@@ -83,9 +83,13 @@ enum VoiceBuildHistory {
 }
 
 private extension PreviewToolBuild {
-    func verified(package: String, bytes: Data, history: BuildCardHistory) -> Bool {
-        guard matches(package: package, bytes: bytes),
-              let (receipt, _) = history.verifiedReceipt(id: buildID, package: package) else { return false }
+    func verified(package: String, bytes: Data?, bundleSHA256: String? = nil, history: BuildCardHistory) -> Bool {
+        if let bundleSHA256 {
+            guard bytes == nil, self.package == package, bundleSHA256 == artifactSHA256 else { return false }
+        } else {
+            guard matches(package: package, bytes: bytes) else { return false }
+        }
+        guard let (receipt, _) = history.verifiedReceipt(id: buildID, package: package) else { return false }
         return receipt.projectID == projectID && receipt.checkpoint == checkpoint && receipt.artifactSHA256 == artifactSHA256
     }
 }

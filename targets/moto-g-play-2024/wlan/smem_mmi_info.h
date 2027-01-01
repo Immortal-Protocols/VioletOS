@@ -543,11 +543,6 @@ static inline int fg_mmi_parse_chosen_meta(const uint8_t *fdt, struct FgMmiUnitI
     return found_chosen;
 }
 
-static inline int fg_mmi_parse_chosen(const uint8_t *fdt, struct FgMmiUnitInfo *info)
-{
-    return fg_mmi_parse_chosen_meta(fdt, info, NULL);
-}
-
 static inline int fg_smem_lock_tcsr(uintptr_t tcsr_lock3_pa)
 {
     if (tcsr_lock3_pa == 0u)

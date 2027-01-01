@@ -40,6 +40,7 @@ sys.path.insert(0, str(REPO / "image/packages"))
 sys.path.insert(0, str(REPO / "tools"))
 import board as boards  # noqa: E402
 import violet_build_cas as cas  # noqa: E402
+import violet_symbols as symbols
 import violet_toolchain as tc  # noqa: E402
 
 
@@ -59,7 +60,7 @@ ROOT_BYTES = 0x300000
 
 
 def rust_flags(rustc, board, out=None):
-    return [rustc, "--edition=2021", "--target=" + boards.ARCHES[board["arch"]]["rust_target"], "-Cpanic=abort",
+    return [rustc, *symbols.rust_flags(), "--edition=2021", "--target=" + boards.ARCHES[board["arch"]]["rust_target"], "-Cpanic=abort",
             "-Copt-level=s", "-Ccodegen-units=1", "-Ctarget-cpu=" + board["cpu"],
             *cas.rust_remap_flags(REPO, out, sysroot=cas.rust_sysroot(rustc))]
 
@@ -109,7 +110,7 @@ def build(out):
         ld, objcopy = (image._llvm_sibling(cc, n) for n in ("ld.lld", "llvm-objcopy"))
         rustc = find_rustc(boards.ARCHES[ARCH]["rust_target"])
         c_remap = cas.c_remap_flags(REPO, out)
-        common = [cc, *violet_arch.clang_flags(), "-mstrict-align", "-Oz", "-ffreestanding", "-fno-builtin",
+        common = [cc, *symbols.c_flags(), *violet_arch.clang_flags(), "-mstrict-align", "-Oz", "-ffreestanding", "-fno-builtin",
                   "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic",
                   "-ffunction-sections", "-fdata-sections", *c_remap]
         platform_include = REPO / "platform/sel4/include"
@@ -134,7 +135,7 @@ def build(out):
         with ThreadPoolExecutor(len(shim_sources)) as pool:
             def _compile_shim(source):
                 obj = out / ("component-" + source.name + ".o")
-                run(common + incs + defines + ["-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-std=gnu11", "-c", source, "-o", obj])
+                run(violet_arch.service_c(common) + incs + defines + ["-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-std=gnu11", "-c", source, "-o", obj])
                 return obj
             shims = list(pool.map(_compile_shim, shim_sources))
         packages.components(REPO, out, cc, common, incs, rustc, shims, None, None, None, "qemu")
@@ -160,7 +161,7 @@ def build(out):
                           for k in extra_env_vars}
             norm = [str(x).replace(str(out_res), "/violet-out").replace(str(REPO), "/violet") for x in cmd_args]
             k = hashlib.sha256(json.dumps({
-                "tag": tag, "ver": rustc_ver, "cmd": norm, "env": env_hashes,
+                "v": 2, "tag": tag, "ver": rustc_ver, "cmd": norm, "env": env_hashes,
                 "src": cas.sha256_file(src_path),
             }, sort_keys=True).encode()).hexdigest()[:16]
             cdir = cas.cas_dir(REPO, "root64", f"{tag}-{k}")
@@ -168,7 +169,7 @@ def build(out):
             cfile = cdir / out_name
             if meta_p.is_file() and cfile.is_file():
                 meta = json.loads(meta_p.read_text())
-                if cas.verify_closure(meta["deps"], repo_res, out_res) and cas.sha256_file(cfile) == meta["sha256"]:
+                if cas.verify_env(meta["env"], os.environ) and cas.verify_closure(meta["deps"], repo_res, out_res) and cas.sha256_file(cfile) == meta["sha256"]:
                     cas.apfs_clone_file(cfile, out_file)
                     return
             with cas.cas_lock(cdir / ".lock"):
@@ -176,7 +177,9 @@ def build(out):
                 closure = cas.encode_closure(cas.parse_dep_info(dep_file), repo_res, out_res)
                 if closure is not None:
                     cas.apfs_clone_file(out_file, cfile)
-                    meta_p.write_text(json.dumps({"sha256": cas.sha256_file(cfile), "deps": closure}))
+                    # A path's contents are in the key (`env_hashes`); its place may differ.
+                    read = {k: v for k, v in cas.parse_env_deps(dep_file).items() if k not in extra_env_vars}
+                    meta_p.write_text(json.dumps({"sha256": cas.sha256_file(cfile), "deps": closure, "env": read}))
 
         with ThreadPoolExecutor(4) as pool:
             f_verify_c = pool.submit(run, common + ["-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding", "-c",
@@ -230,7 +233,8 @@ def build(out):
         return signed, ["loader-verified.a", "verify-crypto.o", bearssl_objs[1], "strings.o"]
 
     entry = image.symbols(image._llvm_sibling(cc, "llvm-nm"), out / "root.elf")["_start"]
-    kernel_bytes = image.boot_image(out, board, kernel, root.ljust(ROOT_BYTES, b"\0"), entry, image.c_flags(cc, board), run, verify)
+    kernel_bytes = image.boot_image(out, board, kernel, root.ljust(ROOT_BYTES, b"\0"), entry, image.c_flags(cc, board) + symbols.c_flags(), run, verify)
+    symbols.system_image(out, "qemu", ARCH, kernel, "qemu64.bin", loader="entry")
     print("Verified boot: the entry stub checks the kernel and the root task" +
           (" and the /apps image." if bind_apps else "; the /apps image is NOT bound (developer image)."))
 

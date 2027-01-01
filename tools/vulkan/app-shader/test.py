@@ -1,6 +1,6 @@
 """Mac preview using only trusted reference game code, plus input policy tests."""
 from pathlib import Path
-import importlib.util,json,hashlib,subprocess as sp,sys
+import importlib.util,json
 ROOT=Path(__file__).resolve().parents[3];HERE=Path(__file__).resolve().parent
 OUT=ROOT/'build/vulkan-app-shader-tests';OUT.mkdir(parents=True,exist_ok=True)
 spec=importlib.util.spec_from_file_location('app_author_test',HERE.parent/'custom/author.py')

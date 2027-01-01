@@ -1,11 +1,16 @@
 //! The phone's top edge over an application (runtime/open/toplayer.rs, topedge.rs): who may say how it
 //! stands, what of the screen is composed again for a frame of it, and how its pixels lie on the
 //! app's. The liquid itself and its fingers are apps/open/topedge's own tests.
-use crate::open::sysui::{may, Caller};
+use crate::open::sysui::{self, Caller};
 use crate::open::fog::{Fog, Haze};
 use crate::open::motion_draw::{Flat, H, W};
 use crate::open::toplayer::*;
 use crate::world::*;
+
+/// sysui.rs `may`, asked with a command's first two words.
+fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str> {
+    sysui::may(&sysui::Command { verb, arg, third: None, line: verb }, c).map(|_| ())
+}
 
 /// The words that come with a frame, as the edge writes them (apps/open/topedge/src/glass.rs). Eleven of them: nothing stands at the foot.
 fn place(text: &str) -> Option<Place> {
@@ -23,10 +28,11 @@ fn place(text: &str) -> Option<Place> {
 
 #[test]
 fn only_the_edge_says_how_it_stands_and_only_the_phones_own_apps_speak_there() {
-    let edge = Caller { system: true, opener: true, edge: true, ..Caller::default() };
-    let home = Caller { front: true, system: true, opener: true, home: true, ..Caller::default() };
+    // (`power`: it is the top edge the runtime started, and Home runs as Home: who turns the phone off, power.rs `power_command`)
+    let edge = Caller { system: true, opener: true, edge: true, power: true, ..Caller::default() };
+    let home = Caller { front: true, system: true, opener: true, home: true, power: true, ..Caller::default() };
     let app = Caller { front: true, ..Caller::default() };
-    for verb in ["take", "tell", "ground"] {
+    for verb in ["take", "tell", "ground", "calls"] {
         assert_eq!(may("top", Some(verb), &edge), Ok(()), "{verb}");
         assert!(may("top", Some(verb), &home).is_err() && may("top", Some(verb), &app).is_err(), "{verb}");
     }
@@ -36,6 +42,7 @@ fn only_the_edge_says_how_it_stands_and_only_the_phones_own_apps_speak_there() {
         assert!([Caller { locked: true, ..edge }, Caller { covered: true, ..edge }].iter().all(|c| may("power", Some(verb), c).is_err()));
     }
     assert!(may("power", Some("off"), &Caller { system: true, ..Caller::default() }).is_err(), "nobody else who is not in front");
+    assert!(may("power", Some("off"), &Caller { power: false, ..edge }).is_err() && may("power", Some("off"), &app).is_err(), "nor an app in front that is none of them");
     // (the search in what is pulled down there is Home's own, over whatever is in front; not past a lock, nor over a question)
     assert_eq!(may("home", Some("search"), &edge), Ok(()));
     assert!(may("home", None, &edge).is_err() && may("home", Some("search"), &Caller { system: true, ..app }).is_ok());

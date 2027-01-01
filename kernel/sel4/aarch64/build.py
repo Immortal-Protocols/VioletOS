@@ -31,6 +31,7 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from plain_path import plain
 import violet_build_cas as cas
+import violet_symbols as symbols
 import violet_toolchain as tc
 BOARD = ROOT / "platform/sel4/board"
 MANIFEST = HERE / "delta.json"
@@ -67,27 +68,7 @@ def source_errors(manifest, repo=ROOT, script=None):
     main = json.loads(SHARED.read_text())
     if manifest["upstream"] != main["upstream"]:
         errors.append("the AArch64 kernel does not pin the same upstream archive as kernel/sel4/delta.json")
-    for path, digest in manifest["sources"].items():
-        file = repo / path
-        if not file.is_file():
-            errors.append(f"kernel source missing: {path}")
-        elif hashlib.sha256(file.read_bytes()).hexdigest() != digest:
-            errors.append(f"kernel source changed since delta.json was reviewed: {path}")
-    for group in ("changed", "added"):
-        for path, entry in manifest[group].items():
-            origin = entry.get("from")
-            if origin and origin not in manifest["sources"]:
-                errors.append(f"{path}: its origin {origin} is not under sources")
-            if not origin and not entry.get("copy_of"):
-                errors.append(f"{path}: nothing says what it must contain")
-            if not entry.get("why"):
-                errors.append(f"{path}: no reason given")
-    for patch in [p for p in manifest["sources"] if p.endswith(".patch")]:
-        if (repo / patch).is_file():
-            listed = {p for p, e in manifest["changed"].items() if e.get("from") == patch}
-            actual = set(delta.patch_targets((repo / patch).read_text()))
-            if listed != actual:
-                errors.append(f"{patch} touches {sorted(actual)}, delta.json lists {sorted(listed)}")
+    errors += delta.entry_errors(manifest, repo)
     text = Path(script or __file__).read_text()
     try:
         options = delta.build_options(text)
@@ -239,7 +220,7 @@ def _kernel_cas_key(manifest, parent, target, stock, clang_bin, py):
         BOARD / "wifi/table.h", BOARD / "wifi/invoke.h", BOARD / "wifi/power.h",
     ]
     parts = [
-        "kernel64-v1",
+        "kernel64-v1", str(symbols.enabled()),
         target,
         cores(target),
         GIC_FRAMES["VIOLET_GIC_FRAMES"],
@@ -439,7 +420,7 @@ def build(out, target="qemu", stock=None):
             (out / "kernel").mkdir(exist_ok=True)
             subprocess.run([
                 str(cmake_bin or "cmake"), "-GNinja", "-S", src, "-B", kernel, "-DCMAKE_TOOLCHAIN_FILE=" + str(src / "llvm.cmake"),
-                "-DTRIPLE=aarch64-none-elf", "-DPYTHON3=" + str(py), "-DKernelPlatform=ellis",
+                symbols.kernel_flags(src), "-DTRIPLE=aarch64-none-elf", "-DPYTHON3=" + str(py), "-DKernelPlatform=ellis",
                 "-DKernelSel4Arch=aarch64", "-DKernelIsMCS=OFF", "-DKernelPrinting=OFF",
                 "-DKernelDebugBuild=OFF", "-DKernelVerificationBuild=OFF",
                 "-DKernelArmExportVCNTUser=ON", "-DKernelArmExportPTMRUser=OFF",

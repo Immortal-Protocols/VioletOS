@@ -93,6 +93,8 @@ fn trusted_ui_never_paints_into_either_open_runtime_surface() {
     const SPARE: u32 = 0xff12_56ab;
     for layer in [false, true] {
         let mut w = phone();
+        let prefs = w.open_app("settings");
+        assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
         set_passcode(&mut w, "1357");
         w.install("notes", "caps: net\n");
         let app = w.open_app("notes");
@@ -233,6 +235,8 @@ fn the_screen_going_off_locks_in_display() {
 #[test]
 fn an_interrupted_question_is_cancelled_without_recording_a_user_answer() {
     let mut w = phone();
+    let prefs = w.open_app("settings");
+    assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
     w.install("myapp", "caps: net\n");
     let app = w.open_app("myapp");
     w.present(app, RED);
@@ -550,4 +554,17 @@ fn vsync_wait_holds_offscreen_gpu_present_for_foreground_motion_and_wakes_immedi
     // Verify the shipped `device.rs` uses `hold_motion` rather than `ptr == 0`.
     let shipped = include_str!("../../../runtime/open/device.rs");
     assert!(shipped.contains("Wait::Vsync { after, ptr, hold_motion }"), "device.rs must distinguish GPU off-screen VSync via hold_motion");
+}
+
+/// The panel stops driving its pixels only once the screen is black, and drives them again as the
+/// phone wakes; the Moto G Play's Display then stops and starts its scan of memory with it.
+#[test]
+fn the_panel_goes_off_after_the_black_frame_and_on_at_the_wake() {
+    let mut w = phone();
+    display::with(|_, b| b.panel.clear());
+    crate::open::trusted_ui::screen_off();
+    display::with(|_, b| assert_eq!(b.panel, [(false, true)], "off once, on a black screen"));
+    crate::open::trusted_ui::screen_on();
+    w.settle();
+    display::with(|_, b| assert_eq!(b.panel.iter().map(|p| p.0).collect::<Vec<_>>(), [false, true]));
 }

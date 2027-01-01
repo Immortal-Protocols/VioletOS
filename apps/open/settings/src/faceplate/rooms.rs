@@ -445,11 +445,7 @@ impl Rooms {
             Did::Act(act) => self.does(act, st),
             Did::Yes => None,
             Did::Hours(from, to) => {
-                let hours = pages::Night::setting((from, to));
-                for key in ["nightHours", "nightWhen"] {
-                    let _ = violet::sys(&format!("set fp.{key} {hours}"));
-                }
-                Some(Action::App)
+                Some(Action::NightSetting("nightHours", pages::Night::setting((from, to))))
             }
             // (the light shows how warm it is while a finger looks for it, also when it is off; what is kept is said once)
             Did::Slid("nightWarm", level) => {
@@ -457,8 +453,7 @@ impl Rooms {
                 None
             }
             Did::Rests("nightWarm", level) => {
-                let _ = violet::sys(&format!("set fp.nightWarm {}", (level * 100.0).round()));
-                Some(Action::App)
+                Some(Action::NightSetting("nightWarm", ((level * 100.0).round() as u8).to_string()))
             }
             // (how long she thinks is said once, when the finger leaves it)
             Did::Slid(key, level) if places::thinks_at(key, level, st).is_some() => None,
@@ -538,19 +533,7 @@ impl Rooms {
                 look::set(key, to);
                 None
             }
-            Act::Night(on) => {
-                let _ = violet::sys(if on { "set fp.nightLight 1" } else { "set fp.nightLight 0" });
-                Some(Action::App)
-            }
-            Act::NightWhen(when) => {
-                let word = match when {
-                    When::Never => "-".into(),
-                    When::Sun => "sun".into(),
-                    When::Hours => pages::Night::setting(st.night.hours),
-                };
-                let _ = violet::sys(&format!("set fp.nightWhen {word}"));
-                Some(Action::App)
-            }
+            Act::Night(_) | Act::NightPause(_) | Act::NightAdaptive(_) | Act::NightStep(_) | Act::NightWhen(_) => super::night_action(act, st),
             Act::Set("appearance", to) => {
                 look::dress(&to);
                 None
@@ -588,7 +571,7 @@ impl Rooms {
                 None
             }
             Act::AskUnpairAgent => {
-                self.ask("Unpair this Mac?", "Violet stops working until you pair one again.", "Unpair", Action::UnpairAgent);
+                self.ask("Unpair this Mac?", "This removes the Mac connection. You can pair again in Settings.", "Unpair", Action::UnpairAgent);
                 None
             }
             Act::VpnOpen => Some(Action::VpnOpen),
@@ -618,6 +601,10 @@ impl Rooms {
                 self.ask("Forget learned words?", "The names and words the keyboard has picked up from you go.", "Forget", Action::ForgetWords);
                 None
             }
+            Act::AskClearIncident => {
+                self.ask("Clear code?", "The count and technical details go too.", "Clear", Action::ClearIncident);
+                None
+            }
             Act::AskPowerOff => {
                 self.ask("Power off?", "The side key turns it on again.", "Power off", Action::PowerOff);
                 None
@@ -627,9 +614,8 @@ impl Rooms {
             Act::Release(name) => Some(Action::Release(name)),
             Act::ScreenAccess(on) => Some(Action::ScreenAccess(on)),
             Act::Usb(on) => Some(Action::Usb(on)),
-            Act::Relay(on) => Some(Action::Relay(on)),
-            Act::NewCode => Some(Action::NewCode),
             Act::Cellular(on) => Some(Action::Cellular(on)),
+            Act::AutoInternet(on) => Some(Action::AutoInternet(on)),
             Act::Meter(on) => Some(Action::Meter(on)),
             Act::AllDay(on) => Some(Action::AllDay(on)),
             Act::Passcode(what) => Some(Action::Passcode(what)),
@@ -637,6 +623,8 @@ impl Rooms {
             Act::Grant(name, cap, allow) => Some(Action::Consent(name, cap, allow)),
             Act::Retest => Some(Action::NetTest),
             Act::Choose("shieldMode", i) => Some(Action::ShieldMode(i)),
+            Act::Choose("audioInput", i) => Some(Action::Audio(i, st.audio?.output)),
+            Act::Choose("audioOutput", i) => Some(Action::Audio(st.audio?.input, i)),
             Act::Choose("apnPreset", i) => Some(Action::CellularApnPreset(i)),
             Act::Choose("ipFamily", i) => Some(Action::CellularIpFamily(i)),
             // (the form before Studio's alone)

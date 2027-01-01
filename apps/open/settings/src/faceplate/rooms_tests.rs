@@ -30,8 +30,6 @@ pub fn full() -> Status {
         shield_linked: true,
         shield_rules: 3,
         shield_mode: Some(0),
-        relay: "off".into(),
-        code: "3FA94C0B17DE".into(),
         tongues: vec!["en", "de"],
         boards: violet::keyboard::boards::KEYS.into_iter().chain(violet::keyboard::boards::MORE).collect(),
         battery: 62,
@@ -40,6 +38,7 @@ pub fn full() -> Status {
         warm: Some(29),
         drain: Some((10, 2 * 3600)),
         volume: 6,
+        audio: pages::Audio::parse("input=0 output=0 mic=1 speaker=1"),
         brightness: 72,
         clock_set: true,
         // 14:02 in San Francisco on Thursday 24 December 2026
@@ -77,7 +76,7 @@ pub fn full() -> Status {
 }
 /// A phone on which there is nothing, and that says nothing.
 pub fn bare() -> Status {
-    Status { battery: -1, volume: -1, brightness: 100, relay: "unavailable".into(), relay_at: "relay.chariots.sh".into(), powers: Some(Vec::new()), ..Status::default() }
+    Status { battery: -1, volume: -1, brightness: 100, relay_at: "relay.chariots.sh".into(), powers: Some(Vec::new()), ..Status::default() }
 }
 
 /// A reading of the charge a minute; -1: it could not be read then.
@@ -129,7 +128,7 @@ fn at(name: &str, st: &Status) -> Rooms {
     rooms
 }
 /// All of them.
-const EVERY: [&str; 24] = ["root", "keyboard", "languages", "mobile", "display", "night", "home", "sound", "agent", "mac", "model", "apps", "app rounds", "app maps", "may location", "shield", "battery", "battery-details", "storage", "sizes", "about", "time", "developers", "no-bluetooth"];
+const EVERY: [&str; 25] = ["root", "keyboard", "languages", "mobile", "display", "night", "home", "sound", "audio", "agent", "mac", "model", "apps", "app rounds", "app maps", "may location", "shield", "battery", "battery-details", "storage", "sizes", "about", "time", "developers", "no-bluetooth"];
 
 /// Every page, light and dark, with everything there is and with nothing: drawn without a word that runs into another or out of its box
 /// (which is looked at in the pictures it writes).
@@ -158,6 +157,7 @@ pub fn busy() -> Status {
     st.vpn = "routing".into();
     st.battery = 100;
     st.charge = "full".into();
+    st.audio = pages::Audio::parse("input=2 output=2 mic=1 speaker=1 bluetooth=1");
     st.night.on = true;
     st.shield_mode = Some(1);
     st.cell_sim = "pin".into();
@@ -235,7 +235,7 @@ fn the_ends_of_the_night_are_pulled() {
         assert_eq!(touch(&mut rooms, TOUCH_MOVE, x(1320.0) + 4.0 - 3.0 * n as f32, y + n as f32), None);
     }
     // (36 points to the left are two and a half hours)
-    assert!(matches!(touch(&mut rooms, TOUCH_UP, x(1320.0) - 32.0, y + 12.0), Some(Action::App)));
+    assert_eq!(touch(&mut rooms, TOUCH_UP, x(1320.0) - 32.0, y + 12.0), Some(Action::NightSetting("nightHours", "19:30-07:00".into())));
     assert_eq!(rooms.top().leaf.night(), Some((19 * 60 + 30, 7 * 60)));
     // up and down it is the page's
     assert_eq!(touch(&mut rooms, TOUCH_DOWN, x(420.0), y), None);
@@ -1026,6 +1026,83 @@ fn pictures_of_the_keyboards_pages() {
             let mut out = format!("P6 {} {} 255\n", cv.w, cv.h).into_bytes();
             out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
             std::fs::write(format!("{dir}/{name}-{}.ppm", if dark { "dark" } else { "light" }), out).expect("a picture");
+        }
+    }
+    look::wear(look::Settings::default());
+}
+
+#[test]
+fn report_on_system_is_local_details_are_separate_and_clear_asks_first() {
+    let _held = look::hold_worn();
+    calm(false);
+    let details = pages::problem_details(&format!(
+        "kind=app sha={} value=65540 commit={} arch=aarch64 log=PASSWORD", "ab".repeat(32), "cd".repeat(20)));
+    assert_eq!(details.len(), 10);
+    assert!(details.iter().all(|(_, v)| !v.contains("PASSWORD")));
+    assert!(pages::problem_details("kind=app sha=private value=99 commit=secret arch=password").is_empty());
+    assert_eq!(pages::problem_details("previous=1 arch=aarch64"), [("Earlier session", "Code only".into())]);
+    let st = Status { incident: Some("V1-A11".into()), repeats: 2, details, ..full() };
+    let mut rooms = at("about", &st);
+    tap(&mut rooms, &st, |a| *a == Act::Open(Page::Problems));
+    rest(&mut rooms, &st);
+    assert_eq!(rooms.page(), Page::Problems);
+    shot(&still_frame(&rooms, &st), "report");
+    tap(&mut rooms, &st, |a| *a == Act::Open(Page::ProblemDetails));
+    rest(&mut rooms, &st);
+    assert_eq!(rooms.page(), Page::ProblemDetails);
+    shot(&still_frame(&rooms, &st), "report-details");
+    let memory = Status { incident: Some("V1-M01".into()), ..st.clone() };
+    let mut check = at("problems", &memory);
+    tap(&mut check, &memory, |a| *a == Act::Open(Page::Memory));
+    rest(&mut check, &memory);
+    assert_eq!(check.page(), Page::Memory);
+    for yes in [false, true] {
+        let mut rooms = at("problems", &st);
+        assert_eq!(tap(&mut rooms, &st, |a| *a == Act::AskClearIncident), None);
+        rest(&mut rooms, &st);
+        assert_eq!(answer(&mut rooms, &st, yes), yes.then_some(Action::ClearIncident));
+    }
+    look::wear(look::Settings::default());
+}
+
+#[test]
+fn audio_from_sound_keeps_the_other_picker() {
+    let _held = look::hold_worn();
+    for dark in [false, true] {
+        calm(dark);
+        let mut st = full();
+        st.audio = pages::Audio::parse("input=1 output=2 mic=1 speaker=1 bluetooth=1");
+        assert!(st.audio.unwrap().output_note.contains("Bluetooth"));
+        let mut rooms = Rooms::new();
+        for page in [Page::Sound, Page::Audio] {
+            assert_eq!(tap(&mut rooms, &st, |a| *a == Act::Open(page)), Some(Action::App));
+            rest(&mut rooms, &st);
+            assert_eq!(rooms.page(), page);
+        }
+        for (key, i, expected) in [("audioInput", 2, Action::Audio(2, 2)), ("audioOutput", 1, Action::Audio(1, 1))] {
+            assert_eq!(tap(&mut rooms, &st, |a| *a == Act::Choose(key, i)), Some(expected));
+            rest(&mut rooms, &st);
+        }
+    }
+    look::wear(look::Settings::default());
+}
+
+#[test]
+fn night_light_from_display() {
+    let _held = look::hold_worn();
+    for dark in [false, true] {
+        calm(dark);
+        let mut st = full();
+        st.night.on = false;
+        let mut rooms = Rooms::new();
+        for page in [Page::Display, Page::Night] {
+            assert_eq!(tap(&mut rooms, &st, |a| *a == Act::Open(page)), Some(Action::App));
+            rest(&mut rooms, &st);
+            assert_eq!(rooms.page(), page);
+        }
+        for (act, key) in [(Act::Night(true), "nightLight"), (Act::NightPause(true), "nightPause"), (Act::NightAdaptive(true), "nightAdaptive")] {
+            assert_eq!(tap(&mut rooms, &st, |a| *a == act), Some(Action::NightSetting(key, "1".into())));
+            rest(&mut rooms, &st);
         }
     }
     look::wear(look::Settings::default());

@@ -77,7 +77,7 @@ struct Mission: Identifiable, Hashable {
                          "Download a region’s map onto the phone and show it without a network: pan, zoom, and where you are."),
         "A podcast app": ("There is no way to follow a show on Violet.",
                           "Add a show by its feed, see its episodes, download them and listen, with your place kept."),
-        "Phone Internet on Violet": ("Violet goes online only through another phone. Its own modem isn’t used.",
+        "Phone Internet on Violet": ("Violet goes online only over Wi-Fi. Its own modem isn’t used.",
                                      "A modem service that brings up the cellular radio, registers on the network and gives Violet a data connection of its own."),
         "All eight cores": ("Violet’s processor has eight cores, and Violet doesn’t use all of them yet.",
                             "Bring up the other cores in seL4 and the system above it, and schedule work across all eight, with the proofs kept."),
@@ -108,7 +108,7 @@ struct Mission: Identifiable, Hashable {
         Mission(name: "Whatever you want on it", kind: .apps, points: 300, text: "Your own idea. Open an issue, or just build it.", icon: "hammer"),
         Mission(name: "Offline maps", kind: .apps, points: 280, text: "Maps that are kept on the phone and work without a connection.", icon: "map"),
         Mission(name: "A podcast app", kind: .apps, points: 250, text: "Follow shows, download episodes and listen.", icon: "headphones"),
-        Mission(name: "Phone Internet on Violet", kind: .os, points: 800, text: "The modem, so the phone goes online by itself, without a second phone.", icon: "antenna.radiowaves.left.and.right"),
+        Mission(name: "Phone Internet on Violet", kind: .os, points: 800, text: "The modem, so the phone goes online by itself, away from Wi-Fi.", icon: "antenna.radiowaves.left.and.right"),
         Mission(name: "All eight cores", kind: .os, points: 700, text: "The processor has eight cores. Violet should use every one of them.", icon: "cpu"),
         Mission(name: "Bluetooth on Violet", kind: .os, points: 650, text: "For headphones, keyboards and watches.", icon: "wave.3.right"),
         Mission(name: "Violet on more phones", kind: .os, points: 500, text: "Today it runs on one phone. Bring it to the one in your drawer.", icon: "iphone.gen3"),
@@ -120,7 +120,6 @@ struct Mission: Identifiable, Hashable {
         Mission(name: "An agent that builds apps", kind: .os, points: 0, text: "You say what you want; it writes it, builds it and installs it.", icon: "waveform", done: true),
         Mission(name: "The open app store", kind: .apps, points: 0, text: "Apps are public repositories; the store lists them within minutes.", icon: "square.grid.2x2", done: true),
         Mission(name: "Pairing with your Mac", kind: .os, points: 0, text: "One code to scan; from then on encrypted end to end.", icon: "qrcode", done: true),
-        Mission(name: "Internet through the phone you have", kind: .os, points: 0, text: "Reverse tether: Violet goes online through your other phone.", icon: "personalhotspot", done: true),
         Mission(name: "Violet Shield", kind: .security, points: 0, text: "Rules on the phone, and a model on your Mac that watches what apps do.", icon: "shield", done: true),
         Mission(name: "Twelve apps on Home", kind: .apps, points: 0, text: "Music, maps, notes, a browser, a calculator and more.", icon: "square.grid.3x3", done: true),
     ]
@@ -229,9 +228,11 @@ struct MissionsPage: View {
                 filter(nil, "All")
                 ForEach(Mission.Kind.allCases, id: \.self) { k in filter(k, k.rawValue) }
                 Spacer()
-                Text("\(shown.reduce(0) { $0 + $1.points }.formatted()) pt to earn")
-                    .font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
-                    .contentTransition(.numericText())
+                if let points = MissionPage.pointsToEarn(shown.map(\.points)) {
+                    Text("\(points.formatted()) pt to earn")
+                        .font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
+                        .contentTransition(.numericText())
+                }
             }
             .padding(.top, 30).padding(.bottom, 10)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 480), spacing: 20, alignment: .top)], alignment: .leading, spacing: 20) {
@@ -318,9 +319,11 @@ private struct MissionRow: View {
             .accessibilityLabel("Details for \(mission.name)")
             .accessibilityIdentifier("mission.details.\(mission.id)")
             HStack(alignment: .center, spacing: 8) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text("\(mission.points)").font(Violet.display(27)).monospacedDigit().foregroundStyle(Violet.ink)
-                    Text("points").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                if mission.points > 0 {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text("\(mission.points)").font(Violet.display(27)).monospacedDigit().foregroundStyle(Violet.ink)
+                        Text("points").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                    }
                 }
                 Spacer(minLength: 4)
                 Button("Build", action: takeOn)
@@ -571,8 +574,10 @@ private struct MissionChoice: View {
                             Text(mission.name).font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 0)
-                            Text("\(mission.points) pt").font(Violet.text(13).monospacedDigit()).fixedSize()
-                                .foregroundStyle(Violet.inkSoft)
+                            if mission.points > 0 {
+                                Text("\(mission.points) pt").font(Violet.text(13).monospacedDigit()).fixedSize()
+                                    .foregroundStyle(Violet.inkSoft)
+                            }
                         }
                         if !mission.text.isEmpty {
                             Text(mission.text).font(Violet.text(13)).lineSpacing(2).foregroundStyle(Violet.inkSoft)

@@ -100,8 +100,21 @@ mod edge {
     static mut TICKET: Option<u32> = None;
     static mut LANDED: Option<Reply> = None;
 
+    /// A message to Runtime. The Open Runtime's goes out through services.rs;
+    /// the file bridge calls its own endpoint (services/files/process.rs `sys`).
+    #[cfg(not(files_bridge))]
+    #[inline(always)]
+    fn runtime(m: Message) -> Message {
+        super::super::services::call(super::super::services::Service::Runtime, m)
+    }
+    #[cfg(files_bridge)]
+    #[inline(always)]
+    fn runtime(m: Message) -> Message {
+        m.call(super::super::sys::SLOT_RUNTIME)
+    }
+
     fn poll(ticket: u32) -> Message {
-        Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME)
+        runtime(Message::new(POLL, 0, ticket))
     }
     /// What `look` finds once Storage has answered; until then this thread waits, so that Storage runs.
     fn answered(look: impl Fn() -> Message) -> Message {
@@ -168,7 +181,7 @@ mod edge {
             *job_landed() = Some((Reply { status: -22, epoch: 0, value: 0, more: false }, alloc::vec::Vec::new()));
             return true;
         };
-        let p = Message::new(EXECUTE, APPSTORE, VFS).with_arg(n as u32).call(super::super::sys::SLOT_RUNTIME);
+        let p = runtime(Message::new(EXECUTE, APPSTORE, VFS).with_arg(n as u32));
         if p.op == OK {
             *job() = Some(p.value);
         } else {
@@ -183,7 +196,7 @@ mod edge {
             return Some(got);
         }
         let Some(ticket) = *job() else { return Some((Reply { status: super::super::syscall::EIO, epoch: 0, value: 0, more: false }, alloc::vec::Vec::new())) };
-        let p = Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME);
+        let p = runtime(Message::new(POLL, 0, ticket));
         if p.op == BUSY {
             return None;
         }
@@ -214,7 +227,7 @@ mod edge {
     pub fn call_encoded(n: usize, len: &mut usize) -> Reply {
         settle();
         *len = 0;
-        let mut p = Message::new(EXECUTE, APPSTORE, VFS).with_arg(n as u32).call(super::super::sys::SLOT_RUNTIME);
+        let mut p = runtime(Message::new(EXECUTE, APPSTORE, VFS).with_arg(n as u32));
         if p.op == OK {
             let ticket = p.value;
             p = answered(|| poll(ticket));
@@ -247,7 +260,7 @@ mod edge {
             }
             self.0 = 0;
             let n = unsafe { encode_raw(WINDOW, r, path, data) };
-            let p = Message::new(EXECUTE, APPSTORE, VFS).with_arg(n as u32).call(super::super::sys::SLOT_RUNTIME);
+            let p = runtime(Message::new(EXECUTE, APPSTORE, VFS).with_arg(n as u32));
             if p.op == OK {
                 unsafe { TICKET = Some(p.value) };
             } else {
@@ -261,7 +274,7 @@ mod edge {
                 return Some(r);
             }
             let ticket = unsafe { TICKET }?;
-            let p = Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME);
+            let p = runtime(Message::new(POLL, 0, ticket));
             if p.op == BUSY {
                 return None;
             }
@@ -281,7 +294,7 @@ mod edge {
     pub fn app_call(op: u32, first: u32, count: u32) -> Message {
         settle();
         let m = Message::new(op, APPSTORE, first).with_arg(count);
-        let r = m.call(super::super::sys::SLOT_RUNTIME);
+        let r = runtime(m);
         if r.op != OK {
             return r;
         }
@@ -328,7 +341,7 @@ mod edge {
             return false;
         }
         settle();
-        let r = Message::new(GET, APPSTORE, first).with_arg(count).call(super::super::sys::SLOT_RUNTIME);
+        let r = runtime(Message::new(GET, APPSTORE, first).with_arg(count));
         if r.op == OK {
             *read() = Some((r.value, count));
         } else {
@@ -696,5 +709,3 @@ pub use volume::room;
 
 #[cfg(target_os = "none")]
 pub fn wipe_credential_window() { for b in storage_window() { unsafe { core::ptr::write_volatile(b,0) } } }
-#[cfg(all(target_os = "none", not(files_bridge)))]
-pub use volume::credential_call;

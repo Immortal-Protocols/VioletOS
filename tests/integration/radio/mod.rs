@@ -15,8 +15,6 @@ pub mod pmf;
 pub mod sae;
 #[path = "../../../targets/moto-g-pure/eap.rs"]
 pub mod eap;
-#[path = "../../../targets/moto-g-pure/softap.rs"]
-pub mod softap;
 #[path = "../../../targets/moto-g-pure/station.rs"]
 pub mod station;
 #[path = "../../../targets/moto-g-pure/wlan_axi.rs"]

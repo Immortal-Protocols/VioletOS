@@ -220,23 +220,37 @@ impl Picker {
 
     pub(super) fn next_tick(&self) -> Option<Instant> { self.repeat }
 
+    /// `spares`: how much is to be seen of what lies at a place (left, top, width, height) on the tray, whose tone is `tone` (the menus' card may stand over it: `Menu::spares`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(&self, c: &mut Canvas, fonts: &Typography, drop: f32,
-                        ink: Color, field: Color, pressed: Color, muted: Color) {
+                        [ink, field, pressed, muted, tone]: [Color; 5], spares: &dyn Fn([f32; 4]) -> f32) {
+        let paler = |stays: f32| move |all: Color| if stays < 1.0 { crate::mix(tone, all, stays) | 0xFF00_0000 } else { all };
         let top = tray_top() + FROM + drop;
         let label = |c: &mut Canvas, text: &str, x, y, w, h, size, color| {
             let style = fp::Style { size, line: size + 4.0, weight: 400, mono: false, tracking_em: 0.0, uppercase: false };
             fonts.label_mid(c, style, text, x, x + w, top + y + (h - style.line) / 2.0, color);
         };
-        c.round_rect(fp::bounds(8.0, top + 8.0, 272.0, 32.0), 12.0 * fp::SCALE, field);
+        let stays = spares([8.0, top - drop + 8.0, 272.0, 32.0]);
+        let [box_, on, soft] = [field, ink, muted].map(paler(stays));
         let style = fp::t().body;
-        let query = if self.query.is_empty() { "Search emoji".to_owned() } else { fonts.fit(style, &self.query, 224.0) };
-        fonts.label(c, style, &query, 20.0, top + 14.0, if self.query.is_empty() { muted } else { ink });
-        if self.searching {
-            let width = if self.query.is_empty() { 0.0 } else { fonts.width(style, &query) };
-            c.fill(fp::bounds(20.0 + width.min(222.0), top + 14.0, 1.0, style.line), ink);
+        if stays >= 0.004 {
+            c.round_rect(fp::bounds(8.0, top + 8.0, 272.0, 32.0), 12.0 * fp::SCALE, box_);
+            let query = if self.query.is_empty() { "Search emoji".to_owned() } else { fonts.fit(style, &self.query, 224.0) };
+            fonts.label(c, style, &query, 20.0, top + 14.0, if self.query.is_empty() { soft } else { on });
+            if self.searching {
+                let width = if self.query.is_empty() { 0.0 } else { fonts.width(style, &query) };
+                c.fill(fp::bounds(20.0 + width.min(222.0), top + 14.0, 1.0, style.line), on);
+            }
+            if !self.query.is_empty() { label(c, "×", 252.0, 8.0, 28.0, 32.0, 18.0, soft); }
         }
-        if !self.query.is_empty() { label(c, "×", 252.0, 8.0, 28.0, 32.0, 18.0, muted); }
         for (target, x, y, w, h) in self.controls() {
+            let stays = spares([x, top - drop + y, w, h]);
+            if stays < 0.004 {
+                continue;
+            }
+            let [ink, field, pressed, muted] = [ink, field, pressed, muted].map(paler(stays));
+            // (a picture goes by its opacity)
+            let seen = if stays < 1.0 { ink & 0xff_ffff | ((stays * 253.0) as u32).max(1) << 24 } else { ink };
             let down = self.pressed == Some(target);
             let inset = if !self.searching && matches!(target, Target::Letters | Target::Back) { 0.0 } else { 1.0 };
             match target {
@@ -244,13 +258,13 @@ impl Picker {
                 Target::Result(i) => {
                     if down { c.round_rect(fp::bounds(x + 2.0, top + y + 2.0, w - 4.0, h - 4.0), 8.0 * fp::SCALE, pressed); }
                     let size = fp::px(30.0);
-                    emoji::draw(c, self.visible()[i].glyph, fp::px(x + (w - 30.0) / 2.0), fp::px(top + y + 5.0), size, ink);
+                    emoji::draw(c, self.visible()[i].glyph, fp::px(x + (w - 30.0) / 2.0), fp::px(top + y + 5.0), size, seen);
                 }
                 Target::Group(group) => {
                     if group == self.group && self.query.is_empty() {
                         c.round_rect(fp::bounds(x + 2.0, top + y + 4.0, w - 4.0, h - 8.0), 8.0 * fp::SCALE, field);
                     }
-                    label(c, ICONS[group as usize], x, y, w, h, 18.0, ink);
+                    label(c, ICONS[group as usize], x, y, w, h, 18.0, seen);
                 }
                 Target::Back => {
                     c.round_rect(fp::bounds(x + inset, top + y + 1.0, w - 2.0 * inset, h - 2.0), 8.0 * fp::SCALE, if down { pressed } else { field });
@@ -268,11 +282,13 @@ impl Picker {
                 }
             }
         }
-        if self.results.is_empty() { label(c, "No emoji found", 0.0, 46.0, WIDTH, 40.0, 14.0, muted); }
+        // (a line in the middle of the page: as wide as its words)
+        let line = |text: &str, size: f32, y: f32| { let w = fonts.width(fp::Style { size, line: size + 4.0, weight: 400, mono: false, tracking_em: 0.0, uppercase: false }, text); paler(spares([(WIDTH - w) / 2.0, top - drop + y, w, size]))(muted) };
+        if self.results.is_empty() { label(c, "No emoji found", 0.0, 46.0, WIDTH, 40.0, 14.0, line("No emoji found", 14.0, 59.0)); }
         if !self.searching && !self.results.is_empty() {
             let name = if self.query.is_empty() { NAMES[self.group as usize] } else { "Results" };
             let count = format!("{name}  ·  {} / {}", self.page + 1, self.results.len().div_ceil(self.per_page()));
-            label(c, &count, 0.0, 166.0, WIDTH, 10.0, 10.0, muted);
+            label(c, &count, 0.0, 166.0, WIDTH, 10.0, 10.0, line(&count, 10.0, 166.0));
         }
     }
 }

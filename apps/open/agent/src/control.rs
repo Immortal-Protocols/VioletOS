@@ -182,12 +182,20 @@ fn encode_png_bounded(w: u32, h: u32, rgb: &[u8]) -> (u32, u32, Vec<u8>) {
 }
 
 fn screenshot_display(shot: &mut u64, pairing: Option<&str>, connected: impl Fn() -> bool) -> Value {
+    let Some(pairing) = pairing else { return screenshot_error("error revoked") };
+    display_capture(format!("screenshot display paired {pairing}"), shot, connected)
+}
+
+pub(crate) fn phone_capture() -> Value {
+    display_capture("screenshot display phone".into(), &mut 0, || true)
+}
+
+fn display_capture(begin_command: String, shot: &mut u64, connected: impl Fn() -> bool) -> Value {
     const PATH: &str = "/tmp/.agent-display";
     static CAPTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Ok(_capture) = CAPTURE.try_lock() else { return screenshot_error("error display_busy") };
     let _ = std::fs::remove_file(PATH);
-    let Some(pairing) = pairing else { return screenshot_error("error revoked") };
-    let begin_command = format!("screenshot display paired {pairing}");
+
     let mut begin = String::new();
     for _ in 0..10 {
         if !connected() {

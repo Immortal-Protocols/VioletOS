@@ -103,11 +103,18 @@ impl Runtime {
         Ok(path)
     }
     fn new_fd(&mut self, i: usize, f: File) -> i32 {
+        self.install_ref(i, f, 0)
+    }
+    /// syscall.rs `install_ref`: the number is the shipped limits.rs `fd_number`'s.
+    fn install_ref(&mut self, i: usize, f: File, from: usize) -> i32 {
         let fds = &mut self.apps[i].as_mut().unwrap().fds;
-        let n = fds.iter().position(|f| f.is_none()).unwrap_or_else(|| {
+        let n = match super::limits::fd_number(fds, from) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        while fds.len() <= n {
             fds.push(None);
-            fds.len() - 1
-        });
+        }
         fds[n] = Some(f);
         n as i32
     }
@@ -209,6 +216,10 @@ impl Runtime {
         if signal::fault_reset(n) {
             self.apps[i].as_mut().unwrap().thread.faults = 0;
         }
+        // confine.rs, before anything else is asked (syscall.rs `syscall`)
+        if self.apps[i].as_ref().is_some_and(|x| x.confined && !super::confine::permits(n, &a, x.pid)) {
+            return EPERM;
+        }
         match n {
             // open, openat (syscall.rs `open`)
             5 => self.open(i, AT_FDCWD, a[0], a[1]),
@@ -231,13 +242,23 @@ impl Runtime {
                     None => EBADF,
                 }
             }
+            // dup, and fcntl F_DUPFD and F_DUPFD_CLOEXEC (syscall.rs `fcntl`; no other command here)
+            41 | 55 => {
+                let Some(Some(f)) = self.apps[i].as_ref().unwrap().fds.get(a[0] as usize).cloned() else { return EBADF };
+                match (n, a[1]) {
+                    (41, _) => self.install_ref(i, f, 0),
+                    (_, 0 | 1030) if a[2] as usize >= super::limits::FDS => EINVAL,
+                    (_, 0 | 1030) => self.install_ref(i, f, a[2] as usize),
+                    _ => EINVAL,
+                }
+            }
             3 => self.read(i, a[0] as i32, a[1], a[2]),
             4 => self.write(i, a[0] as i32, a[1], a[2]),
             // access, faccessat, stat64, lstat64, fstatat64: seen only if the policy lets it be.
             33 | 334 | 195 | 196 | 327 => {
                 let (dirfd, ptr) = if matches!(n, 334 | 327) { (a[0] as i32, a[1]) } else { (AT_FDCWD, a[0]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return e };
-                if let Err(e) = self.path_allowed(i, &p, false) { return e; }
+                if let Err(e) = self.see(i, &p) { return e; }
                 if p == "/dev/violet/gpu" {
                     return if super::gpu::present() { 0 } else { ENOENT };
                 }
@@ -245,7 +266,7 @@ impl Runtime {
             }
             12 => {
                 let p = match self.at(i, AT_FDCWD, a[0]) { Ok(p) => p, Err(e) => return e };
-                if let Err(e) = self.path_allowed(i, &p, false) { return e; }
+                if let Err(e) = self.see(i, &p) { return e; }
                 match self.fs.stat(&p) {
                     Some(s) if s.mode & super::fs::S_IFMT == super::fs::S_IFDIR => {
                         self.apps[i].as_mut().unwrap().cwd = p;
@@ -259,8 +280,9 @@ impl Runtime {
                 let (dirfd, ptr) = if n == 39 { (AT_FDCWD, a[0]) } else { (a[0] as i32, a[1]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return e };
                 if self.fs.stat(&p).is_none() { if let Some(e) = self.gate_errno(i, &p, AccessMode::Write) { return e; } }
-                let seen = self.fs.stat(&p).is_some() && self.path_allowed(i, &p, false).is_ok();
-                if !seen { if let Err(e) = self.path_allowed(i, &p, true) { return e; } }
+                let seen = self.fs.stat(&p).is_some() && self.see(i, &p).is_ok();
+                if !seen { if let Err(e) = self.change(i, &p) { return e; } }
+                if let Err(e) = self.tmp_grow(i, &p, 0) { return e; }
                 match self.fs.mkdir(&p) { Ok(()) => 0, Err(e) => e }
             }
             40 | 10 | 328 => {
@@ -271,8 +293,13 @@ impl Runtime {
                 };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return e };
                 if let Some(e) = self.gate_errno(i, &p, AccessMode::Write) { return e; }
-                if let Err(e) = self.path_allowed(i, &p, true) { return e; }
-                match self.fs.unlink(&p, dir) { Ok(()) => 0, Err(e) => e }
+                if let Err(e) = self.change(i, &p) { return e; }
+                match self.fs.unlink(&p, dir) {
+                    Ok(()) => {
+                        0
+                    }
+                    Err(e) => e,
+                }
             }
             38 | 329 | 382 => {
                 let (fa, fp, ta, tp) = if n == 38 { (AT_FDCWD, a[0], AT_FDCWD, a[1]) } else { (a[0] as i32, a[1], a[2] as i32, a[3]) };
@@ -284,8 +311,20 @@ impl Runtime {
                 }
                 if let Some(e) = self.gate_errno(i, &from, AccessMode::Write) { return e; }
                 if let Some(e) = self.gate_errno(i, &to, AccessMode::Write) { return e; }
-                if let Err(e) = self.path_allowed(i, &from, true).and(self.path_allowed(i, &to, true)) { return e; }
-                match self.fs.rename(&from, &to) { Ok(()) => 0, Err(e) => e }
+                if let Err(e) = self.change(i, &from).and(self.change(i, &to)) { return e; }
+                if to.starts_with("/tmp/") && !from.starts_with("/tmp/") {
+                    // syscall.rs `tmp_take`
+                    if let Some(s) = self.fs.stat(&from) {
+                        if let Err(e) = self.tmp.moved_in(&self.fs, &self.apps[i].as_ref().unwrap().owner, &from, &to, s.size) { return e; }
+                    }
+                }
+                match self.fs.rename(&from, &to) {
+                    Ok(()) => {
+                        self.tmp.renamed(&from, &to);
+                        0
+                    }
+                    Err(e) => e,
+                }
             }
             // truncate, ftruncate, truncate64, ftruncate64 (syscall.rs 92 | 93 | 193 | 194)
             92 | 93 | 193 | 194 => {
@@ -303,20 +342,15 @@ impl Runtime {
                     // By path: the Shield (guard.rs `gate_change`), then the policy.
                     None => {
                         if let Some(e) = self.gate_errno(i, &path, AccessMode::Write) { return e; }
-                        if let Err(e) = self.path_allowed(i, &path, true) { return e; }
+                        if let Err(e) = self.change(i, &path) { return e; }
                     }
                     // By descriptor: only if it was opened for writing, and the rules are asked again.
                     Some(flags) => {
                         if let Some(e) = self.fd_write_error(i, &path, flags) { return e; }
                     }
                 }
-                match self.fs.writable(&path, false, false, 0) {
-                    Some(data) => {
-                        data.resize(len as usize, 0);
-                        0
-                    }
-                    None => ENOENT,
-                }
+                if self.fs.stat(&path).is_some() { if let Err(e) = self.tmp_grow(i, &path, len) { return e; } }
+                self.fs.resize(&path, len, 0).err().unwrap_or(0)
             }
             // socket: a network socket needs the Net capability, then a slot.
             281 => {
@@ -425,7 +459,7 @@ impl Runtime {
                 }
                 chain.push(p);
             }
-            signal::may_signal(me, pid, &chain)
+            super::channels::signal(me, pid, &chain).is_some()
         };
         let targets: Vec<usize> = if pid > 0 {
             self.index_of(pid as u32).into_iter().collect()
@@ -594,7 +628,7 @@ impl Runtime {
             Gate::Killed => return ESRCH,
             _ => return EACCES,
         }
-        if let Err(e) = self.open_allowed(i, &path, mode == AccessMode::Write) {
+        if let Err(e) = self.see_open(i, &path, mode == AccessMode::Write) {
             let asking = super::policy::device_cap(&path).ok().flatten().is_some_and(|c| trusted_ui::pending(self.apps[i].as_ref().unwrap().pid, c));
             return if asking { EAGAIN } else { e };
         }
@@ -624,6 +658,9 @@ impl Runtime {
             return ENOENT;
         }
         if write || st.is_none() {
+            if st.is_none() {
+                if let Err(e) = self.tmp_grow(i, &path, 0) { return e; }
+            }
             if self.fs.writable(&path, flags & O_CREAT != 0, flags & O_TRUNC != 0, 0).is_none() {
                 return if st.is_none() { ENOENT } else { EACCES };
             }
@@ -663,6 +700,14 @@ impl Runtime {
         if app.space.write(&mut self.k, &mut self.pool, buf.into(), &data) { data.len() as i32 } else { EFAULT }
     }
 
+    /// syscall.rs `tmp_grow` (without its look at the heap, which the tests do not have).
+    fn tmp_grow(&mut self, i: usize, path: &str, end: u64) -> Result<(), i32> {
+        if !path.starts_with("/tmp/") {
+            return Ok(());
+        }
+        self.tmp.grow(&self.fs, &self.apps[i].as_ref().unwrap().owner, path, end)
+    }
+
     fn write(&mut self, i: usize, fd: i32, buf: u32, len: u32) -> i32 {
         let mut data = alloc::vec![0u8; len.min(64 << 10) as usize];
         {
@@ -677,12 +722,9 @@ impl Runtime {
                 if let Some(e) = self.fd_write_error(i, &path, flags) {
                     return e;
                 }
-                let Some(file) = self.fs.writable(&path, false, false, 0) else { return EBADF };
                 let end = pos + data.len();
-                if file.len() < end {
-                    file.resize(end, 0);
-                }
-                file[pos..end].copy_from_slice(&data);
+                if let Err(e) = self.tmp_grow(i, &path, end as u64) { return e; }
+                if let Err(e) = self.fs.write_at(&path, pos as u64, false, &data, 0) { return e; }
                 if let Some(Some(File::Regular { pos, .. })) = self.apps[i].as_mut().unwrap().fds.get_mut(fd as usize) {
                     *pos = end;
                 }
@@ -836,12 +878,30 @@ impl Runtime {
     /// Mirror of `device.rs::system_bytes`: serves binary `twin-apps read` frames
     /// for built-in `/apps/agent` and delegates all text commands to `system`.
     pub fn system_bytes(&mut self, i: usize, line: &str) -> Vec<u8> {
-        let mut words = line.split_whitespace();
-        if words.next() == Some("twin-apps") && words.next() == Some("read") {
+        if self.apps[i].as_ref().is_some_and(|a| a.confined) {
+            return b"error confined\n".to_vec();
+        }
+        // confine.rs `confine`
+        if line.trim() == "confine" {
+            use super::confine::{keeps, Held};
+            let app = self.apps[i].as_mut().unwrap();
+            let what = |f: &File| if matches!(f, File::Device { node, .. } if node == "sys") { Held::Sys } else { Held::Other };
+            let Some(kept) = keeps(app.fds.iter().enumerate().filter_map(|(n, f)| f.as_ref().map(|f| (n, what(f))))) else {
+                return b"error holds more than pipes\n".to_vec();
+            };
+            for (_, f) in app.fds.iter_mut().enumerate().filter(|(n, _)| !kept.contains(n)) {
+                *f = None;
+            }
+            app.confined = true;
+            return b"ok\n".to_vec();
+        }
+        let Some(cmd) = super::sysui::Command::parse(line) else { return super::sysui::NO_WORD.as_bytes().to_vec() };
+        let mut words = cmd.words();
+        if cmd.verb == "twin-apps" && words.next() == Some("read") {
             let image_agent = self.apps[i].as_ref().is_some_and(|a| {
                 !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::INSTALLER
             });
-            if self.sys_refused(i, line).is_some() || !image_agent {
+            if self.sys_refused(i, &cmd).is_err() || !image_agent {
                 return b"ERR\n".to_vec();
             }
             let (Some(name), Some(off_s), Some(len_s), None) = (words.next(), words.next(), words.next(), words.next()) else {
@@ -871,16 +931,19 @@ impl Runtime {
     }
 
     pub fn system(&mut self, i: usize, line: &str) -> String {
+        // device.rs `system`: the line's words, split once.
+        let Some(cmd) = super::sysui::Command::parse(line) else { return String::from(super::sysui::NO_WORD) };
         // The capability each command needs (policy.rs `sys_cap`).
-        if let Some(refused) = self.sys_refused(i, line) {
-            return refused;
-        }
+        let sys = match self.sys_refused(i, &cmd) {
+            Ok(sys) => sys,
+            Err(refused) => return refused,
+        };
         // Who may give it, in front or not, locked or not (sysui.rs `may`).
-        if let Err(refused) = self.ui_may(i, line) {
+        if let Err(refused) = self.ui_may(i, &cmd, sys) {
             return String::from(refused);
         }
-        let mut words = line.split_whitespace();
-        let verb = words.next().unwrap_or("");
+        let mut words = cmd.words();
+        let verb = cmd.verb;
         match verb {
             "home" => {
                 if self.foreground == Some(i) {
@@ -905,7 +968,7 @@ impl Runtime {
                 let runs = (0..super::MAX_APPS).find(|&n| self.apps[n].as_ref().is_some_and(|a| a.path == path));
                 // (`put_here`; no system brings an application of the image anew here)
                 let put_here = |n: usize| self.apps[n].as_ref().is_some_and(|a| self.fs.from_layer(&a.path));
-                if self.path_allowed(i, "/tmp/.app-picture", false).is_err() || runs.is_some_and(|n| !put_here(n)) {
+                if !self.holds_path(i, "/tmp/.app-picture", false) || runs.is_some_and(|n| !put_here(n)) {
                     return String::from("error not allowed\n");
                 }
                 let _ = self.fs.unlink("/tmp/.app-picture", false);
@@ -923,7 +986,7 @@ impl Runtime {
                 let (name, here) = (words.next().unwrap_or(""), super::places::Spot::read(&mut words));
                 let (Some(_), Some(here), None) = (self.home.filter(|&h| h != i), here, words.next()) else { return String::from("error usage: open-here NAME X Y W H CORNER EDGE\n") };
                 let listed = String::from_utf8_lossy(self.fs.contents("/apps/.home").unwrap_or(&[])).lines().any(|l| l.split_once('\t').is_some_and(|(n, _)| n == name));
-                if self.path_allowed(i, "/tmp/.faceplate-open", true).is_err() || !listed && name != "agent" {
+                if !self.holds_path(i, "/tmp/.faceplate-open", true) || !listed && name != "agent" {
                     return String::from("error not allowed\n");
                 }
                 let (path, of) = (alloc::format!("/apps/{name}"), self.apps[i].as_ref().map_or(0, |a| a.pid));
@@ -1014,6 +1077,9 @@ impl Runtime {
                     return String::from("error unavailable\n");
                 }
                 let front = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str());
+                if words.next() == Some("home-ready") {
+                    return String::from(if front == "home" && self.fs.with("/tmp/.home-tiles", |d| !d.is_empty()) == Some(true) { "ok ready\n" } else { "pending\n" });
+                }
                 alloc::format!("ok {}\n", front)
             }
             // device.rs `system` ("ui-tree") + `sys_ui_tree`.
@@ -1109,6 +1175,7 @@ impl Runtime {
                 }
                 out
             }
+            "auto-internet" => self.auto_internet(i, words.next()),
             "passcode" | "usb" | "lock" | "consent" | "notify" | "notifications" => self.ui_sys(i, verb, line),
             // device.rs: "shield-agent" is off unless the Mac link is on;
             // guard.rs `shield_link_sys` (the Sentinel's link is not here).
@@ -1142,6 +1209,7 @@ impl Runtime {
                 out.push('\n');
                 out
             }
+            "api" => alloc::format!("level={}\n", super::abi::API_LEVEL),
             // A command the policy and the trusted UI let through and that
             // this stand-in does not carry out.
             _ => String::from("ok\n"),

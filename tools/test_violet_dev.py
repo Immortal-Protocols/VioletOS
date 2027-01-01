@@ -7,7 +7,6 @@ import io
 import json
 import os
 import plistlib
-import stat
 import struct
 import subprocess
 import sys
@@ -283,7 +282,10 @@ class TestManifestWarningsAndPackaging(unittest.TestCase):
         info = vd.parse_manifest_text(manifest)
         self.assertEqual(info.why, "Shows places, friends\u2019 picks \u00b7 near you.")
         self.assertEqual(vd.build_vmf1_envelope(prog, manifest), build_initfs.envelope(manifest, prog))
-        for bad in ("why:\n", f"why: {'a' * 97}\n", "why: emoji \U0001f680\n"):
+        self.assertEqual(vd.WHY_MAX, build_initfs.WHY)
+        longest = "a" * build_initfs.WHY
+        self.assertEqual(vd.parse_manifest_text("why: " + longest).why, longest)
+        for bad in ("why:\n", "why: " + longest + "a", "why: emoji \U0001f680\n"):
             with self.assertRaises(vd.DevToolError):
                 vd.parse_manifest_text(bad)
 

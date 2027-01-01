@@ -23,6 +23,7 @@ from violet_voice import frames
 from violet_voice.bus import Bus
 from violet_voice.codex_conductor import TURN_FAILURES
 from violet_voice.conductor import VioletConductor
+from violet_voice.phone import VioletPhone
 from violet_voice.host import VoiceServer, intake, startup_failure
 from violet_voice.life_world import WorldLife, WorldStore
 from violet_voice.listener import ListenEvent
@@ -139,6 +140,7 @@ class ConductorCase(unittest.TestCase):
         self.c = c = VioletConductor(FakePhone(), bus, speaker, self.store, client_factory=FakeCodexClient,
                                      life=FakeLife())
         c.bridge, c.assistant, c.phone_control, c.local = _FakeBridge(), assistant, True, local
+        c.phone.inventory = lambda: c.bridge.call("list_apps", {})
         c.start()
         self.addCleanup(c.stop)
         self.codex = c.client
@@ -168,6 +170,66 @@ class ConductorCase(unittest.TestCase):
 
 
 class TurnRouteTests(ConductorCase):
+    def test_find_apps_uses_the_mac_catalog_and_surfaces_unavailability(self):
+        c = self.conductor()
+        for result in ({"ok": True, "topic": "violetos", "apps": [{"repo": "maker/radio"}]},
+                       {"ok": False, "error": "Catalog unavailable"}):
+            c.bridge.call = Mock(return_value=result)
+            self.assertEqual(c._conversation_tool("find_apps", {"query": "radio"})[0], result)
+            c.bridge.call.assert_called_once_with("find_apps", {"query": "radio"}, timeout=45)
+
+    def test_resend_first_offer_is_separate_from_installed_apps(self):
+        c = self.conductor()
+        inventory = {"ok": True, "apps": [], "retryable_offers": [{"name": "aspen", "title": "Aspen"}]}
+        pending = {"ok": True, "installed": False, "reason": "Tap Install on your phone."}
+        c.bridge.call = Mock(side_effect=lambda name, *args, **kw: inventory if name == "list_apps" else pending)
+        c.phone = VioletPhone(c.bridge.call)
+        self.assertEqual(c.handset_action("list_apps", {}, SOL), inventory)
+        for action in ("open_app", "remove_app", "phone_task"):
+            self.assertFalse(c.handset_action(action, {"name": "aspen"}, SOL)["ok"])
+        self.assertFalse(c.handset_action("reinstall_app", {"name": "asp"}, SOL)["ok"])
+        self.assertEqual(c.handset_action("reinstall_app", {"name": "aspen"}, SOL), pending)
+        c.bridge.call.assert_called_with("reinstall_app", {"name": "aspen"}, timeout=120)
+        c.bridge.call.reset_mock()
+        self.assertEqual(c._conversation_tool("reinstall_app", {"name": "aspen"})[0], pending)
+        c.bridge.call.assert_called_once_with("reinstall_app", {"name": "aspen"}, timeout=120)
+
+    def test_typed_handset_dispatch_uses_phone_packages_and_shared_controls(self):
+        c = self.conductor()
+        apps = [{"name": "store", "title": "App Store", "builtIn": True},
+                {"name": "sample", "title": "Sample", "builtIn": False}]
+        c.bridge.call = Mock(return_value={"ok": True, "apps": apps})
+        c.phone.apps = Mock(return_value=[{"packageName": a["name"]} for a in apps])
+        self.assertEqual(c.handset_action("list_apps", {}, SOL)["apps"], apps)
+        c.bridge.call.assert_called_once_with("list_apps", {})
+        c.bridge.call.reset_mock()
+        for action, name in [("open_app", "App Store"), ("remove_app", "sam"),
+                             ("build_app", "sample"), ("emulator_capability", "store")]:
+            self.assertFalse(c.handset_action(action, {"name": name}, SOL)["ok"])
+        c.bridge.call.assert_not_called()
+        for send in (lambda: c.handset_action("reinstall_app", {"name": "sample"}, SOL),
+                     lambda: c._conversation_tool("reinstall_app", {"name": "sample"})[0]):
+            c.bridge.call.reset_mock()
+            self.assertTrue(send()["ok"])
+            c.bridge.call.assert_called_once_with("reinstall_app", {"name": "sample"}, timeout=120)
+        for action, name in [("open_app", "store"), ("remove_app", "sample")]:
+            c.handset_action(action, {"name": name}, SOL)
+            c.bridge.call.assert_called_with(action, {"name": name}, timeout=20)
+        c.start_phone = Mock(return_value=types.SimpleNamespace(id=45, status="failed", result="offline"))
+        self.assertFalse(c.handset_action("phone_task", {"name": "sample", "goal": "read"}, SOL)["ok"])
+        c.start_phone.assert_called_once_with("sample", "read", route=SOL)
+        self.assertIn((c.conversation, 45), c._reported_tasks)
+        c.start_phone.return_value = types.SimpleNamespace(id=46, status="running", result="")
+        with patch("violet_voice.conductor.time") as clock:
+            clock.monotonic.side_effect = [0, 46]
+            self.assertFalse(c.handset_action("phone_task", {"name": "sample", "goal": "read"}, SOL)["ok"])
+        self.assertNotIn((c.conversation, 46), c._reported_tasks)
+        c.phone_control = False
+        c.bridge.call.reset_mock()
+        self.assertFalse(c.handset_action("list_apps", {}, SOL)["ok"])
+        c.bridge.call.assert_not_called()
+
+
     def test_home_named_edit_then_failed_build_status_on_followup(self):
         c = self.conductor()
         c.bridge.call = Mock(side_effect=[

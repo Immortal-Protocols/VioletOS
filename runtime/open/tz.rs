@@ -2,7 +2,75 @@
 //!
 //! Pure `no_std` integer math matching `apps/lib/violet/src/time.rs`: the same cities (`time.city` is a place in `TOWNS`) and the same POSIX DST rules.
 
-include!("../../apps/lib/violet/src/towns.rs");
+// The cities as the runtime needs them: the rule of the time and the place, without the names and the lands (12 KB of them).
+#[path = "../../apps/lib/violet/src/towns.rs"]
+mod towns;
+#[cfg(test)]
+pub use towns::TOWNS;
+#[cfg(not(test))]
+use towns::TOWNS;
+
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut i = 0;
+    while i < a.len() && i < b.len() && a[i] == b[i] {
+        i += 1;
+    }
+    i == a.len() && i == b.len()
+}
+
+/// Every rule once, in the order of the first city that has it, and how many there are.
+const RULES: ([&str; TOWNS.len()], usize) = {
+    let (mut rules, mut n, mut i) = ([""; TOWNS.len()], 0, 0);
+    while i < TOWNS.len() {
+        let mut k = 0;
+        while k < n && !same(rules[k], TOWNS[i].2) {
+            k += 1;
+        }
+        if k == n {
+            rules[n] = TOWNS[i].2;
+            n += 1;
+        }
+        i += 1;
+    }
+    (rules, n)
+};
+static ZONES: [&str; RULES.1] = {
+    let (mut out, mut i) = ([""; RULES.1], 0);
+    while i < out.len() {
+        out[i] = RULES.0[i];
+        i += 1;
+    }
+    out
+};
+/// Of each city: its place in `ZONES`, and tenths of degrees north and east.
+static PLACES: [(u8, i16, i16); TOWNS.len()] = {
+    const fn tenths(degrees: f32) -> i16 {
+        let t = degrees * 10.0;
+        let whole = (if t < 0.0 { t - 0.5 } else { t + 0.5 }) as i16;
+        assert!(whole as f32 / 10.0 == degrees, "towns.rs: one decimal");
+        whole
+    }
+    let (mut out, mut i) = ([(0, 0, 0); TOWNS.len()], 0);
+    while i < out.len() {
+        let mut k = 0;
+        while !same(RULES.0[k], TOWNS[i].2) {
+            k += 1;
+        }
+        out[i] = (k as u8, tenths(TOWNS[i].3), tenths(TOWNS[i].4));
+        i += 1;
+    }
+    out
+};
+
+/// Where a city lies, degrees north and east.
+pub fn place(city: usize) -> Option<(f32, f32)> {
+    PLACES.get(city).map(|&(_, north, east)| (north as f32 / 10.0, east as f32 / 10.0))
+}
+
+fn rule(city: usize) -> &'static str {
+    ZONES[PLACES[city.min(PLACES.len() - 1)].0 as usize]
+}
 
 fn civil(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -153,8 +221,7 @@ fn change_at(c: Change, year: i64) -> i64 {
 
 /// Offset in seconds east of UTC for `city` (`0..TOWNS.len()`) at `utc_secs`.
 pub fn offset_secs(city: usize, utc_secs: i64) -> i64 {
-    let tz = TOWNS[city.min(TOWNS.len() - 1)].2;
-    let Some(z) = parse(tz) else { return 0 };
+    let Some(z) = parse(rule(city)) else { return 0 };
     let Some((dst_offset, start, end)) = z.dst else { return z.offset };
     let (year, _, _) = civil((utc_secs + z.offset).div_euclid(86_400));
     let start_utc = change_at(start, year) - z.offset;
@@ -210,6 +277,10 @@ mod tests {
         for (_, _, tz, ..) in TOWNS {
             assert!(parse(tz).is_some(), "zone failed to parse: {tz}");
         }
+        for (i, &(_, _, tz, north, east)) in TOWNS.iter().enumerate() {
+            assert_eq!((rule(i), place(i)), (tz, Some((north, east))));
+        }
+        assert_eq!((rule(999), place(TOWNS.len())), (TOWNS[TOWNS.len() - 1].2, None));
     }
 
     #[test]

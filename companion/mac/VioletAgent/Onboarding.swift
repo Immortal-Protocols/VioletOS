@@ -77,6 +77,21 @@ struct OnboardingRecord: Codable, Equatable {
         if units.contains(.speechStack) { voice = true }
     }
 
+    /// Before Voice was a setup choice, the installer wrote its success line in this profile.
+    /// The shared model cache alone says nothing about whether this owner asked for speech.
+    func shouldRestoreCheckoutSpeech(profile: URL, repo: URL, env: [String: String]) -> Bool {
+        guard done, path == nil, voice == nil, !localPaused,
+              env["VOICE_ENV"] == nil, env["ROSE_ENV"] == nil else { return false }
+        let log = profile.appendingPathComponent("model-setup.log")
+        guard let text = try? String(contentsOf: log, encoding: .utf8),
+              let last = text.split(whereSeparator: \.isNewline).last,
+              last.hasPrefix("Violet voice environment ready: /"), last.hasSuffix("/build/voice-env")
+        else { return false }
+        // Never run the old checkout's Python. Repair the dependencies in this profile.
+        let hub = SpeechInstalled.hubCache(environment: AgentIsolation.voiceDirectory(profile), env: env)
+        return SpeechInstalled.weightsCached(list: SpeechModelDownloads.listFile(repo: repo), hub: hub, ifListUnreadable: false)
+    }
+
     /// Where setup ends: a new chat with Preview beside it, never the pairing page (the banner leads there).
     static let firstPage = FirstPage.newChat
 
@@ -179,6 +194,12 @@ enum OnboardingLaunch: Equatable {
     static let automation: Set<String> = ["--preview", "--pair", "--show-code", "--say", "--install", "--uninstall",
                                           "--write-app", "--unpair", "--unpair-remote", "--emulator", "--preview-only", "--emulator-ctl",
                                           "--headless", "--backend", "--record-mic", "--ring-frames", "--app-icon"]
+
+    /// Opening live Preview alongside the normal chat still serves the paired handset.
+    /// Other automation modes must never start an install.
+    static func allowsSpeechRecovery(_ arguments: [String]) -> Bool {
+        !arguments.contains { $0 != "--emulator" && automation.contains($0) }
+    }
 
     static func previewOnly(_ arguments: [String]) -> Bool {
         arguments.contains("--preview-only")
@@ -818,7 +839,14 @@ enum LocalWait {
     /// Whether a launch takes the local download up again by itself: chosen at setup, not all here, not paused by
     /// the user, nothing arriving already, and this Mac able to run them.
     static func resumes(record: OnboardingRecord, snapshot: ModelInstallSnapshot, support: LocalSupport, fixture: Bool) -> Bool {
-        guard !fixture, record.done, record.path?.wantsLocal == true, !record.localPaused else { return false }
+        guard !fixture, record.done, !record.localPaused else { return false }
+        // Speech alone works on smaller Macs, including profiles that predate the model choice.
+        if record.path?.wantsLocal != true {
+            guard record.voice == true else { return false }
+            if case .needsAppleSilicon = support { return false }
+            return !resumeUnits(record: record, snapshot: snapshot).isEmpty
+                && snapshot.activeUnit == nil && snapshot.queuedUnits.isEmpty
+        }
         switch support {
         case .needsAppleSilicon, .needsMemory: return false
         // the room asked for is for a first install: what is partly here already took its share, and the installer
@@ -831,7 +859,9 @@ enum LocalWait {
 
     /// What a resume carries on with: only what setup asked for (Voice unticked: Inkling alone), and not here yet.
     static func resumeUnits(record: OnboardingRecord, snapshot: ModelInstallSnapshot) -> Set<ModelInstallUnit> {
-        let wanted: Set<ModelInstallUnit> = record.voice == false ? [.inkling] : Set(ModelInstallUnit.allCases)
+        let wanted: Set<ModelInstallUnit>
+        if record.path?.wantsLocal != true { wanted = record.voice == true ? [.speechStack] : [] }
+        else { wanted = record.voice == false ? [.inkling] : Set(ModelInstallUnit.allCases) }
         return wanted.filter { unit in !unit.modelIDs.allSatisfy { snapshot.byModelID[$0]?.phase.isTerminalReady == true } }
     }
 }

@@ -119,6 +119,10 @@ pub enum Error {
     /// Nothing was written but what any mount writes (the journal's
     /// replay). Mount again fails the same way.
     Integrity,
+    /// The journal is newer than the integrity record allows (seal.rs): an
+    /// older record put back, or a build without integrity committed since.
+    /// Nothing was written. Mount again fails the same way.
+    Newer,
     NoSpace,
     NoInodes,
     Quota,
@@ -252,7 +256,7 @@ const CRC: [u32; 16] = [
     0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
     0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c,
 ];
-pub fn crc32(data: &[u8]) -> u32 {
+pub fn crc32(data: &[u8]) -> u32 { #[cfg(all(test, host_aes))] if let Some(c) = crate::host_crc::crc32(data) { return c; } // one line: package line numbers stay
     let mut c = !0u32;
     for &b in data {
         c ^= b as u32;

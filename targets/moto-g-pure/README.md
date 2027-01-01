@@ -152,7 +152,7 @@ On the physical XT2163DL, slot B image `4be2ac63c17e` with signed Radio `ca18deb
 
 `build/moto-package reboot-bootloader` asks the running VioletOS to restart into fastboot. USB Diagnostics acknowledges the request and asks Power to set the MT6357 RTC fast-boot flag, `RTC_PDN1` bit 13, the bit Motorola's `rtc_mark_fast()` sets. Power unlocks the RTC write interface, commits the bit through `RTC_WRTGR`, waits for `RTC_BBPU` to clear its busy bit, and reads the bit back. The supervisor then flushes storage and issues the usual TOPRGU software reset. If the reset does not happen, Diagnostics clears the flag so a later reboot still starts VioletOS. Register addresses come from Motorola's `include/linux/mfd/mt6357/registers.h` and `drivers/misc/mediatek/rtc/mt6357/`.
 
-`services/usb-diagnostics/host/moto-flash [IMAGE]` writes an image to `boot_b`, selects slot B, reboots and waits for VioletOS to answer over USB. When run from VioletOS it sends `reboot-bootloader`, and from Android on A it runs `adb reboot bootloader`. If the running image cannot request fastboot, it reboots VioletOS repeatedly until slot B runs out of retries and the bootloader falls back to Android A. `--fastboot-only` stops in the bootloader without flashing.
+`services/usb-diagnostics/host/moto-flash [IMAGE]` writes an image to `boot_b`, selects slot B, reboots and waits for VioletOS to answer over USB. When run from VioletOS it sends `reboot-bootloader`, and from Android on A it runs `adb reboot bootloader`. If the running image cannot request fastboot, it reboots VioletOS repeatedly until slot B runs out of retries and the bootloader falls back to Android A. `--fastboot-only` stops in the bootloader without flashing. `reboot-bootloader` needs [USB access](../../services/usb-diagnostics/README.md#usb-access) and an unlocked phone; when the phone refuses it, `moto-flash` says so and stops. Holding Power and Volume Down until the phone restarts into fastboot always works.
 
 **No more Android (November 25, 2026).** `moto-flash --take-userdata` erases Android on the handset: it writes VioletOS's claim (`VioletOS XT2163DL userdata v1`) to the first sector of Android's 23 GiB `userdata` partition and flashes the image to `boot_a` as well as `boot_b`. Storage finds `userdata` in the CRC-checked GPT and uses it only when that claim is there; on the first start it copies the installed apps from the end of `boot_b` (about two minutes, once) and records the move in the second sector. The installed apps then had about 23 GiB instead of 12 MiB. Since `/data` became a filesystem ([Storage](../../services/storage/README.md)), the installed apps keep the first gibibyte of `userdata` (the app store cannot reach beyond 496 MiB of it) and `/data`'s volume is the second, made on the first start with the new image (about 11 s at this driver's speed, once), after which the old `/data` files are moved in from `boot_b`; on a handset that has not given up Android, `/data`'s volume is the unused 464 KiB at the end of the storage volume in `boot_b`. **None of this has run on a handset yet** (the image with it was built, not flashed): the first start on the converted unit is the test. The driver then moved one sector per command, about 100 KiB a second (multi-block runs since November 29, 2026: below), with no TRIM (see [emmc.rs](emmc.rs)); a handset claimed after it has used the small volume keeps `/data` on the small volume (where it was first made is recorded, and moving it to `userdata` is not done), and one whose `/data` is on `userdata` serves nothing, staying locked, on a boot that cannot read the claim, rather than going back to the small volume. Slot A now holds VioletOS too, so a bad image in B falls back to a working VioletOS that answers over USB (`--slot-a` refreshes it). `super` (Android's 5 GiB system), the bootloaders and `nvdata` are untouched; Android comes back only by flashing Motorola's full firmware. Unit ZY22HWZ4M5 was converted: 9 installs moved, 24.7 GB free, VioletOS booted from slot A when selected, and a new install survived a restart.
 
@@ -220,24 +220,36 @@ Every image flashed, all to `boot_b` with `moto-flash` (sparse, saved data kept)
 
 The boot history now tells which loader got how far: the AArch64 loader records 21, 22 and 23 for the 32-bit loader's 1-3 (the supervisor and Storage add 4-6 in both), and a handoff it refuses as 40 + the check that failed (60 + it when the device tree was not in x0), so a 32-bit boot after a failed 64-bit one reports it as `previous_boot_stage`. USB request 0x59 (`moto-debug`: `word_bits`, `entry_el`, `last_fault`, `boot_disk`) says which architecture answered. `make moto64` builds with `targets/moto-g-pure/build64.py --probe-stage N` for the fast-boot-flag probes (1 C entered, 2 handoff checked, 3 history opened, 4 before the kernel). `python3 targets/moto-g-pure/test_boot.py --arch aarch64` (after `make moto` and `make qemu-image`, about 10 s) boots the same loader and supervisor on QEMU's AArch64 kernel with as many cores as the handset image is built for (one by default; QEMU's own image has four, so the script builds a QEMU kernel for the handset's count once, in `build/sel4/qemu-aarch64-1core`), entered at EL2 away from its link address, and checks the entry level, the four supervisor stages, Home on the scanout and Radio's memory IPC through the kernel extension.
 
-### Building an image that fits (December 22, 2026)
+### Building an image that fits
 
-Three limits bound the 64-bit image. Service sizes below are from December 27, 2026 (Rust 1.91.1):
+Run `make moto` with the [stock inputs](../../README.md#handset). The
+64-bit Pure uses a [VLZ1 ramdisk](ramdisk.md) so the base apps, including
+Python, Ladybird, Hypernova and Bitchat, fit below the 16 MiB storage marker.
+The marker applies to the entire Android v2 payload, including the compressed
+kernel, device tree and padding. Keep the ramdisk and Open Runtime together.
 
-| Limit | Default build | With `VIOLET_OPEN_OPT=z` |
+`make moto VIOLET_OPEN_SKIP=bitchat` drops just that app. Bluetooth remains
+in the service catalog and Settings checks for the controller. The independent
+limit on a catalog bank still prevents single-service installs with all 16
+services. See [measurements and verification](ramdisk.md#host-checks).
+
+#### Earlier VGZ1 builds (December 22–29, 2026)
+
+Three limits bounded those images. Service sizes below are from December 29, 2026 (Rust 1.91.1).
+
+| Limit | With `VIOLET_OPEN_OPT=s` | Default build |
 | --- | --- | --- |
-| Open Runtime in memory: 786,432 bytes | 778,240: fits | 638,976: fits |
-| All 16 services in a catalog bank, for installing a single service: 1,507,328 bytes | 1,634,612: over, single installs are refused | 1,496,684: fits |
+| Open Runtime in memory: 786,432 bytes | 888,832: over, the build stops | 741,376: fits |
+| All 16 services in a catalog bank, for installing a single service: 1,507,328 bytes | 1,779,672: over | 1,630,152: over, single installs are refused |
 | Compressed apps image, before the storage marker: 16 MiB | over with every app | the same |
 
-`VIOLET_OPEN_OPT=z` serves the same load more slowly: about a quarter fewer round trips in QEMU (`tools/loop_bench.py`), not measured on the phone. This is the smallest build, without Bluetooth and the apps that do not fit the apps image:
+The Open Runtime is built for size by default. `VIOLET_OPEN_OPT=s` builds it for speed, for comparing; it no longer fits. The default serves the same load with about 2% more instructions (QEMU counting them, `-icount`, under the load of `tools/loop_bench.py`: 277 round trips a second against 282 on December 28). QEMU's ordinary timings make it look slower than that. On a Moto G Pure (December 29, one run each) this branch at 9564b591 did 3,310 round trips a second against 2,600 for main at 2cd7c1f6, both built for size. This is the smallest build, without Bluetooth and the apps that do not fit the apps image:
 
 ```sh
-VIOLET_NO_BLUETOOTH=1 VIOLET_OPEN_OPT=z VIOLET_OPEN_NO_PYTHON=1 VIOLET_OPEN_SKIP=bitchat,hypernova make moto
+VIOLET_NO_BLUETOOTH=1 VIOLET_OPEN_NO_PYTHON=1 VIOLET_OPEN_SKIP=bitchat,hypernova make moto
 ```
 
 - `VIOLET_NO_BLUETOOTH=1` leaves the Bluetooth service out of the catalog. The Supervisor accepts the catalog without it, nobody maps Radio's HCI pages, and the Open Runtime answers its apps that Bluetooth is off. It is refused with `VIOLET_RELEASE=1`.
-- `VIOLET_OPEN_OPT=z` builds the Open Runtime for size instead of speed.
 - `VIOLET_OPEN_NO_PYTHON=1` and `VIOLET_OPEN_SKIP` leave the bundled Python and the named apps out of the apps image ([tools/build_initfs.py](../../tools/build_initfs.py)).
 
 Sizes of that build on December 22, 2026: catalog 1,486,276 bytes of 1,507,328; apps image 14,458,427 bytes compressed; `boot.img` 20,844,032 bytes. It was installed and started on an XT2163DL on December 22, 2026.
@@ -393,29 +405,17 @@ Each VioletOS boot still uses one slot B retry because VioletOS does not mark th
 
 The current build ships [USB Diagnostics](../../services/usb-diagnostics/README.md) as its own signed-update target. Its service guide covers the Mac clients, live package replacement and recovery tests.
 
-## Phone relay access point
+## Wi-Fi profiles from the Mac
 
 `moto-wifi-profile --save` keeps the network name and derived WPA2 key (not the password) in `~/.config/violetos/wifi-profile.json`, readable only by you; `moto-flash` provisions it after every flash, and `moto-wifi-profile --saved` does so after any other reboot. DHCP may take up to 30 s.
 
-Radio also serves open apps' TCP sockets from its event loop (see the [Open Runtime](../../runtime/open/README.md#how-it-works)). A USB join now tries every access point broadcasting the network name, 5 GHz first, and a join of an ordinary network while hosting the relay stops hosting first.
-
-Radio can host a Wi-Fi network for a phone running the [companion relay](../../companion/ios/README.md) and reach the internet over the phone's cellular data. Run `services/usb-diagnostics/host/moto-relay` from the Mac. It provisions a one-boot profile named `VioletRelay-XXXX` (WPA2-PSK) or, with `--open`, `VioletRelayOpen-XXXX`. It writes the SSID, passphrase and SOCKS password to `build/relay-pairing.json`, then asks Radio to host the network. A join request whose network name starts with `VioletRelay` hosts that network instead of joining one.
-
-- **Access point.** [softap.rs](softap.rs) holds the gen4m access-point commands, following Motorola's driver: activate BSS 1 as a P2P-network BSS with own-MAC slot 1, request the channel, set the BSS information in AP mode, send the beacon template, and report the BSS as created.
-- **Joining.** Radio answers probe, authentication and association frames itself, and admits one phone at a time.
-- **WPA2.** [ap_wpa.c](ap_wpa.c) runs the 4-way handshake as the authenticator, using hostap's PTK, MIC and AES-wrap code.
-- **IP.** [client.c](ip/client.c) serves `192.168.77.0/24`. It leases `192.168.77.2` with no router or DNS option, so the phone keeps cellular as its default route. Broadcasts go to the phone as unicast frames.
-- **Relay.** The HTTPS test connects through SOCKS5 to the phone on port 1081, sends the hostname for the phone to resolve, and keeps TLS end to end on VioletOS.
-- **Staying up.** The access point runs from Radio's event loop and outlives individual requests. If the phone leaves or re-associates, Radio drops only the IP state. While the network is up, every `moto-package join-wifi` repeats the HTTPS test.
+Radio also serves open apps' TCP sockets from its event loop (see the [Open Runtime](../../runtime/open/README.md#how-it-works)). A USB join now tries every access point broadcasting the network name, 5 GHz first.
 
 Two supporting changes:
 - **Radio's stack.** Radio now runs on a separate eight-page stack at `0x02600000`, as Storage does, so its package may use the full `0x3e000`-byte image window. Runtime keeps the `0x38000` limit.
-- **Reboot.** The supervisor powers down the connectivity domain before a USB-requested reboot. Without that, a warm reset while hosting made slot B fail until the bootloader fell back to Android.
+- **Reboot.** The supervisor powers down the connectivity domain before a USB-requested reboot. Without that, a warm reset with the connectivity domain on made slot B fail until the bootloader fell back to Android.
 
-On November 22, 2026, the XT2163DL on slot B hosted the network and an iPhone 18 Pro Max (iOS 27.2) joined it. The Mac drove both devices with no hands on either.
-- **Open network.** The phone joined `VioletRelayOpen-9034` and took the `192.168.77.2` lease. VioletOS fetched UUID `4b95ac2c-…` over verified HTTPS. The companion counted one connection, 4,044 bytes down and 454 up, leaving on its cellular interface `pdp_ip0`.
-- **WPA2.** The phone joined `VioletRelay-9FE8`, completed the 4-way handshake and took the lease. VioletOS fetched `415d7130-…`, and ten further requests over the same session all succeeded. Each fresh TCP, SOCKS5, TLS and HTTPS exchange took 0.8–2.7 s, typically 1.1 s, as timed from the Mac including USB polling.
-- **Not yet covered:** throughput through the relay, the phone locked or in the background, and a profile that persists across reboots.
+Phone Internet (an access point on the handset for an iPhone app that relayed its traffic over cellular data) was removed on December 31, 2026; the access-point code (softap.rs, ap_wpa.c) and the moto-relay script went with it.
 
 ### Wi-Fi throughput
 

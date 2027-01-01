@@ -160,6 +160,18 @@ pub enum Pressure {
     Critical,
 }
 
+/// Whether the app at the front of the stack counts as in front
+/// (`Facts::front`): not while the screen is off. Nobody is looking at it
+/// then, so it is an app that left the screen at that moment (the caller
+/// stamps `left_ns` then): its grace period, then cached, then frozen like
+/// any other, unless it has a reason to run (audio, the agent, an upload) or
+/// holds a wake lock. Before, it ran for as long as the screen stayed off,
+/// its timers and redraws keeping the CPU awake all night. It is in front
+/// again, and thawed on the same pass, the moment the screen comes on.
+pub fn in_front(foreground: bool, asleep: bool) -> bool {
+    foreground && !asleep
+}
+
 pub fn next_state(f: &Facts, now: u64, p: Pressure) -> State {
     if f.front {
         return State::Foreground;
@@ -651,4 +663,10 @@ mod tests {
         m.retire_top(10);
         assert!(!m.give(95) && !m.is_free(99) && m.is_free(89));
     }
+}
+
+/// Home startup is the one existing background Agent launch point. Trial
+/// text mode needs the same service without pairing or consulting auth state.
+pub fn start_agent(requested: bool, paired: bool, standalone_trial: bool, already_running: bool) -> bool {
+    requested && (paired || standalone_trial) && !already_running
 }

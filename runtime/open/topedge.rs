@@ -413,9 +413,8 @@ impl Runtime {
     }
 
     /// `top …` (sysui.rs `may` says who may give which).
-    pub fn top_command(&mut self, i: usize, line: &str) -> String {
-        let mut words = line.split_whitespace();
-        words.next();
+    pub fn top_command(&mut self, i: usize, cmd: &super::super::sysui::Command, _: &super::super::sysui::Permit) -> String {
+        let (line, mut words) = (cmd.line, cmd.words());
         let pid = self.apps[i].as_ref().map_or(0, |a| a.pid);
         let rest = |verb: &str| line.trim_start().strip_prefix("top").map_or("", str::trim_start).strip_prefix(verb).unwrap_or("").trim();
         match words.next() {
@@ -428,6 +427,11 @@ impl Runtime {
                 let mut at = || words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
                 let (x, y) = (at(), at());
                 String::from(self.top_gives(x, y))
+            }
+            // Talk was touched there: she is to hear, and is started if she does not run.
+            Some("calls") => {
+                self.agent_behind();
+                String::from("ok\n")
             }
             // Home: there is room at its foot for what may sit there, or there is not.
             Some("foot") if self.home == Some(i) => {

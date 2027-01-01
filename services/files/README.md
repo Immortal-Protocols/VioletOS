@@ -30,7 +30,7 @@ Everything else under `/data` is an app's, and stays on the volume. The bridge a
 - **fsync** commits what Storage holds. Storage counts its commits; the bridge only remembers whether anything was sent since the last one, and a bridge that started again after a fault assumes something was. So fsync cannot answer 0 for a write that no commit covers.
 - **Commit in the background**: a change that no fsync follows is committed by a pass of the write-back within about 64 passes, as the system's own files are.
 
-With no data volume (an emulator without a disk) or one that could not be read, nothing is passed on: all of `/data` is in memory here and nothing is kept, as before.
+With no data volume (an emulator without a disk) or one that could not be read, nothing is passed on: all of `/data` is in memory here and nothing is kept, as before. When Storage fails later, requests about the apps' files are answered `EIO` until the restart: the files are on the volume, so they are not said to be missing.
 
 ## Each app's view
 
@@ -52,6 +52,7 @@ A fault in the bridge (a panic is `udf`) restarts it alone: the supervisor start
 | `FSYNC`, `ANSWER` | An app's `fsync`, `fdatasync` or `sync`: its answer now, or an id to ask about each pass. |
 | `STAT`, `READ`, `CREATE`, `WRITE`, `REPLACE`, `RESIZE`, `MKDIR`, `UNLINK`, `RENAME`, `LIST` | The system calls' work on a file or folder under `/data` (fileops.rs), for the app named. At most 56 KiB of data a request; the Open Runtime sends larger reads and writes in pieces. |
 | `OPEN`, `HREAD`, `HWRITE`, `HRESIZE`, `HSTAT`, `HCLOSE` | An app's open file by Storage's handle. `OPEN` answers "held here" for a system name, which the requests by path serve. |
+| `STATFS` | What the app may still store (`statfs` and `fstatfs` of anything under `/data`): Storage's count of its quota and of the volume above the system's reserve. Zeros with no data volume. |
 | `HSEND`, `HTAKE` | One piece of a read or write by handle that neither the bridge nor the Open Runtime waits for; one at a time. |
 | `STORED` | Whether Storage holds exactly these bytes for one of the runtime's own small files (the Shield's saved mode). |
 | `RELAY` | One of the Open Runtime's remaining requests to Storage's filesystem server, copied through: `UNLOCK` (the volume key at boot), `DISK_INFO`, `STATFS` (how large the volume is and how much of it is free, for Settings › Storage), `APPS_SEAL` and `APPS_CHECK` (the app store's tag), with no path and no app named. Anything else is `EINVAL`. |

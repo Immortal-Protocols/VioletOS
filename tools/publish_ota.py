@@ -51,8 +51,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "image/packages"))
 sys.path.insert(0, str(ROOT / "tools"))
 
+import daily_release  # noqa: E402
 import ota_bundle  # noqa: E402
 import ota_feed  # noqa: E402
+import pure_initfs  # noqa: E402
 import r2_guard  # noqa: E402
 import sign  # noqa: E402
 
@@ -160,11 +162,12 @@ def _git_reason(stderr: str, keep: int = 3) -> str:
 
 
 _COMMIT_FILE = b"etc/violet-commit\0"
+_RELEASE_FILE = b"etc/violet-release\0"
 
 
-def _cpio_commit(archive: bytes) -> str | None:
-    """The contents of etc/violet-commit in a newc cpio archive (the initfs), if it is a commit."""
-    at = archive.find(_COMMIT_FILE)
+def _cpio_field(archive: bytes, name: bytes) -> str | None:
+    """A source stamp in the newc cpio archive (the initfs)."""
+    at = archive.find(name)
     while at >= 0:
         head = at - 110
         if head >= 0 and archive[head:head + 6] == b"070701":
@@ -172,35 +175,48 @@ def _cpio_commit(archive: bytes) -> str | None:
                 size = int(archive[head + 54:head + 62], 16)
             except ValueError:
                 size = 0
-            start = at + len(_COMMIT_FILE)
+            start = at + len(name)
             start += -(start - head) % 4
             text = archive[start:start + size].strip()
+            if name == _RELEASE_FILE:
+                return text.decode("ascii", errors="replace")
             if re.fullmatch(rb"[0-9a-f]{40}", text):
                 return text.decode()
-        at = archive.find(_COMMIT_FILE, at + 1)
+        at = archive.find(name, at + 1)
     return None
 
 
-def image_commit(image: bytes) -> str | None:
-    """The source commit a built image embeds, or None.
+def _image_field(image: bytes, name: bytes) -> str | None:
+    """A source stamp a built image embeds, or None.
 
     tools/build_initfs.py writes it to etc/violet-commit in the initfs (system
-    v17 and later). A handset image carries the initfs as "VGZ1", the gzip
-    length, then the gzip of the cpio archive; other images carry the archive
-    as it is.
+    v17 and later). A handset carries a compressed VGZ1 or VLZ1 ramdisk.
+    Other images carry the archive as it is.
     """
-    found = _cpio_commit(image)
+    archive = pure_initfs.archive_from_image(image)
+    if archive is not None:
+        return _cpio_field(archive, name)
+    found = _cpio_field(image, name)
     at = image.find(b"VGZ1")
     while found is None and at >= 0:
         if image[at + 8:at + 10] == b"\x1f\x8b" and len(image) >= at + 8:
             length = int.from_bytes(image[at + 4:at + 8], "little")
             if at + 8 + length <= len(image):
                 try:
-                    found = _cpio_commit(zlib.decompress(image[at + 8:at + 8 + length], 31))
+                    found = _cpio_field(zlib.decompress(image[at + 8:at + 8 + length], 31), name)
                 except zlib.error:
                     pass
         at = image.find(b"VGZ1", at + 1)
     return found
+
+
+def image_commit(image: bytes) -> str | None:
+    return _image_field(image, _COMMIT_FILE)
+
+
+def check_source(image: bytes, pin: str | None) -> None:
+    stamp = _image_field(image, _RELEASE_FILE)
+    daily_release.verify_artifact(pin, stamp, image_commit(image) if pin else None)
 
 
 def read_image_commit(path: Path) -> str | None:
@@ -571,6 +587,12 @@ def main(argv: list[str] | None = None, git=None, version_git=None) -> int:
     if args.channel != "test" and ota_bundle.TEST_MARK in image_path.read_bytes():
         raise SystemExit(f"Refusing a test image (VIOLET_TEST_USB_PROMPTS) on --channel {args.channel}: {image_path}")
 
+    if args.publish and args.channel != "test" and os.environ.get("VIOLET_GAMES_PUBLIC_KEY"):
+        raise SystemExit("VIOLET_GAMES_PUBLIC_KEY is for rehearsals: a published release trusts the committed games key")
+    pin = daily_release.check(ROOT, publishing=args.publish and args.channel != "test")
+    if args.channel != "test" or pin:
+        check_source(image_path.read_bytes(), pin)
+
     # Catch stale same-version or downgrade artifacts before packaging or uploading.
     if version_git is not None or git is None:
         check_stale_release_version(
@@ -581,8 +603,6 @@ def main(argv: list[str] | None = None, git=None, version_git=None) -> int:
             image_path,
             allow_existing_version=args.allow_existing_version,
         )
-    if args.publish and args.channel != "test" and os.environ.get("VIOLET_GAMES_PUBLIC_KEY"):
-        raise SystemExit("VIOLET_GAMES_PUBLIC_KEY is for rehearsals: a published release trusts the committed games key")
     games = check_games_key(args.board, args.channel, image_path, keys_path)
 
     out_dir = (args.out_dir or (build_dir / f"ota-{args.channel}")).resolve()
@@ -619,6 +639,10 @@ def main(argv: list[str] | None = None, git=None, version_git=None) -> int:
             "Build and run with VIOLET_RELEASE=1 VIOLET_SIGNING_KEY=... (or pass --allow-dev-key for test/rc)."
         )
 
+    if pin:
+        # Check the payload that was actually packaged before promoting it.
+        check_source(bundle_bytes[ota_bundle.SECTOR:ota_bundle.SECTOR + image_len], pin)
+
     # 3. Build and cryptographically verify feed.json
     feed = ota_feed.build_feed(bundle_bytes, bundle_url, board=args.board)
     feed_path.write_text(json.dumps(feed, indent=2) + "\n")
@@ -652,6 +676,7 @@ def main(argv: list[str] | None = None, git=None, version_git=None) -> int:
         "bundle_url": bundle_url,
         "feed_url": feed_url,
         "backend": backend,
+        **({"release_source": pin} if pin else {}),
         "published": False,
     }
 

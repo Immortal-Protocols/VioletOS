@@ -97,12 +97,12 @@ fn everything_is_found_by_the_words_it_had_before() {
     let st = Status { frozen: vec!["Rounds".into()], vpn: "routing".into(), meter_allowed: Some(true), ..full() };
     let mut lost = Vec::new();
     for (was, is) in [
-        ("connections", "Mobile data"), ("cellular", "Mobile data"), ("wireguard", "VPN"), ("phone link", "Your iPhone\u{2019}s internet"), ("phone link", WATCHES),
-        ("phone internet", "Your iPhone\u{2019}s internet"), ("pairing code", "Your iPhone\u{2019}s internet"), ("applications", "Apps"),
+        ("connections", "Mobile data"), ("cellular", "Mobile data"), ("wireguard", "VPN"), ("phone link", WATCHES),
+        ("applications", "Apps"),
         ("dark appearance", "Dark"), ("theme", "Dark"), ("touch signals", "Vibration"), ("sound and touch", "Sound"),
         ("gap between tiles everywhere", "Spacing in apps"), ("layout", "Tiles or a list"), ("search bar", "Search field"),
         ("privacy", MAY_USE), ("app permissions", MAY_USE), ("position", MAY_USE), ("violet shield", WATCHES), ("strict", BREAKS), ("agent", "Violet"),
-        ("screen access", "See the screen"), ("summon", "Hold the side key"), ("power key", "Hold the side key"), ("agent's button", "Violet\u{2019}s key"), ("model", "Model"), ("who answers", "Model"), ("how long she thinks", THINKING),
+        ("screen access", "See the screen"), ("summon", "Use the side button"), ("power key", "Use the side button"), ("agent's button", "Violet\u{2019}s key"), ("model", "Model"), ("who answers", "Model"), ("how long she thinks", THINKING),
         ("update", "Software update"), ("power", "Power off"), ("reboot", "Restart"), ("device", "System"), ("about", "System"), ("version", "Software update"),
         ("round trip", "Test the connection"), ("meter", "Stop at 100 MB a day"), ("carrier", "Mobile data"), ("ip version", "IP version"), ("access point", "Access point"),
         ("usb access", "A computer may use this phone"), ("time zone", "Date and time"), ("turn off", "Passcode"), ("fingerprint", "Fingers"), ("kernel", "For developers"), ("temperature", "For developers"),
@@ -136,7 +136,8 @@ fn a_search_brings_the_control_itself() {
     // the same on the pages that hold a device of their own
     let code = row("passcode");
     assert_eq!((code.end, code.act), (End::Switch(true), Some(Act::Passcode("off"))));
-    assert_eq!(row("your iphone").act, Some(Act::GotoIn(Section::Wifi, "Your iPhone\u{2019}s internet".into())));
+    // Phone Internet is gone: nothing is the iPhone's internet any more.
+    assert!(found("iphone", &st).is_empty());
     // a choice goes by what it is about
     let layout = row("tiles or");
     assert_eq!((layout.act, layout.line.as_str()), (Some(Act::Goto(Page::Home, "home".into())), "Home screen"));
@@ -153,13 +154,14 @@ fn a_phone_shows_what_it_has() {
     let (all, few) = (first_page(&full()), first_page(&bare()));
     let missing: Vec<&str> = all.iter().filter(|n| !few.contains(n)).map(String::as_str).collect();
     assert_eq!(missing, ["Mobile data", "Storage"]);
-    for name in missing.into_iter().chain(["Fingers", "VPN", "Your iPhone\u{2019}s internet", "A computer may use this phone", WATCHES, "Violet Shield", "Unpair this Mac", MAY_USE]) {
+    for name in missing.into_iter().chain(["Fingers", "VPN", "A computer may use this phone", WATCHES, "Violet Shield", "Unpair this Mac", MAY_USE]) {
         assert!(names(name, &full()).iter().any(|n| n == name), "{name} is found where it is");
         assert!(!names(name, &bare()).iter().any(|n| n == name), "{name} is not found where it is not");
     }
-    // a phone whose system has no driver for its Bluetooth says so there, and leads to the page that says it
-    let st = Status { bt_missing: true, ..full() };
-    let row = groups(&st).into_iter().flat_map(|g| g.1).find(|r| r.name == "Bluetooth").unwrap();
+    // The phone's driver decides whether the panel opens, even without Bitchat.
+    let bluetooth = |st: &Status| groups(st).into_iter().flat_map(|g| g.1).find(|r| r.name == "Bluetooth").unwrap();
+    assert_eq!(bluetooth(&bare()).act, Some(Act::System(Section::Bluetooth)));
+    let row = bluetooth(&Status { bt_missing: true, ..full() });
     assert_eq!((row.line.as_str(), row.act), ("Not built yet", Some(Act::Open(Page::NoBluetooth))));
     look::wear(look::Settings::default());
 }
@@ -276,12 +278,12 @@ fn a_page_is_rows() {
     studio(false);
     let st = full();
     let on = |p: Page| words(&page(p, &st, &Seen::default()));
-    assert_eq!(on(Page::Agent), ["Your Mac: Paired", "[She may]", "See the screen", "Listen through the microphone", "Look through the camera", "Install apps when they are ready", "Speak replies to Mac messages", "[Call her]", "Hold the side key", "Swipe in from the right edge", "Model: GPT-6.2 Sol"]);
-    assert_eq!((heading(Page::Mac, &st, &Seen::default()).as_str(), on(Page::Mac)), ("Your Mac", vec!["Pair another Mac".to_string(), "Unpair this Mac".into()]));
+    assert_eq!(on(Page::Agent), ["Your Mac: Paired", "[Brain]", "Model: GPT-6.2 Sol", "[Talk to Violet]", "Use the side button", "Swipe in from the right edge", "[Permissions]", "See the screen", "Use the microphone", "Use the camera", "[Apps and replies]", "Install apps when ready", "Speak replies to Mac messages"]);
+    assert_eq!((heading(Page::Mac, &st, &Seen::default()).as_str(), on(Page::Mac)), ("Your Mac", vec!["Unpair this Mac".to_string()]));
     assert_eq!(on(Page::Model), ["Violet", "GPT-6.2 Sol", "GPT-6.1 Terra", "Thinking"]);
     assert_eq!(on(Page::Cellular), ["Mobile data", "[Connected]", "Violet Mobile", "Test the connection", CALLS]);
     assert_eq!(on(Page::Display), ["Brightness", "Night light", "Reduce motion", "[Text size]"]);
-    assert_eq!(on(Page::Night), ["Night light", "Warmth", "[When]"]);
+    assert_eq!(on(Page::Night), ["Night light", "Pause", "Warmth", "[When]", "Adaptive", super::super::ADAPTIVE_NOTE]);
     assert_eq!(on(Page::Time), ["18:02, Thursday 24 December", "24-hour time", "City: San Francisco"]);
     // (off, a carrier is nothing one is connected with)
     let off = Status { cell_enabled: false, ..full() };
@@ -357,6 +359,42 @@ fn the_keyboard_and_its_languages_have_their_pages() {
     // and a search finds them, by what they are called in English too
     for (asked, first) in [("keyboard", "Keyboard"), ("languages", "Languages"), ("german", "Deutsch"), ("french", "Français"), ("qwertz", "Deutsch")] {
         assert!(names(asked, &st).iter().any(|n| n == first), "{asked}: {:?}", names(asked, &st));
+    }
+    look::wear(look::Settings::default());
+}
+
+#[test]
+fn phone_account_and_mac_pairing_are_independent() {
+    let _held = look::hold_worn();
+    studio(false);
+    for phone in [false, true] {
+        for mac in [false, true] {
+            for local in [false, true] {
+                let st = Status { phone_available: true, phone_signed_in: phone,
+                    phone_selected: local, agent_paired: mac, mac_name: "Mac Studio".into(), ..full() };
+                let screen = agent(&st);
+                assert!(screen.iter().any(|piece| matches!(piece, Piece::Choice { key: "agentVoice", words, chosen: 0, acts }
+                    if words == &["Bryony", "Zoey", "Spencer", "Easton"] && acts.len() == 4)));
+                let lines = words(&screen);
+                let has = |s: &str| lines.iter().any(|line| line == s);
+                assert_eq!(has("ChatGPT: Signed in"), phone);
+                assert_eq!(has("(Sign in with ChatGPT)"), !phone);
+                assert_eq!(has("Mac Studio: Paired"), mac);
+                assert_eq!(has("(Pair a Mac)"), !mac);
+                assert_eq!(has("[Brain]"), mac || phone);
+                assert!(has("See the screen"));
+                let route = screen.iter().find_map(|p| match p {
+                    Piece::Choice { key: "violetRoute", chosen, acts, .. } => {
+                        assert_eq!(acts, &[Act::AgentAt("phone"), Act::AgentAt("mac")]);
+                        Some(*chosen)
+                    }
+                    _ => None,
+                });
+                assert_eq!(route, (phone && mac).then_some(usize::from(!local)));
+                let manage = words(&page(Page::Mac, &st, &Seen::default()));
+                assert_eq!(manage, [if mac { "Unpair this Mac" } else { "Pair a Mac" }]);
+            }
+        }
     }
     look::wear(look::Settings::default());
 }

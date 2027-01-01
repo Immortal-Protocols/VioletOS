@@ -8,11 +8,9 @@ use super::sys::{self, PAGE};
 use super::vma::Va;
 use super::{request, Runtime, Wait, MAX_APPS};
 use crate::protocol::*;
-use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
 #[path = "topedge.rs"]
 pub mod topedge;
@@ -31,112 +29,10 @@ pub const BUFFER_BYTES: usize = (STRIDE * HEIGHT + 0xffff) & !0xffff;
 /// turn with the other apps' calls, and its buffer cannot exhaust the heap.
 pub const RW_SLICE: u32 = 1 << 20;
 
-pub enum Kind {
-    File { path: String },
-    /// An open regular file after its last name was removed. Descriptions
-    /// share the same contents but retain their access modes and positions.
-    Detached { shm: Rc<super::memory::Shm>, stat: super::fs::Stat },
-    Dir { path: String, entries: Vec<(String, bool)>, pos: usize },
-    Screen,
-    /// 48 kHz s16 PCM to the Audio service; `pending` holds a partial frame,
-    /// `at` the stream's place in the ring, where its next frame is mixed in
-    /// (pcmmix.rs; None until it first writes).
-    Audio {
-        channels: u32,
-        pending: Vec<u8>,
-        at: Option<u32>,
-        #[cfg(target_arch = "aarch64")]
-        media: bool,
-        #[cfg(target_arch = "aarch64")]
-        interrupted: u32,
-    },
-    /// Frames from the Camera service; `seen` is the last frame returned.
-    Camera { seen: u32 },
-    /// The microphone stream (16 kHz s16 mono); `seen` counts samples read.
-    /// `revoked`: mic capability was revoked while open (capture already stopped).
-    Mic { seen: u32, revoked: bool },
-    /// The Bluetooth controller's HCI (hci.rs): one H4 packet per read or
-    /// write; `client` is this app's place in the multiplexer (hcimux.rs).
-    Hci { client: u8 },
-    /// The system's Bluetooth host (btlink.rs): command lines in, event lines out.
-    Bluetooth { client: u8 },
-    /// One framed packet descriptor owned by the image WireGuard service.
-    Vpn { owner: u32, claim: u32 },
-    UsbSerial(super::usb_serial::Port),
-    Events,
-    Sys { pending: Vec<u8> },
-    /// Biometrics control & status (/dev/violet/bio; Sentinel `biometrics` cap).
-    Bio { pending: Vec<u8> },
-    Log,
-    Null,
-    Random,
-    /// Interest: (fd, events, data). `reported` holds, for edge-triggered
-    /// entries (EPOLLET), the readiness last reported, so only changes wake.
-    Epoll { interest: Vec<(i32, u32, u64)>, reported: Vec<(i32, u32)> },
-    EventFd { count: u64 },
-    /// Anonymous memory-backed file (`memfd_create`) with Linux seal flags:
-    /// a shared memory object of the process manager's (memory.rs `Shm`),
-    /// which MAP_SHARED maps into every process that holds it.
-    MemFd { shm: Rc<super::memory::Shm>, seals: Rc<RefCell<u32>> },
-    /// Linux `drm/msm` GPU render node (`/dev/dri/renderD128`, `/dev/violet/gpu`).
-    Gpu(Rc<RefCell<super::gpu::GpuClient>>),
-    Pipe { buffer: Rc<RefCell<VecDeque<u8>>>, write: bool, peer_open: Rc<RefCell<u32>> },
-    /// A TCP socket: its slot once connect (or a network listen) was called,
-    /// the peer, the address it is bound to, whether it is AF_INET6, and, for
-    /// a listener or a loopback connection, its loopback.rs side (sockets.rs).
-    Tcp { slot: Option<usize>, peer: (u32, u16), local: (u32, u16), v6: bool, lo: Option<super::loopback::Lo> },
-    /// A UDP socket: DNS questions to the runtime's resolver are answered here;
-    /// anything else goes through a Radio slot, opened on first use. `replies`
-    /// holds datagrams (source, payload) ready to read; `allowed` the
-    /// destinations the Shield has passed; `local` the address it is bound to
-    /// (loopback datagrams to that port come here).
-    Udp { peer: Option<(u32, u16)>, replies: VecDeque<((u32, u16), Vec<u8>)>, slot: Option<usize>, allowed: Vec<(u32, u16)>, local: (u32, u16), v6: bool },
-}
+// (Stored is named on AArch64 only.)
+#[allow(unused_imports)]
+pub use super::file::{FdQueue, Kind, OpenFile, Stored};
 
-/// Ancillary FD queue for AF_UNIX `SCM_RIGHTS` passing (`tx`, `rx`).
-pub type FdQueue = Rc<RefCell<VecDeque<Vec<Rc<RefCell<OpenFile>>>>>>;
-
-impl Kind {
-    /// The path of a file descriptor's file, for the log.
-    pub fn clone_path(&self) -> Option<alloc::string::String> {
-        match self {
-            Kind::File { path } => Some(path.clone()),
-            _ => None,
-        }
-    }
-}
-
-pub struct OpenFile {
-    pub kind: Kind,
-    pub offset: u64,
-    pub flags: u32,
-    /// SO_RCVTIMEO in nanoseconds; 0 waits forever.
-    pub recv_timeout: u64,
-    /// `(tx, rx)` ancillary FD queues for AF_UNIX stream socketpairs.
-    pub unix_fds: Option<(FdQueue, FdQueue)>,
-    /// A `Kind::File` under /data that Storage holds open for this
-    /// description (AArch64: the file bridge's OPEN): reads, writes and
-    /// sizes go by the handle, so the description is the file itself, not
-    /// whatever its path names now. The path is kept for the policy.
-    pub stored: Option<Stored>,
-}
-/// Storage's handle of an open file; closed when the description goes.
-pub struct Stored(pub u64);
-impl Drop for Stored {
-    fn drop(&mut self) {
-        #[cfg(target_arch = "aarch64")]
-        super::data::hclose(self.0);
-    }
-}
-impl OpenFile {
-    pub fn new(kind: Kind, flags: u32) -> Self {
-        Self { kind, offset: 0, flags, recv_timeout: 0, unix_fds: None, stored: None }
-    }
-    /// Storage's handle, if the file is one it holds open.
-    pub fn handle(&self) -> Option<u64> {
-        self.stored.as_ref().map(|s| s.0)
-    }
-}
 impl Drop for OpenFile {
     fn drop(&mut self) {
         if let Kind::Pipe { write: true, peer_open, .. } = &self.kind {
@@ -398,7 +294,7 @@ fn lip_call(value: u32, x: f32, under: bool, now: bool) -> Option<f32> {
     m.arg = x.to_bits();
     m.data[0] = under as u8;
     m.data[1] = now as u8;
-    let r = m.call(sys::SLOT_DISPLAY);
+    let r = super::services::call(super::services::Service::Display, m);
     super::trusted_ui::note_word(r.value);
     (r.op == OK).then(|| f32::from_bits(r.arg))
 }
@@ -458,14 +354,6 @@ pub mod camera {
     pub fn want(on: bool) {
         unsafe { PAGE.write_volatile(on as u32) }
     }
-    pub fn facing() -> u32 {
-        get(1)
-    }
-    pub fn flip() -> u32 {
-        let next = if get(1) == 0 { 1 } else { 0 };
-        unsafe { PAGE.add(1).write_volatile(next) };
-        next
-    }
     /// An app has the camera on (the band's CAM).
     pub fn wanted() -> bool {
         get(0) != 0
@@ -524,6 +412,8 @@ pub mod camera {
 
 /// Shared state/command pages for the isolated Fingerprint service (ID 30).
 pub mod fp {
+    use super::super::trusted_ui;
+    use crate::protocol::{FINGER_CANCEL, FINGER_CLEAR, FINGER_ENROL, FINGER_REMOVE};
     use alloc::string::String;
     use core::sync::atomic::{fence, AtomicU32, Ordering};
 
@@ -537,8 +427,9 @@ pub mod fp {
         unsafe { STATE_PAGE.add(i).read_volatile() }
     }
 
+    /// The Moto G Pure has no sensor: a constant there, so none of this is in its image.
     pub fn present(mapped: bool) -> bool {
-        mapped && get(0) == MAGIC
+        !cfg!(moto_board) && mapped && get(0) == MAGIC
     }
 
     pub fn touch_seq() -> u32 {
@@ -638,22 +529,32 @@ pub mod fp {
         ]);
         s.push_str(" err=");
         super::super::appstore::push_hex(&mut s, get(23));
+        // (what Display says of the last change that needed the passcode)
+        s.push_str(" ask=");
+        s.push_str(trusted_ui::finger_answer());
+        super::push_kv_u(&mut s, " unlock=", trusted_ui::finger_opens() as u64);
         s.push('\n');
         s
     }
 
-    pub fn command(line: &str) -> String {
+    /// A line of /dev/violet/bio. Which fingers there are changes only by Display, after the
+    /// passcode, and only for the app in front (`front`): its pad comes up over that one.
+    pub fn command(line: &str, front: bool) -> String {
+        if cfg!(moto_board) {
+            return String::new(); // (nobody can have it open: `present`)
+        }
+        let change = |op, id| String::from(if front { trusted_ui::finger(op, id) } else { "error not in front\n" });
         let mut w = line.split_whitespace();
         match (w.next(), w.next()) {
             (Some("status"), None) => status_line(),
             (Some("wakeup"), None) => { send_cmd(1, 0); String::from("ok\n") }
-            (Some("enrol"), Some("start")) => { send_cmd(2, 0); String::from("ok\n") }
-            (Some("enrol"), Some("cancel")) => { send_cmd(3, 0); String::from("ok\n") }
+            (Some("enrol"), Some("start")) => change(FINGER_ENROL, 0),
+            (Some("enrol"), Some("cancel")) => { send_cmd(FINGER_CANCEL, 0); String::from("ok\n") }
             (Some("identify"), Some("start")) => { send_cmd(4, 0); String::from("ok\n") }
             (Some("identify"), Some("stop")) => { send_cmd(5, 0); String::from("ok\n") }
-            (Some("delete"), Some("all")) => { send_cmd(7, 0); String::from("ok\n") }
+            (Some("delete"), Some("all")) => change(FINGER_CLEAR, 0),
             (Some("delete"), Some(id_s)) => match id_s.parse::<u32>() {
-                Ok(id) if id != 0 => { send_cmd(6, id); String::from("ok\n") }
+                Ok(id) if id != 0 => change(FINGER_REMOVE, id),
                 _ => String::from("error invalid id\n"),
             },
             (Some("sleep"), None) => { send_cmd(8, 0); String::from("ok\n") }
@@ -672,7 +573,7 @@ pub mod fp {
         unsafe {
             // Stop any app-initiated enrollment when covered by system UI or sleeping.
             if (covered || asleep) && !COVERED_CANCELED && get(1) == 4 {
-                send_cmd(3, 0); // CMD_ENROL_CANCEL
+                send_cmd(FINGER_CANCEL, 0);
             }
             COVERED_CANCELED = covered || asleep;
 
@@ -936,15 +837,36 @@ impl Runtime {
             }
             Err(e) => crate::log!("could not start Home: {}", e),
         }
-        // A paired voice agent starts behind Home, so it hears the user without
-        // being opened first (its state is /data/agent; "peer" once paired).
+        // Use the existing background service for either configured backend.
+        // No authentication/account files are read by Runtime. An explicitly
+        // suppressed startup (recovery/resume) and an existing Agent stay put.
         let paired = agent && self.agent_paired();
-        if paired && self.fs.stat(super::appstore::INSTALLER).is_some() {
-            match self.launch(super::appstore::INSTALLER, &[], None) {
-                Ok(_) => crate::log!("started the agent in the background"),
-                Err(e) => crate::log!("could not start the agent: {}", e),
+        let standalone = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
+        let running = (0..MAX_APPS).any(|n| self.started_from(n, super::appstore::INSTALLER));
+        if super::lifecycle::start_agent(agent, paired, standalone, running) {
+            // Only the first handset boot or an unfinished setup goes straight to Agent.
+            let setup = standalone && cfg!(any(moto_board, fogona_board)) && !paired
+                && self.fs.stat("/data/agent.openai-session").is_none()
+                && (self.fs.stat("/data/agent").is_none()
+                    || self.fs.with("/data/agent.setup", |d| d == b"pending").unwrap_or(false));
+            if self.agent_behind() && setup {
+                if let Some(i) = (0..MAX_APPS).find(|&n| self.started_from(n, super::appstore::INSTALLER)) {
+                    self.set_foreground(Some(i));
+                }
             }
         }
+    }
+    /// The agent runs, behind whatever is in front: it is started if it did not. False: it cannot be.
+    pub fn agent_behind(&mut self) -> bool {
+        const AGENT: &str = super::appstore::INSTALLER;
+        if self.apps.iter().flatten().any(|a| a.path == AGENT) || self.fs.stat(AGENT).is_none() {
+            return true;
+        }
+        let started = self.launch(AGENT, &[], None);
+        if let Err(e) = &started {
+            crate::log!("could not start the agent: {}", e);
+        }
+        started.is_ok()
     }
     /// Show the Home app when nothing else is in front (or the list without one).
     pub fn show_home(&mut self) {
@@ -1564,7 +1486,7 @@ impl Runtime {
             self.frames.focus_at = Some(sys::now_ns());
         }
         if let Some(app) = self.apps[i].as_mut() {
-            if app.events.len() < 256 {
+            if app.events.len() < super::limits::EVENTS {
                 app.events.push_back(e);
             }
         }
@@ -2085,10 +2007,24 @@ impl Runtime {
                 let r = self.read_now(i, *fd, *buf, *len);
                 (r != super::syscall::EAGAIN).then_some(r)
             }
-            Wait::RecvFrom { fd, buf, len, name, name_len } => {
-                let r = self.recv_from(i, *fd, *buf, *len, *name, *name_len);
+            Wait::RecvFrom { fd, buf, len, name, name_len, flags } => {
+                let r = self.recv_from(i, *fd, *buf, *len, *name, *name_len, *flags);
                 (r != super::syscall::EAGAIN).then_some(r)
             }
+            Wait::PacketVectors { fd, carrier, vectors, count, send } => {
+                if self.matching_carrier(i, *fd, carrier).is_none() { return Some(super::syscall::EBADF); }
+                match self.packet_vectors_call(i, *fd, *vectors, *count, *send, true) {
+                    super::syscall::Outcome::Done(r) if r != super::syscall::EAGAIN => Some(r),
+                    _ => None,
+                }
+            },
+            Wait::PacketMessage { fd, carrier, msg, flags, send } => {
+                if self.matching_carrier(i, *fd, carrier).is_none() { return Some(super::syscall::EBADF); }
+                match self.message_call(i, *fd, *msg, *flags | 0x40, *send) {
+                    super::syscall::Outcome::Done(r) if r != super::syscall::EAGAIN => Some(r),
+                    _ => None,
+                }
+            },
             Wait::RecvMsg { fd, msg, flags } => match self.message_call(i, *fd, *msg, *flags | 0x40, false) {
                 super::syscall::Outcome::Done(r) if r != super::syscall::EAGAIN => Some(r),
                 _ => None,
@@ -2182,6 +2118,7 @@ impl Runtime {
             Kind::Vpn { owner, claim } => {
                 if app.pid == *owner && self.vpn_service(i) { super::net::vpn_poll(*owner, *claim) } else { 0x18 }
             },
+            Kind::Seqpacket(end) => end.poll(),
             Kind::Udp { replies, slot, .. } => 4 | (!replies.is_empty() || slot.is_some_and(|s| self.net.rx_ready(s) > 0)) as u32,
             // A listener or a loopback connection (sockets.rs): a listener is
             // readable when a connection waits here or in Radio.
@@ -2292,6 +2229,10 @@ impl Runtime {
 
     /// Read without blocking; EAGAIN when nothing is available yet.
     pub fn read_now(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> i32 {
+        if self.is_packet(i, fd) {
+            if len == 0 { return 0; }
+            return self.packet_plain(i, fd, buf, len, false, 0).map_or_else(|e| e, |r| r.value as i32);
+        }
         use super::syscall::*;
         let f = match self.apps[i].as_ref().unwrap().fds.get(fd as usize) {
             Some(Some(f)) => f.clone(),
@@ -2318,7 +2259,7 @@ impl Runtime {
             },
             Kind::File { path } => {
                 let who = self.who(i, path);
-                let Some(c) = self.fs.read_at_as(&who, path, offset, len.min(RW_SLICE) as usize) else { return EIO };
+                let Some(c) = self.fs.read_at_as(&who, super::paths::Seen::held(path), offset, len.min(RW_SLICE) as usize) else { return EIO };
                 c
             }
             Kind::MemFd { shm, .. } | Kind::Detached { shm, .. } => shm.read(offset, len.min(RW_SLICE) as usize),
@@ -2568,7 +2509,7 @@ impl Runtime {
     fn picture_of(&mut self, i: usize, name: &str) -> String {
         let path = super::appstore::app_path(name);
         let runs = (0..MAX_APPS).find(|&n| self.started_from(n, &path));
-        if self.path_allowed(i, PICTURE, false).is_err() || runs.is_some_and(|n| !self.put_here(n)) {
+        if !self.holds_path(i, PICTURE, false) || runs.is_some_and(|n| !self.put_here(n)) {
             return String::from("error not allowed\n");
         }
         let _ = self.fs.unlink(PICTURE, false);
@@ -2612,9 +2553,19 @@ impl Runtime {
     /// Handle a `/dev/violet/sys` line, returning raw bytes (used for binary
     /// `twin-apps read` chunks while delegating all text commands to `system`).
     pub(super) fn system_bytes(&mut self, i: usize, line: &str) -> Vec<u8> {
-        let mut words = line.split_whitespace();
-        if words.next() == Some("twin-apps") && words.next() == Some("read") {
-            if self.sys_refused(i, line).is_some() || !self.is_image_installer(i) {
+        // A process that gave up its powers asks nothing more; one that wants to needs none.
+        if self.apps[i].as_ref().is_some_and(|a| a.confined) {
+            return b"error confined\n".to_vec();
+        }
+        if line.trim() == "confine" {
+            return if self.confine(i) { b"ok\n".to_vec() } else { b"error holds more than pipes\n".to_vec() };
+        }
+        // The line's words, split once for the one answer given here (sysui.rs `Command`); `system` splits the line it is handed the same way.
+        let Some(cmd) = super::sysui::Command::parse(line) else { return super::sysui::NO_WORD.as_bytes().to_vec() };
+        let mut words = cmd.words();
+        if cmd.verb == "twin-apps" && words.next() == Some("read") {
+            // (a gap: this one answer is not asked of `ui_may`, as every `twin-apps` in `system` is; the capability and the image's installer are all it asks)
+            if self.sys_refused(i, &cmd).is_err() || !self.is_image_installer(i) {
                 return b"ERR\n".to_vec();
             }
             let (Some(name), Some(off_s), Some(len_s), None) = (words.next(), words.next(), words.next(), words.next()) else {
@@ -2649,16 +2600,20 @@ impl Runtime {
 
     /// A command written to /dev/violet/sys. Answers are read back from it.
     pub fn system(&mut self, i: usize, line: &str) -> String {
+        // The line's words, split here and nowhere after: the rules and the arms below read the same ones (sysui.rs `Command`).
+        let Some(cmd) = super::sysui::Command::parse(line) else { return String::from(super::sysui::NO_WORD) };
         // The capability each command needs (policy.rs `sys_cap`).
-        if let Some(refused) = self.sys_refused(i, line) {
-            return refused;
-        }
+        let sys = match self.sys_refused(i, &cmd) {
+            Ok(sys) => sys,
+            Err(refused) => return refused,
+        };
         // Who may give it, in front or not, locked or not (trusted_ui.rs, sysui.rs `may`).
-        if let Err(refused) = self.ui_may(i, line) {
-            return String::from(refused);
-        }
-        let mut words = line.split_whitespace();
-        match words.next() {
+        let permit = match self.ui_may(i, &cmd, sys) {
+            Ok(permit) => permit,
+            Err(refused) => return String::from(refused),
+        };
+        let mut words = cmd.words();
+        match Some(cmd.verb) {
             // Back to the Home app (or, without one, the classic launcher).
             Some("home") => {
                 // set_foreground: the app leaving hears FOCUS_LOST and its grace counts from now.
@@ -2705,7 +2660,7 @@ impl Runtime {
             // The list of every program in /apps.
             // "power off" and "power reboot" (power.rs); plain "power" is Power's state
             // (powerctl.rs, below).
-            Some("power") if matches!(line.split_whitespace().nth(1), Some("off" | "reboot")) => self.power_command(i, &mut words),
+            Some("power") if matches!(cmd.arg, Some("off" | "reboot")) => self.power_command(i, &mut words, &permit),
             Some("location") if words.next().is_none() && self.foreground == Some(i) && self.focused && !super::trusted_ui::covers() => self.location.read(i, sys::now_ns()),
             Some("location") => String::from("unavailable\n"),
             // What the phone is (Settings › About › Device).
@@ -2729,17 +2684,13 @@ impl Runtime {
                     (" open=", super::hci::is_open() as u64),
                     (" host=", ready as u64),
                     (" bonds=", bonds as u64),
-                    // (whether this board's Radio drives a controller at all: off is not the same as not there)
-                    (" here=", cfg!(any(moto_board, fogona_board)) as u64),
+                    // An off controller is present. A bring-up image can omit the service.
+                    (" here=", cfg!(all(any(moto_board, fogona_board), not(no_bluetooth))) as u64),
                 ]);
                 s.push('\n');
                 s
             }
-            // Phone Internet (runtime/open/wifi.rs).
-            Some("relay") => {
-                let admin = self.holds(i, Cap::WifiAdmin);
-                self.wifi.relay(admin, &mut words)
-            }
+            Some("auto-internet") => self.auto_internet(i, words.next()),
             #[cfg(fogona_board)]
             Some("meter") => {
                 let verb = words.next();
@@ -2764,6 +2715,8 @@ impl Runtime {
             }
             // Bring an app to the front, starting it if it is not running.
             Some("open") => match words.next() {
+                Some("/apps/violet-auth") if option_env!("VIOLET_CHATGPT_TRIAL") == Some("1")
+                    && !self.store.trusted_auth_browser() => String::from("error sign-in browser unavailable\n"),
                 Some(path) => {
                     // (a paired update that has put its app back in front has opened it already)
                     if self.apps[i].as_ref().is_some_and(|a| self.shell.replacement_open.as_ref()
@@ -2788,7 +2741,7 @@ impl Runtime {
                     return String::from("error usage: open-here NAME X Y W H CORNER EDGE\n");
                 };
                 let path = super::appstore::app_path(name);
-                if self.path_allowed(i, HOME_OPENS, true).is_err() || path != super::places::VIOLET && !self.titles().iter().any(|(n, _)| n == name) {
+                if !self.holds_path(i, HOME_OPENS, true) || path != super::places::VIOLET && !self.titles().iter().any(|(n, _)| n == name) {
                     return String::from("error not allowed\n");
                 }
                 let asks = super::places::Asks { pid: self.apps[i].as_ref().map_or(0, |a| a.pid), front: true, here: Some(here), ..Default::default() };
@@ -2821,7 +2774,13 @@ impl Runtime {
                 }
                 // (`front before`: what one came from, so that the agent can step aside to it when a person wants it
                 // looked at; the picture itself is the paired agent's look at the glass: `screenshot display paired`)
-                let front = if words.next() == Some("before") {
+                let mode = words.next();
+                // Home publishes its tiles after presenting the first frame.
+                if mode == Some("home-ready") {
+                    let home = self.foreground.and_then(|f| self.apps[f].as_ref()).is_some_and(|a| a.name == "home");
+                    return String::from(if home && self.fs.with(HOME_TILES, |d| !d.is_empty()) == Some(true) { "ok ready\n" } else { "pending\n" });
+                }
+                let front = if mode == Some("before") {
                     let was = self.shell.before.and_then(|(n, pid)| self.apps[n].as_ref().filter(|a| a.pid == pid && Some(n) != self.foreground));
                     match was {
                         Some(a) => a.name.as_str(),
@@ -2835,7 +2794,7 @@ impl Runtime {
                 out.push('\n');
                 return out;
             }
-            Some("app-api") => return self.app_api_command(i, words),
+            Some("app-api") => return self.app_api_command(i, words, &permit),
             // Semantic UI Tree (`violet.ui_tree.v1`): aggregates live foreground/lock/compositor
             // state with `/tmp/.ui-tree-<app>.json` (or `/tmp/.home-tiles` fallback for Home).
             Some("ui-tree") => {
@@ -2845,6 +2804,49 @@ impl Runtime {
                 return self.sys_ui_tree();
             }
             // Explicit screen-share control: revoke immediately or query active share.
+            Some("python-fault") => {
+                let valid = words.next().filter(|_| words.next().is_none()).is_some_and(|line| {
+                    self.apps[i].as_mut().is_some_and(|a| a.diagnostic.traceback(line))
+                });
+                String::from(if valid { "ok\n" } else { "error\n" })
+            }
+            Some("incident") => {
+                use super::sysui::incident::FILE;
+                match (words.next(), words.next()) {
+                    (Some("clear"), None) => {
+                        if !matches!(self.fs.unlink(FILE, false), Ok(()) | Err(super::syscall::ENOENT)) {
+                            return String::from("error storage\n");
+                        }
+                        self.incidents.clear();
+                        String::from("ok\n")
+                    }
+                    (Some("details"), None) => {
+                        let mut s = String::new();
+                        if self.incidents.previous {
+                            return String::from("previous=1\n");
+                        }
+                        if let Some(location) = self.incidents.location {
+                            let kind = if self.incidents.service.is_some() { "vpk" }
+                                else if self.incidents.last == Some(super::sysui::Incident::Python) { "python" }
+                                else { "app" };
+                            s = alloc::format!("kind={} sha={} value={} ", kind, super::overlay::encode_hex(&location.digest), location.value);
+                        }
+                        if let Some(id) = self.incidents.service {
+                            push_kv_u(&mut s, " service=", u64::from(id));
+                            s.push(' ');
+                        }
+                        if let Some(commit) = self.fs.contents("/etc/violet-commit")
+                            .and_then(|b| core::str::from_utf8(b).ok()).map(str::trim)
+                            .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+                            s.push_str("commit=");
+                            s.push_str(commit);
+                        }
+                        s.push_str(if cfg!(target_arch = "aarch64") { " arch=aarch64\n" } else { " arch=aarch32\n" });
+                        s
+                    }
+                    _ => String::from("error\n"),
+                }
+            }
             Some("agent-unpair") => {
                 self.app_api.cancel_current();
                 self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("settings{}:unpair", sys::now_ns()));
@@ -2897,6 +2899,14 @@ impl Runtime {
                 } else if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
                     String::from("error the open apps are not on screen\n")
                 } else {
+                    if words.clone().next() == Some("phone") {
+                        words.next();
+                        let target = words.next();
+                        if !self.phone_screen_allowed() || !self.foreground.and_then(|f| self.apps[f].as_ref())
+                            .is_some_and(|a| Some(a.name.as_str()) == target) {
+                            return String::from("error revoked\n");
+                        }
+                    }
                     self.sys_gesture(words)
                 }
             }
@@ -2936,7 +2946,7 @@ impl Runtime {
                 answer
             }
             // (deleting and taking it back: what the App Store and My Violet do as well)
-            Some("install-app") if matches!(line.split_whitespace().nth(1), Some(".remove" | ".undo" | ".clear")) => {
+            Some("install-app") if matches!(cmd.arg, Some(".remove" | ".undo" | ".clear")) => {
                 removed_line(self.sys_remove_app(i, &mut words))
             }
             Some("install-app") => {
@@ -2949,17 +2959,26 @@ impl Runtime {
                 }
             }
             Some("installed") => self.store.list(),
+            Some("bundle-digest") => {
+                if !self.is_image_installer(i) { return String::from("error only the agent may query bundle identities"); }
+                let Some(name) = words.next() else { return String::from("error missing package"); };
+                if words.next().is_some() || !super::appstore::valid_name(name) { return String::from("error invalid package"); }
+                self.store.bundle_digest(name)
+            }
+            Some("support-package") => {
+                if !self.is_image_installer(i) { return String::from("error only the agent may query support packages"); }
+                let Some(name) = words.next() else { return String::from("error missing package"); };
+                if words.next().is_some() { return String::from("error extra arguments"); }
+                self.store.support_package(name)
+            }
             // My Violet, on the page of an app somebody put here: how much that keeps in its files. (For the same ones as the next, and for the same reason.)
             #[cfg(not(small_catalog))]
-            Some("storage") if words.clone().count() == 1 => self.sys_keeps(i, words.next().unwrap_or("")),
+            Some("storage") if words.clone().count() == 1 => self.sys_keeps(words.next().unwrap_or(""), &permit),
             // Settings › Storage: how much there is and how much of it is free, in bytes. The installed apps have a place of
             // their own, everything the apps keep is in /data, and the system has its two slots. Not every app's to ask: what
-            // is free now says what the others write.
+            // is free now says what the others write: who holds `system` or `phone-data` (sysui.rs `may`, which gave the permit).
             #[cfg(not(small_catalog))]
             Some("storage") if words.next().is_none() => {
-                if !self.holds(i, Cap::System) && !self.holds(i, Cap::PhoneData) {
-                    return String::from("error not allowed (needs phone-data)\n");
-                }
                 let ((apps, apps_free), Some((files, files_free))) = (self.store.room(), super::data::room()) else {
                     return String::from("error unavailable\n");
                 };
@@ -2971,6 +2990,16 @@ impl Runtime {
             // My Violet: what the phone was used for (diary.rs; `phone-data`: policy.rs `sys_cap`).
             #[cfg(not(small_catalog))]
             Some("diary") if words.next().is_none() => self.diary_text(),
+            // Refresh cannot install or launch anything. Require the immutable
+            // Store, without asking for install permission just to browse.
+            Some("store-target") if self.is_trusted_installer(i) => self.store.target_info(self.fs.local()),
+            Some("store-fit") if self.image_store(i) => self.store.store_query(self.fs.local(), words),
+            Some("store-status") if self.image_store(i) => self.store.status(),
+            Some("store-artifacts") if self.image_store(i) => self.store.artifacts(),
+            Some("store-verdicts") if self.image_store(i) => match self.sys_store_verdicts(&mut words) {
+                Ok(()) => String::from("ok\n"),
+                Err(e) => err_line(e),
+            },
             // Settings › Privacy: what every app was answered when the system asked for one of its
             // powers (manifest.rs `consents`), and an answer taken back. Settings only
             // (the system capability: policy.rs `sys_cap`).
@@ -3148,8 +3177,17 @@ impl Runtime {
                 }
             }
             Some("set") => {
+                let mut fields=words.clone();
+                let key=fields.next().unwrap_or("");
+                let value=fields.next().unwrap_or("");
+                let owner=self.apps[i].as_ref().map_or("", |app|app.path.as_str());
+                if !super::sysui::phone_voice_setting_allowed(owner, key, value, super::trusted_ui::covers()) {
+                    return String::from("error not allowed\n");
+                }
                 let looks = words.clone().next() == Some("fp.rev");
-                let out = self.sys_set(words);
+                // A manual switch in Settings or Control Center ends Pause.
+                // Internal schedule changes use sys_set and leave it intact.
+                let out = self.write_setting(words, true);
                 if looks && out.starts_with("ok") {
                     self.look_changed(i);
                 }
@@ -3173,10 +3211,13 @@ impl Runtime {
             Some("shield-link") => self.shield_link_sys(words.next()),
             // Violet Shield: the companion link, live rules and frozen apps, for Home.
             Some("shield") => self.sys_shield_summary(),
+            // The API level (abi.rs `API_LEVEL`), any app's to ask: what it may count on from this system.
+            Some("api") => alloc::format!("level={}\n", super::abi::API_LEVEL),
             Some("status") => self.sys_status(i),
-            Some("volume") => self.sys_volume(line, words),
+            Some("volume") => self.sys_volume(&cmd, words, &permit),
+            Some("audio-route") => self.sys_audio_route(words),
             // Audio state in one line, sound playback, and microphone control.
-            Some(verb @ ("audio" | "sound" | "mic")) => self.sys_audio(verb, words),
+            Some(verb @ ("audio" | "sound" | "mic")) => self.sys_audio(verb, words, &permit),
             Some("launch") => match words.next() {
                 Some(path) => match self.launch(path, &[], Some(i)) {
                     Ok(n) => {
@@ -3214,11 +3255,23 @@ impl Runtime {
                     _ => String::from("error not allowed\n"),
                 }
             }
+            Some("radios") => {
+                let set = match (words.next(), words.next(), words.next()) {
+                    (None, None, None) => None,
+                    (Some(name @ ("wifi" | "bluetooth")), Some(state @ ("on" | "off")), None) => Some((name, state == "on")),
+                    _ => return String::from("error usage: radios [wifi|bluetooth on|off]\n"),
+                };
+                let bt = cfg!(any(moto_board, fogona_board)).then(super::hci::up);
+                match self.wifi.switches(set, bt) {
+                    Some((wifi, bluetooth)) => alloc::format!("wifi={wifi} bluetooth={bluetooth}\n"),
+                    None => String::from("error radio unavailable or busy\n"),
+                }
+            }
             Some("wifi") => {
                 let admin = self.holds(i, Cap::WifiAdmin);
                 if admin && words.clone().eq(["saved"]) {
                     // (is there a network it knows: the key at the top edge leads to Settings without one)
-                    return String::from(if self.fs.with(super::wifi::SAVED, |d| !d.trim_ascii().is_empty()).unwrap_or(false) { "1\n" } else { "0\n" });
+                    return String::from(if super::secrets::any(&self.fs, &super::secrets::NETWORKS) { "1\n" } else { "0\n" });
                 }
                 self.wifi.command(admin, &mut words)
             }
@@ -3243,23 +3296,8 @@ impl Runtime {
                 String::from("ok\n")
             }
             // The passcode, locking, secure prompts and notifications (trusted_ui.rs).
-            Some("camera") => {
-                if self.foreground != Some(i) {
-                    String::from("error not in front\n")
-                } else {
-                    let val = match words.next() {
-                        Some("flip") => camera::flip(),
-                        Some("facing") => camera::facing(),
-                        _ => return String::from("error unknown\n"),
-                    };
-                    let mut s = String::new();
-                    super::appstore::push_u64(&mut s, u64::from(val));
-                    s.push('\n');
-                    s
-                }
-            }
-            Some("top") => self.top_command(i, line),
-            Some(verb @ ("passcode" | "usb" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
+            Some("top") => self.top_command(i, &cmd, &permit),
+            Some(verb @ ("passcode" | "usb" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, &cmd, &permit),
             // the motor, for the app in front (apps/lib/violet/src/haptic.rs)
             Some("haptic") => match words.next() {
                 Some(kind) if self.foreground == Some(i) || self.home == Some(i) || self.is_top(i) => {
@@ -3298,7 +3336,7 @@ impl Runtime {
         if !self.agent_paired() { self.app_api.revoke_agent(); }
     }
 
-    fn app_api_command(&mut self, i: usize, mut words: core::str::SplitWhitespace<'_>) -> String {
+    fn app_api_command(&mut self, i: usize, mut words: core::str::SplitWhitespace<'_>, _: &super::sysui::Permit) -> String {
         let Some(pid) = self.apps[i].as_ref().map(|a| a.pid) else { return "error unavailable\n".into() };
         let verb = words.next().unwrap_or("");
         self.app_api_refresh();
@@ -3342,7 +3380,7 @@ impl Runtime {
                 let (Some(pid), Some(method), Some(payload), None) = (words.next().and_then(|n| n.parse::<u32>().ok()), words.next(), words.next(), words.next()) else {
                     return "error invalid_request\n".into();
                 };
-                let Some(i) = self.foreground.filter(|&i| self.apps[i].as_ref().is_some_and(|a| a.pid == pid && a.events.len() < 256)) else {
+                let Some(i) = self.foreground.filter(|&i| self.apps[i].as_ref().is_some_and(|a| a.pid == pid && a.events.len() < super::limits::EVENTS)) else {
                     return "error wrong_app_or_busy\n".into();
                 };
                 match self.app_api.call(caller, front, pid, method, payload, sys::now_ns()) {
@@ -3821,8 +3859,7 @@ impl Runtime {
             let requester = self.apps[i].as_ref().unwrap().pid;
             return self.screenshot_display(requester, words);
         }
-        // Per-app and one-shot Agent screen approvals are retired: screen capture is governed
-        // solely by Settings > Agent > Allow screen access via `screenshot display paired <key>`.
+        // Both routes use Settings > Agent > Allow screen access.
         let _ = self.fs.unlink("/tmp/.agent-screen", false);
         super::trusted_ui::screen_share_revoke();
         String::from("error denied\n")
@@ -3897,9 +3934,6 @@ impl Runtime {
                 super::trusted_ui::time_city_set(city);
             }
         }
-        if key == "fp.unlock" {
-            super::trusted_ui::fp_unlock_set(matches!(value.trim(), "1" | "on" | "true"));
-        }
         if key == "fp.battery" {
             super::trusted_ui::battery_set(value);
         }
@@ -3909,24 +3943,39 @@ impl Runtime {
     }
 
     #[inline(never)]
-    pub(super) fn sys_set(&mut self, mut words: core::str::SplitWhitespace<'_>) -> String {
+    pub(super) fn sys_set(&mut self, words: core::str::SplitWhitespace<'_>) -> String {
+        self.write_setting(words, false)
+    }
+
+    #[inline(never)]
+    fn write_setting(&mut self, mut words: core::str::SplitWhitespace<'_>, manual: bool) -> String {
         let (Some(key), Some(value)) = (words.next().filter(|k| setting_key(k)), words.next()) else {
             return String::from("error\n");
         };
+        if matches!(key, "fp.nightPause" | "fp.nightAdaptive") && !matches!(value, "0" | "1") {
+            return String::from("error\n");
+        }
         if value.len() > 64 || words.next().is_some() {
             return String::from("error\n");
+        }
+        // Display asks for the passcode before a finger opens the phone, and Storage keeps it.
+        if key == "fp.unlock" {
+            return String::from(super::trusted_ui::finger(if matches!(value, "1" | "on" | "true") { FINGER_ON } else { FINGER_OFF }, 0));
         }
         // Revocation must come through Settings' authorized command, never a
         // generic setting another foreground application can write.
         if key == "agent.cmd" && !super::sysui::agent_command_setting_allowed(value) {
             return String::from("error use agent-unpair\n");
         }
+        if !super::sysui::phone_voice_value_allowed(key, value, super::trusted_ui::covers()) {
+            return String::from("error voice control unavailable\n");
+        }
         if is_ephemeral_setting(key) {
             self.ephemeral_settings.insert(String::from(key), String::from(value));
             if key == "agent.cmd" {
                 super::trusted_ui::on_voice_cmd(value, sys::now_ns());
             }
-            if key == "agent.ui" {
+            if key == "agent.ui" && self.setting("agent.voice").as_deref() != Some("ptt") {
                 super::trusted_ui::voice_agent_ui(value);
             }
             return String::from("ok\n");
@@ -3937,8 +3986,9 @@ impl Runtime {
             self.shell.turning.other_light |= (was.trim() == "dark") != (value == "dark");
         }
         let mut text = String::new();
+        let resume = manual && key == "fp.nightLight";
         for l in prev_raw.lines() {
-            if l.split_once('=').is_some_and(|(k, _)| k != key) {
+            if l.split_once('=').is_some_and(|(k, _)| k != key && !(resume && k == "fp.nightPause")) {
                 text.push_str(l);
                 text.push('\n');
             }
@@ -4028,8 +4078,21 @@ impl Runtime {
             (" paired=", self.agent_paired_lately() as u64),
             (" emulator=", (!cfg!(any(moto_board, fogona_board))) as u64),
         ]);
+        if option_env!("VIOLET_CHATGPT_TRIAL") == Some("1") && self.home == Some(i) {
+            // Only the setup card needs this bit. Never report a Mac pairing
+            // for a text session or pass account identifiers to Home.
+            let signed_in = self.fs.with("/data/agent.openai-session", |d| {
+                d.windows(10).any(|w| w == b"\"refresh\":")
+            }).unwrap_or(false);
+            push_kv_u(&mut s, " chat=", signed_in as u64);
+        }
         if cfg!(band_over_app) {
             s.push_str(" band=over");
+        }
+        if let Some(code) = self.incidents.last.and_then(|incident| incident.visible_code(&self.caller(i))) {
+            s.push_str(" incident=");
+            s.push_str(code);
+            push_kv_u(&mut s, " repeats=", u64::from(self.incidents.count));
         }
         // Only the authenticated Settings image while visible may see the
         // detailed readings. No synthetic values when the board lacks a gauge.
@@ -4046,12 +4109,13 @@ impl Runtime {
     }
 
     #[inline(never)]
-    fn sys_volume(&self, line: &str, mut words: core::str::SplitWhitespace<'_>) -> String {
-        let r = if line.split_whitespace().nth(1).is_some_and(|w| w == "up" || w == "down") {
+    fn sys_volume(&self, cmd: &super::sysui::Command, mut words: core::str::SplitWhitespace<'_>, _: &super::sysui::Permit) -> String {
+        let r = if cmd.arg.is_some_and(|w| w == "up" || w == "down") {
             let step = if words.next() == Some("up") { VOLUME_UP } else { VOLUME_DOWN };
             request(EXECUTE, VOLUME, step)
         } else {
-            let level = words.next().and_then(|w| w.parse::<u32>().ok()).unwrap_or(u32::MAX);
+            // Numeric volume is a level only, never a route command.
+            let level = words.next().and_then(|w| w.parse::<u32>().ok()).filter(|&v| v <= VOLUME_MAX).unwrap_or(u32::MAX);
             request(EXECUTE, VOLUME, level)
         };
         if r.op == OK {
@@ -4064,8 +4128,34 @@ impl Runtime {
         }
     }
 
+    pub(super) fn restore_audio_route(&self) {
+        if self.audio {
+            if let Some(route) = self.fs.with(super::sysui::AUDIO_ROUTE_FILE, AudioRoute::decode).flatten() {
+                super::request_with(EXECUTE, VOLUME, VOLUME_ROUTE, route.wire());
+            }
+        }
+    }
+
+    /// Only Settings in front (sysui::may). Setting an input never opens the microphone.
+    fn sys_audio_route(&mut self, mut words: core::str::SplitWhitespace<'_>) -> String {
+        let mut id = || words.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(u8::MAX);
+        let Some(route) = AudioRoute::decode(&[id(), id()]).filter(|_| words.next().is_none()) else {
+            return String::from("error usage: audio-route INPUT OUTPUT\n");
+        };
+        let current = request(GET, VOLUME, 0);
+        if current.op != OK { return String::from("error no audio\n"); }
+        if !super::data::kept() { return String::from("error storage\n"); }
+        let apply = |r: AudioRoute| super::request_with(EXECUTE, VOLUME, VOLUME_ROUTE, r.wire());
+        if apply(route).op != OK { return String::from("error route\n"); }
+        if !self.fs.replace(super::sysui::AUDIO_ROUTE_FILE, &route.bytes(), 0) {
+            apply(AudioRoute::decode(&current.tail[3..5]).unwrap_or_default());
+            return String::from("error storage\n");
+        }
+        String::from("ok\n")
+    }
+
     #[inline(never)]
-    fn sys_audio(&self, verb: &str, mut words: core::str::SplitWhitespace<'_>) -> String {
+    fn sys_audio(&self, verb: &str, mut words: core::str::SplitWhitespace<'_>, _: &super::sysui::Permit) -> String {
         match verb {
             "audio" => {
                 let volume = request(GET, VOLUME, 0);
@@ -4096,6 +4186,11 @@ impl Runtime {
                     (" speaker=", (f & AUDIO_SPEAKER_OUT != 0) as u64),
                     (" headphone_out=", (f & AUDIO_HEADPHONE_OUT != 0) as u64),
                     (" mic=", (f & AUDIO_MIC != 0) as u64),
+                    (" plugged=", (f & AUDIO_PLUGGED != 0) as u64),
+                    (" headset_mic=", (f & AUDIO_HEADSET_MIC != 0) as u64),
+                    (" mic_wired=", (f & AUDIO_MIC_WIRED != 0) as u64),
+                    (" input=", volume.tail[3] as u64),
+                    (" output=", volume.tail[4] as u64),
                 ]);
                 push_kv_str(&mut s, " playing=", if playback.op == OK { sound_name(playback.value) } else { "none" });
                 push_kv_str(&mut s, " outcome=", outcome);
@@ -4199,13 +4294,11 @@ impl Runtime {
         })
     }
     /// "storage NAME": how much an app that somebody put here keeps in its
-    /// files, in bytes (manifest.rs `keeps`).
+    /// files, in bytes (manifest.rs `keeps`). For who holds `system` or
+    /// `phone-data`: sysui.rs `may` asked, and the permit is its yes.
     #[cfg(not(small_catalog))]
     #[inline(never)]
-    fn sys_keeps(&self, i: usize, name: &str) -> String {
-        if !self.holds(i, Cap::System) && !self.holds(i, Cap::PhoneData) {
-            return String::from("error not allowed (needs phone-data)\n");
-        }
+    fn sys_keeps(&self, name: &str, _: &super::sysui::Permit) -> String {
         if !self.store.entries.iter().any(|e| e.name == name && !e.package) {
             return String::from("error no such app\n");
         }
@@ -4358,6 +4451,27 @@ impl Runtime {
         Ok(())
     }
 
+    fn image_store(&self, i: usize) -> bool {
+        self.apps[i].as_ref().is_some_and(|app| app.path == super::STORE_APP
+            && !app.new_hash && !self.fs.from_layer(&app.path))
+    }
+
+    fn sys_store_verdicts(&mut self, words: &mut core::str::SplitWhitespace<'_>) -> Result<(), &'static str> {
+        let key = super::overlay::decode_hex_65(include_str!("../../store/verdict.pub").trim())
+            .ok_or("no verdict key")?;
+        let signature = words.next().filter(|s| s.len() <= 144 && words.next().is_none())
+            .and_then(super::overlay::decode_hex).ok_or("invalid verdict signature")?;
+        let bytes = self.fs.with("/data/store.verdict", |d| {
+            (d.len() <= super::appstore::MAX_VERDICTS).then(|| d.to_vec())
+        }).flatten().ok_or("missing verdicts")?;
+        self.store.accept_verdicts(&mut super::data::AppWindow, &bytes, &signature, |body, sig| {
+            unsafe extern "C" {
+                fn sentinel_p256_verify(key: *const u8, hash: *const u8, sig: *const u8, sig_len: usize) -> i32;
+            }
+            unsafe { sentinel_p256_verify(key.as_ptr(), super::sha256(body).as_ptr(), sig.as_ptr(), sig.len()) == 1 }
+        })
+    }
+
     #[inline(never)]
     fn sys_install_app(&mut self, i: usize, words: &mut core::str::SplitWhitespace<'_>) -> Result<(), &'static str> {
         let first = words.next();
@@ -4399,8 +4513,7 @@ impl Runtime {
                 // Only the boot-image Store may assert independently verified
                 // publisher/release provenance. Other installers may not make
                 // an unrelated executable a successor of a protected release.
-                if !self.apps[i].as_ref().is_some_and(|app| app.path == super::STORE_APP
-                    && !app.new_hash && !self.fs.from_layer(&app.path)) {
+                if !self.image_store(i) {
                     return Err("protected release requires the image Store");
                 }
                 let (Some(name), Some(len), Some(digest), Some(publisher), Some(repository), Some(release),
@@ -4411,7 +4524,7 @@ impl Runtime {
                 let digest = super::appstore::parse_hex32(digest).ok_or("bad download digest")?;
                 let provenance = super::appstore::Provenance::parse(publisher, repository, release, version, commit, digest, slots)
                     .ok_or("invalid protected release details")?;
-                let candidate = self.store.prepare_release(&mut super::data::AppWindow, name, total_len, provenance)?;
+                let candidate = self.store.prepare_release(self.fs.local(), &mut super::data::AppWindow, name, total_len, provenance)?;
                 self.protected_release_consent(i, &candidate)?;
                 self.reap_protected_owner(name);
                 self.store.commit_release(self.fs.local_mut(), &mut super::data::AppWindow, candidate, now)?;
@@ -4423,6 +4536,32 @@ impl Runtime {
                 let candidate = self.confirmed_protected_release(i, name)?;
                 self.reap_protected_owner(name);
                 self.store.commit_release(self.fs.local_mut(), &mut super::data::AppWindow, candidate, now)?;
+                self.finish_app_change(name, false);
+                Ok(())
+            }
+            Some(".github-end") => {
+                // Only the immutable image resolver may attest to GitHub API
+                // responses. Agent, USB and development overlays stay local.
+                if !self.image_store(i) {
+                    return Err("GitHub install requires the image Store");
+                }
+                let (Some(name), Some(len), Some(hash), Some(owner), Some(repo), Some(asset)) =
+                    (words.next(), words.next(), words.next(), words.next(), words.next(), words.next())
+                    else { return Err("bad arguments"); };
+                self.check_install_name(name, super::appstore::NEW_NAME)?;
+                match (words.next(), words.next()) {
+                    (Some("new"), None) if self.store.entries.iter().any(|e| e.name == name) => return Err("remove existing version first"),
+                    (Some("new") | None, None) => {}
+                    _ => return Err("bad arguments"),
+                }
+                if self.store.review.as_ref().is_some_and(|r| r.name == name && r.answer.is_none()) {
+                    return Err(super::appstore::REVIEW_PENDING);
+                }
+                self.store.finish_github(self.fs.local_mut(), &mut super::data::AppWindow, name,
+                    len.parse().map_err(|_| "invalid length")?,
+                    super::appstore::parse_hex32(hash).ok_or("bad bundle digest")?,
+                    owner.parse().map_err(|_| "invalid publisher")?, repo.parse().map_err(|_| "invalid repository")?,
+                    super::appstore::parse_hex32(asset).ok_or("bad asset digest")?, now)?;
                 self.finish_app_change(name, false);
                 Ok(())
             }

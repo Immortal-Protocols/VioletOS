@@ -60,8 +60,16 @@ impl Huffman {
             h.counts[l as usize] += 1;
         }
         h.counts[0] = 0;
+        // The code words left at each length. Below zero, the lengths ask for
+        // more words than a prefix code has (over-subscribed), as zlib refuses.
+        // Once a table, not once a symbol.
+        let mut left = 1i32;
         let mut offsets = [0u16; 16];
         for i in 1..16 {
+            left = (left << 1) - i32::from(h.counts[i]);
+            if left < 0 {
+                return Err("bad Huffman code");
+            }
             offsets[i] = offsets[i - 1] + h.counts[i - 1];
         }
         for (symbol, &l) in lengths.iter().enumerate() {
@@ -197,20 +205,32 @@ pub fn inflate(data: &[u8], out: &mut Out) -> Result<usize, &'static str> {
 }
 
 /// The decoded size a gzip file records in its trailer.
-/// Decode a raw DEFLATE stream into `dest`, which must hold all of it.
-pub fn inflate_into(data: &[u8], dest: &mut [u8]) -> Result<usize, &'static str> {
-    let mut out = Out { buf: dest, len: 0 };
-    inflate(data, &mut out)?;
-    Ok(out.len)
-}
-
 pub fn gzip_size(data: &[u8]) -> Option<usize> {
     let t = data.get(data.len().checked_sub(4)?..)?;
     Some(u32::from_le_bytes(t.try_into().ok()?) as usize)
 }
 
+/// The CRC-32 a gzip file records of its decoded bytes (RFC 1952), four bits
+/// at a time: 64 bytes of table and two steps a byte.
+pub fn crc32(data: &[u8]) -> u32 {
+    const T: [u32; 16] = [
+        0x0000_0000, 0x1db7_1064, 0x3b6e_20c8, 0x26d9_30ac, 0x76dc_4190, 0x6b6b_51f4, 0x4db2_6158, 0x5005_713c,
+        0xedb8_8320, 0xf00f_9344, 0xd6d6_a3e8, 0xcb61_b38c, 0x9b64_c2b0, 0x86d3_d2d4, 0xa00a_e278, 0xbdbd_f21c,
+    ];
+    let mut c = !0u32;
+    for &b in data {
+        c ^= u32::from(b);
+        c = T[(c & 15) as usize] ^ (c >> 4);
+        c = T[(c & 15) as usize] ^ (c >> 4);
+    }
+    !c
+}
+
 /// Decode a gzip file (a single member) into `dest`, which must hold
-/// gzip_size() bytes. Returns the decoded length.
+/// gzip_size() bytes. Returns the decoded length, which must be the length
+/// the trailer records. The CRC-32 of the trailer is not read: this is for
+/// bytes that were compared with something before (a stored package with
+/// its directory entry), and for the boot image. `gunzip_checked` reads it.
 pub fn gunzip(data: &[u8], dest: &mut [u8]) -> Result<usize, &'static str> {
     if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 {
         return Err("not gzip");
@@ -236,6 +256,19 @@ pub fn gunzip(data: &[u8], dest: &mut [u8]) -> Result<usize, &'static str> {
     inflate(body, &mut out)?;
     if out.len != size {
         return Err("gzip length mismatch");
+    }
+    Ok(size)
+}
+
+/// `gunzip`, and the decoded bytes must have the CRC-32 the trailer records:
+/// one more pass over them. For a file nothing else was compared with (a
+/// package handed to an install with no hash), never while an app runs.
+pub fn gunzip_checked(data: &[u8], dest: &mut [u8]) -> Result<usize, &'static str> {
+    let size = gunzip(data, dest)?;
+    // The trailer is the last 8 bytes: the CRC-32, then the length.
+    let crc = data.get(data.len() - 8..data.len() - 4).and_then(|t| t.try_into().ok()).map(u32::from_le_bytes);
+    if crc != Some(crc32(&dest[..size])) {
+        return Err("gzip CRC mismatch");
     }
     Ok(size)
 }
@@ -269,11 +302,56 @@ mod tests {
             let mut out = alloc::vec![0u8; gzip_size(&gz).unwrap()];
             assert_eq!(gunzip(&gz, &mut out).unwrap(), input.len());
             assert_eq!(out, input, "gzip {}", level);
+            assert_eq!(gunzip_checked(&gz, &mut out).unwrap(), input.len());
             let mut short = alloc::vec![0u8; input.len() - 1];
             assert!(gunzip(&gz, &mut short).is_err(), "a too-small buffer is an error");
         }
-        assert!(gunzip(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0], &mut []).is_ok());
+        // The smallest file: an empty fixed block, then a CRC-32 and a length of zero.
+        assert_eq!(gunzip_checked(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut []), Ok(0));
+        // Two bytes short, so the block's own bytes are read as the CRC-32. `gunzip` does not read it.
+        assert_eq!(gunzip_checked(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0], &mut []), Err("gzip CRC mismatch"));
+        assert_eq!(gunzip(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0], &mut []), Ok(0));
         assert!(gunzip(b"not gzip at all, sorry", &mut []).is_err());
+    }
+
+    /// One stored block of "violet" with its CRC-32 and length.
+    const VIOLET: [u8; 29] = [
+        0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 1, 6, 0, 0xf9, 0xff, b'v', b'i', b'o', b'l', b'e', b't', 0x95, 0xa5, 0xf1, 0x95, 6, 0, 0, 0,
+    ];
+
+    #[test]
+    fn a_file_whose_bytes_do_not_have_the_recorded_crc_is_refused_by_gunzip_checked() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32(b""), 0);
+        let mut out = [0u8; 6];
+        assert_eq!(gunzip_checked(&VIOLET, &mut out), Ok(6));
+        assert_eq!(&out, b"violet");
+        // A changed byte of the data, then of the recorded CRC. `gunzip` reads no CRC and takes both.
+        for at in [15, 21] {
+            let mut bad = VIOLET;
+            bad[at] ^= 1;
+            assert_eq!(gunzip_checked(&bad, &mut out), Err("gzip CRC mismatch"), "byte {}", at);
+            assert_eq!(gunzip(&bad, &mut out), Ok(6), "byte {}", at);
+        }
+    }
+
+    #[test]
+    fn a_code_length_table_that_is_no_prefix_code_is_refused() {
+        // Three symbols with a code of one bit: one more than there are.
+        assert!(Huffman::new(&[1, 1, 1]).is_err());
+        assert!(Huffman::new(&[1, 2, 2, 2]).is_err());
+        // Complete, and with words left over (the fixed distance table is).
+        assert!(Huffman::new(&[1, 1]).is_ok());
+        assert!(Huffman::new(&[1, 2, 2]).is_ok());
+        assert!(Huffman::new(&[5u8; 30]).is_ok());
+        assert!(Huffman::new(&[0; 19]).is_ok());
+        // A dynamic block with such a table (literals 0, 256 and 257 at one bit).
+        let body = [0x0d, 0xc0, 0x81, 0, 0, 0, 0, 0, 0x10, 0xff, 0xd5, 0x20];
+        let mut file = alloc::vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+        file.extend_from_slice(&body);
+        file.extend_from_slice(&crc32(&[0, 0]).to_le_bytes());
+        file.extend_from_slice(&2u32.to_le_bytes());
+        assert_eq!(gunzip(&file, &mut [0u8; 2]), Err("bad Huffman code"));
     }
 
     #[test]

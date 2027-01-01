@@ -3488,6 +3488,16 @@ class FogonaExtractor:
             if index in self.tk_attached or index >= self.env.get("TK_CLIENTS", 27):
                 raise ExprError("GPU timekeeper index is unavailable")
             self._run_tk_attach(self.env["GPU"], self.gpu_timer_note, index)
+        # Fingerprint (past the kick bits) takes the USB Diagnostics index where no such process exists.
+        fp = self.env.get("FINGERPRINT")
+        if fp is not None and fp in self.present_procs:
+            config = re.sub(r"\s+", "", self.sources_pp["timekeeper_thread.h"])
+            if "tk_attach_client(FINGERPRINT,USB_DIAG,0)" not in config:
+                raise ExprError("Unknown Fingerprint timer attachment. Verify client index and rights.")
+            index = self.env["USB_DIAG"]
+            if index >= self.env.get("TK_CLIENTS", 27):
+                raise ExprError("Fingerprint timekeeper index is unavailable")
+            self._run_tk_attach(fp, None, index)
 
     def _run_wire(self) -> None:
         prev_file = self.current_file
@@ -3515,7 +3525,10 @@ class FogonaExtractor:
                 # Tag Sentinel / Storage / BT / Fingerprint / Audio / Camera / Net / Files shared windows semantically
                 ctx = ""
                 if isinstance(st, IfStmt):
-                    if "SENTINEL" in st.cond:
+                    seed = re.search(r"\b(STORAGE|OPEN|BT)_SEED\b", str(st.then_branch))
+                    if seed:
+                        ctx = f"{seed[1].lower()}_seed"
+                    elif "SENTINEL" in st.cond:
                         ctx = "sentinel_window"
                     elif "NET" in st.cond:
                         ctx = "net_window"
@@ -3530,9 +3543,13 @@ class FogonaExtractor:
                     elif "FINGERPRINT" in st.cond:
                         ctx = "fp_shared"
                     elif "STORAGE" in st.cond:
-                        # Distinguish STORAGE_READY vs STORAGE_BT_KEY by inspecting body
+                        # Distinguish STORAGE_READY from the key pages by inspecting body
                         btxt = str(st.then_branch)
-                        ctx = "storage_bt_key" if "STORAGE_BT_KEY" in btxt else "storage_ready"
+                        ctx = (
+                            "storage_sentinel_key" if "STORAGE_SENTINEL_KEY" in btxt
+                            else "storage_bt_key" if "STORAGE_BT_KEY" in btxt
+                            else "storage_ready"
+                        )
                 self._exec_stmt(st, li, lc, lt, lr, lrow, context_tag=ctx)
             # Supervisor calls procs[STORAGE].ep (storage_call) and procs[POWER].ep (fg_do_reset)
             if self.env["STORAGE"] in self.proc_ep:
@@ -3705,7 +3722,8 @@ class FogonaExtractor:
                     summary=(
                         f"timekeeper_thread.h enforces id < TK_CLIENTS ({self.env.get('TK_CLIENTS', 27)}); "
                         "the timer slot is normally the task id. GPU uses the reserved Sentinel slot "
-                        "when attached. PROCMGR, NET, FILES and FINGERPRINT have no timer slot."
+                        "when attached, and FINGERPRINT the USB Diagnostics slot (Fogona has no such "
+                        "process). PROCMGR, NET and FILES have no timer slot."
                     ),
                     source="system/supervisor/timekeeper_thread.h:196",
                 ),

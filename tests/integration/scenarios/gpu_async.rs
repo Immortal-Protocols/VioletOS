@@ -188,6 +188,8 @@ struct Clocks {
     l: u32,
     alpha: u32,
     cfg: u32,
+    /// The branches to the core: always-on side, core (gpu_clock.rs `feed`).
+    fed: [u32; 2],
     /// The CP's cycles up to `since`, in thousandths.
     cycles: u64,
     since: u64,
@@ -277,7 +279,7 @@ impl Hardware {
             trouble: Trouble::default(),
             asked: 0,
             reset: Reset { sqe: 1, ..Reset::default() },
-            clocks: Clocks { l: 33, alpha: 0x5555, cfg: 0x101, cycles: 1 << 50, since: 0 },
+            clocks: Clocks { l: 33, alpha: 0x5555, cfg: 0x101, fed: [1; 2], cycles: 1 << 50, since: 0 },
             ceiling: [0; 16],
             work: None,
             switch_ns: 0,
@@ -407,7 +409,10 @@ fn mmio_r32(register: usize) -> u32 {
         h.clocks.count();
         h.clocks
     });
+    assert!(register >= 0x24000 || c.fed == [1; 2], "a read of {register:#x} with the core's clock closed");
     match register {
+        0x24429 => c.fed[0],
+        0x24415 => c.fed[1],
         #[cfg(any(fogona_gpu_rate_diag, fogona_gpu_governor))]
         gpu_rate::LOW => (c.cycles / 1000) as u32,
         #[cfg(any(fogona_gpu_rate_diag, fogona_gpu_governor))]
@@ -444,6 +449,14 @@ fn mmio_r32(register: usize) -> u32 {
 fn mmio_w32(register: usize, v: u32) {
     hw(|h| {
         h.clocks.count();
+        match register {
+            0x24429 | 0x24415 => {
+                assert!(v & 1 != 0 || h.pending.is_none(), "the clock closes under a running job");
+                h.clocks.fed[usize::from(register == 0x24415)] = v;
+                return;
+            }
+            _ => assert!(register >= 0x24000 || h.clocks.fed == [1; 2], "a write of {register:#x} with the core's clock closed"),
+        }
         match register {
             0x24001 | 0x24002 | 0x24408 | 0x24407 => {
                 // Down under one that will never end is all right (gpu_clock.rs `go`).
@@ -684,6 +697,11 @@ impl Gpu {
     }
     fn lifetime_generation(&self) -> u32 {
         self.generation
+    }
+    // gpu.rs: read once, not waited for.
+    #[cfg(fogona_gpu_governor)]
+    fn at_rest(&self) -> bool {
+        mmio_r32(A6XX_RBBM_STATUS) & !1 == 0
     }
     // gpu.rs, "What the draw in flight asks of the hardware".
     fn flight_seen(&mut self, seq: u32) -> gpu_flight::Seen {
@@ -1161,7 +1179,8 @@ fn the_stand_ins_match_the_shipped_glue() {
     let ioctl = flat(include_str!("../../../runtime/open/syscall.rs"));
     assert!(ioctl.contains("let answer = client.borrow_mut().ioctl(self, i, cmd, ptr); return match answer {"));
     // The link is the synchronous IPC.
-    assert!(include_str!("../../../runtime/open/gpu.rs").contains("m.call(sys::SLOT_GPU)"));
+    assert!(include_str!("../../../runtime/open/gpu.rs").contains("services::call(Service::Gpu, m)"));
+    assert!(include_str!("../../../runtime/open/services.rs").contains("fn send(_: Permit, s: Service, m: Message) -> Message {\n    m.call(s.slot())"));
     assert!(include_str!("../../../runtime/transport.c").contains("seL4_Call(ep, send_words(words))"));
     // The service replies only after the dispatch returned.
     let service = flat(&between(include_str!("../../../services/gpu/process.rs"), "pub fn run() -> !", "fn dispatch_display"));

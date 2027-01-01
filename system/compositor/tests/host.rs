@@ -594,7 +594,7 @@ fn locked_nothing_else_comes_to_the_front_or_changes_the_system() {
         assert!(locked_refuses(EXECUTE, QUIT, from_open));
         // Reading is never refused, nor are files, sleep and wake, or the
         // radio switch (the launcher's one-shot restore and USB Wi-Fi jobs).
-        for key in [OPEN, QUIT, INSTALL, REMOVE, radio, RELAY, PRESENT, MICROPHONE, focus, power] {
+        for key in [OPEN, QUIT, INSTALL, REMOVE, radio, PRESENT, MICROPHONE, focus, power] {
             assert!(!locked_refuses(GET, key, from_open));
         }
         for key in [power, save, file_write, focus, radio] {
@@ -602,9 +602,9 @@ fn locked_nothing_else_comes_to_the_front_or_changes_the_system() {
         }
     }
     // Anyone but the Open Runtime (whose lock screen it is) draws nothing,
-    // makes no sound, listens to nothing, and installs, removes and relays
+    // makes no sound, listens to nothing, and installs and removes
     // nothing; the Open Runtime's own requests go on.
-    for key in [PRESENT, VOLUME, PLAYBACK, MICROPHONE, INSTALL, REMOVE, RELAY] {
+    for key in [PRESENT, VOLUME, PLAYBACK, MICROPHONE, INSTALL, REMOVE] {
         assert!(locked_refuses(EXECUTE, key, false), "key {key}");
         assert!(!locked_refuses(EXECUTE, key, true), "key {key}");
     }
@@ -975,7 +975,7 @@ fn double_buffered_scanout_stays_pixel_exact_across_partial_band_and_pending_fli
                 iterations: 0,
                 wait: 0,
                 salt: [0; 16],
-                usb: false,
+                usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -1114,7 +1114,7 @@ fn multi_touch_routing_gating_and_security_isolation() {
                 iterations: 0,
                 wait: 0,
                 salt: [0; 16],
-                usb: false,
+                usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -1263,7 +1263,7 @@ fn fogona_irq_ring_primary_and_mt_delivery_without_polling_or_dup_down() {
             let info = server::vfsproto::KeyInfo {
                 state: server::vfsproto::OPEN,
                 pin_set: false, alnum: false, formatted: false, seal: 0,
-                failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false,
+                failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -1578,7 +1578,7 @@ fn fogona_zerocopy_dual_pipe_app_band_and_covered_transitions() {
             let info = server::vfsproto::KeyInfo {
                 state: server::vfsproto::OPEN,
                 pin_set: false, alnum: false, formatted: false, seal: 0,
-                failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false,
+                failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -1999,10 +1999,11 @@ fn every_question_is_a_sentence_as_the_design_asks_it() {
         (CAP_BLUETOOTH, "use Bluetooth"),
         (CAP_INSTALL_APPS, "install apps"),
         (CAP_JIT, "run code it writes"),
-        (CAP_LLM, "use the paired agent"),
+        (CAP_LLM, "use the Agent model"),
     ] {
         assert_eq!(cap_words(cap), Some(words));
     }
+    assert_eq!(format!("Allow qaorbit to {}?", cap_words(CAP_LLM).unwrap()), "Allow qaorbit to use the Agent model?");
     // no word in capitals, in any question the trusted UI asks
     for bit in 0..32 {
         if let Some(w) = cap_words(1 << bit) {
@@ -2018,7 +2019,8 @@ fn every_question_is_a_sentence_as_the_design_asks_it() {
 fn the_lines_of_a_question_are_about_as_long_as_each_other() {
     for (words, lines) in [
         (&b"Allow Compass to use where you are?"[..], &[&b"Allow Compass to"[..], b"use where you are?"][..]),
-        (b"Allow Maps to use where you are?", &[b"Allow Maps to use where you are?"]),
+        (b"Allow Maps to use where you are?", &[b"Allow Maps to use", b"where you are?"]),
+        (b"Turn on USB access?", &[b"Turn on USB access?"]),
         (b"Install a system from Wilhelmina's MacBook Pro?", &[b"Install a system from", b"Wilhelmina's MacBook Pro?"]),
         (b"", &[]),
     ] {
@@ -2035,16 +2037,15 @@ fn credential_migration_words_fit_the_classic_prompt() {
     assert!(words.len() * 6 * 3 <= 628);
 }
 
-/// (9 Dec) In Studio a pairing prompt is the Allow card (Faceplate owner-pair): Pair is tapped
-/// where Allow is (32, 1308, 656 x 126) and Cancel where Don't allow is (1442).
+/// A pairing is answered as every question on the phone: Pair is tapped where Allow is, at the right of the card's foot, and Cancel where Don't allow is. Where that foot is says the card that is drawn.
 #[test]
 fn in_studio_a_pairing_is_answered_on_the_allow_card_s_keys() {
     use trusted::*;
-    assert_eq!(studio_rect(ALLOW), [32, 1308, 656, 126]);
-    assert_eq!(studio_rect(DENY), [32, 1442, 656, 126]);
+    assert_eq!(studio_rect(ALLOW, 600), [368, 600, 272, 104]);
+    assert_eq!(studio_rect(DENY, 600), [80, 600, 272, 104]);
     let answer = |x: i32, y: i32| {
         let mut ui = Ui::new();
-        ui.studio = true;
+        (ui.studio, ui.studio_y) = (true, 600);
         assert!(ui.ask(Ask::pair(7, b"Braun LE 1", b"482913", PAIR_NUMERIC)));
         ui.arm(0, false);
         let t = QUIET_NS + 1;
@@ -2052,63 +2053,39 @@ fn in_studio_a_pairing_is_answered_on_the_allow_card_s_keys() {
         ui.touch(x, y, false, t + 50_000_000);
         ui.answer
     };
-    assert_eq!(answer(360, 1363), Some((7, true)), "Pair");
-    assert_eq!(answer(60, 1310), Some((7, true)), "Pair, near its corner");
-    assert_eq!(answer(360, 1497), Some((7, false)), "Cancel");
-    assert_eq!(answer(670, 1550), Some((7, false)), "Cancel, near its corner");
+    assert_eq!(answer(500, 650), Some((7, true)), "Pair");
+    assert_eq!(answer(370, 602), Some((7, true)), "Pair, near its corner");
+    assert_eq!(answer(200, 650), Some((7, false)), "Cancel");
+    assert_eq!(answer(350, 702), Some((7, false)), "Cancel, near its corner");
     // beside the keys, in the card's margin
-    assert_eq!(answer(30, 1363), None);
-    assert_eq!(answer(690, 1497), None);
-    assert_eq!(answer(360, 1438), None, "between the keys");
-}
-
-/// (24 Dec) The question stands 8 in from the glass on three sides and its keys 8 in from it, and so is the gap between the
-/// two along the whole bend: one curve inside the other, as Apple's sheets have it.
-#[cfg(band_over_app)]
-#[test]
-fn the_question_s_bends_are_the_phone_s_and_stand_evenly_inside_each_other() {
-    use ui::bend::{CARD, CURVE, KEY, KEY_CURVE};
-    let stretch = |n: f32| (1.0 - 0.5f32.sqrt()) / (1.0 - 0.5f32.powf(1.0 / n));
-    for (table, look, n) in [(&CARD[..], 62.0, CURVE), (&KEY[..], 46.0, KEY_CURVE)] {
-        let r = look * stretch(n);
-        for (k, &v) in table.iter().enumerate() {
-            let u = ((r - k as f32) / r).clamp(0.0, 1.0);
-            let x = r * (1.0 - (1.0 - u.powf(n)).max(0.0).powf(1.0 / n));
-            assert!((x - v as f32 / 16.0).abs() < 0.04, "row {k}: {x} and {}", v as f32 / 16.0);
-        }
-        // (at 45 degrees it cuts as much off as a circle of that radius)
-        let at = (0..table.len()).find(|&k| table[k] as f32 / 16.0 <= k as f32).unwrap() as f32;
-        assert!((at - look * (1.0 - 0.5f32.sqrt())).abs() < 1.0, "{at}");
+    assert_eq!(answer(70, 650), None);
+    assert_eq!(answer(650, 650), None);
+    assert_eq!(answer(500, 710), None);
+    assert_eq!(answer(360, 650), None, "between the keys");
+    // and before anything is drawn there is no key anywhere
+    let mut ui = Ui::new();
+    ui.studio = true;
+    assert!(ui.ask(Ask::pair(7, b"Braun LE 1", b"482913", PAIR_NUMERIC)));
+    ui.arm(0, false);
+    for y in (0..1600).step_by(20) {
+        ui.touch(500, y, true, QUIET_NS + 1);
+        ui.touch(500, y, false, QUIET_NS + 50_000_000);
     }
-    // from the key's bend to the card's, along the key's own bend: 16 device px, a little more or less
-    let point = |t: &[u16], k: usize| (t[k] as f32 / 16.0, k as f32);
-    for k in 0..KEY.len() {
-        let (x, y) = point(&KEY, k);
-        let gap = (1..CARD.len())
-            .map(|c| {
-                // (to the piece of the card's bend between two rows)
-                let ((ax, ay), (bx, by)) = (point(&CARD, c - 1), point(&CARD, c));
-                let (px, py, dx, dy) = (x + 16.0 - ax, y + 16.0 - ay, bx - ax, by - ay);
-                let t = ((px * dx + py * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-                ((px - t * dx).powi(2) + (py - t * dy).powi(2)).sqrt()
-            })
-            .fold(f32::MAX, f32::min);
-        assert!((15.0..=16.8).contains(&gap), "row {k}: {gap}");
-    }
+    assert_eq!(ui.answer, None);
 }
 
 #[test]
 fn in_studio_the_screenshots_keys_are_where_its_card_draws_them() {
     use trusted::*;
     for b in [ALLOW, DENY] {
-        let [x, y, w, h] = studio_rect(b);
-        assert_eq!(snapshot_hit((x + w / 2) as i32, (y + h / 2) as i32, true), Some(b));
+        let [x, y, w, h] = studio_rect(b, 420);
+        assert_eq!(snapshot_hit((x + w / 2) as i32, (y + h / 2) as i32, Some(420)), Some(b));
         let [x, y, w, h] = snapshot_rect(b);
-        assert_eq!(snapshot_hit((x + w / 2) as i32, (y + h / 2) as i32, false), Some(b));
+        assert_eq!(snapshot_hit((x + w / 2) as i32, (y + h / 2) as i32, None), Some(b));
     }
     // the old look's Share is not a key of Studio's card
     let [x, y, w, h] = snapshot_rect(ALLOW);
-    assert_eq!(snapshot_hit((x + w / 2) as i32, (y + h / 2) as i32, true), None);
+    assert_eq!(snapshot_hit((x + w / 2) as i32, (y + h / 2) as i32, Some(420)), None);
 }
 
 #[test]
@@ -2174,16 +2151,15 @@ fn the_band_prints_where_it_says() {
     for studio in [false, true] {
         for minute in [0u32, 9 * 60 + 41, 23 * 60 + 59] {
             for more in [0, 1 << 16, 1 << 16 | ui::ST_CHARGING, 1 << 16 | ui::ST_NO_SIM, 1 << 16 | 5 << 25, 1 << 16 | 5 << 25 | ui::ST_LTE, 3 << 25] {
-                for lamps in [0u32, 1, 2, 3, 4, 5, 7] {
-                    if lamps != 0 && !cfg!(band_over_app) {
-                        continue; // (elsewhere the lamps have places of their own, beside the camera)
-                    }
+                // (on the phone nothing is printed for what listens or looks: that is the server's point. Elsewhere the lamps have places of their own, beside the camera)
+                for lamps in if cfg!(band_over_app) { &[0u32, 1, 2, 3, 4, 5, 7][..] } else { &[0][..] } {
+                    let lamps = *lamps;
                     let status = base | minute | more;
                     let mut hw = Fake::new();
                     hw.screen.fill(0xff00_ff00);
                     let mut pen = ui::Pen::new(&mut hw, Rect::new(0, 0, W, trusted::BAND_H));
                     ui::paint_over(&mut pen, status, lamps, &ui::VoiceRender::ZERO, 0xff19_1620, studio);
-                    let at = ui::stands(status, lamps);
+                    let at = ui::stands(status);
                     let (mut least, mut most) = ([W; 2], [0; 2]);
                     for y in 0..trusted::BAND_H {
                         for x in 0..W {
@@ -2204,12 +2180,39 @@ fn the_band_prints_where_it_says() {
     }
 }
 
+/// A pixel of the application's plane as the mixer passes it on: so much of its light, of 255, and so much white (`Hardware::page_keeps`).
+fn kept(px: u32, (keep, white): (u8, u8)) -> u32 {
+    if (keep, white) == (255, 0) {
+        return px;
+    }
+    (0..3).fold(0xff00_0000, |c, s| c | (((px >> (8 * s) & 255) * keep as u32 / 255 + white as u32).min(255) << (8 * s)))
+}
+
+/// Round the camera there is the island's black or the page, and at the edge of that black what lies between the two: nothing else at all, no disk, no margin and no ring. (All of the page is of one colour.)
+pub fn only_the_black_or_the_page(shown: impl Fn(u32, u32) -> u32, label: &str) {
+    let page = shown(4, H - 6);
+    let ch = |c: u32| [c >> 16 & 255, c >> 8 & 255, c & 255];
+    for y in 0..56u32 {
+        for x in 328..392u32 {
+            let c = shown(x, y);
+            if c == ISLAND || c == page {
+                continue;
+            }
+            let near = |of: u32| (y.saturating_sub(3)..y + 4).any(|v| (x - 3..x + 4).any(|u| shown(u, v) == of));
+            assert!(near(ISLAND) && near(page), "{label}: ({x},{y}) is {c:08x}, neither the black nor the page ({page:08x}), and no edge of the two");
+            let share = ch(c).iter().sum::<u32>() as f32 / ch(page).iter().sum::<u32>().max(1) as f32;
+            assert!(ch(c).iter().zip(ch(page)).all(|(&c, p)| (c as f32 - p as f32 * share).abs() < 3.0), "{label}: ({x},{y}) is {c:08x}: no black over {page:08x}");
+        }
+    }
+}
+
 /// The Moto G Play as Display has it: scanout is a transparent plane of two buffers (DMA0), over the plane that reads the application's surface
 /// (VIG0); both are changed at the panel's refresh. What is written is counted.
 #[cfg(band_over_app)]
 struct ZcAlphaBoard {
     fb: [Vec<u32>; 2],
-    open: [Vec<u32>; 2],
+    /// The runtime's surfaces: two, or three as the phone has.
+    open: Vec<Vec<u32>>,
     fb_front: usize,
     fb_back: usize,
     fb_pending: Option<(usize, u32)>,
@@ -2220,6 +2223,8 @@ struct ZcAlphaBoard {
     /// A game's draw is on the GPU: the service answers a copy BUSY.
     gpu_busy: bool,
     written: u64,
+    /// How many pixels of the application's surfaces Display has asked for.
+    page_read: u64,
     plane_switches: u32,
     zc_hw_active: bool,
     zc_vig0_rect: Option<Rect>,
@@ -2229,13 +2234,15 @@ struct ZcAlphaBoard {
     zc_pending: Option<(usize, u32)>,
     zc_dma_want_h: u32,
     zc_dma_hw_h: u32,
+    /// What the application's plane keeps of its light, and the white it gets: asked for, committed, and as the panel has it.
+    page: [(u8, u8); 3],
     /// The plane's height as the panel has it by now.
     latched_h: u32,
     /// So many refreshes each plane misses from now on: the one with what Display prints, and the application's. (On the phone each has a flip of its own.)
     misses: [u32; 2],
     /// What waits for the panel of both was committed in one go.
     together: bool,
-    open_ro_stale: [Damage; 2],
+    open_ro_stale: [Damage; 3],
     ro_invalidations: Vec<(usize, u32, u32)>,
     open_rows_calls: usize,
     blit_open_calls: usize,
@@ -2252,11 +2259,14 @@ struct ZcAlphaBoard {
 #[cfg(band_over_app)]
 impl ZcAlphaBoard {
     fn new() -> Self {
+        Self::of(2)
+    }
+    fn of(surfaces: usize) -> Self {
         let mut s1 = Damage::new();
         s1.add(SCREEN);
         Self {
             fb: [vec![0xffff_00ff; PIXELS + TAIL_WORDS], vec![0xffff_00ff; PIXELS + TAIL_WORDS]],
-            open: [vec![0; PIXELS], vec![0; PIXELS]],
+            open: vec![vec![0; PIXELS]; surfaces],
             fb_front: 0,
             fb_back: 1,
             fb_pending: None,
@@ -2266,6 +2276,7 @@ impl ZcAlphaBoard {
             copied_pixels: 0,
             gpu_busy: false,
             written: 0,
+            page_read: 0,
             plane_switches: 0,
             zc_hw_active: false,
             zc_vig0_rect: None,
@@ -2275,10 +2286,11 @@ impl ZcAlphaBoard {
             zc_pending: None,
             zc_dma_want_h: trusted::BAND_H,
             zc_dma_hw_h: 0,
+            page: [(255, 0); 3],
             latched_h: 0,
             misses: [0; 2],
             together: false,
-            open_ro_stale: [Damage::new(), Damage::new()],
+            open_ro_stale: [const { Damage::new() }; 3],
             ro_invalidations: Vec::new(),
             open_rows_calls: 0,
             blit_open_calls: 0,
@@ -2296,13 +2308,13 @@ impl ZcAlphaBoard {
         for y in r.y0..r.y1 {
             let a = (y * W + r.x0) as usize;
             let b = (y * W + r.x1) as usize;
-            self.open[buf & 1][a..b].fill(px);
+            self.open[buf][a..b].fill(px);
         }
     }
     fn shown_pixel(&self, x: u32, y: u32) -> u32 {
         if self.zc_hw_active {
-            let bg = self.open[self.zc_vig0_buf & 1][(y * W + x) as usize];
-            if y < self.zc_dma_hw_h {
+            let bg = kept(self.open[self.zc_vig0_buf][(y * W + x) as usize], self.page[2]);
+            if y < if self.fb_pending.is_some() { self.latched_h } else { self.zc_dma_hw_h } {
                 let ov = self.fb[self.fb_front & 1][(y * W + x) as usize];
                 ui::overlay_blend(bg, ov)
             } else {
@@ -2373,12 +2385,16 @@ impl ZcAlphaBoard {
     }
     /// The panel's refresh: it takes over what was committed. (Display's pass comes after it.)
     fn latch(&mut self, d: &mut server::Display) -> bool {
-        self.latched_h = self.zc_dma_hw_h;
         let late = |n: &mut u32, waits: bool| waits && *n > 0 && { *n -= 1; true };
         let (mut fb_late, mut zc_late) = (late(&mut self.misses[0], self.fb_pending.is_some()), late(&mut self.misses[1], self.zc_pending.is_some()));
         // (what one write to the chip's flush register said of both comes at one refresh)
         if self.together && self.fb_pending.is_some() && self.zc_pending.is_some() {
             (fb_late, zc_late) = (fb_late || zc_late, fb_late || zc_late);
+        }
+        // (how high the plane is, and what the mixer does to the page under it, is written with its buffer, and taken over with that)
+        if !fb_late {
+            self.page[2] = self.page[1];
+            self.latched_h = self.zc_dma_hw_h;
         }
         let fb_done = if fb_late { None } else { self.fb_pending.take() };
         let zc_done = if zc_late { None } else { self.zc_pending.take() };
@@ -2392,7 +2408,7 @@ impl ZcAlphaBoard {
         let mut comp_done = false;
         if let Some((open_buf, _)) = zc_done {
             if open_buf != 0xff {
-                self.zc_vig0_buf = open_buf & 1;
+                self.zc_vig0_buf = open_buf;
                 comp_done = d.comp.latched(self, open_buf);
             }
         }
@@ -2416,14 +2432,15 @@ impl Hardware for ZcAlphaBoard {
     fn ticks_per_ms(&mut self) -> u32 { 1000 }
     fn set_open_gpu_dma(&mut self, buf: usize, gpu_dma: bool) {
         if gpu_dma {
-            self.open_ro_stale[buf & 1].add(SCREEN);
+            self.open_ro_stale[buf].add(SCREEN);
         }
     }
     fn open_surface(&mut self, buf: usize) -> Option<&[u32]> {
         self.open_surface_rows(buf, 0, H)
     }
     fn open_surface_rows(&mut self, buf: usize, y0: u32, y1: u32) -> Option<&[u32]> {
-        let idx = buf & 1;
+        let idx = buf;
+        self.page_read += (y1.saturating_sub(y0) * W) as u64;
         if y0 < y1 {
             let want = Rect::new(0, y0, W, y1.min(H));
             let mut hit = Damage::new();
@@ -2447,7 +2464,7 @@ impl Hardware for ZcAlphaBoard {
         for y in r.y0..r.y1 {
             let a = (y * W + r.x0) as usize;
             let b = (y * W + r.x1) as usize;
-            self.fb[dst][a..b].copy_from_slice(&self.open[buf & 1][a..b]);
+            self.fb[dst][a..b].copy_from_slice(&self.open[buf][a..b]);
         }
     }
     fn blit_open(&mut self, buf: usize, r: Rect) -> bool {
@@ -2457,7 +2474,7 @@ impl Hardware for ZcAlphaBoard {
         for y in r.y0..r.y1 {
             let a = (y * W + r.x0) as usize;
             let b = (y * W + r.x1) as usize;
-            self.fb[dst][a..b].copy_from_slice(&self.open[buf & 1][a..b]);
+            self.fb[dst][a..b].copy_from_slice(&self.open[buf][a..b]);
         }
         true
     }
@@ -2465,10 +2482,14 @@ impl Hardware for ZcAlphaBoard {
         (c != b' ').then_some([0x7f; 5])
     }
     fn has_open_layer(&mut self) -> bool { true }
+    fn open_surfaces(&self) -> usize { self.open.len() }
     fn open_layer_shadow_latched(&self) -> bool { true }
     fn open_layer_alpha(&self) -> bool { true }
     fn set_overlay_height(&mut self, h: u32) {
         self.zc_dma_want_h = h.clamp(trusted::BAND_H, H);
+    }
+    fn page_keeps(&mut self, keep: u8, white: u8) {
+        self.page[0] = (keep, white);
     }
     fn overlay_height(&self) -> u32 {
         if self.zc_hw_active { self.zc_dma_hw_h } else { 0 }
@@ -2477,7 +2498,7 @@ impl Hardware for ZcAlphaBoard {
         match rows {
             Some(r) => {
                 assert_eq!(r, SCREEN, "alpha VIG0 must cover full-screen 0..1600");
-                let want = Some((r, buf & 1));
+                let want = Some((r, buf));
                 if !self.zc_hw_active || self.zc_target != want {
                     self.zc_target = want;
                     self.zc_dirty = true;
@@ -2494,7 +2515,7 @@ impl Hardware for ZcAlphaBoard {
         }
     }
     fn clean_open(&mut self, buf: usize, r: Rect) {
-        self.cleaned_open.push((buf & 1, r));
+        self.cleaned_open.push((buf, r));
     }
     fn put_row(&mut self, y: u32, x0: u32, px: &[u32]) {
         self.written += px.len() as u64;
@@ -2522,6 +2543,7 @@ impl Hardware for ZcAlphaBoard {
     fn scanout_pair_ready(&self) -> bool {
         self.scanout_ready() && self.zc_pending.is_none()
     }
+    fn layer_flip_waits(&self) -> bool { self.zc_pending.is_some() }
     fn scanout_replaced_overlay(&mut self, height: u32) {
         self.alpha_clean_h[self.fb_back & 1] = height;
         self.scanout_wrote(Rect::new(0, 0, W, height));
@@ -2546,7 +2568,8 @@ impl Hardware for ZcAlphaBoard {
         self.sync_fb_back(h);
     }
     fn scanout_commit(&mut self) {
-        if !self.fb_dirty && !self.zc_dirty && (self.zc_target.is_none() || self.zc_dma_want_h == self.zc_dma_hw_h) {
+        let page = self.zc_hw_active && self.zc_target.is_some() && self.page[0] != self.page[1];
+        if !self.fb_dirty && !self.zc_dirty && (self.zc_target.is_none() || self.zc_dma_want_h == self.zc_dma_hw_h) && !page {
             return;
         }
         let (front, back) = (self.fb_front & 1, self.fb_back & 1);
@@ -2566,7 +2589,8 @@ impl Hardware for ZcAlphaBoard {
                 self.plane_switches += 1;
                 self.zc_vig0_rect = Some(rows);
                 self.zc_dma_hw_h = dma_h;
-                self.zc_pending = Some((open_buf & 1, self.clock));
+                self.page[1] = self.page[0];
+                self.zc_pending = Some((open_buf, self.clock));
                 if fb_update {
                     self.fb_pending = Some((back, self.clock));
                 }
@@ -2575,6 +2599,10 @@ impl Hardware for ZcAlphaBoard {
             let dma_resize = dma_h != self.zc_dma_hw_h;
             let do_zc = self.zc_dirty && self.zc_pending.is_none();
             let do_fb = (self.fb_dirty || dma_resize) && self.fb_pending.is_none();
+            let do_page = page && (do_fb || !self.fb_dirty && self.fb_pending.is_none());
+            if do_page {
+                self.page[1] = self.page[0];
+            }
             if !do_zc && !do_fb {
                 return;
             }
@@ -2582,7 +2610,7 @@ impl Hardware for ZcAlphaBoard {
             if do_zc {
                 self.zc_dirty = false;
                 self.zc_vig0_rect = Some(rows);
-                self.zc_pending = Some((open_buf & 1, self.clock));
+                self.zc_pending = Some((open_buf, self.clock));
             }
             if do_fb {
                 let target_fb = if self.fb_dirty {
@@ -2611,6 +2639,7 @@ impl Hardware for ZcAlphaBoard {
             self.plane_switches += 1;
             self.zc_vig0_rect = None;
             self.zc_dma_hw_h = 0;
+            self.page[1] = (255, 0);
             if fb_update {
                 self.fb_pending = Some((back, self.clock));
             } else {
@@ -2673,7 +2702,7 @@ impl server::Board for ZcAlphaBoard {
         };
         let info = server::vfsproto::KeyInfo {
             state, pin_set, alnum: false, formatted: false, seal: 0,
-            failures: self.pin_failures, iterations, wait: 0, salt, usb: false,
+            failures: self.pin_failures, iterations, wait: 0, salt, usb: false, screen: false, finger: false,
         };
         info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
         server::vfsproto::reply(&mut self.key_win, 0, 0, state, server::vfsproto::KEYINFO, false);
@@ -2714,7 +2743,7 @@ struct Play {
 impl Play {
     fn new(seed: u64, whole: bool) -> Play {
         let mut p = Play {
-            d: server::Display::new(), b: ZcAlphaBoard::new(), whole, chance: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1, voice: seed % 3 == 0, hers: false, coming: None,
+            d: server::Display::new(), b: ZcAlphaBoard::of(2 + (seed / 2 % 2) as usize), whole, chance: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1, voice: seed % 3 == 0, hers: false, coming: None,
             pictures: 0, band: if seed % 2 == 0 { 3 } else { 0 }, says: None, minute: 600, drawn: [ui::Droplet::new(); 2], looks: false, seen: Vec::new(), written: Vec::new(), copied: 0,
         };
         p.sync();
@@ -2862,7 +2891,7 @@ impl Play {
     fn look(&mut self) {
         assert!(self.b.zc_hw_active);
         let (front, high) = (self.b.fb_front & 1, self.b.latched_h);
-        let (over, app) = (&self.b.fb[front], &self.b.open[self.b.zc_vig0_buf & 1]);
+        let (over, app) = (&self.b.fb[front], &self.b.open[self.b.zc_vig0_buf]);
         let d = self.drawn[front];
         let (o, colour, dots, shown) = (d.outline(), d.colour(), ui::dots_box(&d), d.visible());
         // (some of the rows, others each time; under the band, and under the glow of her voice in the corners)
@@ -2885,7 +2914,7 @@ impl Play {
         // over the band too: where the liquid lies there is nothing but it, beside the time and the charge. No sign of the page that gave way to
         // these is left on it, nor what was laid over that
         if shown && d.alpha() >= 1.0 && !self.voice {
-            let stands = ui::stands(1 << 31 | 600 | 1 << 16 | 1 << 17 | 91 << 18, 0);
+            let stands = ui::stands(1 << 31 | 600 | 1 << 16 | 1 << 17 | 91 << 18);
             for y in 0..trusted::BAND_H {
                 let edge = (W as f32 - o.at((y as f32 + 0.5) / 2.0) * 2.0).max(0.0).ceil() as u32;
                 for x in (edge + 1..W).filter(|x| !stands.iter().any(|(a, b)| (a.saturating_sub(8)..b + 8).contains(x))) {
@@ -3376,7 +3405,7 @@ fn the_liquid_and_the_black_round_the_camera_are_one() {
         let (o, mut out, mut row) = (d.outline(), vec![0u8; ROWS * w], vec![0u32; w]);
         for y in 0..ROWS as u32 {
             row.fill(0);
-            let mut pen = ui::Pen { hw: &mut b, clip: Rect::new(0, y, W, y + 1), row: Some((y, &mut row[..])), dark: false };
+            let mut pen = ui::Pen { hw: &mut b, clip: Rect::new(0, y, W, y + 1), row: Some((y, &mut row[..])) };
             ui::rest_drop(&mut pen, y);
             ui::paint_droplet(&mut pen, d, &o, None, false, true);
             if melted {
@@ -4010,7 +4039,7 @@ fn pixel_glow_preserves_the_camera_gap_and_blends_the_same_in_clipped_rows() {
             for y in 0..h {
                 let row = &mut band[(y * W) as usize..((y + 1) * W) as usize];
                 for (x0, x1) in [(0, 113), (113, W)] {
-                    let mut pen = ui::Pen { hw: &mut hw, clip: Rect::new(x0, y, x1, y + 1), row: Some((y, row)), dark: false };
+                    let mut pen = ui::Pen { hw: &mut hw, clip: Rect::new(x0, y, x1, y + 1), row: Some((y, row)) };
                     ui::paint_over(&mut pen, 0, lamps, voice, ui::LIGHT_INK, true);
                 }
             }
@@ -4030,8 +4059,10 @@ fn pixel_glow_preserves_the_camera_gap_and_blends_the_same_in_clipped_rows() {
         }
         let px = |x: usize, y: usize| band[y * W as usize + x];
         let line = (32 + L) as usize;
-        assert_eq!(px(190, line), 0xffff5a14);
-        assert_ne!(px(183, line), px(190, line));
+        if !cfg!(band_over_app) {
+            assert_eq!(px(190, line), 0xffff5a14);
+            assert_ne!(px(183, line), px(190, line));
+        }
         assert!(px(72, 12) >> 16 & 255 > px(72, 12) & 255);
         assert!(px(648, 12) >> 16 & 255 < px(648, 12) & 255);
         if bg == 0 {
@@ -4044,8 +4075,9 @@ fn pixel_glow_preserves_the_camera_gap_and_blends_the_same_in_clipped_rows() {
     let protected = draw(&solo, black, 7, true);
     let idx = |x: usize| ((32 + L) * W) as usize + x;
     assert_eq!(protected[idx(190)], draw(&solo, black, 0, true)[idx(190)]);
-    assert_eq!(protected[idx(210)], 0xffff5a14);
-    assert_eq!(protected[idx(227)], ui::SCREEN_SHARE_PILL);
+    assert_eq!(protected[idx(210)] == 0xffff5a14, !cfg!(band_over_app));
+    // (on the phone it is a point beside the camera, and the server's: ask_card.rs)
+    assert_eq!(protected[idx(227)] == ui::SCREEN_SHARE_PILL, !cfg!(band_over_app));
     let both = draw(&v, black, 0, true);
     v.clock_s += 1.;
     let later = draw(&v, black, 0, true);
@@ -4063,10 +4095,23 @@ fn pixel_glow_preserves_the_camera_gap_and_blends_the_same_in_clipped_rows() {
     }
 }
 
+/// The black a question of the phone's is, and that is round the camera there.
+pub const ISLAND: u32 = 0xff00_0000;
+/// Where the key that allows stands on the card of a question for `name`, at rest.
+#[cfg(band_over_app)]
+pub fn studio_key(cap: u32, name: &[u8]) -> [u32; 4] {
+    let ask = trusted::Ask::new(501, cap, name, false);
+    trusted::studio_rect(trusted::ALLOW, ui::Card::new(&ui::asked(Some(&ask), false), &ui::Way::OPEN, 0.0).keys_y)
+}
+#[cfg(not(band_over_app))]
+pub fn studio_key(_cap: u32, _name: &[u8]) -> [u32; 4] {
+    trusted::studio_rect(trusted::ALLOW, 0)
+}
+
 /// Full-screen 3-surface Vulkan (`VIG0` full-screen GPU DMA + `DMA0` alpha overlay)
 /// permission prompt qualification across both display configurations (`default` and
 /// `--cfg band_over_app`, classic and Studio sheets):
-/// - camera disk & guard margin stay opaque dark (`ui::BG`) before, during, and after prompts
+/// - round the camera there is what lies under it, before and after prompts, and during one the island's black that the question is: no disk, no margin and no ring of another colour in any picture
 /// - prompt provenance & identity stay immutable under bad badges, mutations, and Vulkan floods
 /// - early taps are rejected while `VIG0` flips, during Studio entrance, and during `QUIET_NS`
 /// - normal tap delivers the answer, retires coverage, restores `VIG0`+`DMA0`, and resumes the game
@@ -4092,6 +4137,8 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
         zc_pending: Option<(usize, u32)>,
         zc_dma_want_h: u32,
         zc_dma_hw_h: u32,
+        /// What the game's plane keeps of its light: asked for, committed, on the glass.
+        page: [(u8, u8); 3],
         clock: u32,
         now: u64,
         key_win: [u8; 4096],
@@ -4119,6 +4166,7 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
                 zc_pending: None,
                 zc_dma_want_h: trusted::BAND_H,
                 zc_dma_hw_h: 0,
+                page: [(255, 0); 3],
                 clock: 0,
                 now: 1_000_000_000,
                 key_win: [0; 4096],
@@ -4130,7 +4178,7 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
         }
         fn shown_pixel(&self, x: u32, y: u32) -> u32 {
             if self.zc_hw_active {
-                let bg = self.open[self.zc_vig0_buf % 3][(y * W + x) as usize];
+                let bg = kept(self.open[self.zc_vig0_buf % 3][(y * W + x) as usize], self.page[2]);
                 if y < self.zc_dma_hw_h {
                     ui::overlay_blend(bg, self.fb[self.fb_front & 1][(y * W + x) as usize])
                 } else {
@@ -4153,9 +4201,14 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
                 }
             }
         }
-        fn assert_no_software_disk_during_transition(&self, raw_surface: u32, label: &str) {
-            // During Studio entrance/closing, every pixel in the former camera disk + margin
-            // is uniformly dimmed from `raw_surface` (never stamped with a dark circle or ring).
+        fn assert_no_software_disk_during_transition(&self, studio: bool, raw_surface: u32, label: &str) {
+            // The phone's question comes out of the island and goes back into it: round the camera there is that
+            // black, or the page as dark as it is by then, and nothing that is neither (no dark circle, no ring).
+            if studio {
+                only_the_black_or_the_page(|x, y| self.shown_pixel(x, y), label);
+                return;
+            }
+            // Elsewhere every pixel in the former camera disk + margin is the same.
             let ref_px = self.shown_pixel(360, 24);
             for y in 0..56u32 {
                 for x in 328..392u32 {
@@ -4219,6 +4272,7 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
             }
         }
         fn vsync(&mut self, d: &mut server::Display) -> bool {
+            self.page[2] = self.page[1];
             let fb_done = self.fb_pending.take();
             let zc_done = self.zc_pending.take();
             if fb_done.is_none() && zc_done.is_none() {
@@ -4297,6 +4351,8 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
         fn has_open_layer(&mut self) -> bool { true }
         fn open_layer_shadow_latched(&self) -> bool { true }
         fn open_layer_alpha(&self) -> bool { true }
+        fn page_keeps(&mut self, keep: u8, white: u8) { self.page[0] = (keep, white); }
+        fn layer_flip_waits(&self) -> bool { self.zc_pending.is_some() }
         fn set_overlay_height(&mut self, h: u32) { self.zc_dma_want_h = h.clamp(trusted::BAND_H, H); }
         fn overlay_height(&self) -> u32 { if self.zc_hw_active { self.zc_dma_hw_h } else { 0 } }
         fn open_layer(&mut self, rows: Option<Rect>, buf: usize) -> bool {
@@ -4348,7 +4404,8 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
             self.sync_fb_back(h);
         }
         fn scanout_commit(&mut self) {
-            if !self.fb_dirty && !self.zc_dirty && (self.zc_target.is_none() || self.zc_dma_want_h == self.zc_dma_hw_h) {
+            let page = self.zc_hw_active && self.zc_target.is_some() && self.page[0] != self.page[1];
+            if !self.fb_dirty && !self.zc_dirty && (self.zc_target.is_none() || self.zc_dma_want_h == self.zc_dma_hw_h) && !page {
                 return;
             }
             let (front, back) = (self.fb_front & 1, self.fb_back & 1);
@@ -4363,6 +4420,7 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
                     }
                     self.zc_dirty = false;
                     self.zc_hw_active = true;
+                    self.page[1] = self.page[0];
                     self.zc_vig0_rect = Some(rows);
                     self.zc_dma_hw_h = dma_h;
                     self.zc_pending = Some((open_buf % 3, self.clock));
@@ -4372,6 +4430,7 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
                 let dma_resize = dma_h != self.zc_dma_hw_h;
                 let do_zc = self.zc_dirty && self.zc_pending.is_none();
                 let do_fb = (self.fb_dirty || dma_resize) && self.fb_pending.is_none();
+                if page && (do_fb || !self.fb_dirty && self.fb_pending.is_none()) { self.page[1] = self.page[0]; }
                 if !do_zc && !do_fb { return; }
                 if do_zc {
                     self.zc_dirty = false;
@@ -4396,6 +4455,7 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
             self.fb_dirty = false;
             self.zc_dirty = false;
             self.zc_hw_active = false;
+            self.page[1] = (255, 0);
             self.zc_vig0_rect = None;
             self.zc_dma_hw_h = 0;
             self.fb_pending = Some((back, self.clock));
@@ -4413,7 +4473,7 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
             self.key_win[..len].fill(0);
             let info = server::vfsproto::KeyInfo {
                 state: server::vfsproto::OPEN, pin_set: false, alnum: false, formatted: false,
-                seal: 0, failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false,
+                seal: 0, failures: 0, iterations: 0, wait: 0, salt: [0; 16], usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -4473,7 +4533,8 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
         assert_eq!(d.call(&mut b, open, ask).op, protocol::OK);
 
         // 3a. Early tap rejected while VIG0 flip is pending (prompt not yet painted; no vsync yet).
-        let [ax, ay, aw, ah] = if studio { trusted::studio_rect(trusted::ALLOW) } else { trusted::prompt_rect(trusted::ALLOW) };
+        // (where the key will be once the card is at its place)
+        let [ax, ay, aw, ah] = if studio { studio_key(trusted::CAP_CAMERA, b"Arrakis") } else { trusted::prompt_rect(trusted::ALLOW) };
         let (tx, ty) = ((ax + aw / 2) as i32, (ay + ah / 2) as i32);
         b.now += 100_000_000;
         b.clock += 100;
@@ -4498,7 +4559,7 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
                 b.clock += 17;
                 d.tick(&mut b);
                 let flipped = b.vsync(&mut d);
-                b.assert_no_software_disk_during_transition(prompt_bg, "Studio prompt entrance");
+                b.assert_no_software_disk_during_transition(studio, prompt_bg, "Studio prompt entrance");
                 if step == 2 {
                     b.next_tap = Some((tx, ty, true));
                     d.tick(&mut b);
@@ -4517,8 +4578,12 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
             assert!(painted_frames > 1, "Studio prompt must animate before settling ({painted_frames})");
         }
         b.drain_vsync(&mut d);
-        let settled_expected = if studio && cfg!(band_over_app) { ui::scrim_pixel(prompt_bg, 46) } else { ui::ACCENT };
+        let settled_expected = if studio { ISLAND } else { ui::ACCENT };
         b.assert_camera_area(settled_expected, "settled prompt");
+        if studio {
+            assert_eq!(d.ui.studio_y, ay, "the key is where it was tapped too early");
+            assert!(b.zc_hw_active && b.page[2].0 < 240, "the game stays on its plane and is darker: {:?}", b.page);
+        }
 
         // 3b. Early tap rejected during QUIET_NS (only 200 ms after paint/arm).
         b.now += 200_000_000;
@@ -4549,7 +4614,7 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
         assert_eq!(u32::from_le_bytes(ans.data[..4].try_into().unwrap()), 501);
         for _ in 0..50 {
             b.step_ms(&mut d, 17);
-            b.assert_no_software_disk_during_transition(prompt_bg, "prompt close / resume");
+            b.assert_no_software_disk_during_transition(studio, prompt_bg, "prompt close / resume");
         }
         b.drain_vsync(&mut d);
         assert_eq!(d.ui.mode(), trusted::Mode::App);
@@ -4577,7 +4642,7 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
         assert_eq!(d.call(&mut b, open, ask_blur).op, protocol::OK);
         for _ in 0..40 { b.step_ms(&mut d, 17); }
         b.drain_vsync(&mut d);
-        let blur_expected = if studio && cfg!(band_over_app) { ui::scrim_pixel(0xff33_7799, 46) } else { ui::ACCENT };
+        let blur_expected = if studio { ISLAND } else { ui::ACCENT };
         b.assert_camera_area(blur_expected, "prompt before blur");
         let blur = d.call(&mut b, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, 0));
         assert_eq!(blur.arg & (protocol::EV_PROMPT_GONE | protocol::EV_ANSWER), protocol::EV_PROMPT_GONE,
@@ -4599,7 +4664,7 @@ fn vulkan_fullscreen_three_surface_permission_prompt_lifecycle() {
         assert_eq!(d.call(&mut b, open, ask_sleep).op, protocol::OK);
         for _ in 0..40 { b.step_ms(&mut d, 17); }
         b.drain_vsync(&mut d);
-        let sleep_expected = if studio && cfg!(band_over_app) { ui::scrim_pixel(0xff44_88aa, 46) } else { ui::ACCENT };
+        let sleep_expected = if studio { ISLAND } else { ui::ACCENT };
         b.assert_camera_area(sleep_expected, "prompt before sleep");
         assert_eq!(d.call(&mut b, server::RUNTIME_BADGE, protocol::Message::new(protocol::EXECUTE, protocol::POWER, 1)).op, protocol::OK);
         assert!(d.ui.prompt.is_none());
@@ -4642,6 +4707,8 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
         zc_pending: Option<(usize, u32)>,
         zc_dma_want_h: u32,
         zc_dma_hw_h: u32,
+        /// What the game's plane keeps of its light: asked for, committed, on the glass.
+        page: [(u8, u8); 3],
         clock: u32,
         now: u64,
         key_win: [u8; 4096],
@@ -4670,6 +4737,7 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
                 zc_pending: None,
                 zc_dma_want_h: trusted::BAND_H,
                 zc_dma_hw_h: 0,
+                page: [(255, 0); 3],
                 clock: 0,
                 now: 1_000_000_000,
                 key_win: [0; 4096],
@@ -4680,7 +4748,7 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
         }
         fn shown_pixel(&self, x: u32, y: u32) -> u32 {
             if self.zc_hw_active {
-                let bg = self.open[self.zc_vig0_buf % 3][(y * W + x) as usize];
+                let bg = kept(self.open[self.zc_vig0_buf % 3][(y * W + x) as usize], self.page[2]);
                 if y < self.zc_dma_hw_h {
                     ui::overlay_blend(bg, self.fb[self.fb_front & 1][(y * W + x) as usize])
                 } else {
@@ -4733,6 +4801,7 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
             }
         }
         fn vsync(&mut self, d: &mut server::Display) -> bool {
+            self.page[2] = self.page[1];
             let fb_done = self.fb_pending.take();
             let zc_done = self.zc_pending.take();
             if fb_done.is_none() && zc_done.is_none() { return false; }
@@ -4767,7 +4836,17 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
             self.next_tap = None;
             let _ = self.vsync(d);
         }
+        /// What is on its way comes to its place: a key of the pad counts from then on only.
+        fn rests(&mut self, d: &mut server::Display) {
+            for _ in 0..45 {
+                self.now += 17_000_000;
+                self.clock += 17;
+                d.tick(self);
+                let _ = self.vsync(d);
+            }
+        }
         fn enter_pin(&mut self, d: &mut server::Display, open: u32, code: &str) {
+            self.rests(d);
             for c in code.bytes() {
                 let idx = if c == b'0' { 10 } else { (c - b'1') as usize };
                 let [x, y, w, h] = trusted::pad_rect(idx);
@@ -4816,6 +4895,8 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
         fn has_open_layer(&mut self) -> bool { true }
         fn open_layer_shadow_latched(&self) -> bool { true }
         fn open_layer_alpha(&self) -> bool { true }
+        fn page_keeps(&mut self, keep: u8, white: u8) { self.page[0] = (keep, white); }
+        fn layer_flip_waits(&self) -> bool { self.zc_pending.is_some() }
         fn set_overlay_height(&mut self, h: u32) { self.zc_dma_want_h = h.clamp(trusted::BAND_H, H); }
         fn overlay_height(&self) -> u32 { if self.zc_hw_active { self.zc_dma_hw_h } else { 0 } }
         fn open_layer(&mut self, rows: Option<Rect>, buf: usize) -> bool {
@@ -4865,7 +4946,8 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
             self.sync_fb_back(h);
         }
         fn scanout_commit(&mut self) {
-            if !self.fb_dirty && !self.zc_dirty && (self.zc_target.is_none() || self.zc_dma_want_h == self.zc_dma_hw_h) {
+            let page = self.zc_hw_active && self.zc_target.is_some() && self.page[0] != self.page[1];
+            if !self.fb_dirty && !self.zc_dirty && (self.zc_target.is_none() || self.zc_dma_want_h == self.zc_dma_hw_h) && !page {
                 return;
             }
             let (front, back) = (self.fb_front & 1, self.fb_back & 1);
@@ -4877,6 +4959,7 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
                     if fb_update { self.sync_fb_back(dma_h); self.fb_dirty = false; }
                     self.zc_dirty = false;
                     self.zc_hw_active = true;
+                    self.page[1] = self.page[0];
                     self.zc_dma_hw_h = dma_h;
                     self.zc_pending = Some((open_buf % 3, self.clock));
                     if fb_update { self.fb_pending = Some((back, self.clock)); }
@@ -4884,6 +4967,7 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
                 }
                 let do_zc = self.zc_dirty && self.zc_pending.is_none();
                 let do_fb = (self.fb_dirty || dma_h != self.zc_dma_hw_h) && self.fb_pending.is_none();
+                if page && (do_fb || !self.fb_dirty && self.fb_pending.is_none()) { self.page[1] = self.page[0]; }
                 if do_zc {
                     self.zc_dirty = false;
                     self.zc_pending = Some((open_buf % 3, self.clock));
@@ -4900,6 +4984,7 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
             self.fb_dirty = false;
             self.zc_dirty = false;
             self.zc_hw_active = false;
+            self.page[1] = (255, 0);
             self.zc_dma_hw_h = 0;
             self.fb_pending = Some((back, self.clock));
         }
@@ -4940,7 +5025,7 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
             };
             let info = server::vfsproto::KeyInfo {
                 state, pin_set, alnum: false, formatted: false, seal: 0,
-                failures: self.pin_failures, iterations, wait: 0, salt, usb: false,
+                failures: self.pin_failures, iterations, wait: 0, salt, usb: false, screen: false, finger: false,
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, state, server::vfsproto::KEYINFO, false);
@@ -4993,7 +5078,7 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
     assert_eq!(d.call(&mut b, open, sync_msg).op, protocol::OK);
     b.drain_vsync(&mut d);
     assert!(!b.zc_hw_active && (d.state(&mut b) & protocol::ST_LOCKED) != 0);
-    b.assert_camera_area_clean(ui::ACCENT, "lock screen band");
+    b.assert_camera_area_clean(if cfg!(band_over_app) { ISLAND } else { ui::ACCENT }, "lock screen band");
     b.open[0].fill(0xffe0_1020);
     show.data[0] = 0;
     assert_eq!(d.call(&mut b, open, show).op, protocol::BUSY, "stale game present refused while locked");
@@ -5005,6 +5090,7 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
     b.enter_pin(&mut d, open, "1357");
     assert_eq!(d.state(&mut b) & protocol::ST_LOCKED, 0);
     assert_eq!(d.call(&mut b, open, sync_msg).op, protocol::OK);
+    b.rests(&mut d);
     b.open[1].fill(0xff33_7799);
     show.data[0] = 1;
     assert_eq!(d.call(&mut b, open, show).op, protocol::OK);
@@ -5031,9 +5117,9 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
         let _ = b.vsync(&mut d);
     }
     b.drain_vsync(&mut d);
-    let prompt_cutout = if cfg!(band_over_app) { ui::scrim_pixel(0xff33_7799, 46) } else { ui::ACCENT };
+    let prompt_cutout = if cfg!(band_over_app) { ISLAND } else { ui::ACCENT };
     b.assert_camera_area_clean(prompt_cutout, "post-unlock prompt");
-    let [ax, ay, aw, ah] = if cfg!(band_over_app) { trusted::studio_rect(trusted::ALLOW) } else { trusted::prompt_rect(trusted::ALLOW) };
+    let [ax, ay, aw, ah] = if cfg!(band_over_app) { trusted::studio_rect(trusted::ALLOW, d.ui.studio_y) } else { trusted::prompt_rect(trusted::ALLOW) };
     b.tap_at(&mut d, (ax + aw / 2) as i32, (ay + ah / 2) as i32);
     let ans = d.call(&mut b, open, sync_msg);
     assert_eq!(ans.arg & (protocol::EV_ANSWER | protocol::EV_ALLOW), protocol::EV_ANSWER | protocol::EV_ALLOW);
@@ -5053,3 +5139,23 @@ fn vulkan_fullscreen_passcode_lock_unlock_status_icons_and_prompt_resume() {
     assert_eq!(b.shown_pixel(360, 800), 0xff44_88aa, "game resumed after post-unlock prompt");
     b.assert_camera_area_clean(if cfg!(band_over_app) { 0xff44_88aa } else { ui::BAND_BG }, "post-prompt game");
 }
+
+/// Over the lock and the pad the point says what is on, and no more: the microphone, the camera, the seen screen, and no other bit there ever was (USB access had one until 25 December).
+#[cfg(band_over_app)]
+#[test]
+fn over_the_lock_the_point_tells_the_truth() {
+    for indicators in 0..16u32 {
+        for mode in [trusted::Mode::Lock, trusted::Mode::Entry] {
+            let mut hw = Fake::new();
+            let mut pen = ui::Pen::new(&mut hw, Rect::new(0, 0, W, trusted::BAND_H));
+            ui::band_system(&mut pen, mode, indicators, 0, true);
+            let at = |x: u32| hw.screen[(44 * W + x) as usize];
+            assert_eq!(at(400) == 0xffff_ffff && at(392) == 0xff00_0000, indicators & 7 != 0, "{indicators}");
+        }
+    }
+}
+
+/// A question, the pad and the lock over a page that stays on a plane of its own (plane.rs).
+#[cfg(all(test, band_over_app))]
+#[path = "on_plane.rs"]
+mod on_plane;

@@ -23,7 +23,15 @@ pub struct Version {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Updates {
+    pub source: String,
+    pub latest: bool,
+    pub published: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receipt {
+    pub updates: Option<Updates>,
     pub repo: String,
     pub version: String,
     pub commit: Option<String>,
@@ -96,6 +104,10 @@ fn github_json(url: &str) -> Result<json::Val, String> {
 /// Look up the actual ref, and peel an annotated tag to its commit. The release
 /// API's target_commitish can be just a mutable branch and is not sufficient.
 pub(super) fn resolve_ref(repo: &str, namespace: &str, name: &str) -> Result<String, String> {
+    resolve_ref_with(repo, namespace, name, &mut github_json)
+}
+
+fn resolve_ref_with(repo: &str, namespace: &str, name: &str, get: &mut impl FnMut(&str) -> Result<json::Val, String>) -> Result<String, String> {
     if !safe_tag(name) || !matches!(namespace, "heads" | "tags") {
         return Err("Invalid source ref".into());
     }
@@ -103,7 +115,7 @@ pub(super) fn resolve_ref(repo: &str, namespace: &str, name: &str) -> Result<Str
         "https://api.github.com/repos/{repo}/git/ref/{namespace}/{}",
         escaped_ref(name)
     );
-    let mut response = github_json(&url)?;
+    let mut response = get(&url)?;
     for _ in 0..5 {
         let object = response
             .get("object")
@@ -117,7 +129,7 @@ pub(super) fn resolve_ref(repo: &str, namespace: &str, name: &str) -> Result<Str
         match object.get("type").and_then(json::Val::as_str) {
             Some("commit") => return Ok(sha),
             Some("tag") if namespace == "tags" => {
-                response = github_json(&format!(
+                response = get(&format!(
                     "https://api.github.com/repos/{repo}/git/tags/{sha}"
                 ))?;
             }
@@ -163,6 +175,21 @@ pub(super) enum InstallPolicy {
     CredentialMigration(Vec<String>),
 }
 
+/// How the refusal of a release that needs a higher API level begins (`needs_api`).
+pub(super) const NEEDS_NEWER: &str = "This release needs a newer VioletOS";
+
+/// A release may name the lowest API level it runs on ("min_api", the number its
+/// manifest's "min-api:" line has; runtime/open/abi.rs `API_LEVEL`). A phone below
+/// it is not given the release: the Open Runtime would refuse to start the app.
+fn needs_api(root: &json::Val, have: u32) -> Result<(), String> {
+    match root.get("min_api").map(json::Val::as_u64) {
+        None => Ok(()),
+        Some(Some(need)) if need <= u64::from(have) => Ok(()),
+        Some(Some(need)) => Err(format!("{NEEDS_NEWER} (API level {need}; this phone has {have})")),
+        Some(None) => Err("Invalid install policy".into()),
+    }
+}
+
 fn parse_policy(bytes: &[u8], pkg: &str, digest: &str) -> Result<InstallPolicy, String> {
     let root = json::parse(bytes).map_err(|_| "Invalid install policy")?;
     if root.get("schema").and_then(json::Val::as_u64) != Some(1)
@@ -171,6 +198,7 @@ fn parse_policy(bytes: &[u8], pkg: &str, digest: &str) -> Result<InstallPolicy, 
     {
         return Err("Install policy does not match this artifact".into());
     }
+    needs_api(&root, violet::api_level())?;
     match root.get("update_policy").and_then(json::Val::as_str) {
         Some("fresh-install-only") => Ok(InstallPolicy::FreshOnly),
         Some("replace") => Ok(InstallPolicy::Replace),
@@ -205,10 +233,96 @@ pub(super) fn install_policy(pkg: &str, asset: &ReleaseAsset) -> Result<InstallP
     parse_policy(&bytes, pkg, digest)
 }
 
+/// The image Store is the installer's HTTPS resolver. Catalogue data,
+/// receipts and URL input are hints only. Resolve every release again using
+/// GitHub's numeric route and check ownership on both sides of the lookup.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) struct Publisher {
+    pub owner: u64,
+    pub repo: u64,
+}
+
+fn identity(repo: &str, repository: &json::Val) -> Result<Publisher, String> {
+    let repository_id = repository.get("id").and_then(json::Val::as_u64).filter(|n| *n != 0).ok_or("Missing repository identity")?;
+    let owner = repository.get("owner").and_then(|o| o.get("id")).and_then(json::Val::as_u64).filter(|n| *n != 0).ok_or("Missing publisher identity")?;
+    if !repository.get("full_name").and_then(json::Val::as_str).is_some_and(|name| name.eq_ignore_ascii_case(repo)) {
+        return Err("Repository identity changed".into());
+    }
+    if owner >= 1 << 53 || repository_id >= 1 << 53 { return Err("Inexact GitHub identity".into()); }
+    Ok(Publisher { owner, repo: repository_id })
+}
+
+pub(super) fn publisher(repo: &str) -> Result<Publisher, String> {
+    identity(repo, &github_json(&format!("https://api.github.com/repos/{repo}"))?)
+}
+
+fn check_release(release: &json::Val, asset: &ReleaseAsset) -> Result<u64, String> {
+    if asset.digest.is_none() || asset.tag.is_none() || release.get("tag_name").and_then(json::Val::as_str) != asset.tag.as_deref()
+        || release.get("draft") != Some(&json::Val::Bool(false))
+        || release.get("prerelease") != Some(&json::Val::Bool(false)) {
+        return Err("Expected a stable release with a published SHA-256".into());
+    }
+    let matches = release.get("assets").and_then(json::Val::as_arr).is_some_and(|assets| assets.iter().any(|a| {
+        a.get("name").and_then(json::Val::as_str) == Some(asset.name.as_str())
+            && a.get("browser_download_url").and_then(json::Val::as_str) == Some(asset.url.as_str())
+            && a.get("size").and_then(json::Val::as_u64) == Some(asset.size)
+            && asset_digest(a.get("digest")).is_ok_and(|d| d == asset.digest)
+    }));
+    if !matches || policy_asset(release)? != asset.policy {
+        return Err("Release artifact or policy changed".into());
+    }
+    release.get("id").and_then(json::Val::as_u64).filter(|&id| id != 0 && id < 1 << 53)
+        .ok_or_else(|| "Missing release identity".into())
+}
+
+pub(super) fn policy_digest(asset: &ReleaseAsset) -> Option<&str> {
+    asset.policy.as_ref().map(|p| p.digest.as_str())
+}
+
+fn indexed_asset(release: &json::Val, row: &violet::store_index::Release) -> Result<ReleaseAsset, String> {
+    let kind = match row.asset.to_ascii_lowercase().rsplit('.').next() {
+        Some("vbdl") => AssetKind::Vbdl,
+        Some("elf") => AssetKind::Elf,
+        _ => return Err("Unsupported release format".into()),
+    };
+    let asset = ReleaseAsset { name: row.asset.clone(), url: row.url.clone(), size: row.size,
+        tag: Some(row.tag.clone()), digest: Some(row.sha256.clone()), kind, policy: policy_asset(release)? };
+    if !valid_download_url(&asset.url) || policy_digest(&asset) != row.policy_sha256.as_deref() {
+        return Err("Release policy changed. Refresh Store.".into());
+    }
+    Ok(asset)
+}
+
+// Get resolves the exact signed tag, including a Reviewed offer outside
+// the recent releases window. verify_release checks the live asset again.
+pub(super) fn indexed_version(repo: &str, row: &violet::store_index::Release, id: u64) -> Result<Version, String> {
+    indexed_version_with(repo, row, id, &mut github_json)
+}
+
+fn indexed_version_with(
+    repo: &str, row: &violet::store_index::Release, id: u64,
+    get: &mut impl FnMut(&str) -> Result<json::Val, String>,
+) -> Result<Version, String> {
+    let tag = row.tag.as_str();
+    if !safe_tag(tag) { return Err("Invalid release tag".into()); }
+    let release = get(&format!("https://api.github.com/repositories/{id}/releases/tags/{}", escaped_ref(tag)))?;
+    let asset = indexed_asset(&release, row)?;
+    check_release(&release, &asset)?;
+    Ok(Version { repo: repo.into(), tag: tag.into(), commit: resolve_ref_with(repo, "tags", tag, get)?, asset })
+}
+
+pub(super) fn verify_release(repo: &str, origin: Publisher, asset: &ReleaseAsset) -> Result<u64, String> {
+    let tag = asset.tag.as_deref().filter(|s| safe_tag(s)).ok_or("Missing release tag")?;
+    let release = github_json(&format!("https://api.github.com/repositories/{}/releases/tags/{}", origin.repo, escaped_ref(tag)))?;
+    let id = check_release(&release, asset)?;
+    if publisher(repo)? != origin { return Err("Repository ownership changed".into()); }
+    Ok(id)
+}
+
 /// Resolve protected provenance from GitHub directly. The artifact, exact
 /// tag commit and the publisher/repository identities all come from its API.
 /// A repository transfer to a different publisher cannot inherit the account.
-pub(super) fn protected_release(repo: &str, asset: &ReleaseAsset, commit: &str, slots: &[String]) -> Result<String, String> {
+pub(super) fn protected_release(origin: Publisher, release_id: u64, repo: &str, asset: &ReleaseAsset, commit: &str, slots: &[String]) -> Result<String, String> {
     if asset.kind != AssetKind::Vbdl || asset.digest.is_none() || !is_commit(commit) {
         return Err("Protected installs require an exact native bundle release".into());
     }
@@ -219,29 +333,8 @@ pub(super) fn protected_release(repo: &str, asset: &ReleaseAsset, commit: &str, 
         || !v.bytes().all(|b| b.is_ascii_digit()) || v.parse::<u32>().is_err()) {
         return Err("Protected installs require a numeric major.minor.patch version".into());
     }
-    let repository = github_json(&format!("https://api.github.com/repos/{repo}"))?;
-    let repository_id = repository.get("id").and_then(json::Val::as_u64).filter(|n| *n != 0).ok_or("Missing repository identity")?;
-    let owner = repository.get("owner").and_then(|o| o.get("id")).and_then(json::Val::as_u64).filter(|n| *n != 0).ok_or("Missing publisher identity")?;
-    if !repository.get("full_name").and_then(json::Val::as_str).is_some_and(|name| name.eq_ignore_ascii_case(repo)) {
-        return Err("Repository identity changed".into());
-    }
-    let release = github_json(&format!("https://api.github.com/repos/{repo}/releases/tags/{}", escaped_ref(tag)))?;
-    let release_id = release.get("id").and_then(json::Val::as_u64).filter(|id| *id != 0).ok_or("Missing release identity")?;
-    if release.get("tag_name").and_then(json::Val::as_str) != Some(tag)
-        || release.get("draft") == Some(&json::Val::Bool(true))
-        || release.get("prerelease") == Some(&json::Val::Bool(true))
-        || resolve_ref(repo, "tags", tag)? != commit {
-        return Err("Protected release tag changed or is not stable".into());
-    }
-    let matches = release.get("assets").and_then(json::Val::as_arr).is_some_and(|assets| assets.iter().any(|a| {
-        a.get("name").and_then(json::Val::as_str) == Some(asset.name.as_str())
-            && a.get("browser_download_url").and_then(json::Val::as_str) == Some(asset.url.as_str())
-            && a.get("size").and_then(json::Val::as_u64) == Some(asset.size)
-            && asset_digest(a.get("digest")).is_ok_and(|d| d == asset.digest)
-    }));
-    if !matches || policy_asset(&release)? != asset.policy {
-        return Err("Protected release artifact or policy changed".into());
-    }
+    if resolve_ref(repo, "tags", tag)? != commit { return Err("Protected release tag changed".into()); }
+    let Publisher { owner, repo: repository_id } = origin;
     Ok(format!("{owner} {repository_id} {release_id} {version} {commit} {}", slots.join(",")))
 }
 
@@ -318,8 +411,24 @@ fn pin_versions(
     Ok(pinned)
 }
 
-pub fn fetch_versions(repo: &str, pkg_id: &str) -> Result<Vec<Version>, String> {
+pub(super) fn selected_version(
+    repo: &str, preview: &index::Preview, tag: &str,
+    get: &mut impl FnMut(&str) -> Result<json::Val, String>,
+) -> Result<Version, String> {
+    if !preview.permits(tag) { return Err("Release unavailable. Refresh Store.".into()); }
+    let row = preview.by_tag(tag).ok_or("No matching indexed release")?;
+    indexed_version_with(repo, row, preview.repository_id(), get)
+}
+
+/// Only unindexed repositories need a live list. Indexed callers pass the
+/// exact tag selected from the verified catalogue, including older reviews.
+pub(super) fn fetch_versions(
+    repo: &str, pkg_id: &str, selected: Option<(&index::Preview, &str)>,
+) -> Result<Vec<Version>, String> {
     let repo = normalize_repo(repo).ok_or("Invalid GitHub repository")?;
+    if let Some((preview, tag)) = selected {
+        return selected_version(&repo, preview, tag, &mut github_json).map(|v| vec![v]);
+    }
     let resp = http_get_follow(
         &format!("https://api.github.com/repos/{repo}/releases?per_page={VERSION_LIMIT}"),
         &[
@@ -330,7 +439,8 @@ pub fn fetch_versions(repo: &str, pkg_id: &str) -> Result<Vec<Version>, String> 
     if resp.status != 200 {
         return Err(format!("GitHub returned HTTP {}", resp.status));
     }
-    pin_versions(&repo, candidates(&resp.body, pkg_id, TargetArch::current())?, |tag| {
+    let assets = candidates(&resp.body, pkg_id, TargetArch::current())?;
+    pin_versions(&repo, assets, |tag| {
         resolve_ref(&repo, "tags", tag)
     })
 }
@@ -351,13 +461,8 @@ pub(super) fn verify_asset(asset: &ReleaseAsset, length: u64, digest: &str) -> R
 
 /// Bounded download for the published install policy.
 fn read_bounded(url: &str, limit: usize) -> Result<Option<Vec<u8>>, String> {
-    let (status, length, stream) = violet::http::get_stream_follow(
-        url,
-        &[("User-Agent", "VioletOS")],
-        &[("User-Agent", "VioletOS")],
-        MAX_REDIRECTS,
-    )
-    .map_err(|e| format!("Network error: {e}"))?;
+    let (status, length, stream) = network::stream(url, &[("User-Agent", "VioletOS")])
+        .map_err(network::error)?;
     if status == 404 {
         return Ok(None);
     }
@@ -371,7 +476,7 @@ fn read_bounded(url: &str, limit: usize) -> Result<Option<Vec<u8>>, String> {
     stream
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("Download interrupted: {e}"))?;
+        .map_err(network::error)?;
     if bytes.len() > limit || length.is_some_and(|n| n != bytes.len() as u64) {
         return Err("Invalid download length".into());
     }
@@ -430,6 +535,11 @@ fn encode_receipt(r: &Receipt) -> String {
         out.push(':');
         json::push_escaped(&mut out, value);
     }
+    if let Some(u) = &r.updates {
+        out.push_str(",\"source\":");
+        json::push_escaped(&mut out, &u.source);
+        out.push_str(&format!(",\"latest\":{},\"published\":{}", u.latest, u.published));
+    }
     out.push_str(&format!(
         ",\"bytes\":{},\"verified\":{},\"fresh_only\":{}}}",
         r.bytes, r.verified, r.fresh_only
@@ -457,7 +567,16 @@ fn decode_receipt(bytes: &[u8]) -> Option<Receipt> {
     {
         return None;
     }
+    let updates = match root.get("latest") {
+        Some(json::Val::Bool(latest)) => Some(Updates {
+            source: field("source")?.into(),
+            latest: *latest,
+            published: root.get("published")?.as_u64()?.try_into().ok()?,
+        }),
+        _ => None,
+    };
     Some(Receipt {
+        updates,
         repo: repo.into(),
         version: version.into(),
         digest: digest.into(),
@@ -520,7 +639,7 @@ pub(super) fn restore_previous_receipt(pkg: &str) -> Result<(), String> {
         .map_err(|e| format!("Could not restore previous receipt: {e}"))
 }
 
-fn replace_receipt_bytes(path: &Path, scratch: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn replace_receipt_bytes(path: &Path, scratch: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_synced(scratch, bytes)?;
     fs::rename(scratch, path)?;
     fs::File::open(path)?.sync_all()
@@ -587,6 +706,15 @@ fn commit_receipt(path: &Path, pending: &Path, receipt: &Receipt) -> bool {
     false
 }
 
+pub fn change_updates(pkg: &str, digest: &str, updates: Updates) -> Option<()> {
+    let _guard = queue::INSTALLS.start(pkg, Duration::ZERO).ok()?;
+    let mut receipt = load_receipt(pkg).filter(|r| r.verified && r.digest == digest)?;
+    receipt.updates = Some(updates);
+    let encoded = encode_receipt(&receipt);
+    if encoded.len() > RECEIPT_MAX_BYTES { return None; }
+    replace_receipt_bytes(&receipt_path(pkg, 'p')?, &receipt_path(pkg, 'q')?, encoded.as_bytes()).ok()
+}
+
 pub(super) fn save_receipt(pkg: &str, receipt: &Receipt) -> bool {
     let (Some(path), Some(pending)) = (receipt_path(pkg, 'p'), receipt_path(pkg, 'q')) else {
         return false;
@@ -597,6 +725,22 @@ pub(super) fn save_receipt(pkg: &str, receipt: &Receipt) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_identity_and_release_must_match_the_actual_asset() {
+        let repo = json::parse(br#"{"id":11,"owner":{"id":9},"full_name":"new/demo"}"#).unwrap();
+        assert_eq!(identity("New/demo", &repo), Ok(Publisher { owner: 9, repo: 11 }));
+        assert!(identity("old/demo", &repo).is_err());
+        let release = json::parse(format!(r#"{{"draft":false,"prerelease":false,"tag_name":"v1","id":22,
+            "assets":[{{"name":"demo.elf","size":10,"browser_download_url":"https://github.com/new/demo/releases/download/v1/demo.elf",
+            "digest":"sha256:{}"}}]}}"#, "a".repeat(64)).as_bytes()).unwrap();
+        let mut asset = pick_asset_in_release(&release, "demo", TargetArch::Aarch64).unwrap().unwrap();
+        assert_eq!(check_release(&release, &asset), Ok(22));
+        asset.digest = Some("b".repeat(64));
+        assert!(check_release(&release, &asset).is_err());
+        asset.digest = None;
+        assert!(check_release(&release, &asset).is_err());
+    }
 
     #[test]
     fn browsable_versions_require_published_digest_and_valid_tag() {
@@ -623,6 +767,12 @@ mod tests {
         assert!(parse_policy(policy.as_bytes(), "another", &digest).is_err());
         let protected = format!(r#"{{"schema":1,"package":"checklist","update_policy":"credential-migration","artifact_sha256":"{digest}","credential_slots":["account","messages"]}}"#);
         assert_eq!(parse_policy(protected.as_bytes(), "checklist", &digest), Ok(InstallPolicy::CredentialMigration(vec!["account".into(), "messages".into()])));
+        let level = |text: &str| needs_api(&json::parse(text.as_bytes()).unwrap(), 2);
+        assert_eq!(level(r#"{"schema":1}"#), Ok(()));
+        assert_eq!(level(r#"{"min_api":1}"#), Ok(()));
+        assert_eq!(level(r#"{"min_api":2}"#), Ok(()));
+        assert_eq!(level(r#"{"min_api":3}"#), Err("This release needs a newer VioletOS (API level 3; this phone has 2)".into()));
+        assert_eq!(level(r#"{"min_api":"3"}"#), Err("Invalid install policy".into()));
         assert!(parse_policy(protected.replace("messages", "account").as_bytes(), "checklist", &digest).is_err());
 
         assert!(guard_update(true, false, true).is_err());
@@ -710,6 +860,7 @@ mod tests {
         let pending = root.join(receipt_name("checklist", 'q').unwrap());
         let guard = root.join(receipt_name("checklist", 'r').unwrap());
         let mut receipt = Receipt {
+            updates: None,
             repo: "example/checklist".into(), version: "v1".into(), commit: Some("a".repeat(40)),
             digest: "b".repeat(64), bytes: 50, verified: true, fresh_only: true,
         };
@@ -736,6 +887,7 @@ mod tests {
     #[test]
     fn receipt_round_trip_and_tamper_rejection() {
         let receipt = Receipt {
+            updates: Some(Updates { source: "31/42".into(), latest: true, published: 123 }),
             repo: "example/checklist".into(),
             version: "v0.2".into(),
             commit: Some("a".repeat(40)),

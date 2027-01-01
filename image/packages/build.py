@@ -14,6 +14,7 @@ _TOOLS = str(Path(__file__).resolve().parents[2] / "tools")
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 import violet_build_cas as cas
+import violet_symbols as symbols
 
 
 
@@ -32,7 +33,7 @@ OPEN_PANIC = (
     "while a+8<=0x0280_0000+0x0040_0000&&n<24{let v=unsafe{(a as *const usize).read_volatile()};"
     "if (0x0010_0000..0x0040_0000).contains(&v){w(&hex(v));n+=1;}a+=8;}"
     "w(b\"\\n\");"
-    "unsafe{core::arch::asm!(\"udf #1\",options(noreturn))}}\n"
+    "unsafe{core::arch::asm!(\"udf #86\",options(noreturn))}}\n"
 )
 
 # A process manager panic (an allocation failure included) records the
@@ -284,7 +285,7 @@ def package_image(data, skip_bss_at=None):
     return code[5], image
 
 
-def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None, camera_backend=None, fingerprint_backend=None, fingerprint_objects=(), gpu_backend=None):
+def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None, camera_backend=None, fingerprint_backend=None, fingerprint_objects=(), gpu_backend=None, volatile_storage=False):
     coherent_shot = os.environ.get("VIOLET_USB_COHERENT_SHOT") == "1"
     if coherent_shot and (os.environ.get("VIOLET_RELEASE") != "0" or target != "fogona"):
         raise SystemExit("Coherent USB screenshots require a private Fogona development image")
@@ -299,6 +300,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     import violet_arch
     violet_arch.require_components()
     arch = violet_arch.selected()
+    from agent_support import configure
+    support_manifest = configure(os.environ, arch, {"fogona": "play", "moto": "pure"}.get(target),
+              set(os.environ.get("VIOLET_OPEN_SKIP", "").split(",")))
+
 
     platform_include = repo / "platform/sel4/include"
     dest = out / "packages"
@@ -368,7 +373,16 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             s = s.replace(str(rustc_sys), "/violet-rust")
         return s
 
-    common_mapped = list(common) + c_remap
+    # Keep line tables in the host ELF only. package_image copies allocated sections.
+    retain_symbols = symbols.enabled()
+    if volatile_storage and (target != "fogona" or os.environ.get("VIOLET_RELEASE") != "0"):
+        raise SystemExit("Volatile storage is only for development trials on the Play.")
+    common = violet_arch.service_c(common)
+    common_mapped = list(common) + c_remap + [f for f in symbols.c_flags() if f not in common]
+    # The C libraries (BearSSL, hostap, lwIP) and their glue are optimized as one
+    # program when a service is linked: 14 KB less in the Moto G Pure's Radio.
+    # The Moto G Play has the room, and keeps the code its handsets have run.
+    library = [*common_mapped, *(["-flto"] if arch == "aarch64" and target != "fogona" else [])]
 
     def run(args, env=None):
         subprocess.run([str(a) for a in args], check=True, cwd=out, env=env)
@@ -436,8 +450,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         if arch != "aarch64" or target != "moto":
             sys.exit("VIOLET_NO_BLUETOOTH=1 is for the 64-bit Moto G Pure image (make moto) only")
         manifest = [item for item in manifest if item["name"] != "bluetooth"]
-    # VIOLET_OPEN_OPT=z builds the Open Runtime for size where it is built for
-    # speed by default (the 64-bit Moto G Pure, below).
+    # The Open Runtime is built for size (z) everywhere: built for speed it is
+    # over its window on the Moto G Pure. VIOLET_OPEN_OPT=s is for comparing.
     open_opt = os.environ.get("VIOLET_OPEN_OPT", "")
     if open_opt not in ("", "s", "z"):
         sys.exit("VIOLET_OPEN_OPT is s (speed and size) or z (size)")
@@ -448,29 +462,14 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     left_out = {n for n in os.environ.get("VIOLET_CATALOG_SKIP", "").split(",") if n}
     manifest = [item for item in manifest if item["name"] not in left_out]
     names = [item["name"] for item in manifest]
-    external = os.environ.get("VIOLET_APP_DIR") if selected is None else None
-    if external:
-        folder = Path(external).resolve()
-        entry = json.loads((folder / "app.json").read_text())
-        if not 11 <= entry["id"] <= 14 or not re.fullmatch(
-            r"[A-Z0-9 -]{1,16}", entry["title"]
-        ):
-            raise ValueError(
-                "app ID must be 11–14 and title must fit 16 display characters"
-            )
-        name = f"app-{entry['id']}"
-        entry["name"] = name
-        entry["entry"] = folder / "process.rs"
-        scripts[name] = entry["entry"]
-        manifest.append(entry)
-        names.append(name)
-        only = name
     if only is not None and only not in [*names, "package_manager"]:
         raise ValueError(f"Unknown component: {only}")
     # Open apps' wall clock starts at the source's commit time (no RTC driver yet).
     if "VIOLET_BUILD_EPOCH" not in os.environ:
         stamp = subprocess.run(["git", "log", "-1", "--format=%ct"], cwd=repo, capture_output=True, text=True).stdout.strip()
         os.environ["VIOLET_BUILD_EPOCH"] = os.environ.get("SOURCE_DATE_EPOCH", stamp or "1795000000")
+    build_epoch = os.environ["VIOLET_BUILD_EPOCH"]
+    build_epoch = int(build_epoch) if re.fullmatch(r"[0-9]{1,18}", build_epoch) else 1795000000
     # Package manager is always loaded from the factory recovery image.
     manifest.append({"id": 9, "name": "package_manager"})
     scripts["package_manager"] = repo / "system/package-manager/process.rs"
@@ -495,12 +494,15 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     env_kv = {
         k: env_snapshot.get(k, "")
         for k in (
-            "VIOLET_TURNIP_PLAY", "VIOLET_GPU_RATE_DIAG", "VIOLET_GPU_GOVERNOR", "VIOLET_GPU_CHECK_STAGING", "VIOLET_GPU_SUBMIT", "VIOLET_TEST_USB_PROMPTS", "VIOLET_ARCH", "VIOLET_BUILD_EPOCH", "VIOLET_LOOP_METER", "VIOLET_FOGONA_BEAM",
+            "VIOLET_TURNIP_PLAY", "VIOLET_GPU_RATE_DIAG", "VIOLET_GPU_GOVERNOR", "VIOLET_GPU_CHECK_STAGING", "VIOLET_GPU_SUBMIT", "VIOLET_TEST_USB_PROMPTS", "VIOLET_ARCH", "VIOLET_LOOP_METER", "VIOLET_FOGONA_BEAM",
             "VIOLET_PHONE_BAND", "VIOLET_DISPLAY_OVERLAY", "VIOLET_SENTINEL_FAULT",
             "VIOLET_TEST_FAULT", "VIOLET_RELEASE", "VIOLET_CORES", "VIOLET_RELEASE_PARITY",
             "VIOLET_NO_BLUETOOTH", "VIOLET_OPEN_OPT",
         )
     }
+    # VIOLET_BUILD_EPOCH is not here: it changes with every commit. Only the Open Runtime has it, from
+    # a C file (runtime/open/sel4.c): its Rust is kept and linked again (`_compiled`). Each hit checks
+    # the variables the compiler says it read.
     for env_file_var in ("VIOLET_GLYPHS_RS", "VIOLET_FIRMWARE_RS", "VIOLET_CATALOG_VOLUME_RS"):
         p = env_snapshot.get(env_file_var)
         env_kv[env_file_var + ":sha"] = cas.sha256_file(p) if p and Path(p).is_file() else ""
@@ -537,6 +539,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             )
         if name == "open":
             modules["companion_key"] = companion_key(repo, dest, env_snapshot)
+            if support_manifest:
+                from agent_support import rust_source
+                support_rs = dest / "agent_support.rs"
+                support_rs.write_text(rust_source(support_manifest))
+                modules["agent_support"] = support_rs
         if name == "sentinel" and target == "moto":
             modules["sentinel_key"] = sentinel_key(repo, dest)
         body = "process::run()"
@@ -563,19 +570,20 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             body = "storage::storage_task()"
         crate = dest / (name + ".rs")
         prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files") else ""
+        panic = (OPEN_PANIC if name == "open" else PROCMGR_PANIC if name == "procmgr" else '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #86",options(noreturn))}}\n')
         crate_text = (
             "#![no_std]\n#![allow(dead_code)]\n" + prelude
             + "".join(
                 f"#[path={json.dumps(cas.rel_module_path(v, dest, repo_res))}] mod {k};\n" for k, v in modules.items()
             )
-            + (OPEN_PANIC if name == "open" else PROCMGR_PANIC if name == "procmgr" else '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #1",options(noreturn))}}\n')
+            + panic
             + '#[no_mangle] pub extern "C" fn component_main(identity:u32){let _=identity;'
             + body
             + "}\n"
         )
         if not crate.is_file() or crate.read_text() != crate_text:
             crate.write_text(crate_text)
-        crate_norm = "".join(f"{k}:{_norm_tok(v)};" for k, v in sorted(modules.items())) + prelude + body
+        crate_norm = "".join(f"{k}:{_norm_tok(v)};" for k, v in sorted(modules.items())) + prelude + body + panic
         lib = dest / (name + ".a")
         elf = dest / (name + ".elf")
         vpk = dest / (name + ".vpk")
@@ -586,6 +594,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "--crate-type=staticlib",
             "--target=" + violet_arch.rust_target(),
             "-Cpanic=abort",
+            *(["-Cdebuginfo=line-tables-only"] if retain_symbols else []),
+            *(["--cfg", "fogona_volatile_storage"] if volatile_storage and name == "storage" else []),
             *(["--cfg", "fogona_vulkan"] if play and name in ("open", "gpu", "procmgr", "files") else []),
             *(["--cfg", "gpu_async_meter"] if rate_diag and name == "open" else []),
             *(["--cfg", "gpu_submit_" + gpu_submit] if gpu_submit and name == "open" else []),
@@ -597,7 +607,6 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "fogona_gpu_rate_diag"] if rate_diag and name in ("gpu", "display") else []),
             f"-Copt-level={open_opt}" if name == "open" and open_opt else
             "-Copt-level=z" if play and name == "gpu" else
-            "-Copt-level=s" if name == "open" and arch == "aarch64" and target == "moto" else
             "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
             # Preview draws the full handset overlay. Use the same size profile as
             # the Play display to keep the catalog inside the QEMU root window.
@@ -606,6 +615,12 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             or (arch == "aarch32" and name in ("runtime", "display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))
             or (target == "fogona" and name in ("fingerprint", "power", "touch", "storage", "radio", "display", "camera", "audio")) else "-Copt-level=s",
             "-Clto=fat",
+            # The shared runtime must fit its fixed package window on QEMU and
+            # both handsets. Use the handset's existing instruction outlining.
+            *(["-Cllvm-args=--enable-machine-outliner=always", "-Cllvm-args=--machine-outliner-reruns=2", "-Cllvm-args=--enable-linkonceodr-outlining"] if arch == "aarch64" and (name == "open" or target == "fogona" and name in ("radio", "display", "bluetooth", "storage")) else []),
+            # Keep Preview's two install transports in the fixed Open window.
+            # Merge identical functions and outline repeated IR before machine outlining.
+            *(["-Cllvm-args=--enable-merge-functions", "-Cllvm-args=--ir-outliner", "-Cllvm-args=--enable-linkonceodr-ir-outlining"] if arch == "aarch64" and target == "qemu" and name == "open" else []),
             # A component is under 1 MiB (package_window), so one instruction reaches
             # any of its addresses instead of two. Not the handsets' Radio, whose
             # private RAM is linked at 0x02800000.
@@ -613,6 +628,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "preserve_plain_volume"] if name == "storage" and target == "fogona" else []),
             *(["--cfg", "files_bridge"] if name == "files" else []),
             *(["--cfg", "open_runtime"] if name == "open" else []),
+            *(["--cfg", "agent_support"] if name == "open" and support_manifest else []),
             # its loops over pixels are compiled by themselves, for speed (`pixels_cmd`)
             *(["--cfg", "pixels_apart"] if name == "open" and arch == "aarch64" else []),
             *(["--cfg", "no_bluetooth"] if name == "open" and no_bluetooth else []),
@@ -631,6 +647,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "moto_touch_assets"] if target == "moto" and name == "touch" else []),
             *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
             *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage", "display") else []),
+            # The Moto G Play's Power never asks for sleep or wake (apps/launcher/process.rs).
+            *(["--cfg", "power_never_asks"] if target == "fogona" and name == "launcher" else []),
             *(["--cfg", "fogona_beam"] if target == "fogona" and name in ("open", "display")
               and env_snapshot.get("VIOLET_FOGONA_BEAM") == "1" else []),
             *(["--cfg", "band_over_app"] if name in ("open", "display") and (target == "fogona" or (target == "qemu" and env_snapshot.get("VIOLET_PHONE_BAND") == "1")) else []),
@@ -694,7 +712,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         fogona_radio = bool(radio_objects) and name == "radio"
         moto_radio = (target == "moto" and name == "radio") or fogona_radio
         version = int(test_versions.get(name, item.get("version", 1)))
-        abi = radio_abi(5 if fogona_radio else 4, arch) if moto_radio else package_abi(item["id"], arch)
+        abi = radio_abi(5 if fogona_radio else 4, arch) if moto_radio else package_abi(item["id"], arch, target)
         if target == "moto" and name == "touch":
             abi = touch_assets_abi(arch)
         extra_hashes = []
@@ -703,6 +721,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         extra_hashes.extend(cas.sha256_file(o) for o in (radio_objects if name == "radio" else ()) )
         extra_hashes.extend(cas.sha256_file(o) for o in (fingerprint_objects if name == "fingerprint" else ()))
         extra_hashes.extend(cas.sha256_file(v) for v in modules.values())
+        if name == "open" and env_snapshot.get("VIOLET_CHATGPT_TRIAL") == "1":
+            extra_hashes.extend(["chatgpt-trial", env_snapshot.get("VIOLET_AUTH_BROWSER_SHA256", "")])
         if name == "open" and pixels_cmd:
             extra_hashes.append(cas.sha256_file(repo / "runtime/open/pixels.rs"))
             extra_hashes.append(hashlib.sha256(json.dumps([_norm_tok(x) for x in pixels_cmd if not str(x).startswith("--emit=")]).encode()).hexdigest())
@@ -725,8 +745,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             + f'\nASSERT(SIZEOF(.bss) <= {(0x100000 if fogona_radio else 0x30000):#x}, "Radio private RAM exceeded")\n'
         ) if moto_radio else ld_text
         pub_hex = package_signer.keys[package_signer.key_id].hex()
+        fold_identical = arch == "aarch64" and (target != "qemu" or name == "open")
         comp_digest = hashlib.sha256(json.dumps({
-            "v": 3,
+            "v": 5,
             "name": name,
             "id": item["id"],
             "title": item.get("title", ""),
@@ -740,8 +761,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "rustc_ver": rustc_ver,
             "cc_ver": cc_ver,
             "ld_ver": ld_ver,
+            "fold_identical": fold_identical,
             "flags": [_norm_tok(x) for x in rustc_cmd if not str(x).startswith("--emit=dep-info=")],
             "common": [_norm_tok(x) for x in common_mapped + incs],
+            "library": [_norm_tok(x) for x in library],
             "crate": crate_norm,
             "ld": link_script_text,
             "env": env_kv,
@@ -754,13 +777,22 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         meta_path = comp_cas / "manifest.json"
         cas_a, cas_elf, cas_vpk = comp_cas / f"{name}.a", comp_cas / f"{name}.elf", comp_cas / f"{name}.vpk"
 
-        def _hit():
-            if not (meta_path.is_file() and cas_a.is_file() and cas_elf.is_file() and cas_vpk.is_file()):
-                return False
+        linked_epoch = build_epoch if name == "open" else None
+
+        def _compiled():
+            """The manifest of a kept build whose compiled Rust (`cas_a`) is still current, or None."""
+            if not (meta_path.is_file() and cas_a.is_file()):
+                return None
             meta = json.loads(meta_path.read_text())
-            if not cas.verify_closure(meta["deps"], repo_res, out_res):
+            if not cas.verify_env(meta["env"], env_snapshot) or not cas.verify_closure(meta["deps"], repo_res, out_res):
+                return None
+            return meta if cas.sha256_file(cas_a) == meta["a"] else None
+
+        def _hit():
+            meta = _compiled()
+            if meta is None or meta["epoch"] != linked_epoch or not (cas_elf.is_file() and cas_vpk.is_file()):
                 return False
-            if (cas.sha256_file(cas_a) != meta["a"] or cas.sha256_file(cas_elf) != meta["elf"]
+            if (cas.sha256_file(cas_elf) != meta["elf"]
                     or cas.sha256_file(cas_vpk) != meta["vpk"]):
                 return False
             for src_p, dst_p, expected_h in ((cas_a, lib, meta["a"]), (cas_elf, elf, meta["elf"]), (cas_vpk, vpk, meta["vpk"])):
@@ -768,56 +800,64 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                     cas.apfs_clone_file(src_p, dst_p)
             return True
 
-        if _hit():
+        # (the Open Runtime's kept files are replaced at a new epoch: read under the lock only)
+        if linked_epoch is None and _hit():
             return name
 
         with cas.cas_lock(comp_cas / ".lock"):
             if _hit():
                 return name
-            run(rustc_cmd, env=env_snapshot)
-            dep_paths = list(cas.parse_dep_info(dep_file))
+            kept = _compiled() if linked_epoch is not None else None
+            if kept is not None:
+                cas.apfs_clone_file(cas_a, lib)
+                dep_paths, env_deps = [], {}
+            else:
+                run(rustc_cmd, env=env_snapshot)
+                dep_paths = list(cas.parse_dep_info(dep_file))
+                env_deps = cas.parse_env_deps(dep_file)
             tls_objects = []
             if name == "open":
                 shim = dest / "open-sel4.o"
                 shim_d = dest / "open-sel4.d"
-                run([*common_mapped, *incs, "-DNDEBUG", "-std=gnu11", "-I", platform_include, "-MMD", "-MF", shim_d, "-c", repo / "runtime/open/sel4.c", "-o", shim], env=env_snapshot)
+                run([*common_mapped, *incs, "-DNDEBUG", f"-DVIOLET_BUILD_EPOCH={build_epoch}ull", "-std=gnu11", "-I", platform_include, "-MMD", "-MF", shim_d, "-c", repo / "runtime/open/sel4.c", "-o", shim], env=env_snapshot)
                 dep_paths.extend(cas.parse_dep_info(shim_d))
                 tls_objects.append(shim)
                 if pixels_cmd:
                     run(pixels_cmd, env=env_snapshot)
                     dep_paths.extend(cas.parse_dep_info(pixels_dep))
+                    env_deps.update(cas.parse_env_deps(pixels_dep))
                     tls_objects.append(pixels)
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build as build_crypto
-                bearssl = build_crypto(repo, out, common_mapped)[1]
+                bearssl = build_crypto(repo, out, library)[1]
                 crypto = dest / "sentinel-crypto.o"
                 crypto_d = dest / "sentinel-crypto.d"
-                run([*common_mapped, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
+                run([*library, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                      "-MMD", "-MF", crypto_d, "-c", repo / "services/sentinel/crypto.c", "-o", crypto], env=env_snapshot)
                 dep_paths.extend(cas.parse_dep_info(crypto_d))
                 bt_crypto = dest / "bluetooth-crypto.o"
                 bt_d = dest / "bluetooth-crypto.d"
-                run([*common_mapped, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
+                run([*library, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                      "-MMD", "-MF", bt_d, "-c", repo / "services/bluetooth/crypto.c", "-o", bt_crypto], env=env_snapshot)
                 dep_paths.extend(cas.parse_dep_info(bt_d))
                 tls_objects += [crypto, bt_crypto, bearssl]
             if play and name == "gpu":
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build as build_crypto
-                bearssl = build_crypto(repo, out, common_mapped)[1]
+                bearssl = build_crypto(repo, out, library)[1]
                 crypto = dest / "shader-verify-crypto.o"
                 crypto_d = dest / "shader-verify-crypto.d"
-                run([*common_mapped, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
+                run([*library, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                      "-MMD", "-MF", crypto_d, "-c", repo / "system/package-manager/verify_crypto.c", "-o", crypto], env=env_snapshot)
                 dep_paths.extend(cas.parse_dep_info(crypto_d))
                 tls_objects += [crypto, bearssl]
             if name == "bluetooth":
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build as build_crypto
-                bearssl = build_crypto(repo, out, common_mapped)[1]
+                bearssl = build_crypto(repo, out, library)[1]
                 bt_crypto = dest / "bluetooth-service-crypto.o"
                 bt_d = dest / "bluetooth-service-crypto.d"
-                run([*common_mapped, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
+                run([*library, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                      "-MMD", "-MF", bt_d, "-c", repo / "services/bluetooth/crypto.c", "-o", bt_crypto], env=env_snapshot)
                 dep_paths.extend(cas.parse_dep_info(bt_d))
                 tls_objects += [bt_crypto, bearssl]
@@ -830,7 +870,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             if name == "radio" and target == "qemu" and radio_backend is None:
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build
-                tls_objects = build(repo, out, common_mapped)
+                tls_objects = build(repo, out, library)
                 platform_tls = dest / "tls-platform.o"
                 pt_d = dest / "tls-platform.d"
                 run([*common_mapped, "-I", repo / "services/radio/freestanding", "-MMD", "-MF", pt_d, "-c",
@@ -843,11 +883,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 from build_ip import objects as ip_objects
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build
-                tls_objects.extend(supplicant_objects(repo, out, common_mapped))
-                tls_objects.extend(ip_objects(repo, out, [*common_mapped, "-DVIOLET_WIDE_SOCKETS"] if arch == "aarch64" else common_mapped))
-                tls_objects.extend(build(repo, out, common_mapped))
+                tls_objects.extend(supplicant_objects(repo, out, library))
+                tls_objects.extend(ip_objects(repo, out, [*library, "-DVIOLET_WIDE_SOCKETS"] if arch == "aarch64" else library))
+                tls_objects.extend(build(repo, out, library))
                 eap_tls = dest / "eap-tls.o"
-                run([*common_mapped, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
+                run([*library, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                      "-c", board / "eap_tls_bearssl.c", "-o", eap_tls], env=env_snapshot)
                 tls_objects.append(eap_tls)
             if name == "radio":
@@ -862,6 +902,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             run([
                 ld_path,
                 "--gc-sections",
+                *(["--icf=all"] if fold_identical else []),
                 *link_flags(arch),
                 "-T",
                 link_script,
@@ -876,6 +917,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             ], env=env_snapshot)
             if name == "gpu" and arch == "aarch64" and page_frames(elf.read_bytes()):
                 raise SystemExit(f"gpu: a function's frame takes a page or more of its two-page stack: {page_frames(elf.read_bytes())}")
+            # The services with C that keeps arrays on its stack (runtime/stack_guard.h).
+            if arch == "aarch64" and tls_objects and name in ("radio", "bluetooth", "open") and not violet_arch.guarded_calls(elf.read_bytes()):
+                raise SystemExit(f"{name}: none of its C checks its stack: an object was built without violet_arch.service_c")
             code_size, image = package_image(elf.read_bytes(), 0x02800000 if moto_radio else None)
             word = code_word(code_size)
             if "entry" in item:
@@ -899,7 +943,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 binascii.crc32(image),
             )
             vpk.write_bytes(package_signer.sign(header + image, version))
-            closure = cas.encode_closure(dep_paths, repo_res, out_res)
+            # (relinked: the C files' dependencies are in the kept closure too, just checked)
+            closure = kept["deps"] if kept is not None else cas.encode_closure(dep_paths, repo_res, out_res)
             if closure is not None and not package_signer.command:
                 cas.apfs_clone_file(lib, cas_a)
                 cas.apfs_clone_file(elf, cas_elf)
@@ -910,6 +955,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                     "elf": cas.sha256_file(cas_elf),
                     "vpk": cas.sha256_file(cas_vpk),
                     "deps": closure,
+                    # A path's contents are in the key (env_kv ":sha"); its place may differ.
+                    "env": kept["env"] if kept is not None else {k: v for k, v in env_deps.items() if k + ":sha" not in env_kv},
+                    "epoch": linked_epoch,
                 }))
                 os.replace(tmp_m, meta_path)
             return name
@@ -921,6 +969,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     ]
     with ThreadPoolExecutor(min(len(selected_items) or 1, os.cpu_count() or 1)) as pool:
         list(pool.map(_build_component, selected_items))
+    if retain_symbols:
+        for item in selected_items:
+            name = item["name"]
+            symbols.archive_component(dest / (name + ".elf"), dest / (name + ".vpk"),
+                                             target, arch, root=symbols.archive_root())
     if only:
         return
     from package_format import factory_limit, pack
@@ -933,3 +986,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     (out / "catalog.bin").write_bytes(
         pack([(dest / (n + ".vpk")).read_bytes() for n in names], limit=factory_limit(target, arch), arch=arch)
     )
+    if retain_symbols:
+        services = {item["name"]: {"id": item["id"], "vpk": symbols.digest(dest / (item["name"] + ".vpk"))}
+                    for item in selected_items}
+        (out / "catalog.symbols.json").write_text(json.dumps({
+            "sha256": symbols.digest(out / "catalog.bin"), "services": services}, sort_keys=True))

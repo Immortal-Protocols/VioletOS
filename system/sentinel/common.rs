@@ -121,6 +121,20 @@ pub const CAPS: [(Cap, &str); 15] = [
     (Cap::PhoneData, "phone-data"),
 ];
 
+/// Manifest vocabulary shared by Sentinel and the installer preview/diff.
+pub fn declared_caps(text: &str) -> u16 {
+    let mut bits = 0;
+    for line in text.lines() {
+        let Some((key, rest)) = line.split('#').next().unwrap_or("").split_once(':') else { continue };
+        if key.trim() == "caps" {
+            for c in rest.split(|c: char| c.is_whitespace() || c == ',').filter_map(Cap::parse) {
+                bits |= c.bit();
+            }
+        }
+    }
+    bits
+}
+
 impl Cap {
     pub fn bit(self) -> u16 {
         1 << self as u8
@@ -153,6 +167,11 @@ pub const CONSENT: u16 = 1 << Cap::InstallApps as u8
     | 1 << Cap::Llm as u8
     | 1 << Cap::Location as u8
     | 1 << Cap::UsbSerial as u8;
+
+/// Built-in apps with location access must ask separately before going online.
+pub fn image_consent(cap: Cap, declares_location: bool) -> bool {
+    matches!(cap, Cap::Location | Cap::UsbSerial) || (cap == Cap::Net && declares_location)
+}
 
 /// Where the running program's bytes came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

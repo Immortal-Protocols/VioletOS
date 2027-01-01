@@ -23,6 +23,7 @@ mod hardware {
         pub now: u32,
         pub cell_qmi: FgCellQmiStatus,
         pub cell_online: bool,
+        pub cell_wifi: i32,
         pub cell_default: bool,
         pub cell_clat: bool,
         pub cell_sync_calls: u32,
@@ -34,7 +35,7 @@ mod hardware {
             Self {
                 link: 0, dhcp: 0, scan: 0, scanning: false, stopped: false,
                 attempts: Vec::new(), stage: 0, signal: (0, 0), gtk_install_seen: false,
-                now: 0, cell_qmi: c_zero_init(), cell_online: false, cell_default: false,
+                now: 0, cell_qmi: c_zero_init(), cell_online: false, cell_wifi: 0, cell_default: false,
                 cell_clat: false, cell_sync_calls: 0, cell_route_calls: Vec::new(),
                 sockets_online_calls: Vec::new(),
             }
@@ -108,6 +109,8 @@ mod hardware {
     #[no_mangle]
     extern "C" fn fg_cell_qmi_poll() {}
     #[no_mangle]
+    extern "C" fn fg_cell_qmi_set_wifi(has_address: i32) { with(|h| h.cell_wifi = has_address) }
+    #[no_mangle]
     extern "C" fn fg_cell_bearer_generation() -> u32 { 1 }
     #[no_mangle]
     extern "C" fn open_sockets_active() -> u32 { 0 }
@@ -167,7 +170,7 @@ mod hardware {
         });
     }
     #[no_mangle]
-    extern "C" fn cell_netif_sync_route(wifi_online: i32, _: i32) -> i32 {
+    extern "C" fn cell_netif_sync_route(wifi_online: i32) -> i32 {
         with(|h| {
             h.cell_sync_calls += 1;
             h.cell_route_calls.push(wifi_online);
@@ -194,6 +197,10 @@ mod hardware {
     #[no_mangle]
     unsafe extern "C" fn cell_netif_get_clat_cfg(out: *mut Clat464Cfg) {
         if !out.is_null() { *out = c_zero_init(); }
+    }
+    #[no_mangle]
+    extern "C" fn fg_radio_rest() -> i32 {
+        0
     }
     #[no_mangle]
     extern "C" fn fg_radio_stage(stage: u32) {
@@ -295,6 +302,7 @@ fn radio(aps: &[AccessPoint]) -> Radio {
     Radio {
         available: true,
         enabled: true,
+        bluetooth_enabled: true,
         connected: 0,
         key: None,
         recovery: None,
@@ -322,6 +330,21 @@ fn complete(r: &mut Radio, t: u32) {
     });
     for dt in 0..3 {
         advance(r, t + dt);
+    }
+}
+
+#[test]
+fn bluetooth_policy_is_independent_of_wlan_availability() {
+    let _lock = SERIAL.lock().unwrap();
+    let mut r = radio(&[]);
+    r.available = false;
+    r.enabled = false;
+    let profile = Message::new(GET, PROFILE, 0);
+    assert_eq!(r.dispatch(&profile).arg, PROFILE_SWITCH | PROFILE_BT_AUTO);
+    for (value, policy) in [(0, PROFILE_BT_OFF), (1, PROFILE_BT_AUTO)] {
+        assert_eq!(r.dispatch(&Message::new(EXECUTE, BLUETOOTH_POWER, value)).op, OK);
+        assert_ne!(r.dispatch(&Message::new(EXECUTE, BLUETOOTH_POWER, 2)).op, OK);
+        assert_eq!(r.dispatch(&profile).arg, PROFILE_SWITCH | policy);
     }
 }
 
@@ -695,6 +718,21 @@ fn cellular_ipc_and_wifi_failover_keep_sockets_online() {
 }
 
 #[test]
+fn the_loop_sleeps_longer_only_at_rest_and_once_nothing_moves() {
+    const MS: u32 = 19_200;
+    let mut pace = Pace { moved: 0 };
+    let at = u32::MAX - 20 * MS; // through the counter's wrap
+    let mut sleep = |busy, rests, ms: u32| pace.sleep_ms(busy, rests, at.wrapping_add(ms * MS), MS);
+    assert_eq!(sleep(false, false, 0), 1); // awake: always
+    assert_eq!(sleep(false, true, REST_QUIET_MS - 1), 1);
+    assert_eq!(sleep(false, true, REST_QUIET_MS), REST_SLEEP_MS);
+    assert_eq!(sleep(true, true, 60), 1); // something came: short sleeps again
+    assert_eq!(sleep(false, true, 60 + REST_QUIET_MS - 1), 1);
+    assert_eq!(sleep(false, true, 60 + REST_QUIET_MS), REST_SLEEP_MS);
+    assert_eq!(sleep(false, false, 500), 1);
+}
+
+#[test]
 fn active_burst_gate_yields_through_grace_window_and_idles_after() {
     let mut gate = ActiveBurstGate::new();
     let grace = 3;
@@ -710,6 +748,25 @@ fn active_burst_gate_yields_through_grace_window_and_idles_after() {
     assert!(gate.should_yield(true, start, grace));
     assert!(gate.should_yield(false, start.wrapping_add(2), grace));
     assert!(!gate.should_yield(false, start.wrapping_add(3), grace));
+}
+
+#[test]
+fn the_modem_is_told_whether_wifi_carries_everything() {
+    // What lets it give up its data session with the screen off (qmi_cellular.c cell_tick_park).
+    let _lock = SERIAL.lock().unwrap();
+    let a = ap(1, 1, 6);
+    let mut r = radio(&[a]);
+    let told = |r: &mut Radio| { r.sync_cellular(); hardware::with(|h| h.cell_wifi) };
+    assert_eq!(told(&mut r), 0);
+    join(&mut r, a);
+    complete(&mut r, 1);
+    assert_eq!(told(&mut r), 1);
+    let dhcp = hardware::with(|h| std::mem::take(&mut h.dhcp));
+    assert_eq!(told(&mut r), 0, "joined, but no address");
+    hardware::with(|h| h.dhcp = dhcp);
+    assert_eq!(told(&mut r), 1);
+    r.close_link();
+    assert_eq!(told(&mut r), 0);
 }
 
 #[test]

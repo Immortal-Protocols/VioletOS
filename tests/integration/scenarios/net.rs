@@ -5,6 +5,7 @@
 //! mid-stream) is `make test-net-lwip`; a real TCP stream through the relay
 //! is `make test-open` (pynet, gonet).
 use crate::kernel::clock;
+use crate::open::channels::{self, Party};
 use crate::open::loopback::{self, Budget, Listener, SERVE_APPS, SERVE_LAN};
 use crate::open::names::{self, Lookup};
 use crate::open::{slots, sockaddr};
@@ -247,11 +248,57 @@ impl Lo {
             return Err(ENETUNREACH); // not this test's: the network, through Radio
         }
         let now = clock::now_ns();
-        let Some(l) = self.listeners.iter_mut().find(|l| l.1 == port && loopback::may_reach(l.0 == owner, l.2)) else { return Err(ECONNREFUSED) };
+        let Some(l) = self.listeners.iter_mut().find(|l| l.1 == port && channels::loopback_stream(Party { owner, pid: 0 }, Party { owner: &l.0, pid: 0 }, l.2, port, loopback::ladybird(owner, true, None)).is_some()) else { return Err(ECONNREFUSED) };
         let (mine, theirs) = self.budget.open(owner)?;
         l.3.offer(theirs, (sockaddr::LOOPBACK, from), now)?;
         Ok(mine)
     }
+}
+
+#[test]
+fn ordinary_app_tcp_does_not_enter_the_private_model_listener() {
+    let mut lo = Lo { budget: Budget::new(), listeners: Vec::new() };
+    lo.listen("agent", "serve: apps\n", loopback::AGENT_PORT, true).unwrap();
+    for owner in ["notes", "agent"] {
+        assert_eq!(lo.connect(owner, &v4([127, 0, 0, 1], loopback::AGENT_PORT), false, 57344).err(), Some(ECONNREFUSED));
+    }
+    assert_eq!(lo.listeners[0].3.waiting(), 0);
+    let ordinary = lo.listen("helper", "serve: apps\n", 8080, false).unwrap();
+    assert!(lo.connect("notes", &v4([127, 0, 0, 1], ordinary), false, 57344).is_ok());
+}
+
+/// The Agent's page service (apps/open/agent/src/glass.rs, port 7842), under the manifest it ships with.
+#[test]
+fn the_agents_page_service_answers_ladybird_alone() {
+    let manifest = include_str!("../../../apps/open/agent/manifest.txt");
+    let serves = loopback::serve_words(manifest);
+    assert_eq!(serves, loopback::SERVE_LADYBIRD, "not every app, and not the network");
+    let mut lo = Lo { budget: Budget::new(), listeners: Vec::new() };
+    lo.listen("agent", manifest, 7842, false).unwrap();
+    for owner in ["notes", "browser", "ladybird2", "home", ""] {
+        assert_eq!(lo.connect(owner, &v4([127, 0, 0, 1], 7842), false, 57344).err(), Some(ECONNREFUSED), "{owner}: looks closed");
+    }
+    assert!(lo.connect("ladybird", &v4([127, 0, 0, 1], 7842), false, 57344).is_ok());
+    assert!(lo.connect("agent", &v4([127, 0, 0, 1], 7842), false, 57345).is_ok(), "its own");
+    // Which app is Ladybird: the image's, or the App Store's from Ladybird's repository. One that was sent over USB, or that the
+    // Store has from another repository, only has the name.
+    let repo = loopback::LADYBIRD_REPO;
+    assert!(include_str!("../../../store/names.json").contains(&format!("\"{repo}\": \"ladybird\"")));
+    assert!(loopback::ladybird("ladybird", true, None) && loopback::ladybird("ladybird", false, Some(repo)));
+    assert!(!loopback::ladybird("ladybird", false, None) && !loopback::ladybird("ladybird", false, Some(repo + 1)));
+    assert!(!loopback::ladybird("notes", true, None) && !loopback::ladybird("notes", false, Some(repo)));
+    // Its word opens nothing else: not the model's listener, not a datagram.
+    assert!(!loopback::may_reach_tcp(false, serves, loopback::AGENT_PORT, true));
+    assert!(!loopback::may_reach(false, serves));
+}
+
+#[test]
+fn the_sign_in_callback_is_reserved_and_the_browser_must_match() {
+    assert!(loopback::may_bind(loopback::AUTH_PORT, false).is_err());
+    assert!(loopback::may_bind(loopback::AUTH_PORT, true).is_ok());
+    assert!(!loopback::auth_browser("violet-auth", false));
+    assert!(!loopback::auth_browser("another", true));
+    assert!(loopback::auth_browser("violet-auth", true));
 }
 
 #[test]
@@ -375,4 +422,175 @@ fn only_ipv4_answers_for_a_name() {
     assert_eq!(answers(&local6), 1);
     assert_eq!(&local6[local6.len() - 16..], &LOCALHOST6);
     assert!(names::answer(&mut w.rt.names, pid, &[0; 5], &mut |_| false).is_none(), "not a DNS question");
+}
+
+#[test]
+fn seqpacket_records_truncation_peek_empty_and_eof_are_distinct() {
+    use crate::open::seqpacket;
+    let budget = Budget::new();
+    let (a, b) = seqpacket::pair(&budget, "qa", false).unwrap();
+    assert_eq!(b.recv(10, false).err(), Some(-11));
+    a.send(b"first", 1).unwrap();
+    a.send(b"next", 2).unwrap();
+    assert_eq!(b.recv(2, true).unwrap().data, b"fi");
+    let truncated = b.recv(2, false).unwrap();
+    assert_eq!(truncated.data, b"fi");
+    assert_eq!(truncated.length, 5);
+    assert!(truncated.truncated());
+    assert_eq!(b.recv(20, false).unwrap().data, b"next");
+    a.send(b"", 3).unwrap();
+    assert_ne!(b.poll() & 1, 0);
+    assert_eq!(b.pending(), 0);
+    let zero = b.recv(0, false).unwrap();
+    assert!(zero.record);
+    assert_eq!(zero.length, 0);
+    assert_eq!(b.recv(0, false).err(), Some(-11));
+    a.send(b"last", 4).unwrap();
+    drop(a);
+    assert_ne!(b.poll() & 0x10, 0);
+    assert_eq!(b.recv(20, false).unwrap().data, b"last");
+    assert!(!b.recv(20, false).unwrap().record);
+    assert_eq!(b.send(b"x", 5).err(), Some(-32));
+    drop(b);
+    assert_eq!(budget.live(), 0);
+}
+#[test]
+fn seqpacket_atomic_limits_empty_record_limit_and_shared_budget() {
+    use crate::open::seqpacket;
+    let budget = Budget::new();
+    let (a, b) = seqpacket::pair(&budget, "qa", false).unwrap();
+    assert_eq!(budget.held("qa"), 1);
+    assert_eq!(a.send(&vec![0; loopback::CAP + 1], 0).err(), Some(-90));
+    assert_eq!(b.recv(1, false).err(), Some(-11));
+    a.send(&vec![1; loopback::CAP], 0).unwrap();
+    assert_eq!(a.poll() & 4, 0);
+    assert_eq!(a.send(b"x", 0).err(), Some(-11));
+    assert_eq!(
+        b.recv(loopback::CAP, false).unwrap().data.len(),
+        loopback::CAP
+    );
+    assert_ne!(a.poll() & 4, 0);
+    for _ in 0..seqpacket::MAX_RECORDS {
+        a.send(b"", 0).unwrap();
+    }
+    assert_eq!(a.send(b"", 0).err(), Some(-11));
+    assert_eq!(a.poll() & 4, 0);
+    b.recv(0, false).unwrap();
+    a.send(b"", 0).unwrap();
+    let mut held = vec![];
+    for _ in 1..loopback::APP_PIPES {
+        held.push(budget.open("qa").unwrap());
+    }
+    assert_eq!(seqpacket::pair(&budget, "qa", false).err(), Some(-24));
+    drop(a);
+    drop(b);
+    assert!(seqpacket::pair(&budget, "qa", false).is_ok());
+}
+#[test]
+fn seqpacket_duplicate_description_lifetime_and_shutdown() {
+    use crate::open::seqpacket;
+    use std::rc::Rc;
+    let budget = Budget::new();
+    let (a, b) = seqpacket::pair(&budget, "qa", false).unwrap();
+    let a = Rc::new(a);
+    let inherited = a.clone();
+    drop(a);
+    assert_eq!(budget.live(), 1);
+    assert_eq!(b.recv(1, false).err(), Some(-11));
+    inherited.send(b"before shutdown", 0).unwrap();
+    inherited.shutdown(1).unwrap();
+    assert_ne!(b.poll() & 1, 0);
+    assert_ne!(b.poll() & 0x2000, 0);
+    assert_eq!(b.recv(20, false).unwrap().data, b"before shutdown");
+    assert!(!b.recv(20, false).unwrap().record);
+    assert_eq!(inherited.send(b"x", 0).err(), Some(-32));
+    b.send(b"response", 0).unwrap();
+    assert_eq!(inherited.recv(20, false).unwrap().data, b"response");
+    b.shutdown(0).unwrap();
+    assert_eq!(inherited.send(b"x", 0).err(), Some(-32));
+    assert_eq!(b.shutdown(3).err(), Some(-22));
+    drop(inherited);
+    assert_ne!(b.poll() & 0x10, 0);
+    drop(b);
+    assert_eq!(budget.live(), 0);
+}
+#[test]
+fn seqpacket_vectored_transfer_preserves_one_record_and_copy_failures() {
+    use crate::open::seqpacket::{self, Buffer, Memory, MSG_EOR, MSG_PEEK, MSG_TRUNC};
+    struct Bytes(Vec<u8>);
+    impl Memory for Bytes {
+        fn read(&mut self, a: u64, b: &mut [u8]) -> bool {
+            let Some(s) = self.0.get(a as usize..(a as usize).saturating_add(b.len())) else {
+                return false;
+            };
+            b.copy_from_slice(s);
+            true
+        }
+        fn write(&mut self, a: u64, b: &[u8]) -> bool {
+            let Some(s) = self
+                .0
+                .get_mut(a as usize..(a as usize).saturating_add(b.len()))
+            else {
+                return false;
+            };
+            s.copy_from_slice(b);
+            true
+        }
+    }
+    let budget = Budget::new();
+    let (a, b) = seqpacket::pair(&budget, "qa", false).unwrap();
+    let mut m = Bytes(b"abcXYZ..........".to_vec());
+    let v = [
+        Buffer {
+            address: 0,
+            length: 3,
+        },
+        Buffer {
+            address: 3,
+            length: 3,
+        },
+    ];
+    assert_eq!(
+        seqpacket::transfer(&a, &v, &mut m, true, 0, 0)
+            .unwrap()
+            .value,
+        6
+    );
+    let bad = [Buffer {
+        address: 999,
+        length: 1,
+    }];
+    assert_eq!(
+        seqpacket::transfer(&b, &bad, &mut m, false, 0, 0).err(),
+        Some(-14)
+    );
+    assert_eq!(b.pending(), 6);
+    let v = [
+        Buffer {
+            address: 8,
+            length: 1,
+        },
+        Buffer {
+            address: 10,
+            length: 2,
+        },
+    ];
+    let r = seqpacket::transfer(&b, &v, &mut m, false, MSG_PEEK | MSG_TRUNC, 0).unwrap();
+    assert_eq!(r.value, 6);
+    assert_eq!(r.flags, MSG_EOR | MSG_TRUNC);
+    assert_eq!(&m.0[8..9], b"a");
+    assert_eq!(&m.0[10..12], b"bc");
+    assert_eq!(b.pending(), 6);
+    let r = seqpacket::transfer(&b, &v, &mut m, false, 0, 0).unwrap();
+    assert_eq!(r.value, 3);
+    assert_eq!(b.recv(1, false).err(), Some(-11));
+    assert_eq!(
+        seqpacket::transfer(&a, &bad, &mut m, true, 0, 0).err(),
+        Some(-14)
+    );
+    assert_eq!(b.recv(1, false).err(), Some(-11));
+    assert_eq!(
+        seqpacket::transfer(&a, &[], &mut m, true, 0x8000_0000, 0).err(),
+        Some(-95)
+    );
 }

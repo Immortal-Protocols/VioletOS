@@ -1526,8 +1526,11 @@ private struct BuildRow: View {
                 time
             }
             if !running {
-                Text(label).font(Violet.text(13).weight(.medium))
-                    .foregroundStyle(build.status == .failed ? Violet.problemInk : Violet.inkSoft)
+                HStack(alignment: .firstTextBaseline) {
+                    Text(label).font(Violet.text(13).weight(.medium))
+                        .foregroundStyle(build.status == .failed ? Violet.problemInk : Violet.inkSoft)
+                    if build.status == .failed { ReportProblemButton(area: .build) }
+                }
             }
             // checked and not installed yet: why, in a sentence (nothing when it is about to be)
             if build.waitsToInstall { WaitingToInstallReason().environment(\.buildHandOff, handOff.about(build)) }
@@ -1753,11 +1756,13 @@ private struct MissionBanner: View {
                 Text(mission.name).font(Violet.text(17)).foregroundStyle(Violet.ink).lineLimit(1)
             }
             Spacer(minLength: 8)
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text("\(mission.points)").font(Violet.display(26)).monospacedDigit()
-                Text("pt").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+            if mission.points > 0 {
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Text("\(mission.points)").font(Violet.display(26)).monospacedDigit()
+                    Text("pt").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                }
+                .foregroundStyle(Violet.ink)
             }
-            .foregroundStyle(Violet.ink)
             HStack(spacing: 7) {
                 if stage == "Building" { LiveDot() }
                 Text(stage).contentTransition(.opacity)
@@ -2130,8 +2135,9 @@ struct BuildDetails: View {
         let failed = build.status == .failed || build.status == .stopped
         if failed {
             // what went wrong, once, in one sentence; the rest of what the build said is under Details
-            let said = BuildName.firstSentence(build.detail, limit: 160)
-            Text(said.isEmpty || AgentActivity.technical(said) ? "See Details for the last reported step." : said)
+            let said = BuildName.firstSentence(build.detail, limit: 220)
+            let compiler = said.hasPrefix(BuildFailure.lead)
+            Text(said.isEmpty || (!compiler && AgentActivity.technical(said)) ? "See Details for the last reported step." : said)
                 .font(Violet.text(13)).foregroundStyle(Violet.problemInk).lineLimit(3)
         }
         if build.title != build.displayTitle || !build.steps.isEmpty || failed {

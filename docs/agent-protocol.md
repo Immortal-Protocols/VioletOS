@@ -9,13 +9,14 @@ The phone's agent ([apps/open/agent](../apps/open/agent)) and the Mac companion 
 - Binary messages are forwarded to the other role as they are, or dropped if it is not connected.
 - The relay sends a text message `{"peer":"up"}` to both sides when the second one connects, and `{"peer":"down"}` to the one left when the other goes.
 - Both sides ping every 20 s; the relay closes a connection silent for 60 s.
-- `GET /health` answers `ok` and counts rooms, connections and forwarded messages.
+- `GET /health` answers `ok` and counts connections and forwarded messages.
+- The service may run as many instances ([how](../tools/chariot-relay/README.md#how-the-service-works)); the two ends of a room, and the requests of a polling client, need not reach the same one. A polling client whose `ID` was replaced by a newer connection is answered 410.
 
 **Plain HTTP.** A Chariot's proxy refuses WebSocket upgrades (403) and ends any request after about 12 s, so both ends fall back to polling when the upgrade is refused: `POST /v1/send/ROOM?role=R&id=ID` carries messages up and `GET /v1/recv/ROOM?role=R&id=ID` brings them down, held by the relay for up to 8 s. Each message in a body is a kind byte (1 text, 2 binary), a 4-byte big-endian length and the bytes. `ID` is random per connection: a new one is a new connection (and a `peer up`), and one that stops polling for 45 s is gone. One upload is out at a time on each end, carrying what queued meanwhile (the phone waits 20 ms more for company); both ends simply ask again after a 5xx from the proxy.
 
 ## Identities and pairing
 
-Each side has a long-term Ed25519 key. The phone keeps its seed and the paired Mac's public key in `/data/agent`; the Mac keeps its seed and the paired phones in the Keychain.
+Each side has a long-term Ed25519 key. The phone keeps its seed in Storage's vault ([secrets.rs](../runtime/open/secrets.rs)) and the paired Mac's public key in `/data/agent`; the Mac keeps its seed and the paired phones in the Keychain.
 
 An unpaired phone shows a QR code holding
 
@@ -37,7 +38,7 @@ Unpairing on either side deletes the other's key and sends `{"t":"unpair"}` if c
 
 ## Handshake
 
-The phone leads. On `{"peer":"up"}`, and every 4 s while it has no session, it makes a new X25519 key and sends a HELLO. The Mac answers every phone HELLO with its own, naming the key it answers, and takes that session; the phone completes only with the answer to its latest offer, so crossed reconnects cannot leave the two with different keys. HELLO (binary):
+The phone leads. On `{"peer":"up"}` without a session to resume (below), and every 4 s while it has none, it makes a new X25519 key and sends a HELLO. The Mac answers every phone HELLO with its own, naming the key it answers, and takes that session; the phone completes only with the answer to its latest offer, so crossed reconnects cannot leave the two with different keys. HELLO (binary):
 
 | Bytes | |
 | --- | --- |
@@ -54,7 +55,11 @@ Keys: `HKDF-SHA256(salt = room, ikm = X25519(shared), info = "violet-agent v1" |
 
 ## Records
 
-After the handshake every message is `0x02 || counter (8 bytes, big-endian) || ChaCha20-Poly1305(key, nonce = 0x00000000 || counter, plaintext)`. Counters start at 1 for each direction and key. Each counter is accepted once: one higher than any seen, or one of the 64 below the highest not seen yet (records cross when the path changes between the relay and the direct path); anything else is dropped.
+After the handshake every message is `0x02 || counter (8 bytes, big-endian) || ChaCha20-Poly1305(key, nonce = 0x00000000 || counter, plaintext)`. Counters start at 1 for each direction and key. Each counter is accepted once: one higher than any seen, or one of the 4096 below the highest not seen yet (records cross when the path changes between the relay and the direct path, and those missed in a cut come after newer ones); anything else is dropped. Apps from before resuming (below) accept 64 below it.
+
+**Resuming.** A session outlives its connection to the relay when both `hello`s say `"resume": true`. Each side keeps the sealed records the other has not confirmed (the phone up to 2 MB, the Mac 16 MB, 4095 records), and says `{"t":"got","n":N}`, everything up to counter N arrived, after 64 records or 128 KB. When the relay or the peer goes away (`peer down`, or the socket), both keep the session, the conversation and the direct path, and send nothing through the relay. On the next `peer up` the phone sends `{"t":"resume","got":N}` instead of a HELLO; the Mac answers with its own `resume`, and each sends again, as they were sealed, the records after the other's N. A copy that arrives twice is dropped by its counter.
+
+A new handshake follows, and the conversation ends, when the Mac does not answer within 3 s (it started again), when too much was sent to keep, or when nothing reaches the other side for 25 s (30 s on the Mac). A session that ended this way never turns the microphone on again by itself. With the direct path open there is no such limit: the conversation goes on without the relay. A side whose `hello` lacks `resume` gets the earlier behavior: a cut ends the session at once.
 
 A plaintext is a kind byte and a body:
 
@@ -73,6 +78,8 @@ A plaintext is a kind byte and a body:
 | `0x41` | phone → Mac | Phone Twin `twin_fetch` binary chunk: request id (u32 LE), offset (u32 LE), then up to 12 KB |
 
 **Microphone.** The phone's uplink through a relay cannot carry 32 KB/s, and silence needs none: a noise gate sends µ-law around speech (320 ms before it, 600 ms after) and a count of silent samples every 200 ms otherwise, so the Mac's endpointing, which counts samples, still sees time pass. While a reply plays on the loudspeaker, and for up to about a second after, a chunk no louder than twice the learned echo of that playback goes as a silence count, never as audio, and a louder chunk is sent once a second one confirms it. The echo level is learned per volume step; with headphones there is no echo and no such check.
+
+**Microphone readiness.** The Mac advertises `"voice_ack":true` in `hello`. For each start or interruption the phone includes a new unsigned 32-bit `request` in `{"t":"mic","listening":true,"request":N}`. It shows Connecting and keeps capture off until the Mac returns `{"t":"voice_status","request":N,"ready":true}`. A negative reply includes a short `reason` and can also revoke a live request if its worker stops. The phone ends the call, releases its wake lock and displays the reason outside the chat timeline. An unanswered request expires after 15 seconds. Mute, End and newer requests invalidate old replies. A tap before the Mac's hello waits for acknowledgement unless that hello omits the capability. Requests without an ID keep the previous protocol for older phones.
 
 **Speech.** The phone plays streamed 24 kHz TTS segments and obeys player controls. Mac → phone `{"t":"audio","ctl":{"type":"duck","gain":0.25}}` (and `unduck`, `pause`, `resume`, `stop`); phone → Mac `{"t":"audio_report","msg":{"type":"played","seg":N,"samples":S,"done":B}}` every 100 ms for the piece playing (samples within that piece, 24 kHz) and when it ends, and `{"type":"stopped","seg":N,"samples":S}` after a stop. What still leaks from the loudspeaker into the microphone the Mac sorts out itself, with no message for it. A transcript that began while her reply was audible on the phone is dropped when it is a run of what Violet said then (a word or two garbled), and one that began within 0.8 s after it only when it is three or more of the reply's last words, so a short answer to her question always counts. Speech that begins in either span ducks and pauses the reply once it holds words that are not hers, or after 1 s with no transcript.
 
@@ -178,7 +185,7 @@ The Mac tags typed handset turns as `phone_text`. Violet and ChatGPT restore com
 
 A Mac and a phone that both say `"chats": 1` in their `hello` share the Mac's chats: the phone's Agent shows one of them, and what is typed there is a line of that chat. The Mac keeps every chat (`chats/<id>.json` in its support folder); the phone keeps a copy of what it last saw. Every message below is a JSON record that can be applied twice, and nothing is sent on a timer: the phone asks again when a list shows it lacks something, and at each `hello`.
 
-The phone's `hello` also carries `auto_apps` and `auto_system` (Settings > Agent > Installing), and it sends `{"t": "install_prefs", "apps": true, "system": false}` when either changes. A phone without them reads as `auto_apps: true`, `auto_system: false`. The Mac sends chat messages only to a phone whose `hello` had `chats == 1`; the phone sends them only after a Mac `hello` with `chats == 1` in the same session. A phone without `chats` (system 20) keeps `typed` and `typed_status` ([Handset typed conversations](#handset-typed-conversations)); a Mac without it gets them from a new phone too.
+The phone's `hello` also carries `auto_apps` and `auto_system` (Settings > Agent > Installing; `auto_apps` is false until the owner turns it on), and it sends `{"t": "install_prefs", "apps": true, "system": false}` when either changes. A phone without them reads as `auto_apps: true`, `auto_system: false`. The Mac sends chat messages only to a phone whose `hello` had `chats == 1`; the phone sends them only after a Mac `hello` with `chats == 1` in the same session. A phone without `chats` (system 20) keeps `typed` and `typed_status` ([Handset typed conversations](#handset-typed-conversations)); a Mac without it gets them from a new phone too.
 
 From the Mac:
 

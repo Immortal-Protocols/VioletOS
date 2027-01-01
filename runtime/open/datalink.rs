@@ -44,14 +44,14 @@ pub trait Link {
 
 #[cfg(target_os = "none")]
 mod wire {
+    use super::super::services::{self, Service};
     use super::proto::WINDOW;
     use crate::protocol::Message;
-    /// supervisor.c OPEN_SLOT_FILES, sys.rs FILES_WINDOW.
-    const SLOT: u32 = 27;
+    // The endpoint: services.rs. The window: sys.rs FILES_WINDOW.
     pub struct Wire;
     impl super::Link for Wire {
         fn call(&mut self, m: Message) -> Message {
-            m.call(SLOT)
+            services::call(Service::Files, m)
         }
         fn window(&mut self) -> &mut [u8] {
             unsafe { core::slice::from_raw_parts_mut(super::super::sys::FILES_WINDOW as *mut u8, WINDOW) }
@@ -202,8 +202,13 @@ pub fn absent(who: &Who, path: &str) -> bool {
     about(STAT, who, path, "", &[], 0, &[]).op == ENOENT as u32
 }
 pub fn stat(who: &Who, path: &str) -> Option<Stat> {
+    look(who, path).ok()
+}
+/// `stat` with its error: ENOENT only if there is no such file, EIO if that
+/// could not be found out.
+pub fn look(who: &Who, path: &str) -> Result<Stat, i32> {
     let r = about(STAT, who, path, "", &[], 0, &[]);
-    (r.op == 0).then(|| Stat { mode: word(&r, 0), size: wide(&r, 1), mtime: word(&r, 3), inode: wide(&r, 4) })
+    if r.op == 0 { Ok(stat_words(&r, 0)) } else { Err(r.op as i32) }
 }
 /// At most `len` bytes from `offset`: None if it is not a file the app may read.
 pub fn read_at(who: &Who, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
@@ -421,9 +426,10 @@ pub fn files_tick(alive: impl Fn(u32) -> bool) {
                 }
             }
         }
-        // The one served goes to the back: each waiting job gets its turn.
-        let e = state().jobs.remove(k);
-        if e.result.is_none() || alive(e.pid) {
+        if !alive(e.pid) {
+            state().jobs.remove(k);
+        } else if !(e.result.is_none() && matches!(e.job, Job::Write { append: true, .. })) {
+            let e = state().jobs.remove(k);
             state().jobs.push(e);
         }
     }
@@ -468,6 +474,12 @@ pub fn replace(who: &Who, path: &str, bytes: &[u8], now: u32) -> Result<(), i32>
 
 pub fn resize(who: &Who, path: &str, len: u64, now: u32) -> Result<(), i32> {
     result(&about(RESIZE, who, path, "", &[], 0, &[lo(len), hi(len), now])).map(|_| ())
+}
+/// What the app may still store in /data, for statfs().
+pub fn statfs(who: &Who) -> Result<super::fs::Space, i32> {
+    let r = about(STATFS, who, DIR, "", &[], 0, &[]);
+    result(&r)?;
+    Ok(super::fs::Space { blocks: word(&r, 0), free: word(&r, 1), files: word(&r, 2), files_free: word(&r, 3) })
 }
 pub fn mkdir(who: &Who, path: &str) -> Result<(), i32> {
     result(&about(MKDIR, who, path, "", &[], 0, &[])).map(|_| ())
@@ -681,7 +693,4 @@ mod volume;
 #[cfg(target_os = "none")]
 pub use volume::{log_rate, room, unlock, AppWindow};
 
-#[cfg(target_os = "none")]
 pub fn wipe_credential_window() { window(|win| { for b in win { unsafe { core::ptr::write_volatile(b,0) } } }); }
-#[cfg(target_os = "none")]
-pub use volume::credential_call;

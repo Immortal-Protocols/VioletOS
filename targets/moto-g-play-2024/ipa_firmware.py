@@ -8,7 +8,6 @@ and writes an aligned binary blob (`"IPAF"`) for `loader/loader.c` PAS ID 15:
   - Payload: exact signed `.mdt` bytes followed by relocatable PT_LOAD segments.
 """
 import argparse
-import io
 import struct
 import tarfile
 from pathlib import Path

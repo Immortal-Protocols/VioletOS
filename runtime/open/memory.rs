@@ -44,16 +44,16 @@ pub trait Link {
 
 #[cfg(target_os = "none")]
 mod wire {
+    use super::super::services::{self, Service};
     use super::proto::WINDOW;
     use crate::protocol::Message;
-    /// supervisor.c OPEN_SLOT_PROCMGR, OPEN_PM_WINDOW, OPEN_PM_STATUS.
-    const SLOT: u32 = 18;
+    /// supervisor.c OPEN_PM_WINDOW, OPEN_PM_STATUS. (The endpoint: services.rs.)
     const WINDOW_VA: usize = 0x0918_0000;
     const STATUS_VA: usize = 0x0917_0000;
     pub struct Wire;
     impl super::Link for Wire {
         fn call(&mut self, m: Message) -> Message {
-            m.call(SLOT)
+            services::call(Service::Procmgr, m)
         }
         fn window(&mut self) -> &mut [u8] {
             unsafe { core::slice::from_raw_parts_mut(WINDOW_VA as *mut u8, WINDOW) }
@@ -186,6 +186,13 @@ impl Pool {
 pub struct Loaded {
     pub entry: Va,
     pub sp: Va,
+    /// Load bias, linked start and file length of the main executable segment.
+    pub text: Option<(Va, Va, Va)>,
+}
+
+fn text_range(plan: &elf::Plan, layout: Layout) -> Option<(Va, Va, Va)> {
+    let s = plan.segs.iter().find(|s| s.flags & 1 != 0 && plan.entry.checked_sub(s.vaddr).is_some_and(|d| d < s.filesz))?;
+    Some((if plan.pie { layout.pie_base } else { 0 }, s.vaddr, s.filesz))
 }
 
 /// The dynamic loader a program needs (procmgr.rs `interp`).
@@ -792,6 +799,8 @@ pub struct FileObj {
     pub id: u32,
     /// The process manager's page size.
     pub page: u64,
+    /// Logical file bytes; the last cached page includes zero padding.
+    bytes: u64,
     /// The file's length in pages.
     pub pages: u64,
     /// Which file it holds (syscall.rs `file_object`): later mappings of
@@ -812,13 +821,13 @@ impl FileObj {
         status(&r)?;
         let page = words(&r)[0].max(1);
         let filled = core::cell::RefCell::new(alloc::vec![0; pages.div_ceil(64) as usize]);
-        Ok(FileObj { id: r.value, page, pages, key, source, filled, count: core::cell::Cell::new(0), failed: Default::default() })
+        Ok(FileObj { id: r.value, page, pages, bytes: len, key, source, filled, count: core::cell::Cell::new(0), failed: Default::default() })
     }
     /// `len` bytes at `off` from the page cache (FILE_READ), if every page
     /// they lie in is filled already: a read(2) of the file costs no Storage
     /// read then. None: some page is not, or the process manager refused.
     pub fn read_cached(&self, off: u64, len: usize) -> Option<Vec<u8>> {
-        let end = off.checked_add(len as u64)?.min(self.pages * self.page);
+        let end = off.saturating_add(len as u64).min(self.bytes);
         if off >= end {
             return Some(Vec::new());
         }
@@ -1062,7 +1071,7 @@ pub fn load<K, P>(space: &mut Space, _k: &mut K, _p: &mut P, image: &[u8], inter
     if !space.refresh() {
         return Err(LOAD_ERRORS[0]);
     }
-    Ok(Loaded { entry: w[0], sp: w[1] })
+    Ok(Loaded { entry: w[0], sp: w[1], text: text_range(&plan, layout) })
 }
 
 /// Whether a static ELF (`!plan.interp`) from an immutable sealed bundle can
@@ -1195,7 +1204,7 @@ where
     for (start, end, file_page) in backings {
         space.back(start, end, object.clone(), file_page);
     }
-    Ok(Loaded { entry: w[0], sp: w[1] })
+    Ok(Loaded { entry: w[0], sp: w[1], text: text_range(&plan, layout) })
 }
 
 /// AArch64: the A64 signal gate in the trampoline page (abi64.rs), and the

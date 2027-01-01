@@ -40,7 +40,6 @@ final class EmulatorControlServer: @unchecked Sendable {
     private static let maxHeaderBytes = 64 * 1024
     private static let maxBodyBytes = 24 * 1024 * 1024
     private static let maxCPIOBytes = EmulatorCPIO.maxArchiveBytes
-    private static let maxBundleBytes = 128 * 1024 * 1024
     private static let maxOSImageBytes = 256 * 1024 * 1024
     private static let maxClientSlots = 64
 
@@ -613,7 +612,7 @@ final class EmulatorControlServer: @unchecked Sendable {
             return (spec, try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]))
 
         case .inputTouch, .inputTap, .inputSwipe, .inputText, .inputKey, .inputMultitouch,
-             .uiTap, .uiRegionColor, .uiMacSendChat,
+             .uiTap, .uiRegionColor, .appApi, .uiMacSendChat,
              .appsLaunch, .appsUninstall, .appsRollback:
             _ = try requiredJSONDict(req.body)
             return (spec, req.body)
@@ -720,7 +719,7 @@ final class EmulatorControlServer: @unchecked Sendable {
                !bPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let canonical = try CapabilityPathValidator.validateReadableFile(
                     at: bPath,
-                    maxBytes: Self.maxBundleBytes,
+                    maxBytes: PreviewInstallPayload.maxBundleBytes,
                     context: pathCtx,
                     label: "bundlePath"
                 )
@@ -857,6 +856,7 @@ final class EmulatorControlServer: @unchecked Sendable {
         case 404: reason = "Not Found"
         case 409: reason = "Conflict"
         case 413: reason = "Payload Too Large"
+        case 422: reason = "Unprocessable Content"
         case 500: reason = "Internal Server Error"
         case 503: reason = "Service Unavailable"
         case 504: reason = "Gateway Timeout"

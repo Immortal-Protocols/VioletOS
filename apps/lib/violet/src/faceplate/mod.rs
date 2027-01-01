@@ -12,6 +12,7 @@ pub mod edges;
 pub mod feel;
 pub mod interactions;
 pub mod look;
+pub mod loupe;
 pub mod looks;
 /// (8 Dec) the marker pictures (the design's rough icons), flattened by tools/import_faceplate.py.
 pub mod marks;
@@ -19,7 +20,10 @@ pub mod marks;
 pub mod sets;
 pub mod orb;
 pub mod parts;
+pub mod pours;
 pub mod scroll;
+/// A long list: only the rows in its window are laid out and drawn.
+pub mod list;
 pub mod semantics;
 pub mod slider;
 pub mod spring;
@@ -38,6 +42,7 @@ pub mod focus;
 pub mod carried;
 /// A page with something in front of it.
 pub mod afar;
+pub mod shade;
 /// A light that runs through a word while something goes on.
 pub mod glint;
 /// The handle at a corner that answers the grip, and what a pull of it does.
@@ -58,7 +63,7 @@ pub mod made;
 /// A menu that comes out of a key.
 pub mod menu;
 /// The hand-drawn flower one sees while Violet makes an app, for whoever has it from the OS Store. Nobody draws it but `made`, which knows whether.
-mod flower;
+pub mod flower;
 /// An application leads to Violet, who comes out of what was touched.
 pub mod leads;
 /// Wi-Fi and the bolt, as they stand in the line at the top and everywhere else.
@@ -352,7 +357,7 @@ impl Typography {
         let mut end = None;
         self.steps(style, value, |at, wide| if wide > width + 2.0 * style.size { end = end.or(Some(at)) });
         let mut text = value[..end.unwrap_or(value.len())].to_string();
-        while crate::emoji::pop(&mut text) && !text.is_empty() {
+        while crate::boundary::pop(&mut text) && !text.is_empty() {
             let trial = text.trim_end().to_string() + "…";
             if self.width(style, &trial) <= width {
                 return trial;
@@ -1274,7 +1279,7 @@ mod tests {
             if f.width(style, value) <= width {
                 return text;
             }
-            while crate::emoji::pop(&mut text) && !text.is_empty() {
+            while crate::boundary::pop(&mut text) && !text.is_empty() {
                 let trial = text.trim_end().to_string() + "…";
                 if f.width(style, &trial) <= width {
                     return trial;

@@ -2,6 +2,7 @@
 #include "reset_trace.h"
 #include "gpu_handoff.h"
 #include "usb_schedule.h"
+#include "cpu_rest.h"
 #include "usb_access.h"
 #ifdef FOGONA_WLAN_LOADER
 #include "wlan/memory.h"
@@ -47,6 +48,7 @@ enum {
   FG_PA_QSCRATCH    = 0x04ef8000u,
   FG_PA_IMEM        = 0x0c125000u,
   FG_PA_MDSS_SMMU_CB3 = 0x0c643000u,
+  FG_PA_SMMU_CB0    = 0x0c640000u, /* apps_smmu context bank 0; banks 4..47 mapped read-only */
   FG_PA_OSM_LITTLE  = 0x0f521000u,
   FG_PA_OSM_BIG     = 0x0f523000u,
   FG_PA_FB          = 0x5c000000u,
@@ -97,6 +99,9 @@ enum {
   FG_VA_TOUCH_RING   = 0x0e07c000u,
   FG_VA_TLMM_GPIO80  = 0x0e07d000u,
   FG_VA_MDSS_DMA0_RO = 0x0e07e000u,
+  /* apps_smmu context banks read-only, bank n at FG_VA_SMMU_CB_RO + n pages
+   * (only 4..47 mapped): the IPA streams' fault registers (fg_report_ipa_smmu). */
+  FG_VA_SMMU_CB_RO   = 0x0e0c0000u,
   FG_VA_FB1_TOP      = 0x0e200000u,
   FG_VA_FB_TOP       = 0x0e800000u,
   FG_DISPLAY_MDSS_VA = 0x09830000u,
@@ -295,7 +300,7 @@ static struct device_page fg_ram_devices[] = {
     {STORAGE, 0xc5008000u, 0x0a008000u, 0}, /* UFS transfer and command descriptors */
     {STORAGE, 0xc5009000u, 0x0a009000u, 0}, /* UFS 4 KiB native block */
     {TOUCH,   0xc5010000u, 0x09005000u, 0},
-    {STORAGE, FG_PA_ROOT_KEY, 0x0b004000u, 0},   /* Device root key blob (RO) */
+    {STORAGE, FG_PA_ROOT_KEY, 0x0b004000u, 0},   /* The root key every G Play shared (RO): only mount.rs `settle` uses it */
     {STORAGE, 0xc5100000u, 0x0a010000u, 0, 16},  /* UFS runs: 64 KiB, cached (ufs.rs RUN, `civac`) */
     {STORAGE, 0xc5200000u, 0x0b000000u, 0},
     {0,       0xc5203000u, 0x0b003000u, 0},
@@ -356,10 +361,23 @@ static struct trial_watchdog fg_trial;
 static unsigned long long fg_trial_pet;
 #endif
 static seL4_CPtr fg_usb_thread, fg_usb_notify;
+/* IPC buffers for the USB worker (offset 0) and the timekeeper, which may both
+ * restart the phone: the kernel takes a secure-monitor call of eight message
+ * registers only from a thread that has one. Nobody maps the page. */
+static seL4_CPtr fg_reset_ipc;
+enum { FG_TK_IPC = 1u << seL4_IPCBufferSizeBits };
+static volatile unsigned fg_resetting;
 static volatile unsigned fg_usb_polls;
+static volatile unsigned long long fg_usb_event; /* when the controller last had one (usb_schedule.h) */
+static unsigned long long fg_usb_woken;
 static struct fg_trace fg_previous;
 static volatile struct fg_trace *const fg_trace =
     (volatile struct fg_trace *)(FG_VA_LOG + FG_TRACE_OFFSET);
+static volatile struct fg_reset_note *const fg_pending =
+    (volatile struct fg_reset_note *)(FG_VA_LOG + FG_NOTE_OFFSET);
+static void fg_note_fault(unsigned kind) {
+  if (fg_log_mapped && kind) fg_note_store(fg_pending, fg_trace->epoch, kind);
+}
 #ifdef FOGONA_USB_HOST
 static unsigned fg_scratch[4];
 static char fg_usb_stack[16384] __attribute__((aligned(16)));
@@ -603,8 +621,15 @@ static unsigned fg_append_tenths(unsigned char *dst, unsigned pos, unsigned cap,
   return pos;
 }
 
+/* The kernel has no console (KernelPrinting=OFF), so the supervisor continues
+ * the loader's text in the RAM console itself. Called while wiring and then
+ * by the timekeeper alone. */
+static void fg_log_putc(char c) {
+  if (!fg_log_mapped) return;
+  fg_ring_putc((volatile unsigned *)FG_VA_LOG, (unsigned char)c);
+}
 static void fg_log_puts(const char *s) {
-  while (*s) seL4_DebugPutChar(*s++);
+  while (*s) fg_log_putc(*s++);
 }
 
 static void fg_log_hex(unsigned v) {
@@ -614,7 +639,7 @@ static void fg_log_hex(unsigned v) {
   for (int sh = 28; sh >= 0; sh -= 4) {
     unsigned d = (v >> sh) & 0xfu;
     if (d || started || sh == 0) {
-      seL4_DebugPutChar(hex[d]);
+      fg_log_putc(hex[d]);
       started = 1;
     }
   }
@@ -626,7 +651,7 @@ static void fg_log_osm(const char *tag, unsigned idx, unsigned vote, unsigned mh
   fg_log_puts(" idx=");  fg_log_hex(idx);
   fg_log_puts(" vote="); fg_log_hex(vote);
   fg_log_puts(" mhz=");  fg_log_hex(mhz);
-  seL4_DebugPutChar('\n');
+  fg_log_putc('\n');
 }
 
 static unsigned fg_osm_lut_len(unsigned long base) {
@@ -721,6 +746,11 @@ static struct fg_gpu_thermal_sample fg_gpu_thermal_sample_now(void) {
 #endif
 
 
+/* Of Power's page (telemetry.rs). */
+#define FG_POWER_SAMPLES 17u
+#define FG_POWER_MAH 19u
+#define FG_POWER_ON_BATTERY 20u
+#define FG_POWER_ON_BATTERY_LEFT 21u
 #ifdef FOGONA_GPU_GOVERNOR
 #ifndef FOGONA_VULKAN
 #error The GPU governor is in the Vulkan build
@@ -733,8 +763,6 @@ static struct fg_gpu_thermal_sample fg_gpu_thermal_sample_now(void) {
  * loader read (loader/gpu.c). */
 #define FG_GG_STATE (FG_VA_GPU_HANDOFF + 0x480u)
 #define FG_GG_GRADE (FG_VA_GPU_HANDOFF + 0x4c0u)
-/* Of Power's page (telemetry.rs). */
-#define FG_POWER_SAMPLES 17u
 static volatile unsigned *fg_gc_page;
 static struct fg_gc fg_gc_state;
 static struct fg_gv fg_gv_state;
@@ -821,10 +849,10 @@ static void fg_gc_tick(void) {
 }
 #endif
 
+/* Power's word (cpu_rest.h): the screen is off and no wake lock is held. */
+static unsigned fg_cpu_rest;
 static unsigned fg_osm_target_for_level(unsigned lut_len, unsigned level) {
-  if (lut_len <= 1u || level >= 2u) return 0u;
-  if (level == 1u) return lut_len / 2u;
-  return lut_len - 1u;
+  return fg_osm_target(lut_len, level, fg_cpu_rest);
 }
 
 static void fg_thermal_update_domain(const char *tag, unsigned long base, unsigned lut_len,
@@ -855,6 +883,7 @@ static void fogona_osm_init(void) {
   fg_therm_little = 0;
   fg_therm_big = 0;
   fg_therm_last_tick = 0;
+  fg_cpu_rest = 0;
   fg_osm_lut_little = fg_osm_lut_len(FG_VA_OSM_LITTLE);
   fg_osm_lut_big = fg_osm_lut_len(FG_VA_OSM_BIG);
 
@@ -885,8 +914,13 @@ static void fogona_thermal_guard(void) {
   unsigned long long hz = vm_counter_frequency();
   if (!hz) hz = 19200000ull;
   unsigned long long now = vm_counter();
-  if (fg_therm_last_tick && now - fg_therm_last_tick < hz / 2u) return;
+  unsigned rest = fg_power_sample && fg_power_sample[FG_POWER_REST] == 1u;
+  if (!fg_cpu_guard_due(fg_therm_last_tick, now, hz, fg_cpu_rest, rest)) return;
   fg_therm_last_tick = now;
+  fg_cpu_rest = rest;
+#ifdef FOGONA_WLAN_LOADER
+  if (fg_wlan_status) fg_rest_handoff(fg_wlan_status)->rest = rest; /* for Radio, which has no page of Power's */
+#endif
 
   int big_mc = 0, little_mc = 0;
   if (fg_tsens_big_max_mc(&big_mc))
@@ -987,6 +1021,8 @@ static unsigned fg_build_health(unsigned char *dst, unsigned cap, unsigned word)
     h.battery_sample = fg_power_sample[0];
     h.battery_temp = fg_power_sample[2];
     h.battery_ma = fg_power_sample[3];
+    h.battery_mah = fg_power_sample[FG_POWER_MAH];
+    h.on_battery_s = fg_power_sample[FG_POWER_ON_BATTERY_LEFT];
   }
   int big = 0, little = 0;
   if (fg_tsens_mapped && fg_tsens_big_max_mc(&big) && fg_tsens_read_mc(12u, &little)) {
@@ -1023,6 +1059,40 @@ static bool fg_gpu_rate_snapshot(const volatile uint32_t *src, uint32_t out[12])
 }
 #endif
 
+/* Who asks the timekeeper to wake: each client's kicks (its bit in the badge). */
+static unsigned fg_tk_kicks[TK_CLIENTS];
+
+#ifdef FOGONA_WLAN_LOADER
+static volatile unsigned fg_smmu_cb_mapped;
+/* The loader's IPA SMMU record and, per stream, its bank's fault registers:
+ *   ipa_smmu      banks (0x140 | 0x141 << 8 | 0x142 << 16) << 32 | status
+ *                 (wlan/memory.h FgIpaSmmuStatus: 1 confined, else the IPA is off)
+ *   ipa_cb_14N    bank << 56 | FSR << 32 | FSYNR0
+ *   ipa_far_14N   the first faulting IOVA, only while FSR shows a fault.
+ * A fault in 0x141 or 0x142 is any access at all; in 0x140, one outside IMEM
+ * and the DMA window (loader/ipa_smmu.h). */
+static unsigned fg_report_ipa_smmu(unsigned char *dst, unsigned p, unsigned cap) {
+  static const char *const cb_keys[3] = {"ipa_cb_140   ", "ipa_cb_141   ", "ipa_cb_142   "};
+  static const char *const far_keys[3] = {"ipa_far_140  ", "ipa_far_141  ", "ipa_far_142  "};
+  const volatile struct FgIpaSmmuHandoff *sm =
+      (const volatile struct FgIpaSmmuHandoff *)((uintptr_t)fg_wlan_status + FG_IPA_SMMU_HANDOFF_OFFSET);
+  unsigned status = sm->magic == FG_IPA_SMMU_HANDOFF_MAGIC ? sm->status : FG_IPA_SMMU_NOT_RUN;
+  unsigned banks = sm->magic == FG_IPA_SMMU_HANDOFF_MAGIC ? sm->banks : 0u;
+  p = fg_append_kv(dst, p, cap, "ipa_smmu     ", ((unsigned long)banks << 32) | status);
+  if (status != FG_IPA_SMMU_CONFINED || !fg_smmu_cb_mapped) return p;
+  for (unsigned i = 0; i < 3; i++) {
+    unsigned bank = (banks >> (8u * i)) & 0xffu;
+    if (bank < 4u || bank > 47u) continue;
+    unsigned long cb = FG_VA_SMMU_CB_RO + bank * PAGE;
+    unsigned fsr = *(volatile unsigned *)(cb + 0x58u);
+    unsigned fsynr0 = *(volatile unsigned *)(cb + 0x68u);
+    p = fg_append_kv(dst, p, cap, cb_keys[i], ((unsigned long)bank << 56) | ((unsigned long)fsr << 32) | fsynr0);
+    if (fsr) p = fg_append_kv(dst, p, cap, far_keys[i], *(volatile unsigned long *)(cb + 0x60u));
+  }
+  return p;
+}
+#endif
+
 static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word) {
   unsigned p = 0;
   /* Not while the passcode pad or a question is up: taps on the glass can be
@@ -1056,6 +1126,8 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     p = fg_append_kv(dst, p, cap, "battery_sample ", fg_power_sample[0]);
     p = fg_append_kv(dst, p, cap, "battery_temp ", fg_power_sample[2]);
     p = fg_append_kv(dst, p, cap, "battery_ma   ", fg_power_sample[3]);
+    p = fg_append_kv(dst, p, cap, "battery_mah  ", fg_power_sample[FG_POWER_MAH]);
+    p = fg_append_kv(dst, p, cap, "on_battery_s ", fg_power_sample[FG_POWER_ON_BATTERY_LEFT]);
     p = fg_append_kv(dst, p, cap, "gauge_vendor ", fg_power_sample[4]);
     p = fg_append_kv(dst, p, cap, "charger_w0   ", fg_power_sample[5]);
     p = fg_append_kv(dst, p, cap, "charger_w1   ", fg_power_sample[6]);
@@ -1130,6 +1202,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     if (fg_tsens_read_mc(12u, &little_mc))
       p = fg_append_kv(dst, p, cap, "tsens_little_mc ", (unsigned)little_mc);
     p = fg_append_kv(dst, p, cap, "therm_state    ", (fg_therm_big << 8) | fg_therm_little);
+    p = fg_append_kv(dst, p, cap, "cpu_rest       ", fg_cpu_rest);
   }
 #ifdef FOGONA_GPU
   if (fg_gpu_mapped) {
@@ -1218,6 +1291,12 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
   p = fg_append_kv(dst, p, cap, "wire_stage   ", fg_wire_stage);
   p = fg_append_kv(dst, p, cap, "tk_ready     ", tk_ready);
   p = fg_append_kv(dst, p, cap, "tk_ticks     ", fg_tk_ticks);
+  for (unsigned i = 0; i < TK_CLIENTS; i++) {
+    if (!fg_tk_kicks[i]) continue;
+    char key[] = "tk_kicks_00 "; /* timekeeper client i (system/runtime/ids) */
+    key[9] = (char)('0' + i / 10u), key[10] = (char)('0' + i % 10u);
+    p = fg_append_kv(dst, p, cap, key, fg_tk_kicks[i]);
+  }
   p = fg_append_kv(dst, p, cap, "usb_polls    ", fg_usb_polls);
   p = fg_append_kv(dst, p, cap, "usb_phase    ", fg_trace->usb_phase);
   p = fg_append_kv(dst, p, cap, "usb_reset    ", fg_trace->usb_reset);
@@ -1289,10 +1368,13 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     if (fg_power_sample) p = fg_append_kv(dst, p, cap, "volume_keys  ", fg_power_sample[1]);
     p = fg_append_kv(dst, p, cap, "audio_blocks ", fg_wlan_status->audio_blocks);
     p = fg_append_kv(dst, p, cap, "audio_frames ", fg_wlan_status->audio_frames);
+    p = fg_append_kv(dst, p, cap, "voice_ack_tick ", fg_wifi_totals(fg_wlan_status)->voice_ack & 0xfffffu);
+    p = fg_append_kv(dst, p, cap, "voice_ack_frames ", fg_wifi_totals(fg_wlan_status)->voice_ack >> 20);
     p = fg_append_kv(dst, p, cap, "audio_peak   ", fg_wlan_status->audio_peak);
     p = fg_append_kv(dst, p, cap, "audio_errors ", fg_wlan_status->audio_errors);
 #endif
     p = fg_append_kv(dst, p, cap, "wifi_stage   ", fg_wlan_status->stage);
+    p = fg_append_kv(dst, p, cap, "wifi_power_save ", fg_rest_handoff(fg_wlan_status)->power_save);
     p = fg_append_kv(dst, p, cap, "wifi_detail  ", fg_wlan_status->detail);
     p = fg_append_str(dst, p, cap, "wifi_event    ");
     for (unsigned i = 0; i < sizeof(fg_wlan_status->last_event) && p < cap; i++) {
@@ -1542,6 +1624,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
         p = fg_append_ascii(dst, p, cap, "cell_crash_611 ", cr->smem611, sizeof(cr->smem611), 0);
       }
     }
+    p = fg_report_ipa_smmu(dst, p, cap);
     const volatile struct FgIpaHandoff *ih =
         (const volatile struct FgIpaHandoff *)((uintptr_t)fg_wlan_status + FG_IPA_HANDOFF_OFFSET);
     if (ih->magic == FG_IPA_HANDOFF_MAGIC) {
@@ -1635,6 +1718,10 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
        HS series, one 4 KiB and one 64 KiB read (10 us units). */
     p = fg_append_kv(dst, p, cap, "ufs_link     ", storage_ready[5]);
     p = fg_append_kv(dst, p, cap, "ufs_mode_lat ", storage_ready[6]);
+    /* mount.rs `root_state`: 0 /data is not open, 1 under the root key every
+       G Play shared, 2 under this phone's with something sealed left to
+       move, 3 all under this phone's. */
+    p = fg_append_kv(dst, p, cap, "root_key     ", storage_ready[8]);
   }
   if (glass && fg_mdss_root_mapped) {
     unsigned vig0 = *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x014u);
@@ -1661,6 +1748,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     p = fg_append_kv(dst, p, cap, "disp_irqs    ", fg_disp_status[14]);
     p = fg_append_kv(dst, p, cap, "disp_bl      ",
                      ((unsigned long)fg_disp_status[443] << 32) | fg_disp_status[444]);
+    p = fg_append_kv(dst, p, cap, "disp_panel   ", fg_disp_status[450]);
     p = fg_append_kv(dst, p, cap, "mdss_zc      ",
                      ((unsigned long)fg_disp_status[441] << 32) | fg_disp_status[442]);
     /* (9 Dec, night) the beam: writes with none to read (high), waits for it that ran out (middle), prints
@@ -1829,12 +1917,12 @@ static void fg_handle_setup(void) {
       return;
     }
     if (bReq == 0x52) {
-      /* Loader + seL4 pstore console log (0xaf000000). */
+      /* Loader and supervisor RAM console log (0xaf000000). */
       unsigned len = 0;
       if (fg_log_mapped) {
         volatile unsigned *hdr = (volatile unsigned *)FG_VA_LOG;
         volatile unsigned char *data = (volatile unsigned char *)(FG_VA_LOG + 12);
-        unsigned total = (hdr[0] == 0x43474244u && hdr[2] < 0x10000u - 16u) ? hdr[2] : 0;
+        unsigned total = (hdr[0] == FG_RING_SIG && hdr[2] <= FG_RING_LIMIT) ? hdr[2] : 0;
         unsigned off = (unsigned)wVal * 256u;
         len = off < total ? total - off : 0;
         if (len > wLen) len = wLen;
@@ -1858,6 +1946,15 @@ static void fg_handle_setup(void) {
       }
     }
 #endif
+    if (bReq == 0x5d && !wLen && fg_power_sample) {
+      /* The charger's input off for wVal seconds, 0 on again: Power's
+       * (telemetry.rs ON_BATTERY; the count makes the same request new). */
+      static unsigned count;
+      count = (count + 1u) & 0xffffu;
+      fg_power_sample[FG_POWER_ON_BATTERY] = count << 16 | wVal;
+      __asm__ volatile("dsb sy" ::: "memory");
+      fg_ep0_state = 2; return;
+    }
     if (bReq == 0x54) {
       /* Synthetic touch inject: wVal = x | (down<<15), wIdx = y. */
       fg_usb_finger((1u << 31) | ((wVal >> 15) << 30) | ((wIdx & 0x7fffu) << 15) | (wVal & 0x7fffu));
@@ -1954,8 +2051,13 @@ static void fg_handle_setup(void) {
      * file offset, length and name (9..200 bytes) and bumps the serial. */
     if (bmReq == 0xc0 && bReq == 0x48 && fg_install_mapped) {
       volatile unsigned *ctl = (volatile unsigned *)FG_VA_INSTALL;
-      unsigned len = wLen < 12u ? wLen : 12u;
-      for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = (unsigned char)(ctl[i / 4u] >> (8u * (i % 4u)));
+      bool digest = wVal == 1u && ctl[3] == 0x56444947u && ctl[0] == ctl[1];
+      unsigned cap = digest ? 108u : 12u;
+      unsigned len = wLen < cap ? wLen : cap;
+      for (unsigned i = 0; i < len; i++) {
+        unsigned at = i < 12u ? i : 24u + i - 12u;
+        fg_ep0_data_buf[i] = (unsigned char)(ctl[at / 4u] >> (8u * (at % 4u)));
+      }
       fg_ep0_tx_len = len; fg_ep0_state = 1;
       fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
       return;
@@ -2014,6 +2116,26 @@ static void fg_handle_setup(void) {
   fg_ep0_stall_and_restart();
 }
 
+/* Restart the phone from any supervisor thread: PSCI SYSTEM_RESET through the
+ * root task's own secure-monitor capability. The generated seL4_ARM_SMC_Call
+ * writes the root thread's IPC buffer, so the message is made here; the call
+ * takes no arguments beyond its number. Should it come back, the AP watchdog
+ * is set to a second and left alone. Does not return. */
+static void fg_system_reset(void) {
+  fg_resetting = 1;
+  __asm__ volatile("dsb sy" ::: "memory");
+  seL4_Word function = 0x84000009u, a = 0, b = 0, c = 0;
+  seL4_CallWithMRs(seL4_CapSMC, seL4_MessageInfo_new(ARMSMCCall, 0, 0, 8), &function, &a, &b, &c);
+  if (fg_wdt) {
+    fg_wdt[2] = 0;
+    fg_wdt[1] = 1;
+    fg_wdt[4] = 32765;
+    fg_wdt[5] = 32765;
+    fg_wdt[2] = 1;
+  }
+  for (;;) seL4_Yield();
+}
+
 static void fg_do_reset(unsigned mode) {
   if (mode == 2) {
     /* Power serializes all transactions on the PM6125 PON channel. */
@@ -2037,7 +2159,7 @@ static void fg_do_reset(unsigned mode) {
     /* Mirror the PMIC bootloader request in Qualcomm IMEM. */
     fg_wr32(FG_VA_IMEM + 0x65cul, 0x77665500u);
   }
-  seL4_DebugPutChar(0x04);
+  fg_system_reset();
 }
 
 static volatile unsigned *fg_usb_public_phase;
@@ -2202,6 +2324,7 @@ static void fg_install_out_done(void) {
   }
   fg_dcache_flush(FG_VA_DMA_EP0 + 256u, FG_VA_DMA_EP0 + 512u);
   volatile unsigned char *ctl = (volatile unsigned char *)FG_VA_INSTALL;
+  ((volatile unsigned *)FG_VA_INSTALL)[3] = 0;
   for (unsigned i = 0; i < 200u; i++) ctl[16 + i] = i < fg_out_len ? fg_ep0_data_buf[i] : 0;
   /* A bulk block the controller has not yet reported landed holds the
    * commit back until it has (fg_dwc3_poll). */
@@ -2212,6 +2335,7 @@ static void fg_install_out_done(void) {
 static void fg_dwc3_poll(void) {
   if (!fg_usb_ready) return;
   unsigned cnt = fg_rd32(FG_R_GEVNTCOUNT) & 0xfffcu;
+  if (cnt >= 4u) fg_usb_event = vm_counter();
   while (cnt >= 4u) {
     __asm__ volatile("dsb sy" ::: "memory");
     unsigned ev = fg_evt_buf[fg_evt_pos >> 2];
@@ -2333,8 +2457,14 @@ static void fg_dwc3_poll(void) {
 
 static volatile unsigned long long fg_boot_start;
 
-void fogona_usb_tick(void) {
+/* The timekeeper's: whether the phone rests (cpu_rest.h), and how long the USB
+ * worker may go without a look. A timed build pets its watchdog from here. */
+unsigned fogona_resting(void) { return fg_cpu_rest; }
+unsigned fogona_usb_wait_ms(void) { return VIOLET_FOGONA_TIMEOUT_SEC > 0 ? FG_USB_IDLE_MS : fg_usb_wait(fg_cpu_rest); }
+
+void fogona_usb_tick(unsigned badge) {
   fg_tk_ticks++;
+  for (unsigned bits = badge & ((1u << TK_CLIENTS) - 1u); bits; bits &= bits - 1u) fg_tk_kicks[__builtin_ctz(bits)]++;
   fogona_thermal_guard();
   if (fg_log_mapped && !(fg_tk_ticks & 31u)) {
     fg_trace->tk = fg_tk_ticks;
@@ -2366,18 +2496,22 @@ void fogona_usb_tick(void) {
     __asm__ volatile("dsb sy" ::: "memory");
   }
 #endif
-  if (fg_usb_notify) tk_signal(fg_usb_notify);
+  unsigned long long now_usb = vm_counter(), hz_usb = vm_counter_frequency();
+  if (fg_usb_notify && fg_usb_due(now_usb, fg_usb_woken, fg_usb_event, hz_usb, fg_cpu_rest)) {
+    fg_usb_woken = now_usb;
+    tk_signal(fg_usb_notify);
+  }
 #if VIOLET_FOGONA_TIMEOUT_SEC > 0
   if (fg_boot_start) {
     unsigned long long hz = vm_counter_frequency();
     if (!hz) hz = 19200000ull;
     unsigned long long now = vm_counter();
-    if (fg_trial_pet && now - fg_trial_pet >= hz) {
+    if (fg_trial_pet && !fg_resetting && now - fg_trial_pet >= hz) {
       fg_wdt[1] = 1;
       fg_trial_pet = now;
     }
     if (now - fg_boot_start > (unsigned long long)VIOLET_FOGONA_TIMEOUT_SEC * hz) {
-      seL4_DebugPutChar(0x04);
+      fg_system_reset();
     }
   }
 #endif
@@ -2387,6 +2521,7 @@ void fogona_usb_tick(void) {
  * in a call, stops serving the watchdog. Timed builds serve it from the
  * timekeeper instead and never switch it off. */
 static void fogona_watchdog_tick(void) {
+  if (fg_resetting) return; /* fg_system_reset waits for it */
 #if VIOLET_FOGONA_TIMEOUT_SEC == 0
   unsigned long long hz = vm_counter_frequency();
   bool on_trial = storage_ready && storage_ready[TRIAL_WORD] == TRIAL_MARK;
@@ -2399,6 +2534,8 @@ static void fogona_watchdog_tick(void) {
     if (fg_wdt[2] & 1) fg_wdt[1] = 1, fg_wdt[2] = 0;
     break;
   case TRIAL_WATCHDOG_BITE:
+    // Evidence of the expired trial deadline, not an inference from a reboot.
+    fg_note_fault(VR_TRIAL);
     break;
   }
 #endif
@@ -2532,7 +2669,7 @@ void fogona_on_stop(void) {
     if (!fg_usb_thread) fg_dwc3_poll();
     if (vm_counter() - start > 20ull * hz) {
       if (fg_usb_ready) fg_do_reset(1);
-      else seL4_DebugPutChar(0x04);
+      else fg_system_reset();
     }
     seL4_Yield();
   }
@@ -2608,6 +2745,15 @@ static void fogona_fp_attach(seL4_CPtr state_frame, seL4_CPtr cmd_frame) {
   fg_fp_usb_seq = 0;
 }
 
+#ifdef FOGONA_WLAN_LOADER
+_Static_assert(sizeof(((struct FgWlanHandoff *)0)->seed) == HWSEED_RAW, "rng-seed handoff size");
+// The bootloader's /chosen/rng-seed, which the loader left for Radio in its
+// handoff page (wlan/bootstrap.c boot_seed; zero without one).
+static void fg_seed_gather(void) {
+  hwseed_handoff(&hwseed, RADIO, fg_wlan_status->seed);
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+#endif
 static void fogona_wire_devices(void) {
   fg_healthy = 0;
   fg_usb_ready = 0;
@@ -2621,6 +2767,9 @@ static void fogona_wire_devices(void) {
   fg_mdss_root_mapped = 0;
   fg_mdss_ro_mapped = 0;
   fg_mdss_cb3_mapped = 0;
+#ifdef FOGONA_WLAN_LOADER
+  fg_smmu_cb_mapped = 0;
+#endif
   fg_open_surf_mapped = 0;
   fg_disp_status_mapped = 0;
   fg_disp_status = 0;
@@ -2766,6 +2915,16 @@ static void fogona_wire_devices(void) {
   fg_mdss_cb3_cap = WINDOW_FIRST;
   fg_mdss_cb3_mapped = 1;
 #ifdef FOGONA_WLAN_LOADER
+  /* Read-only context banks 4..47 (0x0c644000..0x0c66ffff), in ascending
+   * order right after CB3: wherever the loader put the IPA's banks, their
+   * fault status, address and syndrome are in the USB status. */
+  map_device_rights(FG_PA_SMMU_CB0 + 0x4000u, FG_VA_SMMU_CB_RO + 0x4000u, 14, seL4_CanRead);
+  map_device_rights(FG_PA_SMMU_CB0 + 0x8000u, FG_VA_SMMU_CB_RO + 0x8000u, 15, seL4_CanRead);
+  map_device_rights(FG_PA_SMMU_CB0 + 0x10000u, FG_VA_SMMU_CB_RO + 0x10000u, 16, seL4_CanRead);
+  map_device_rights(FG_PA_SMMU_CB0 + 0x20000u, FG_VA_SMMU_CB_RO + 0x20000u, 16, seL4_CanRead);
+  fg_smmu_cb_mapped = 1;
+#endif
+#ifdef FOGONA_WLAN_LOADER
   fg_radio_window(FG_WLAN_CE, 0xd000u, seL4_AllRights);
 #endif
   fg_wdt = device(0, 0x0f017000u, 0x0e060000u, 12);
@@ -2777,6 +2936,7 @@ static void fogona_wire_devices(void) {
   /* Prepare DMA here. The worker starts USB after the trace is mapped. */
   seL4_CPtr p_evt = create(ram, seL4_ARM_SmallPageObject);
   seL4_CPtr p_ep0 = create(ram, seL4_ARM_SmallPageObject);
+  fg_reset_ipc = create(ram, seL4_ARM_SmallPageObject);
   check(seL4_ARM_Page_Map(p_evt, bootstrap.pd, FG_VA_DMA_EVT, seL4_AllRights, seL4_ARM_ExecuteNever));
   check(seL4_ARM_Page_Map(p_ep0, bootstrap.pd, FG_VA_DMA_EP0, seL4_AllRights, seL4_ARM_ExecuteNever));
   check(seL4_ARM_Page_CleanInvalidate_Data(p_evt, 0, PAGE));
@@ -2856,6 +3016,7 @@ static void fogona_wire_devices(void) {
   __asm__ volatile("dsb sy" ::: "memory");
 #endif
   fg_wlan_status = (void *)0x0e050000u;
+  fg_seed_gather();
   /* Before any component runs: a Storage that cannot read the disk does not
    * say that this is a trial. */
   if (((volatile struct FgFwInfoHandoff *)((uintptr_t)fg_wlan_status + FG_FW_INFO_HANDOFF_OFFSET))->slot_trial)
@@ -3089,13 +3250,6 @@ static void fogona_map_devices(void) {
       check(seL4_ARM_Page_Map(copy, bootstrap.pd, FG_VA_TOUCH_MBOX, seL4_AllRights, ram_attrs));
       fg_touch_mbox_mapped = 1;
     }
-    if (d.pa == FG_PA_ROOT_KEY && procs[SENTINEL].task.pd) {
-      seL4_CPtr copy = next_slot++;
-      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
-                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_CanRead));
-      check(seL4_ARM_Page_Map(copy, procs[SENTINEL].task.pd, SENTINEL_ROOT_KEY,
-                              seL4_CanRead, ram_attrs));
-    }
   }
   fg_wire_stage = 5;
 }
@@ -3157,6 +3311,8 @@ static void fogona_open_memory(struct task *t) {
   map_shared(usb_status, &bootstrap, 0x0e007000u, seL4_AllRights);
   map_shared(usb_status, t, 0x09b10000u, seL4_CanRead);
   fg_usb_public_phase = (volatile unsigned *)0x0e007000u;
+  // Word zero is USB phase. Optional host replies start at word 256.
+  vr_connect(fg_usb_public_phase + VR_USB_WORD);
   /* Installs over USB (fogona-host bundle-push): a control page and a 64 KiB
    * data window, filled here by endpoint 0's DMA and read by the Open Runtime
    * at 0x09500000 (runtime/open/mod.rs `usb_installs`), as USB Diagnostics
@@ -3285,13 +3441,18 @@ static void fogona_display_map(void) {
     }
   }
   fg_fb1_top_mapped = 1;
-  /* Map 64 KiB pstore/seL4 console log AFTER 0x5c000000 (strictly ascending PA). */
+  /* Map the 64 KiB pstore console log AFTER 0x5c000000 (strictly ascending PA). */
   device(0, FG_PA_LOG, FG_VA_LOG, 16);
   if (fg_trace->magic == FG_TRACE_MAGIC &&
       (fg_trace->version == 1 || fg_trace->version == FG_TRACE_VERSION))
     fg_previous = *fg_trace;
   else
     fg_previous = (struct fg_trace){0};
+  unsigned previous_kind = fg_note_take(fg_pending, fg_previous.epoch);
+  if (fg_previous.magic == FG_TRACE_MAGIC && previous_kind && !vr_last.serial) {
+    vr_last = (struct vr_note){.serial = 2, .kind = previous_kind};
+    vr_publish(vr_page, &vr_last);
+  }
   fg_trace->magic = 0;
   fg_trace->version = FG_TRACE_VERSION;
   fg_trace->tk = fg_trace->usb = fg_trace->enter = fg_trace->exit = 0;
@@ -3399,7 +3560,8 @@ static void fogona_usb_start(void) {
   fg_usb_thread = tk_make(seL4_TCBObject);
   if (!fg_usb_thread || !fg_usb_notify) stop();
   check(seL4_TCB_Configure(fg_usb_thread, 0, seL4_CapInitThreadCNode, 0,
-                           seL4_CapInitThreadVSpace, 0, 0, 0));
+                           seL4_CapInitThreadVSpace, 0, 0, fg_reset_ipc));
+  if (tk_thread) check(seL4_TCB_SetIPCBuffer(tk_thread, FG_TK_IPC, fg_reset_ipc));
   /* Timekeeper setup has finished; teardown suspends USB before stopping it. */
   check(seL4_TCB_SetPriority(fg_usb_thread, seL4_CapInitThreadTCB,
                             fg_usb_priority(tk_ready, TK_GUARD_PRIORITY)));

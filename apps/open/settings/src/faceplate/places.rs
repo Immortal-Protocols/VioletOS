@@ -29,7 +29,7 @@ pub struct Seen {
 }
 
 /// The pages the search looks through, in the order of the first page.
-const PAGES: [Page; 18] = [Page::Cellular, Page::Display, Page::Night, Page::Sound, Page::Home, Page::Agent, Page::Mac, Page::Model, Page::Apps, Page::Battery, Page::Measured, Page::Storage, Page::Memory, Page::About, Page::Time, Page::Keyboard, Page::Languages, Page::Dev];
+const PAGES: [Page; 19] = [Page::Cellular, Page::Display, Page::Night, Page::Sound, Page::Audio, Page::Home, Page::Agent, Page::Mac, Page::Model, Page::Apps, Page::Battery, Page::Measured, Page::Storage, Page::Memory, Page::About, Page::Time, Page::Keyboard, Page::Languages, Page::Dev];
 
 /// Where a name in a deep link leads ("ui.settings battery"): a page of the menu, and what of it is meant. (Names of pages that are part of another one now still lead there.)
 pub fn by_name(name: &str) -> Option<(Page, &'static str)> {
@@ -39,6 +39,7 @@ pub fn by_name(name: &str) -> Option<(Page, &'static str)> {
         "night" => (Page::Night, ""),
         "home" => (Page::Home, ""),
         "sound" => (Page::Sound, ""),
+        "audio" => (Page::Audio, ""),
         "agent" => (Page::Agent, ""),
         "model" => (Page::Model, ""),
         "apps" => (Page::Apps, ""),
@@ -52,6 +53,7 @@ pub fn by_name(name: &str) -> Option<(Page, &'static str)> {
         "keyboard" => (Page::Keyboard, ""),
         "languages" => (Page::Languages, ""),
         "about" | "system" => (Page::About, ""),
+        "problems" => (Page::Problems, ""),
         "no-bluetooth" => (Page::NoBluetooth, ""),
         "developers" => (Page::Dev, ""),
         _ => return None,
@@ -60,7 +62,7 @@ pub fn by_name(name: &str) -> Option<(Page, &'static str)> {
 /// The same of the pages that hold a device of their own.
 pub fn section_named(name: &str) -> Option<Section> {
     Some(match name {
-        "iphone" | "vpn" => Section::Wifi,
+        "vpn" => Section::Wifi,
         "passcode" | "lock" | "usb" => Section::Fingerprint,
         _ => return None,
     })
@@ -74,6 +76,7 @@ pub fn title(page: Page) -> &'static str {
         Page::Night => "Night light",
         Page::Home => "Home screen",
         Page::Sound => "Sound",
+        Page::Audio => "Audio",
         Page::Agent => "Violet",
         Page::Model => "Model",
         Page::Apps | Page::Sizes => "Apps",
@@ -84,6 +87,8 @@ pub fn title(page: Page) -> &'static str {
         Page::Memory => "Memory",
         Page::Time => "Date and time",
         Page::About => "System",
+        Page::Problems => "Report a problem",
+        Page::ProblemDetails => "Technical details",
         Page::Dev => "For developers",
         Page::NoBluetooth => "Bluetooth",
         Page::Hotspot => "Hotspot",
@@ -265,7 +270,6 @@ fn wifi_says(st: &Status) -> String {
     match st.wifi.as_str() {
         _ if st.wifi_off && !st.wifi_up => "Off".into(),
         "" => "Not connected".into(),
-        "Phone Internet" => "Through your iPhone".into(),
         name => name.into(),
     }
 }
@@ -293,6 +297,10 @@ fn volume_says(st: &Status) -> String {
     }
 }
 fn violet_says(st: &Status) -> String {
+    if st.phone_signed_in {
+        return if st.agent_paired { "ChatGPT and Mac" } else { "ChatGPT" }.into();
+    }
+    if st.phone_available && !st.agent_paired { return "Sign in or pair a Mac".into(); }
     match (st.agent_paired, st.model.as_str()) {
         (false, _) => "No Mac".into(),
         (_, "") => "Paired".into(),
@@ -363,10 +371,22 @@ pub fn page(page: Page, st: &Status, seen: &Seen) -> Vec<P> {
         }
         Page::Display => display(st),
         Page::Night => night(st),
-        Page::Sound => vec![Piece::Slider(slide("volume", st)), wears("Vibration", "haptics", "on", "off")],
+        Page::Sound => vec![
+            Piece::Slider(slide("volume", st)),
+            wears("Vibration", "haptics", "on", "off"),
+            leads("Audio", "Mic and output", Act::Open(Page::Audio)),
+        ],
+        Page::Audio => {
+            let Some(a) = st.audio else { return vec![note("Audio is unavailable.")] };
+            vec![
+                label("Microphone"), chooses("audioInput", &pages::INPUTS, a.input), note(a.input_note),
+                label("Output"), chooses("audioOutput", &pages::OUTPUTS, a.output), note(a.output_note),
+            ]
+        }
         Page::Home => home(st),
         Page::Agent => agent(st),
-        Page::Mac => vec![does("Pair another Mac", Act::AgentAt("pair")), Piece::Gap, does("Unpair this Mac", Act::AskUnpairAgent)],
+        Page::Mac if st.agent_paired => vec![does("Unpair this Mac", Act::AskUnpairAgent)],
+        Page::Mac => vec![does("Pair a Mac", Act::AgentAt("pair"))],
         Page::Model => models(st),
         Page::Cellular => cellular(st, seen),
         Page::Apps => apps(st),
@@ -380,6 +400,15 @@ pub fn page(page: Page, st: &Status, seen: &Seen) -> Vec<P> {
         Page::Memory => memory(st),
         Page::Time => time(st),
         Page::About => system(st),
+        Page::Problems => problems(st),
+        Page::ProblemDetails => {
+            let mut out = vec![note("Share only by private email if needed. Join the SHA rows in order for the program hash and the OS rows for the system commit.")];
+            if st.details.is_empty() {
+                out.push(note("Details unavailable. Open this page on the unlocked phone."));
+            }
+            out.extend(st.details.iter().map(|(k, v)| Piece::Row(Row::new(*k).value(v.clone()))));
+            out
+        }
         Page::Keyboard => keyboard(st),
         Page::Languages => languages(st),
         Page::Dev => developers(st),
@@ -396,7 +425,7 @@ fn display(st: &Status) -> Vec<P> {
     let (dark, night) = (fp::look().settings.dark_appearance(), &st.night);
     let tile = |face: Face, name: &str, on: bool, to: &str| Tile::new(face, name, on, Act::Set("appearance", to.into()));
     // (that it is off now and comes by itself is something one needs to know)
-    let when = if night.when == When::Never { String::new() } else { night.says() };
+    let when = if !night.paused && night.when == When::Never { String::new() } else { night.says() };
     vec![
         Piece::Tiles { key: "appearance", across: 2, high: 128.0, all: vec![tile(Face::Light, "Light", !dark, "light"), tile(Face::Dark, "Dark", dark, "dark")] },
         Piece::Slider(slide("brightness", st)),
@@ -423,6 +452,7 @@ fn night(st: &Status) -> Vec<P> {
     let (night, when) = (&st.night, [When::Never, When::Sun, When::Hours]);
     let mut out = vec![
         switch("Night light", night.on, Act::Night(!night.on)),
+        switch("Pause", night.paused, Act::NightPause(!night.paused)),
         Piece::Slider(slide("nightWarm", st)),
         label("When"),
         Piece::Choice {
@@ -435,6 +465,8 @@ fn night(st: &Status) -> Vec<P> {
     if night.when != When::Never {
         out.push(Piece::Sky(night.clone()));
     }
+    out.push(switch("Adaptive", night.adaptive, Act::NightAdaptive(!night.adaptive)));
+    out.push(note(super::ADAPTIVE_NOTE));
     out
 }
 
@@ -466,28 +498,57 @@ fn home(st: &Status) -> Vec<P> {
 /// Her Mac; what she may do; how one calls her; who answers.
 fn agent(st: &Status) -> Vec<P> {
     let calls = |name: &str, key: &'static str| switch(name, !fp::look().is(key, "off"), Act::Switch { key, on: "on", off: "off" });
-    let calls = || [label("Call her"), calls("Hold the side key", "agentHold"), calls("Swipe in from the right edge", "agentEdge")];
-    if !st.agent_paired {
-        // (the one thing to do here)
-        return [key("Pair a Mac", Front::None, Fill::Full, Act::AgentAt("pair")), note("Violet works on your Mac.")].into_iter().chain(calls()).collect();
+    let mut out = Vec::new();
+    if st.phone_signed_in && st.agent_paired {
+        out.push(Piece::Choice {
+            key: "violetRoute",
+            words: vec!["Violet".into(), "Violet + Mac".into()],
+            chosen: usize::from(!st.phone_selected),
+            acts: vec![Act::AgentAt("phone"), Act::AgentAt("mac")],
+        });
     }
-    let mut out = vec![
-        Piece::Row(Row::new("Your Mac").key("mac").value("Paired").leads(Act::Open(Page::Mac))),
-        label("She may"),
-        Piece::Row(Row::new("See the screen").end(End::Switch(st.screen_access)).off(!st.screen_pair_ready).act(Act::ScreenAccess(!st.screen_access))),
-    ];
-    for (cap, words) in [("mic", "Listen through the microphone"), ("camera", "Look through the camera"), ("location", "Know where you are")] {
+    if st.phone_signed_in {
+        out.push(leads("ChatGPT", "Signed in", Act::AgentAt("account")));
+    } else if st.phone_available {
+        out.extend([label("On this phone"), note("Talk to Violet and build apps with ChatGPT. No Mac needed."),
+                    key("Sign in with ChatGPT", Front::None, Fill::Full, Act::AgentAt("signin"))]);
+    }
+    if st.agent_paired {
+        out.push(Piece::Row(Row::new(if st.mac_name.is_empty() { "Your Mac" } else { &st.mac_name }).key("mac").value("Paired").leads(Act::Open(Page::Mac))));
+    } else {
+        out.extend([label("Violet for Mac"), note("Use Inkling on your Mac or ChatGPT, and get Violet Shield."),
+                    key("Pair a Mac", Front::None, if st.phone_available { Fill::Grey } else { Fill::Full }, Act::AgentAt("pair"))]);
+    }
+    if st.phone_signed_in || st.agent_paired {
+        let now = if !st.model.is_empty() { &st.model } else if st.phone_selected { "ChatGPT" } else { "On your Mac" };
+        out.extend([label("Brain"), leads(title(Page::Model), now, if st.models.is_empty() || st.phone_selected { Act::AgentAt("model") } else { Act::Open(Page::Model) })]);
+    }
+    if st.phone_available {
+        let voices = fp::look::PHONE_VOICES;
+        let saved = fp::look().settings.get("agentVoice");
+        out.push(label("Voice"));
+        out.push(Piece::Choice {
+            key: "agentVoice",
+            words: voices.iter().map(|v| {
+                let mut name = v.to_string();
+                name[..1].make_ascii_uppercase();
+                name
+            }).collect(),
+            chosen: voices.iter().position(|&name| name == saved).unwrap_or(0),
+            acts: voices.iter().map(|&name| Act::Set("agentVoice", name.into())).collect(),
+        });
+    }
+    out.extend([label("Talk to Violet"), calls("Use the side button", "agentHold"), calls("Swipe in from the right edge", "agentEdge"),
+                label("Permissions"), switch("See the screen", st.screen_access, Act::ScreenAccess(!st.screen_access))]);
+    for (cap, words) in [("mic", "Use the microphone"), ("camera", "Use the camera"), ("location", "Use your location")] {
         if let Some(p) = st.powers.iter().flatten().find(|p| p.app == "agent" && p.cap == cap) {
             let on = p.answer != Answer::Deny;
             out.push(switch(words, on, Act::Grant(p.app.clone(), cap, !on)));
         }
     }
-    out.push(wears("Install apps when they are ready", "agentAutoApps", "on", "off"));
-    out.push(wears("Speak replies to Mac messages", "agentSpeakMac", "on", "off"));
-    out.extend(calls());
-    // (without a list it is chosen where she is)
-    let now = if st.model.is_empty() { "On your Mac" } else { &st.model };
-    out.extend([Piece::Gap, leads(title(Page::Model), now, if st.models.is_empty() { Act::AgentAt("model") } else { Act::Open(Page::Model) })]);
+    out.push(label("Apps and replies"));
+    out.push(wears("Install apps when ready", "agentAutoApps", "on", "off"));
+    if st.agent_paired { out.push(wears("Speak replies to Mac messages", "agentSpeakMac", "on", "off")); }
     out
 }
 /// Who answers, of those one can have, and how long it thinks.
@@ -610,7 +671,11 @@ fn apps(st: &Status) -> Vec<P> {
     let mut group = |name: &str, rows: Vec<P>| if !rows.is_empty() { out.push(label(name)); out.extend(rows) };
     group("Stopped", st.frozen.iter().map(|name| Piece::Row(Row::new(titled(st, name)).sign(sign_of(name, &titled(st, name))).end(End::Pill("Let it run")).act(Act::Release(name.clone())))).collect());
     group(NOT_ON_HOME, away(st).map(|a| Piece::Row(Row::new(a.title.clone()).key(format!("away {}", a.name)).sign(sign_of(&a.name, &a.title)).end(End::Pill("Put on Home")).act(Act::OnHome(a.name.clone(), true)))).collect());
-    group(MAY_USE, uses(st));
+    let mut permissions = uses(st);
+    if let Some(on) = st.auto_internet {
+        permissions.insert(0, switch("Allow internet automatically", on, Act::AutoInternet(!on)));
+    }
+    group(MAY_USE, permissions);
     let there = |all: &[Installed]| -> Vec<P> { all.iter().map(|a| Piece::Row(one(a))).collect() };
     let none = st.installed.is_empty().then(|| key("Make an app", Front::Ring, Fill::Full, Act::Build));
     group("Yours", there(&st.installed).into_iter().chain(none).collect());
@@ -755,6 +820,31 @@ fn sizes(st: &Status) -> Vec<P> {
     [("Yours", by(&st.installed)), ("Came with the phone", by(&st.built_in))].into_iter().filter(|g| !g.1.is_empty()).flat_map(|(name, rows)| std::iter::once(label(name)).chain(rows)).collect()
 }
 
+fn problems(st: &Status) -> Vec<P> {
+    let (code, tip) = pages::problem(st.incident.as_deref());
+    let mut out = vec![
+        Piece::Row(Row::new("Latest code").value(code)), note(tip),
+    ];
+    if st.repeats > 1 {
+        out.push(Piece::Row(Row::new("Occurrences").value(st.repeats.to_string())));
+    }
+    out.push(leads(title(Page::ProblemDetails), "", Act::Open(Page::ProblemDetails)));
+    if let Some((name, _, act)) = super::problem_step(code) {
+        out.push(leads(name, "", act));
+    }
+    out.extend([
+        note("Only the code and count can survive a restart. Nothing is sent automatically."),
+        label("Report from another device"),
+        Piece::Row(Row::new("Private email").value("bugs@tellviolet.com")),
+        note("For a public report, open Issues in Immortal-Protocols/VioletOS on GitHub. On Mac, choose Report a Problem from the Help menu in Violet Agent."),
+        note("Include the code and steps. Leave out private information, passwords and logs."),
+    ]);
+    if st.incident.is_some() {
+        out.push(does("Clear code", Act::AskClearIncident));
+    }
+    out
+}
+
 fn system(st: &Status) -> Vec<P> {
     let says = match update(st) {
         Update::Ready => "Restart to begin".into(),
@@ -771,6 +861,7 @@ fn system(st: &Status) -> Vec<P> {
     out.extend([
         leads(title(Page::Time), format!("{}{clock}", CITIES[st.city.min(CITIES.len() - 1)]), Act::Open(Page::Time)),
         leads(title(Page::Keyboard), written(), Act::Open(Page::Keyboard)),
+        leads(title(Page::Problems), "", Act::Open(Page::Problems)),
         Piece::Gap,
         Piece::Keys([("Restart".into(), Act::AskRestart), ("Power off".into(), Act::AskPowerOff)]),
     ]);
@@ -846,7 +937,6 @@ const WORDS: &[(&str, &str)] = &[
     ("Wi-Fi", "wlan network networks internet wireless password join scan"),
     ("Bluetooth", "headphones keyboard mouse pair devices nearby"),
     ("Mobile data", "cellular sim lte 4g carrier connections pin"),
-    ("Your iPhone\u{2019}s internet", "phone link relay cellular tethering hotspot pairing code go online"),
     ("VPN", "wireguard tunnel"),
     ("Test the connection", "speed ping names page round trip network fast"),
     ("Stop at 100 MB a day", "meter limit data control"),
@@ -855,6 +945,8 @@ const WORDS: &[(&str, &str)] = &[
     ("Brightness", "light sun screen display"),
     ("Night light", "night shift blue light filter warm amber evening sunset eyes sleep moon"),
     ("Warmth", "night light blue amber colour"),
+    ("Adaptive", "night light ambient sensor"),
+    ("Pause", "pause night light resume"),
     ("When the night light is on", "sunset sunrise schedule hours automatic by itself hand"),
     ("Reduce motion", "animations animation move"),
     (TEXT_SIZE, "font letters larger smaller large small read type"),
@@ -865,20 +957,21 @@ const WORDS: &[(&str, &str)] = &[
     ("Apps on Home", "missing gone lost add show put back tile"),
     ("Spacing in apps", "gap between tiles everywhere boxes"),
     ("Sound", "touch volume loud quiet silent mute"),
+    ("Audio", "speaker mic microphone headset headphones input output"),
     ("Volume", "sound loud quiet silent mute"),
     ("Vibration", "touch signals haptics haptic buzz tap feedback"),
     ("Violet", "agent assistant ai mac summon she"),
     ("Your Mac", "agent violet computer pair unpair"),
     ("Model", "chatgpt gpt ai bro violet who answers"),
     (THINKING, "how long hard she thinks effort model violet"),
-    ("Pair another Mac", "computer code qr"),
+    ("Sign in with ChatGPT", "account phone login"),
     ("Pair a Mac", "computer code qr with your"),
     ("Unpair this Mac", "computer remove forget"),
     ("See the screen", "access allow sharing screenshot mac"),
-    ("Listen through the microphone", "violet hear voice talk"),
-    ("Look through the camera", "violet see"),
-    ("Install apps when they are ready", "agent build automatic by itself new app"),
-    ("Hold the side key", "power agent summon talk"),
+    ("Use the microphone", "violet hear voice talk listen through the microphone"),
+    ("Use the camera", "violet see look through the camera"),
+    ("Install apps when ready", "agent build automatic by itself new app install apps when they are ready"),
+    ("Use the side button", "power key agent summon talk use the side key"),
     ("Swipe in from the right edge", "agent summon open"),
     ("Lock", "passcode finger security privacy screen"),
     ("Passcode", "code pin password lock screen turn off set"),
@@ -896,6 +989,7 @@ const WORDS: &[(&str, &str)] = &[
     ("Storage", "space memory disk used free full room size files"),
     ("Memory", "ram running apps free closed pressure"),
     ("System", "about phone device information version violetos"),
+    ("Report a problem", "bug crash error help support problem failure"),
     ("Software update", "updates version new upgrade download install system"),
     ("Date and time", "clock hour zone city"),
     ("City", "clock zone time where"),
@@ -965,9 +1059,6 @@ fn elsewhere(st: &Status) -> Vec<R> {
     if st.usb_here {
         out.push(Row::new("A computer may use this phone").line("Lock").end(End::Switch(st.usb_on)).act(Act::Usb(!st.usb_on)));
     }
-    if !st.relay.is_empty() && pages::relay_usable(st) {
-        out.push(there("Your iPhone\u{2019}s internet", "Wi-Fi", Section::Wifi));
-    }
     if !matches!(st.vpn.as_str(), "") {
         out.push(there("VPN", "Wi-Fi", Section::Wifi));
     }
@@ -979,6 +1070,8 @@ fn called(key: &str) -> Option<&'static str> {
         "home" => "Tiles or a list",
         "agentKey" => "Violet\u{2019}s key",
         "nightWhen" => "When the night light is on",
+        "audioInput" => "Microphone",
+        "audioOutput" => "Output",
         "ipFamily" => "IP version",
         _ => return None,
     })

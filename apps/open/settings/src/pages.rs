@@ -44,13 +44,14 @@ pub fn parse_installed(text: &str) -> Vec<Installed> {
 /// lists it (handset.js `MAY`, round 26): the runtime's word for the capability
 /// (system/sentinel/common.rs `CAPS`, each one the user is asked for: `CONSENT`), the row's
 /// label, its icon and the word of what that is.
-pub const MAY: [(&str, &str, &str, &str); 6] = [
+pub const MAY: [(&str, &str, &str, &str); 7] = [
     ("net", "The network", "wifi", "Reach other machines"),
     ("location", "Where you are", "locate", "Read the phone\u{2019}s position"),
     ("mic", "The microphone", "mic", "Hear"),
     ("camera", "The camera", "camera", "See"),
     ("bluetooth", "Bluetooth", "bluetooth", "Reach devices near you"),
     ("install-apps", "Install applications", "download", "Put other applications on the phone"),
+    ("llm", "Violet", "message", "Ask Violet"),
 ];
 
 /// The application whose page is open, and what it may use: one answer for each of `MAY`,
@@ -239,6 +240,113 @@ pub fn parse_shield_mode(text: &str) -> Option<usize> {
     SHIELD_MODES.iter().position(|(_, word, _)| word == mode)
 }
 
+/// No free text from an app, log, or system status goes into this page.
+pub fn problem(kind: Option<&str>) -> (&str, &'static str) {
+    match kind {
+        Some("V1-M01") => ("V1-M01", "An app ran out of memory. Close unused apps, then reopen it."),
+        Some("V1-R01") => ("V1-R01", "The app runtime recovered. Reopen the interrupted app from Home."),
+        Some("V1-P01") => ("V1-P01", "A Python app stopped. Try again once. Its author can use the line number in Technical details."),
+        Some("V1-B01") => ("V1-B01", "A trial system missed its startup deadline. Check which version is running before trying an update again."),
+        Some("V1-S01") => ("V1-S01", "A system service stopped. Retry the action once. If it still fails, save your work before restarting."),
+        Some("V1-S02") => ("V1-S02", "A system service stopped responding. Note what was on screen. Save your work before restarting."),
+        Some("V1-S03") => ("V1-S03", "A system service reported a panic. Check for a software update and note the last action."),
+        Some(code @ ("V1-A04" | "V1-A06" | "V1-A11" | "V1-A00")) =>
+            (code, "An app stopped unexpectedly. Try reopening it once. If it stops again, note the last step."),
+        _ => ("None recorded", "You can still report a problem. Describe what happened and what you expected."),
+    }
+}
+
+/// Rows short enough to copy from the phone. No arbitrary values or log lines.
+pub fn problem_details(answer: &str) -> Vec<(&'static str, String)> {
+    let f = violet::fields(answer);
+    let field = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
+    if field("previous") == "1" {
+        return vec![("Earlier session", "Code only".into())];
+    }
+    let mut rows = Vec::new();
+    if let arch @ ("aarch32" | "aarch64") = field("arch") {
+        rows.push(("Architecture", arch.to_owned()));
+    }
+    let hex = |value: &str, size: usize| value.len() == size && value.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Ok(id @ 1..=31) = field("service").parse::<u32>() {
+        rows.push(("Service", id.to_string()));
+    }
+    let sha = field("sha");
+    if let Ok(value) = field("value").parse::<u64>() {
+        let location = match field("kind") {
+            "app" => Some(("Linked PC", format!("{value:#x}"))),
+            "python" if (1..=1_000_000).contains(&value) => Some(("Script line", value.to_string())),
+            "vpk" => Some(("Service PC", format!("{value:#x}"))),
+            _ => None,
+        };
+        if let Some(pair) = location.filter(|_| hex(sha, 64)) {
+            rows.push(pair);
+            for (i, label) in ["SHA 1", "SHA 2", "SHA 3", "SHA 4"].into_iter().enumerate() {
+                rows.push((label, sha[16*i..16*i+16].to_owned()));
+            }
+        }
+    }
+    let commit = field("commit");
+    if hex(commit, 40) {
+        for (i, label) in ["OS 1", "OS 2", "OS 3", "OS 4"].into_iter().enumerate() {
+            rows.push((label, commit[10*i..10*i+10].to_owned()));
+        }
+    }
+    rows
+}
+
+pub const INPUTS: [&str; 3] = ["Auto", "Phone mic", "Headset mic"];
+pub const OUTPUTS: [&str; 3] = ["Auto", "Speaker", "Headphones"];
+
+/// The selected segment is the saved preference. Its caption explains
+/// what the phone can use with the accessories connected right now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Audio {
+    pub input: usize,
+    pub output: usize,
+    pub input_note: &'static str,
+    pub output_note: &'static str,
+}
+
+impl Audio {
+    pub fn parse(line: &str) -> Option<Self> {
+        let fields = violet::fields(line);
+        let on = |k: &str| fields.get(k).is_some_and(|v| v == "1");
+        let id = |key: &str| fields.get(key)?.parse::<usize>().ok().filter(|&i| i < 3);
+        let (input, output) = (id("input")?, id("output")?);
+        let input_note = if !on("mic") {
+            "No microphone available."
+        } else if on("mic_wired") {
+            "Using the headset mic."
+        } else if input == 2 {
+            "Using the phone mic until a headset mic is available."
+        } else {
+            match (input, on("headset_mic")) {
+                (0, true) => "Auto uses the phone mic. Headset mic available.",
+                (0, false) => "Auto uses the phone mic. No headset mic detected.",
+                (_, true) => "Using the phone mic. Headset mic available.",
+                (_, false) => "Using the phone mic. No headset mic detected.",
+            }
+        };
+        let output_note = if on("bluetooth") {
+            "Bluetooth is active. This choice applies when you switch back to the phone."
+        } else if on("headphones") {
+            "Using wired headphones."
+        } else if !on("speaker") {
+            "No speaker available."
+        } else if output == 2 {
+            "Using the speaker until you plug in headphones."
+        } else if on("plugged") {
+            "Using the speaker even with headphones plugged in."
+        } else if output == 1 {
+            "Using the speaker."
+        } else {
+            "Auto switches to headphones when you plug them in."
+        };
+        Some(Self { input, output, input_note, output_note })
+    }
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct Status {
     /// What the shield does, a place in `SHIELD_MODES`; None while the runtime has not said.
@@ -248,6 +356,9 @@ pub struct Status {
     pub wifi: String,
     pub vpn: String,
     pub usb_phase: Option<u32>,
+    pub incident: Option<String>,
+    pub repeats: u16,
+    pub details: Vec<(&'static str, String)>,
     pub bt_on: bool,
     /// This phone's system has no driver for its Bluetooth yet ("here=0").
     pub bt_missing: bool,
@@ -259,17 +370,13 @@ pub struct Status {
     pub shield_linked: bool,
     pub shield_rules: u32,
     pub frozen: Vec<String>,
-    pub relay: String,
-    pub relay_failure: u32,
-    /// Phone internet is chosen on (kept in /data/relay), and the code Violet Relay is given.
-    pub relay_on: bool,
-    pub code: String,
     pub battery: i32,
     pub readings: super::battery::Readings,
     pub history: super::battery::History,
     /// Charger state from `power` ("charging", "full", "too-hot", ...; empty or "none" without one).
     pub charge: String,
     pub volume: i32,
+    pub audio: Option<Audio>,
     pub brightness: u8,
     pub city: usize,
     pub clock_set: bool,
@@ -281,7 +388,11 @@ pub struct Status {
     pub fp_unlock: bool,
     /// An update is staged: the next start runs it (Settings › Updates).
     pub update_ready: bool,
-    /// The agent is paired with a Mac (it says so in "agent.ui": "1|…").
+    pub mac_name: String,
+    pub phone_available: bool,
+    pub phone_signed_in: bool,
+    pub phone_selected: bool,
+    /// Saved Mac pairing, independent of which voice service is ready.
     pub agent_paired: bool,
     pub screen_access: bool,
     /// This phone has a cable to keep (the emulator has none), and USB access is on.
@@ -317,6 +428,7 @@ pub struct Status {
     /// Every application's answers to the system's questions (Settings › Privacy), read while
     /// that page is open; None while the system has not said.
     pub consents: Option<Vec<Consent>>,
+    pub auto_internet: Option<bool>,
     /// Runtime memory report (Settings › Memory), read only while that page is open.
     pub memory: Option<super::memory::Report>,
     /// Who was turned on again here and will be asked the next time: the application, and for what.
@@ -440,6 +552,8 @@ pub struct Night {
     pub on: bool,
     /// How warm, 0 to 100.
     pub warm: u8,
+    pub paused: bool,
+    pub adaptive: bool,
     pub when: When,
     pub hours: (u16, u16),
     /// Sunset and sunrise today, where the clock is; None: nobody has told the phone the time yet, or the sun does not set.
@@ -449,7 +563,7 @@ pub struct Night {
 }
 impl Default for Night {
     fn default() -> Self {
-        Night { on: false, warm: 50, when: When::Never, hours: (22 * 60, 7 * 60), sun: None, now: None, all_day: true }
+        Night { on: false, warm: 50, paused: false, adaptive: false, when: When::Never, hours: (22 * 60, 7 * 60), sun: None, now: None, all_day: true }
     }
 }
 /// "22:00-07:00", as the runtime reads it.
@@ -468,7 +582,9 @@ impl Night {
         let n = |k: &str| f.get(k).and_then(|v| v.parse::<u16>().ok());
         let set = hours_of(when);
         Night {
-            on: matches!(light.trim(), "1" | "on"),
+            on: matches!(light.trim(), "1" | "on") && n("paused") != Some(1),
+            paused: n("paused") == Some(1),
+            adaptive: n("adaptive") == Some(1),
             warm: n("warm").map_or(50, |w| w.min(100) as u8),
             when: if when.trim() == "sun" { When::Sun } else if set.is_some() { When::Hours } else { When::Never },
             hours: set.or_else(|| hours_of(hours)).unwrap_or(Night::default().hours),
@@ -487,6 +603,7 @@ impl Night {
     }
     /// What it does next by itself, or, when it does nothing by itself, that it waits for a hand.
     pub fn says(&self) -> String {
+        if self.paused { return "Paused".into(); }
         let clock = |minute: u16| crate::night::clock(minute, self.all_day);
         match (self.on, self.stretch().filter(|_| self.when != When::Sun || self.sun.is_some())) {
             (true, Some((_, to))) => format!("On until {}", clock(to)),
@@ -590,28 +707,16 @@ pub fn battery_line(s: &Status) -> String {
     }
 }
 
-/// Phone internet can be used on this phone at all.
-pub fn relay_usable(s: &Status) -> bool {
-    s.relay != "unavailable"
-}
-
 /// The value of the row Phone Link on the first page (handset.js `linkValue`).
 pub fn link_value(s: &Status) -> String {
     // (handset.js: "froze" says "Shield waiting", as waiting does)
-    let shield = if !s.shield_known || !s.shield_on {
-        ""
+    if !s.shield_known || !s.shield_on {
+        "Not linked".into()
     } else if s.shield_linked && s.frozen.is_empty() {
-        "Shield linked"
+        "Shield linked".into()
     } else {
-        "Shield waiting"
-    };
-    let net = match s.relay.as_str() {
-        "online" | "joined" | "waiting" => "Internet on",
-        "starting" => "Starting",
-        _ => "",
-    };
-    let parts: Vec<&str> = [shield, net].into_iter().filter(|p| !p.is_empty()).collect();
-    if parts.is_empty() { "Not linked".into() } else { parts.join(" · ") }
+        "Shield waiting".into()
+    }
 }
 
 fn decode_hex_utf8(hex: &str) -> String {
@@ -678,11 +783,17 @@ mod tests {
 
     #[test]
     fn what_an_application_may_use_is_read_from_the_answer() {
-        assert_eq!(parse_uses("net=allow location=deny mic=ask install-apps=allow\n"), Some([true, false, false, false, false, true]));
+        assert_eq!(parse_uses("net=allow location=deny mic=ask install-apps=allow llm=allow\n"), Some([true, false, false, false, false, true, true]));
         assert_eq!(parse_uses("error unknown command\n"), None);
         assert_eq!(parse_uses(""), None);
         assert_eq!(may_command("weather", "mic", true), "consent-set weather mic ask");
         assert_eq!(may_command("weather", "mic", false), "consent-set weather mic deny");
+        assert_eq!(MAY.len(), 7);
+        assert_eq!(parse_uses("llm=deny"), Some([false; MAY.len()]));
+        assert_eq!(parse_uses("llm=ask"), Some([false; MAY.len()]));
+        assert_eq!(may_command("qaorbit", "llm", false), "consent-set qaorbit llm deny");
+        assert_eq!(may_command("qaorbit", "llm", true), "consent-set qaorbit llm ask");
+        assert_eq!(PRIVACY.iter().find(|(cap,_)| *cap == "llm").unwrap().1, MAY[6].1);
     }
 
     /// Settings › Privacy reads every application's answers: allowed and taken back are kept,

@@ -2,6 +2,7 @@
 //! devices as ordinary Linux files (runtime/open/abi.rs), drawing on a
 //! 720x1600 canvas, text in the Go fonts, and HTTPS with rustls.
 pub mod agent;
+pub mod boundary;
 pub mod app_api;
 pub mod camera;
 pub mod canvas;
@@ -35,10 +36,12 @@ pub mod time;
 pub mod top;
 pub mod ui;
 pub mod wifi;
+pub mod voice_hold;
 
 pub use canvas::{mix, rgb, Canvas, Color, Rect};
 pub use compositor::Compositor;
-pub use device::{events, enable_multitouch, fields, hand_wait, home, log, sys, A_HAND, A_HAND_LINES, TOUCH_THE_PHONE, Event, Events, Pinch, PinchEvent, Screen, H, MT_DOWN, MT_MOVE, MT_UP, W};
+pub use device::{events, enable_multitouch, fields, HAND_NOTICE, home, log, sys, A_HAND, A_HAND_LINES, TOUCH_THE_PHONE, Event, Events, Pinch, PinchEvent, Screen, H, MT_DOWN, MT_MOVE, MT_UP, W};
+pub use device::{api_level, MIN_API_LEVEL};
 pub use haptic::haptic;
 pub use text::{Face, Fonts};
 
@@ -75,3 +78,7 @@ mod python_https;
 
 /// App-bound wrapping under the authenticated OS storage key.
 pub mod credential_vault;
+pub mod secret;
+
+#[cfg(feature = "store-index")]
+pub mod store_index;

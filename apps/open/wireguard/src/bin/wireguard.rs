@@ -11,6 +11,8 @@ use std::{
 
 use wireguard_violet::{config::{Config, Endpoint}, engine::{Engine, PacketPort}};
 
+/// The profile is in the phone's vault (violet::secret); this is where it is
+/// off the phone, and on a system from before the vault.
 const DEFAULT_CONFIG: &str = "/data/wireguard.conf";
 const DEVICE: &str = "/dev/violet/vpn";
 
@@ -82,7 +84,15 @@ impl PacketPort for Device {
 fn load_profile(path: &Path) -> io::Result<Config> {
     // The runtime authorizes this application's private data paths. The
     // caller supplying --config is responsible for equivalent protection.
-    let config = Config::read(File::open(path)?)?;
+    #[cfg(feature = "ui")]
+    if path == Path::new(DEFAULT_CONFIG) {
+        return checked(zeroize::Zeroizing::new(violet::secret::load(DEFAULT_CONFIG)?).as_slice());
+    }
+    checked(File::open(path)?)
+}
+
+fn checked(profile: impl Read) -> io::Result<Config> {
+    let config = Config::read(profile)?;
     config.policy().validate_profile()?;
     Ok(config)
 }

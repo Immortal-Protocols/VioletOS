@@ -42,7 +42,9 @@ struct AgentSkill {
 
     ## Find the project and Preview
 
-    VioletOS, its built-in apps and the Mac app share https://github.com/Immortal-Protocols/VioletOS.git. Quick start prepares a checkout in the background. Use the user's existing project or the prepared sources. If the download failed, clone the repo into a free development folder. The root README.md and AGENTS.md cover the build and tests.
+    VioletOS, its built-in apps and the Mac app share https://github.com/Immortal-Protocols/VioletOS.git. Quick start prepares a checkout in the background. Use the user's existing project or the prepared sources. If the download failed, fetch the app source revision in connection.md in a fresh checkout. If it is unavailable, use a reviewed release branch. The root README.md and AGENTS.md cover the build and tests.
+
+    Keep `main` stable. Before building VioletOS or its companion for everyday use, check the intended user and source. Keep @wonderdawg, @nskpaun and @Leanderlorenzo on `main` for daily dogfooding. For everyone else, including unknown users, use the installed release or a reviewed `release/YYYY-MM-DD` branch. Never silently fall back to `main`. For a release, review the exact commit and dogfood results first. Build both products only from the same reviewed release branch and pinned commit, including for those three testers. Use topic branches for code changes. Leave existing checkouts intact.
 
     For Preview work, use the running Violet Agent or open the app listed in the adjacent connection.md with `open "$APP"`. That file also gives the support directory and source revision for this installation. If the app moved or the profile changed, resolve the current target. When multiple copies match, check which one the user means.
 
@@ -76,7 +78,7 @@ struct AgentSkill {
     violet_ctl apps install "$NAME" "$ARTIFACT" --title "$TITLE" --launch
     ```
 
-    For quick iterations, try `violet_ctl apps hotswap "$NAME" "$ARTIFACT"`. To reopen an installed app, use `violet_ctl apps launch "$NAME"`. Check the screen with `violet_ctl screenshot "$SUPPORT/screenshots/preview.png"`. Use `violet_ctl wake` if asleep, `violet_ctl tap X Y` or `violet_ctl swipe X1 Y1 X2 Y2` to interact, and a second screenshot to check the result. If input appears ignored, check focus and screen state with `violet_ctl status`.
+    For quick iterations, try `violet_ctl apps hotswap "$NAME" "$ARTIFACT"`. To reopen an installed app, use `violet_ctl apps launch "$NAME"`. Check the screen with `violet_ctl screenshot "$SUPPORT/screenshots/preview.png"`. Use `violet_ctl wake` if asleep, `violet_ctl tap X Y` or `violet_ctl swipe X1 Y1 X2 Y2` to interact, and a second screenshot to check the result. For foreground apps that advertise structured operations through `violet::app_api` (see `docs/app-api.md`), use `violet_ctl app-api discover` and `violet_ctl app-api call PID METHOD`. If input appears ignored, check focus and screen state with `violet_ctl status`.
 
     ## Change VioletOS
 

@@ -54,20 +54,21 @@ pub enum Action {
     VpnStop,
     UnpairAgent,
     Sound,
+    Audio(usize, usize),
     Brightness(u8),
+    NightSetting(&'static str, String),
+    PreviewWarmth(u8),
     /// Violet Shield's link to the Mac, on or off.
     Shield(bool),
     ScreenAccess(bool),
     /// USB access: on asks (the system's own question), off is at once.
     Usb(bool),
-    /// Phone internet, on or off.
-    Relay(bool),
     /// Cellular data, on or off.
     Cellular(bool),
+    AutoInternet(bool),
     Meter(bool),
     CellularApnPreset(usize),
     CellularIpFamily(usize),
-    NewCode,
     City(usize),
     /// Delete these applications (by name): the dialog has been answered.
     Uninstall(Vec<String>),
@@ -75,6 +76,7 @@ pub enum Action {
     /// "passcode set" or "passcode off": the system's own keypad takes the screen.
     Passcode(&'static str),
     PowerOff,
+    ClearIncident,
     Restart,
     /// The keyboard forgets what it has learned, in every application.
     ForgetWords,
@@ -125,6 +127,7 @@ pub enum Page {
     Agent,
     Display,
     Sound,
+    Audio,
     Battery,
     Memory,
     Link,
@@ -132,6 +135,8 @@ pub enum Page {
     Time,
     Power,
     About,
+    Problems,
+    ProblemDetails,
     Apps,
     /// One application (Settings › Applications › one): which is `Menu::app`.
     App,
@@ -171,17 +176,19 @@ pub enum Page {
 
 /// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
 /// pages handset.js adds: its own pages keep the place of the ones they replace).
-const PAGES: [Page; 19] = [
+const PAGES: [Page; 22] = [
     Page::Cellular,
     Page::Apn,
     Page::NetTest,
     Page::Agent,
     Page::Apps,
     Page::Display,
+    Page::Night,
     Page::Look,
     Page::Colours,
     Page::Home,
     Page::Sound,
+    Page::Audio,
     Page::Battery,
     Page::Memory,
     Page::Privacy,
@@ -189,6 +196,7 @@ const PAGES: [Page; 19] = [
     Page::Usb,
     Page::Time,
     Page::About,
+    Page::Problems,
     Page::Link,
     Page::Power,
 ];
@@ -201,6 +209,9 @@ enum Act {
     System(Section),
     /// The night light on or off, and when it turns itself on.
     Night(bool),
+    NightPause(bool),
+    NightAdaptive(bool),
+    NightStep(usize),
     NightWhen(crate::pages::When),
     Set(&'static str, String),
     /// A switch on a setting of the look: thrown, the setting takes the other value (`on` when
@@ -216,14 +227,13 @@ enum Act {
     TryAgent,
     /// Hand the search that found nothing to the agent: "Add a setting: …".
     Ask,
-    /// A switch: Violet Shield, Phone internet.
+    /// A switch: Violet Shield.
     Shield(bool),
     ScreenAccess(bool),
     Usb(bool),
-    Relay(bool),
     Cellular(bool),
+    AutoInternet(bool),
     Meter(bool),
-    NewCode,
     City(usize),
     Passcode(&'static str),
     /// Ask first (a dialog): delete one application, all of them, power off.
@@ -231,6 +241,7 @@ enum Act {
     RestoreHome(usize),
     AskDeleteAll,
     AskPowerOff,
+    AskClearIncident,
     /// (Studio) Ask first: what the keyboard has learned goes.
     AskForgetWords,
     /// (Studio) A keyboard that is on this phone is put on; a language is switched on or off.
@@ -312,8 +323,6 @@ enum Part {
     History,
     /// A search that found nothing: the bar that hands it to the agent (os.offer).
     Offer,
-    /// The pairing code of Phone internet: three groups of four on a key (.hs-code4).
-    Code { label: &'static str, code: String },
     /// A large figure with its unit and the line under it, a bar or a tag under that
     /// (fp-readout, fp-progress, fp-tag).
     Readout { big: Big, value: String, muted: bool, unit: &'static str, caption: String, bar: Option<f32>, tag: Option<(Lamp, &'static str)> },
@@ -417,6 +426,7 @@ fn title(page: Page) -> &'static str {
         Page::Agent => "Agent",
         Page::Display => "Display",
         Page::Sound => "Sound and touch",
+        Page::Audio => "Audio",
         Page::Battery => "Battery",
         Page::Memory => "Memory",
         Page::Link => "Phone Link",
@@ -424,13 +434,16 @@ fn title(page: Page) -> &'static str {
         Page::Time => "Date and time",
         Page::Power => "Power",
         Page::About => "About",
+        Page::Problems => "Report a problem",
+        Page::ProblemDetails => "Technical details",
         Page::Apps => "Applications",
         Page::App => "Application",
         Page::Apn => "Access point",
         Page::NetTest => "Connection test",
         Page::Privacy => "Privacy",
         Page::Usb => "USB access",
-        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => "",
+        Page::Night => "Night light",
+        Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => "",
     }
 }
 
@@ -453,7 +466,7 @@ fn the_app(st: &Status) -> Option<(usize, &pages::Installed)> {
 const JOIN: &[&str] = &["dots", "chosen", "slots", "strokes", "lines"];
 
 /// The keys of the switches of "It may use", for their glide (`seg_at`).
-const MAY_KEYS: [&str; pages::MAY.len()] = ["may:net", "may:location", "may:mic", "may:camera", "may:bluetooth", "may:install-apps"];
+const MAY_KEYS: [&str; pages::MAY.len()] = ["may:net", "may:location", "may:mic", "may:camera", "may:bluetooth", "may:install-apps", "may:llm"];
 
 /// The pages. Each is a function of the settings and the handset's state.
 fn vpn_rows(st: &Status) -> Vec<(Row, Act)> {
@@ -466,6 +479,44 @@ fn vpn_rows(st: &Status) -> Vec<(Row, Act)> {
         rows.push((Row::new("Disconnect VPN").caption("Restore the ordinary network route"), Act::VpnStop));
     }
     rows
+}
+
+// Let the user inspect an existing local page. These actions never start an
+// update, quit an app or change permissions.
+fn problem_step(code: &str) -> Option<(&'static str, &'static str, Act)> {
+    match code {
+        "V1-M01" => Some(("Check memory", "box", Act::Open(Page::Memory))),
+        "V1-S01" | "V1-S02" | "V1-S03" | "V1-B01" | "V1-R01" =>
+            Some(("Review system version", "download", Act::System(Section::Updates))),
+        "V1-A04" | "V1-A06" | "V1-A11" | "V1-A00" | "V1-P01" =>
+            Some(("Review applications", "grid", Act::Open(Page::Apps))),
+        _ => None,
+    }
+}
+
+const ADAPTIVE_NOTE: &str = "No light sensor is available. Adaptive uses your schedule.";
+
+fn night_action(act: Act, st: &Status) -> Option<Action> {
+    let (key, value) = match act {
+        Act::Night(on) => ("nightLight", u8::from(on).to_string()),
+        Act::NightPause(on) => ("nightPause", u8::from(on).to_string()),
+        Act::NightAdaptive(on) => ("nightAdaptive", u8::from(on).to_string()),
+        Act::NightWhen(when) => ("nightWhen", match when {
+            pages::When::Never => "-".into(),
+            pages::When::Sun => "sun".into(),
+            pages::When::Hours => pages::Night::setting(st.night.hours),
+        }),
+        Act::NightStep(i) => {
+            let (mut start, mut end) = st.night.hours;
+            let (at, other) = if i < 2 { (&mut start, end) } else { (&mut end, start) };
+            let step = if i % 2 == 0 { 1440 - 15 } else { 15 };
+            *at = (*at + step) % 1440;
+            if *at == other { *at = (*at + step) % 1440; }
+            ("nightHours", pages::Night::setting((start, end)))
+        }
+        _ => return None,
+    };
+    Some(Action::NightSetting(key, value))
 }
 
 fn page(page: Page, st: &Status) -> Vec<Part> {
@@ -560,30 +611,31 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         // settings.js `agent` with handset.js's "Your Mac". The phone's agent always answers
         // the power key. Screen access is a separate permission for its paired Mac.
         Page::Agent => {
+            let trial = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
             let mac = if st.agent_paired {
                 vec![
-                    (Row::new("Your Mac").caption("Paired"), Act::OpenAgent, Lamp::On),
+                    (Row::new(if trial { "Open Violet Agent" } else { "Your Mac" }).caption("Paired"), Act::OpenAgent, Lamp::On),
                     (Row::new("Relay").value(st.relay_at.clone()), Act::None, Lamp::None),
                     (Row::new("Unpair Mac").icon("close"), Act::AskUnpairAgent, Lamp::None),
                 ]
             } else {
                 vec![
-                    (Row::new("Pair with your Mac").icon("qr").trail(Trail::Chevron), Act::OpenAgent, Lamp::None),
+                    (Row::new(if trial { "ChatGPT or your Mac" } else { "Pair with your Mac" }).icon("qr").trail(Trail::Chevron), Act::OpenAgent, Lamp::None),
                     (Row::new("Relay").value(st.relay_at.clone()), Act::None, Lamp::None),
                 ]
             };
             vec![
-                rows(None, vec![(Row::new("Agent").caption("Answers when the power key is held"), Act::None)]),
-                lit(Some("Your Mac"), mac),
+                rows(None, vec![(Row::new("Agent").caption("Tap for live voice or hold to talk"), Act::None)]),
+                lit(Some(if trial { "Chat" } else { "Your Mac" }), mac),
                 rows(Some("Screen sharing"), vec![(
                     Row::new("Allow screen access")
-                        .caption(if !st.screen_pair_ready { "Pair with your Mac first" } else if st.screen_access {
-                            "On · Your paired Agent can take screenshots on request"
+                        .caption(if st.screen_access {
+                            "On · Violet can share screenshots with your AI on request"
                         } else {
-                            "Off · Your paired Agent cannot take screenshots"
+                            "Off · Violet cannot share screenshots"
                         })
                         .trail(Trail::Switch(if st.screen_access { 1.0 } else { 0.0 })),
-                    if st.screen_pair_ready { Act::ScreenAccess(!st.screen_access) } else { Act::None },
+                    Act::ScreenAccess(!st.screen_access),
                 )]),
                 // where an ordinary app build goes is one choice for the whole handset
                 rows(Some("Installing"), vec![
@@ -607,7 +659,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 Part::Rows {
                     lamps: Vec::new(),
                     label: Some("Summon"),
-                    rows: vec![info("Power key", "hold"), info("Send it away", "swipe up from the foot"), info("Power off", "press twice"), (Row::new("Try it now"), Act::TryAgent)],
+                    rows: vec![info("Live voice", "tap the side key"), info("Push to talk", "hold and release"), info("Sleep", "press twice"), (Row::new("Try it now"), Act::TryAgent)],
                 },
                 Part::Rows {
                     label: Some("Voice animation"),
@@ -622,7 +674,10 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         }
         Page::Display => vec![
             Part::Slider { key: "brightness", glyph: "sun" },
-            rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
+            rows(None, vec![
+                switch("Dark appearance", None, "appearance", "dark", "light"),
+                nav("Night light", "moon", st.night.says(), Act::Open(Page::Night)),
+            ]),
             Part::Themes { label: "Theme" },
         ],
         // settings.js `sound`: the volume, touch signals and reduced motion. "Key click" is left
@@ -637,7 +692,36 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                     switch("Reduce motion", Some("Parts change place without moving"), "reduce", "on", "off"),
                 ],
             ),
+            rows(None, vec![nav("Audio", "headphones", "Mic and output".into(), Act::Open(Page::Audio))]),
         ],
+        Page::Audio => {
+            let Some(a) = st.audio else { return vec![Part::Note("Audio is unavailable.")] };
+            vec![
+                Part::Choice { id: "audioInput", label: "Microphone", options: pages::INPUTS.to_vec(), chosen: a.input, caption: a.input_note },
+                Part::Choice { id: "audioOutput", label: "Output", options: pages::OUTPUTS.to_vec(), chosen: a.output, caption: a.output_note },
+            ]
+        }
+        Page::Night => {
+            let n = &st.night;
+            let toggle = |name, on: bool, act| (Row::new(name).trail(Trail::Switch(if on { 1.0 } else { 0.0 })), act);
+            let mut parts = vec![
+                rows(None, vec![toggle("Night light", n.on, Act::Night(!n.on)), toggle("Pause", n.paused, Act::NightPause(!n.paused))]),
+                Part::Slider { key: "warmth", glyph: "moon" },
+                Part::Choice { id: "nightWhen", label: "When", options: vec!["By hand", "With the sun", "Hours"],
+                    chosen: n.when as usize, caption: "Switch Night light on or off to override the schedule." },
+            ];
+            if n.when == pages::When::Hours {
+                let (from, to) = n.hours;
+                let step = |label, minute, i| (Row::new(label).value(crate::night::clock(minute, n.all_day)), Act::NightStep(i));
+                parts.push(rows(Some("Adjust by 15 minutes"), vec![
+                    step("Start earlier", from, 0), step("Start later", from, 1),
+                    step("End earlier", to, 2), step("End later", to, 3),
+                ]));
+            }
+            parts.push(rows(None, vec![toggle("Adaptive", n.adaptive, Act::NightAdaptive(!n.adaptive))]));
+            parts.push(Part::Note(ADAPTIVE_NOTE));
+            parts
+        }
         Page::Cellular => cellular_page(st),
         Page::Apn => apn_page(st),
         Page::NetTest => nettest_page(st),
@@ -691,7 +775,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 Act::Usb(!st.usb_on),
             )])),
             (st.usb_unsaved && !st.usb_on).then(|| Part::Note("Off for now. It could not be saved, so it may be on again after a restart.")),
-            Some(Part::Note("When this is on, a computer on the cable can see the screen, tap it, read logs and install apps. It never sees the passcode pad or answers the phone\u{2019}s own questions. With a passcode it waits while the phone is locked. It stays on after a restart.")),
+            Some(Part::Note("Any connected computer can see and tap the screen, read logs, install apps and approve permissions and OS changes. The phone must be unlocked. Enter passcodes on the phone. It stays on after a restart.")),
         ]
         .into_iter()
         .flatten()
@@ -712,7 +796,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             if st.battery >= 0 {
                 out.push(Part::Readout { big: Big::Xl, value: st.battery.to_string(), muted: false, unit: "%", caption, bar: Some(st.battery as f32 / 100.0), tag: None });
             }
-            out.push(Part::Note("Press the power key to sleep or wake the screen. Hold it on any screen to open the power sheet."));
+            out.push(Part::Note("With live voice enabled, press twice to sleep. Press once to wake the screen."));
             out.push(rows(None, vec![(Row::new("Power off").icon("power").trail(Trail::Chevron), Act::AskPowerOff)]));
             out
         }
@@ -729,7 +813,37 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             vec![
                 rows(None, vec![info("System", "VioletOS"), info("Device", &device_name()), info("Kernel", "seL4 · AArch64")]),
                 rows(None, second),
+                rows(None, vec![nav("Report a problem", "info", String::new(), Act::Open(Page::Problems))]),
             ]
+        }
+        Page::Problems => {
+            let (code, tip) = pages::problem(st.incident.as_deref());
+            let mut checks = vec![nav("Technical details", "info", String::new(), Act::Open(Page::ProblemDetails))];
+            if let Some((name, icon, act)) = problem_step(code) {
+                checks.push(nav(name, icon, String::new(), act));
+            }
+            let mut out = vec![
+                rows(None, vec![info("Latest code", code), info("Occurrences", &st.repeats.to_string()), info("Device", &device_name())]),
+                Part::Note(tip),
+                Part::Note("Only the code and count can survive a restart. Nothing is sent automatically."),
+                rows(None, checks),
+                rows(Some("Report from another device"), vec![info("Private email", "bugs@tellviolet.com")]),
+                Part::Note("For a public report, open Issues in Immortal-Protocols/VioletOS on GitHub. On Mac, choose Report a Problem from the Help menu in Violet Agent."),
+                Part::Note("Include the code and steps. Leave out private information, passwords and logs."),
+            ];
+            if st.incident.is_some() {
+                out.push(rows(None, vec![(Row::new("Clear code"), Act::AskClearIncident)]));
+            }
+            out
+        }
+        Page::ProblemDetails => {
+            let mut out = vec![Part::Note("Share only by private email if needed. Join the SHA rows in order for the program hash and the OS rows for the system commit.")];
+            if st.details.is_empty() {
+                out.push(Part::Note("Details unavailable. Open this page on the unlocked phone."));
+            } else {
+                out.push(rows(None, st.details.iter().map(|(k, v)| info(k, v)).collect()));
+            }
+            out
         }
         Page::Apps if st.installed.is_empty() => vec![
             Part::Empty("No applications yet"),
@@ -741,7 +855,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             parts
         },
         Page::App => app_page(st),
-        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => Vec::new(),
+        Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => Vec::new(),
     }
 }
 
@@ -864,8 +978,8 @@ pub fn usb_line(phase: u32) -> String {
     .into()
 }
 
-/// Phone Link: what the phone shares. The Mac checks its applications (Violet Shield); an
-/// iPhone gives it its cellular internet (Violet Relay). handset.js `link`.
+/// Phone Link: what the phone shares. The Mac checks its applications (Violet Shield).
+/// handset.js `link`.
 fn link(st: &Status) -> Vec<Part> {
     let mut shield = vec![(
         disabled(
@@ -898,30 +1012,6 @@ fn link(st: &Status) -> Vec<Part> {
     // the pairing itself is the agent's own screen
     shield.push((Row::new("Pair with your Mac").icon("qr").trail(Trail::Chevron), Act::OpenAgent, Lamp::None));
 
-    let usable = pages::relay_usable(st);
-    let on = usable && st.relay_on;
-    let mut net = vec![(
-        disabled(
-            Row::new("Phone internet")
-                .caption(if usable { "Cellular internet from your iPhone" } else { "Not available on this phone" })
-                .trail(Trail::Switch(if on { 1.0 } else { 0.0 })),
-            !usable,
-        ),
-        if usable { Act::Relay(!on) } else { Act::None },
-        Lamp::None,
-    )];
-    let state = match st.relay.as_str() {
-        "online" => Some(("Online through your phone", Lamp::On)),
-        "joined" => Some(("Your phone joined", Lamp::Link)),
-        "waiting" => Some(("Waiting for your phone", Lamp::Busy)),
-        "starting" => Some(("Starting\u{2026}", Lamp::Busy)),
-        "busy" => Some(("Checking\u{2026}", Lamp::Busy)),
-        _ if on && st.relay_failure != 0 => Some(("Could not start", Lamp::Fault)),
-        _ => None,
-    };
-    if let (true, Some((word, lamp))) = (usable && on, state) {
-        net.push((Row::new(word), Act::None, lamp));
-    }
     let mut out = vec![lit(Some("Violet Shield"), shield)];
     // (round 26: `shield-mode`) what the shield does, while it is on, and the line for the
     // one chosen
@@ -933,14 +1023,6 @@ fn link(st: &Status) -> Vec<Part> {
             chosen,
             caption: pages::SHIELD_MODES[chosen].2,
         });
-    }
-    out.push(lit(Some("Phone internet"), net));
-    if usable {
-        out.push(Part::Code { label: "Pairing code", code: st.code.clone() });
-        out.push(Part::Note("Open Violet Relay on your iPhone, enter the code and tap Join to share its cellular internet."));
-        if !on {
-            out.push(rows(None, vec![(Row::new("New code").icon("refresh"), Act::NewCode)]));
-        }
     }
     out
 }
@@ -1129,7 +1211,7 @@ fn apn_page(st: &Status) -> Vec<Part> {
 }
 
 /// What carries the data now, as the connection test names it: mobile data while it is the
-/// default route, else Wi-Fi joined, else the iPhone's internet; None without any.
+/// default route, else Wi-Fi joined; None without any.
 fn network_name(st: &Status) -> Option<String> {
     if st.cell_available && st.cell_enabled && cell_online(st) && st.cell_default {
         return Some(format!("{}, LTE", if st.cell_carrier.is_empty() { "Mobile data" } else { &st.cell_carrier }));
@@ -1139,9 +1221,6 @@ fn network_name(st: &Status) -> Option<String> {
             "" | "Connected" => "Wi-Fi".into(),
             name => format!("Wi-Fi, {name}"),
         });
-    }
-    if st.relay == "online" {
-        return Some("Phone internet".into());
     }
     if st.cell_available && st.cell_enabled && cell_online(st) {
         return Some(format!("{}, LTE", if st.cell_carrier.is_empty() { "Mobile data" } else { &st.cell_carrier }));
@@ -1335,7 +1414,6 @@ fn names(st: &Status) -> Vec<(String, Page)> {
                 }
                 Part::Ramp { label, .. } | Part::Presets { label } | Part::Themes { label } => out.push((label.to_string(), at)),
                 Part::Slider { key, .. } => out.push((capital(key), at)),
-                Part::Code { label, .. } => out.push((label.to_string(), at)),
                 Part::Key { word, .. } => out.push((word.to_string(), at)),
                 Part::Quiet { label, .. } => out.push((label.to_string(), at)),
                 Part::Note(_) | Part::Offer | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } | Part::History => {}
@@ -1375,11 +1453,6 @@ fn fit_value(f: &Typography, row: Row) -> Row {
     }
     let cut = f.fit(style, &value, room.max(0.0));
     row.value(cut)
-}
-
-/// The pairing code's key: the title line with the pad above and below (.hs-code4).
-fn code_height() -> f32 {
-    2.0 * layout::PAD + fp::t().title.line
 }
 
 fn chip_size() -> (f32, f32) {
@@ -2021,6 +2094,10 @@ impl Menu {
         self.stack.iter().any(|(p, _)| *p == Page::Privacy)
     }
 
+    pub fn on_details(&self) -> bool {
+        (if studio::on() { self.rooms.page() } else { self.page() }) == Page::ProblemDetails
+    }
+
     /// Memory is open (in view or under the page in view): `/dev/violet/sys memory` is polled.
     pub fn on_memory(&self) -> bool {
         if studio::on() {
@@ -2279,7 +2356,6 @@ impl Menu {
                 let rows: Vec<Row> = rows.iter().map(|(r, _)| r.clone()).collect();
                 label.map_or(0.0, |_| fp::t().caption.line + LABEL_GAP) + parts::list_height(f, &rows, FULL)
             }
-            Part::Code { .. } => labelled(code_height()),
             Part::Readout { big, bar, tag, .. } => {
                 let style = if *big == Big::Xl { fp::t().readout_xl } else { fp::t().readout_lg };
                 style.line + space::S4 + parts::caption_style().line + bar.map_or(0.0, |_| layout::STACK_MD + BAR) + tag.map_or(0.0, |_| space::S12 + TAG)
@@ -2337,7 +2413,6 @@ impl Menu {
             Act::Switch { key, on, .. } => r.clone().trail(Trail::Switch(self.seg_at(key, s.is(key, on) as usize))),
             Act::ScreenAccess(to) => r.clone().trail(Trail::Switch(self.seg_at("screenAccess", !*to as usize))),
             Act::Usb(to) => r.clone().trail(Trail::Switch(self.seg_at("usbAccess", !*to as usize))),
-            Act::Relay(to) => r.clone().trail(Trail::Switch(self.seg_at("relay", !*to as usize))),
             Act::Cellular(to) => r.clone().trail(Trail::Switch(self.seg_at("cellular", !*to as usize))),
             Act::May(k, to) => r.clone().trail(Trail::Switch(self.seg_at(MAY_KEYS[*k], !*to as usize))),
             _ => r.clone(),
@@ -2413,19 +2488,6 @@ impl Menu {
                     for (i, lamp) in lamps.iter().enumerate() {
                         row_lamp(cv, x, FULL, row_tops[i], row_tops[i + 1] - row_tops[i], *lamp);
                         blinking |= *lamp == Lamp::Busy;
-                    }
-                }
-                Part::Code { label, code } => {
-                    let y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
-                    let bx = fp::b();
-                    fp::plate(cv, fp::bounds(x, y, FULL, code_height()), bx.key);
-                    let style = fp::t().title;
-                    let mut gx = x + layout::PAD_LG;
-                    let groups: Vec<String> = code.as_bytes().chunks(4).map(|g| String::from_utf8_lossy(g).into_owned()).collect();
-                    let groups = if groups.len() == 3 { groups } else { vec!["\u{2014}".to_string()] };
-                    for group in groups {
-                        f.label(cv, style, &group, gx, y + layout::PAD, bx.ink_1);
-                        gx += f.width(style, &group) + space::S16;
                     }
                 }
                 Part::Readout { big, value, muted, unit, caption, bar, tag } => {
@@ -2690,7 +2752,7 @@ impl Menu {
                 }
                 Part::Offer => Some((n, 0, Act::Ask)),
                 Part::Key { act, .. } => Some((n, 0, act.clone())),
-                Part::Slider { .. } | Part::Note(_) | Part::Code { .. } | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } | Part::History | Part::Quiet { .. } => None,
+                Part::Slider { .. } | Part::Note(_) | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } | Part::History | Part::Quiet { .. } => None,
             };
         }
         None
@@ -2810,7 +2872,7 @@ impl Menu {
                 if self.switch_row(st, n, i) {
                     return Some(Touch::Knob(n, i));
                 }
-                let choice = matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Relay(_) | Act::Cellular(_) | Act::Meter(_) | Act::May(..) | Act::Choose(..) | Act::Grant(..) | Act::Roaming);
+                let choice = matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Cellular(_) | Act::Meter(_) | Act::May(..) | Act::Choose(..) | Act::Grant(..) | Act::Roaming);
                 // a strong or accent key is felt as its press shows (fp-button)
                 let felt = matches!(self.parts(st).get(n), Some(Part::Key { tone: Tone::Strong | Tone::Accent, .. }));
                 (!choice).then_some(Touch::Row(n, i, felt))
@@ -2875,12 +2937,16 @@ impl Menu {
                     let raw = start + (dx - ox) / FULL;
                     let over = if raw < 0.0 { raw } else if raw > 1.0 { raw - 1.0 } else { 0.0 };
                     self.shift(key).set(rubberband(over * FULL, FULL) / 10.0);
-                    self.set_share(key, raw.clamp(0.0, 1.0))
+                    if key == "warmth" {
+                        Some(Action::PreviewWarmth((raw.clamp(0.0, 1.0) * 100.0).round() as u8))
+                    } else {
+                        self.set_share(key, raw.clamp(0.0, 1.0))
+                    }
                 }
                 (TOUCH_UP, Some(_)) => {
                     self.down = None;
                     self.shift(key).to(0.0, 0.0);
-                    None
+                    (key == "warmth").then(|| Action::NightSetting("nightWarm", st.night.warm.to_string()))
                 }
                 (TOUCH_UP, None) => {
                     // a tap: the bar is set there, and its fill goes there on `snap`
@@ -3010,7 +3076,7 @@ impl Menu {
                 // Memory reads the runtime's pool and per-app memory report)
                 match page {
                     Page::NetTest => Some(Action::NetTest),
-                    Page::Privacy | Page::Memory | Page::Battery => Some(Action::App),
+                    Page::Privacy | Page::Memory | Page::Battery | Page::Problems | Page::ProblemDetails => Some(Action::App),
                     _ => None,
                 }
             }
@@ -3057,12 +3123,11 @@ impl Menu {
                 None
             }
             Act::Shield(on) => Some(Action::Shield(on)),
-            Act::Relay(on) => Some(Action::Relay(on)),
+            Act::AutoInternet(on) => Some(Action::AutoInternet(on)),
             Act::Meter(on) => Some(Action::Meter(on)),
             Act::Cellular(on) => Some(Action::Cellular(on)),
             Act::ScreenAccess(on) => Some(Action::ScreenAccess(on)),
             Act::Usb(on) => Some(Action::Usb(on)),
-            Act::NewCode => Some(Action::NewCode),
             Act::City(i) => Some(Action::City(i)),
             Act::Passcode(kind) => Some(Action::Passcode(kind)),
             Act::RestoreHome(i) => st.installed.get(i).map(|a| Action::RestoreHome(a.name.clone())),
@@ -3076,6 +3141,10 @@ impl Menu {
                 let all: Vec<String> = st.installed.iter().map(|a| a.name.clone()).collect();
                 let ask = Dialog::new(format!("Delete all {} applications?", all.len()), "They cannot be brought back.", "Delete all", Tone::Fault);
                 self.dialog = Some((ask, Action::Uninstall(all)));
+                None
+            }
+            Act::AskClearIncident => {
+                self.dialog = Some((Dialog::new("Clear code?", "The count and technical details go too.", "Clear", Tone::Fault), Action::ClearIncident));
                 None
             }
             Act::AskPowerOff => {
@@ -3097,7 +3166,11 @@ impl Menu {
                 Some(Action::App)
             }
             Act::May(k, allow) => Some(Action::May(self.app()?, pages::MAY[k].0, allow)),
+            Act::Choose("nightWhen", i) => night_action(Act::NightWhen(*[pages::When::Never, pages::When::Sun, pages::When::Hours].get(i)?), st),
+            Act::Night(_) | Act::NightPause(_) | Act::NightAdaptive(_) | Act::NightStep(_) | Act::NightWhen(_) => night_action(act, st),
             Act::Choose("shieldMode", i) => Some(Action::ShieldMode(i)),
+            Act::Choose("audioInput", i) => Some(Action::Audio(i, st.audio?.output)),
+            Act::Choose("audioOutput", i) => Some(Action::Audio(st.audio?.input, i)),
             Act::Choose("apnPreset", i) => Some(Action::CellularApnPreset(i)),
             Act::Choose("ipFamily", i) => Some(Action::CellularIpFamily(i)),
             Act::Choose(..) => None,
@@ -3119,7 +3192,7 @@ impl Menu {
                 }
             }
             // (Studio's alone: rooms.rs)
-            Act::Night(_) | Act::NightWhen(_) | Act::BuildPart(_) | Act::AskRestart | Act::AskForgetWords | Act::Board(_) | Act::Tongue(..) | Act::AgentAt(_) | Act::Model(_) | Act::AllDay(_) | Act::Goto(..) | Act::GotoIn(..) | Act::About(..) | Act::Pin(_)
+            Act::BuildPart(_) | Act::AskRestart | Act::AskForgetWords | Act::Board(_) | Act::Tongue(..) | Act::AgentAt(_) | Act::Model(_) | Act::AllDay(_) | Act::Goto(..) | Act::GotoIn(..) | Act::About(..) | Act::Pin(_)
             | Act::AskCity | Act::Install | Act::Online | Act::OnHome(..) | Act::Start(_) | Act::StartApp(_) => None,
         }
     }
@@ -3130,10 +3203,9 @@ impl Menu {
     /// handing words to the agent presses.
     fn tap_feel(&self, st: &Status, n: usize, i: usize, act: &Act) -> Option<&'static str> {
         match act {
-            Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
+            Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Cellular(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
             Act::Retest => Some("tick"),
             Act::Grant(..) => Some("commit"),
-            Act::NewCode => Some("tick"),
             Act::Ask => Some("press"),
             Act::Set(..) | Act::Choose(..) => {
                 let s = &fp::look().settings;
@@ -3153,6 +3225,7 @@ impl Menu {
     fn shift(&self, key: &'static str) -> std::cell::RefMut<'_, Motion> {
         let name = match key {
             "brightness" => "shift:brightness",
+            "warmth" => "shift:warmth",
             _ => "shift:volume",
         };
         std::cell::RefMut::map(self.moving.borrow_mut(), |m| m.entry(name).or_insert_with(|| Motion::at(0.0)))
@@ -3164,6 +3237,7 @@ impl Menu {
         let dragging = self.down.as_ref().is_some_and(|d| d.slider.is_some_and(|(k, _)| k == key) && d.ox.is_some());
         let (fill, shift) = match key {
             "brightness" => ("fill:brightness", "shift:brightness"),
+            "warmth" => ("fill:warmth", "shift:warmth"),
             _ => ("fill:volume", "shift:volume"),
         };
         let mut moving = self.moving.borrow_mut();
@@ -3184,10 +3258,11 @@ impl Menu {
     /// The bar `key` set to `share` (0 to 1).
     fn set_share(&mut self, key: &'static str, share: f32) -> Option<Action> {
         // a step of the bar is felt, a firmer one at either end (slider.js)
-        let steps = if key == "brightness" { 100.0 } else { 15.0 };
+        let steps = if matches!(key, "brightness" | "warmth") { 100.0 } else { 15.0 };
         self.notches.moved((share * steps).round() / steps);
         match key {
             "brightness" => Some(Action::Brightness((share * 100.0).round() as u8)),
+            "warmth" => Some(Action::NightSetting("nightWarm", ((share * 100.0).round() as u8).to_string())),
             "volume" => {
                 let _ = violet::sys(&format!("volume {}", (share * 15.0).round() as u32));
                 Some(Action::Sound)
@@ -3216,6 +3291,7 @@ pub fn model_name() -> String {
 fn slider_share(key: &str, st: &Status) -> f32 {
     match key {
         "brightness" => st.brightness as f32 / 100.0,
+        "warmth" => st.night.warm as f32 / 100.0,
         _ => st.volume.clamp(0, 15) as f32 / 15.0,
     }
 }
@@ -3583,6 +3659,37 @@ mod tests {
         look::wear(Settings::default());
     }
 
+    #[test]
+    fn audio_pickers_change_one_route_at_a_time_even_while_unplugged() {
+        let _held = look::hold_worn();
+        let mut st = Status::default();
+        st.audio = pages::Audio::parse("input=2 output=1 mic=1 speaker=1");
+        let audio = st.audio.unwrap();
+        assert!(audio.input_note.contains("phone mic"));
+        assert!(pages::Audio::parse("input=3 output=1").is_none());
+        for input in [0, 1] {
+            let line = format!("input={input} output=0 mic=1");
+            assert!(pages::Audio::parse(&line).unwrap().input_note.contains("No headset mic"));
+            assert!(pages::Audio::parse(&format!("{line} headset_mic=1")).unwrap().input_note.contains("Headset mic available"));
+        }
+        for theme in ["light", "dark"] {
+            look::wear(look::settings_from(&[("appearance", theme)]));
+            let mut menu = Menu::new();
+            menu.open("audio");
+            let (top, bottom) = menu.window(&st);
+            for (id, x, i, expected) in [
+                ("audioInput", 60.0, 0, Action::Audio(0, 1)),
+                ("audioOutput", 300.0, 2, Action::Audio(2, 2)),
+            ] {
+                let y = (top as u32..bottom as u32)
+                    .find(|&y| menu.hit(&st, x, y as f32).is_some_and(|(_, _, a)| a == Act::Choose(id, i)))
+                    .unwrap();
+                assert_eq!(menu.activate(&st, x, y as f32), Some(expected));
+            }
+        }
+        look::wear(Settings::default());
+    }
+
     /// settings.js `sound` and `display`: Touch signals and Reduce motion are switches under the
     /// volume; Dark appearance a switch under the brightness, the themes under it. A switch
     /// thrown sets its setting to the other value at once, and is felt as a commit.
@@ -3600,7 +3707,7 @@ mod tests {
         assert_eq!(rows[0].0.caption.as_deref(), Some("The handset answers a press with a tap"));
         let display = page(Page::Display, &st);
         assert!(matches!(display[0], Part::Slider { key: "brightness", .. }));
-        assert_eq!(row_labels(&display[1]), ["Dark appearance"]);
+        assert_eq!(row_labels(&display[1]), ["Dark appearance", "Night light"]);
         assert!(matches!(display[2], Part::Themes { label: "Theme" }));
         // thrown: the setting takes the other value
         let mut menu = Menu::new();
@@ -3634,15 +3741,16 @@ mod tests {
         let parts = page(Page::Agent, &st);
         assert_eq!(row_labels(&parts[0]), ["Agent"]);
         let Part::Rows { label, rows, .. } = &parts[1] else { panic!() };
-        assert_eq!(*label, Some("Your Mac"));
-        assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Pair with your Mac", "Relay"]);
+        let trial = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
+        assert_eq!(*label, Some(if trial { "Chat" } else { "Your Mac" }));
+        assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), [if trial { "ChatGPT or your Mac" } else { "Pair with your Mac" }, "Relay"]);
         assert_eq!((&rows[0].1, rows[1].0.value.as_deref()), (&Act::OpenAgent, Some("relay.chariots.sh")));
         assert!(matches!(&parts[2], Part::Rows { label: Some("Screen sharing"), .. }));
         let Part::Rows { label: install_label, rows: install_rows, .. } = &parts[3] else { panic!() };
         assert_eq!(*install_label, Some("Installing"));
         assert_eq!(install_rows.len(), 1, "only ordinary app auto-install is exposed; system approval stays intact");
         assert_eq!(install_rows[0].0.label, "Install apps when ready");
-        assert_eq!(install_rows[0].0.trail, Trail::Switch(1.0), "apps on by default until turned off");
+        assert_eq!(install_rows[0].0.trail, Trail::Switch(0.0), "each app waits for a yes until this is turned on");
         assert!(matches!(install_rows[0].1, Act::Switch { key: "agentAutoApps", on: "on", off: "off" }));
         let Part::Rows { label: voice_label, rows: voice_rows, .. } = &parts[4] else { panic!() };
         assert_eq!(*voice_label, Some("Voice replies"));
@@ -3653,7 +3761,7 @@ mod tests {
         assert!(matches!(&parts[6], Part::Rows { label: Some("Voice animation"), .. }));
         let paired = page(Page::Agent, &Status { agent_paired: true, ..st.clone() });
         let Part::Rows { rows, lamps, .. } = &paired[1] else { panic!() };
-        assert_eq!((rows[0].0.label.as_str(), lamps[0]), ("Your Mac", Lamp::On));
+        assert_eq!((rows[0].0.label.as_str(), lamps[0]), (if trial { "Open Violet Agent" } else { "Your Mac" }, Lamp::On));
         // Flipping the Installing switch updates the real faceplate setting OFF -> ON.
         let mut menu = Menu::new();
         menu.open("agent");
@@ -3666,10 +3774,10 @@ mod tests {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
         touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, y);
         touch_at(&mut menu, &st, TOUCH_UP, 300.0, y);
-        assert!(fp::look().is("agentAutoApps", "off"), "turned off");
+        assert!(fp::look().is("agentAutoApps", "on"), "turned on");
         touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, y);
         touch_at(&mut menu, &st, TOUCH_UP, 300.0, y);
-        assert!(fp::look().is("agentAutoApps", "on"), "and on again");
+        assert!(fp::look().is("agentAutoApps", "off"), "and off again");
         look::wear(Settings::default());
         for current in [false, true] {
             let access = page(Page::Agent, &Status { screen_pair_ready: true, screen_access: current, ..st.clone() });
@@ -3853,7 +3961,12 @@ mod tests {
         let list = menu.parts(&st);
         let (tops, _) = menu.place(&list);
         let (top, _) = menu.window(&st);
-        let row = top + tops[3] + 10.0;
+        // The permission list can extend below the viewport; reach Delete by
+        // scrolling rather than assuming its row remains above the fold.
+        let offset = (tops[3] - 100.0).max(0.0);
+        menu.stack.last_mut().unwrap().1 = offset;
+        menu.list.set(offset);
+        let row = top + tops[3] + 10.0 - menu.scroll();
         let (_, _, act) = menu.hit(&st, 100.0, row).unwrap();
         assert_eq!(act, Act::AskDelete(0));
         assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, row), None);
@@ -3999,21 +4112,18 @@ mod tests {
         assert_eq!(top + d.plate_height(&f) + 2.0, 658.0);
     }
 
-    /// Phone Link: on and off at once is a switch, its state a lamp and a word.
+    /// Phone Link: on and off at once is a switch, its state a lamp and a word. It shares
+    /// no internet: Phone Internet is gone.
     #[test]
     fn phone_link_has_switches_and_lamps() {
         let _held = look::hold_worn();
         look::wear(Settings::default());
-        let st = Status { shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3, relay: "online".into(), relay_on: true, code: "3FA94C0B17DE".into(), ..Status::default() };
+        let st = Status { shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3, ..Status::default() };
         let parts = page(Page::Link, &st);
         let Part::Rows { rows, lamps, .. } = &parts[0] else { panic!() };
         assert_eq!(rows[0].1, Act::Shield(false));
         assert_eq!((rows[1].0.label.as_str(), lamps[1]), ("Linked to your Mac", Lamp::On));
-        let Part::Rows { rows, lamps, .. } = &parts[1] else { panic!() };
-        assert_eq!(rows[0].1, Act::Relay(false));
-        assert_eq!((rows[1].0.label.as_str(), lamps[1]), ("Online through your phone", Lamp::On));
-        assert!(matches!(&parts[2], Part::Code { code, .. } if code == "3FA94C0B17DE"));
-        assert!(!parts.iter().any(|p| matches!(p, Part::Rows { rows, .. } if rows.iter().any(|(_, a)| *a == Act::NewCode))), "no new code while it is on");
+        assert_eq!(parts.len(), 1, "the shield alone: no pairing code");
     }
 
     #[test]
@@ -4280,7 +4390,7 @@ mod tests {
         let _held = look::hold_worn();
         look::wear(Settings::default());
         let installed = super::pages::parse_installed("tide\t421888\tTide table\nweather\t704512\tWeather\n");
-        let may = super::pages::parse_uses("net=allow location=allow mic=deny camera=ask");
+        let may = super::pages::parse_uses("net=allow location=allow mic=deny camera=ask llm=allow");
         let st = Status { installed, uses: Some(super::pages::Uses { name: "weather".into(), may, all: Vec::new() }), ..Status::default() };
         assert_eq!(heading(Page::App, &st), "Weather");
         let parts = page(Page::App, &st);
@@ -4298,11 +4408,12 @@ mod tests {
                 ("The microphone", "Hear"),
                 ("The camera", "See"),
                 ("Bluetooth", "Reach devices near you"),
-                ("Install applications", "Put other applications on the phone")
+                ("Install applications", "Put other applications on the phone"),
+                ("Violet", "Ask Violet")
             ]
         );
         let acts: Vec<&Act> = rows.iter().map(|(_, a)| a).collect();
-        assert_eq!(acts, [&Act::May(0, false), &Act::May(1, false), &Act::May(2, true), &Act::May(3, true), &Act::May(4, true), &Act::May(5, true)]);
+        assert_eq!(acts, [&Act::May(0, false), &Act::May(1, false), &Act::May(2, true), &Act::May(3, true), &Act::May(4, true), &Act::May(5, true), &Act::May(6, false)]);
         assert!(matches!(&parts[2], Part::Note(t) if t.starts_with("An application asks the first time it needs one of these.")));
         assert_eq!(row_labels(&parts[3]), ["Delete Weather"]);
         // touched, the microphone's switch asks for "allow"
@@ -4316,6 +4427,27 @@ mod tests {
         let mic = top + tops[1] + fp::t().caption.line + LABEL_GAP + rows[0].0.height(&menu.fonts, FULL) + rows[1].0.height(&menu.fonts, FULL) + 10.0;
         assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, mic), None);
         assert_eq!(touch_at(&mut menu, &st, TOUCH_UP, 300.0, mic), Some(Action::May("weather".into(), "mic", true)));
+        // The seventh row is reachable by scrolling and takes back exactly
+        // this application's model consent; on only lets it ask again.
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[6].0.trail, Trail::Switch(1.0));
+        let model_offset = tops[1] + fp::t().caption.line + LABEL_GAP
+            + rows[..6].iter().map(|(r,_)| r.height(&menu.fonts, FULL)).sum::<f32>() + 10.0;
+        let offset = (model_offset - 100.0).max(0.0);
+        menu.stack.last_mut().unwrap().1 = offset;
+        menu.list.set(offset);
+        let model_y = top + model_offset - menu.scroll();
+        assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, model_y), None);
+        let changed = touch_at(&mut menu, &st, TOUCH_UP, 300.0, model_y);
+        assert_eq!(changed, Some(Action::May("weather".into(), "llm", false)));
+        let Some(Action::May(name, cap, allow)) = changed else { panic!("model permission action") };
+        assert_eq!(pages::may_command(&name, cap, allow), "consent-set weather llm deny");
+        let mut asking = st.clone();
+        asking.uses.as_mut().unwrap().may = pages::parse_uses("llm=ask");
+        let Part::Rows { rows: ask_rows, .. } = &page(Page::App, &asking)[1] else { panic!() };
+        assert_eq!(ask_rows[6].0.trail, Trail::Switch(0.0));
+        assert_eq!(ask_rows[6].1, Act::May(6, true));
+        assert_eq!(pages::may_command("weather", "llm", true), "consent-set weather llm ask");
         // until the system tells, nothing can be turned: every switch off, every row disabled
         let unknown = Status { uses: Some(super::pages::Uses { name: "weather".into(), may: None, all: Vec::new() }), ..st.clone() };
         let Part::Rows { rows, .. } = &page(Page::App, &unknown)[1] else { panic!() };
@@ -4329,7 +4461,7 @@ mod tests {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
         let _held = look::hold_worn();
         look::wear(Settings::default());
-        let st = Status { shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3, shield_mode: Some(1), frozen: vec!["Maps".into(), "Chess".into()], relay: "off".into(), ..Status::default() };
+        let st = Status { shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3, shield_mode: Some(1), frozen: vec!["Maps".into(), "Chess".into()], ..Status::default() };
         let parts = page(Page::Link, &st);
         assert_eq!(row_labels(&parts[0]), ["Violet Shield", "Froze Maps, Chess", "Release Maps", "Release Chess", "Pair with your Mac"]);
         let Part::Rows { rows, .. } = &parts[0] else { panic!() };
@@ -4338,7 +4470,7 @@ mod tests {
         let Part::Choice { label, options, chosen, caption, .. } = &parts[1] else { panic!("what the shield does, under it") };
         assert_eq!((*label, options.as_slice(), *chosen), ("What the shield does", &["Monitor", "Enforce", "Strict"][..], 1));
         assert_eq!(*caption, "Enforce: an application that breaks a rule is frozen until you release it.");
-        assert_eq!(row_labels(&parts[2])[0], "Phone internet");
+        assert_eq!(parts.len(), 2, "nothing under it: no Phone internet");
         // Strict, touched
         let mut menu = Menu::new();
         menu.open("link");
@@ -4853,6 +4985,30 @@ mod tests {
         menu.draw(&mut cv, &st, &Fonts::faceplate());
         st.consents = None;
         assert!(matches!(page(Page::Privacy, &st).as_slice(), [Part::Note(_)]));
+    }
+
+    #[test]
+    fn troubleshooting_opens_local_views_without_mutating_the_phone() {
+        assert!(matches!(problem_step("V1-M01"), Some((_, _, Act::Open(Page::Memory)))));
+        assert!(matches!(problem_step("V1-A04"), Some((_, _, Act::Open(Page::Apps)))));
+        assert!(matches!(problem_step("V1-S03"), Some((_, _, Act::System(Section::Updates)))));
+        assert!(problem_step("unexpected command").is_none());
+    }
+
+    #[test]
+    fn problems_shows_only_known_codes_and_never_the_network_name() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
+        let mut st = Status { wifi: "private-name".into(), ..Default::default() };
+        assert!(page(Page::About, &st).iter().any(|p| matches!(p, Part::Rows { rows, .. }
+            if rows.iter().any(|(_, a)| *a == Act::Open(Page::Problems)))));
+        for (input, expected) in [("V1-A11", "V1-A11"), ("V1-R01", "V1-R01"), ("private-name", "None recorded")] {
+            st.incident = Some(input.into());
+            let parts = page(Page::Problems, &st);
+            assert!(matches!(&parts[0], Part::Rows { rows, .. } if rows[0].0.value.as_deref() == Some(expected)));
+            assert!(!parts.iter().any(|p| matches!(p, Part::Rows { rows, .. }
+                if rows.iter().any(|(r, _)| r.value.as_deref() == Some("private-name")))));
+        }
     }
 
     #[test]

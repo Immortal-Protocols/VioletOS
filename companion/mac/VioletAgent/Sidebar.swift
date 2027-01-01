@@ -880,7 +880,9 @@ struct AgentShell<PhonePage: View>: View {
         let choices = MissionCatalog.shared.choices(category)
         let page = previous.flatMap { $0.category == category ? $0.page + 1 : nil } ?? 0
         let result = MissionPage(category: category, page: page % MissionPage.pageCount(choices.count))
-        let names = choices.dropFirst(result.offset(in: choices.count)).prefix(MissionPage.size).map { "\($0.name) · \($0.points) pt" }
+        let names = choices.dropFirst(result.offset(in: choices.count)).prefix(MissionPage.size).map {
+            MissionPage.historyLine(name: $0.name, points: $0.points)
+        }
         let lines = [(id: "catalog-question/" + key, user: true, text: question),
                      (id: result.id(key), user: false, text: (["Open missions"] + names).joined(separator: "\n"))]
         if let add = actions.addLines {
@@ -1082,7 +1084,7 @@ struct AgentShell<PhonePage: View>: View {
     }
 
     private func installFromDirectory(_ app: DirectoryApp) {
-        guard directory.apps.contains(app), app.release != nil || app.bundledGame != nil else {
+        guard directory.permits(app), app.release != nil || app.bundledGame != nil else {
             DirectoryInstall.shared.notice = "This release is no longer available. Reopen the listing to check for updates."
             return
         }

@@ -25,6 +25,8 @@ pub struct App {
     /// Its marker drawing, where it has one.
     pub sign: String,
     /// When it came into the store, YYYY-MM-DD, and when its code changed last (seconds since 1970).
+    pub indexed: bool,
+    pub reviewed: bool,
     pub since: String,
     pub pushed: i64,
     pub stars: u32,
@@ -196,6 +198,7 @@ pub fn all(entries: &[Entry], remote: &[RemoteRepo], me: &str, came: &dyn Fn(&st
         let said = far.map(|r| r.description.as_str()).unwrap_or("");
         let (name, line, text) = tidy(&e.title, said);
         let line = LINES.iter().find(|(k, _)| *k == e.key || *k == e.id).map_or(line, |(_, l)| l.to_string());
+        let line = e.status().unwrap_or(line);
         let words = far.map_or(format!("{} {}", e.id, e.title), |r| format!("{} {} {} {}", r.name, r.pkg_id, r.description, r.topics.join(" "))).to_lowercase();
         let app = App {
             key: e.key.clone(),
@@ -208,6 +211,8 @@ pub fn all(entries: &[Entry], remote: &[RemoteRepo], me: &str, came: &dyn Fn(&st
             kind: kind_of(&words),
             repo: far.map(|r| r.full_name.clone()).unwrap_or(if e.removable { repo } else { String::new() }),
             sign: e.picture.clone(),
+            indexed: e.preview.is_some(),
+            reviewed: e.reviewed(),
             since: far.map(|r| r.created.clone()).unwrap_or_default(),
             pushed: far.map_or(0, |r| r.pushed),
             stars: far.map_or(0, |r| r.stars),
@@ -218,9 +223,9 @@ pub fn all(entries: &[Entry], remote: &[RemoteRepo], me: &str, came: &dyn Fn(&st
             size: e.installed_bytes,
             uses: e.uses.clone(),
         };
-        // the same thing by the same maker, put there twice: the one on the phone, else the newest
+        // the same thing by the same maker, put there twice: prefer installed, then reviewed, then newest
         match out.iter_mut().find(|a| a.name.eq_ignore_ascii_case(&app.name) && a.by.eq_ignore_ascii_case(&app.by)) {
-            Some(had) if had.here || !app.here && had.since >= app.since => {}
+            Some(had) if had.here || !app.here && (had.reviewed, &had.since) >= (app.reviewed, &app.since) => {}
             Some(had) => *had = app,
             None => out.push(app),
         }
@@ -228,14 +233,14 @@ pub fn all(entries: &[Entry], remote: &[RemoteRepo], me: &str, came: &dyn Fn(&st
     out
 }
 
-/// What is in the store: everything with its code on GitHub, the newest first.
+/// What is in the store: Reviewed releases first, then recency and name within each group.
 pub fn newest(apps: &[App]) -> Vec<&App> {
-    let mut v: Vec<&App> = apps.iter().filter(|a| !a.repo.is_empty() && !a.since.is_empty()).collect();
-    v.sort_by(|a, b| b.since.cmp(&a.since).then_with(|| a.name.cmp(&b.name)));
+    let mut v: Vec<&App> = apps.iter().filter(|a| !a.repo.is_empty() && (a.indexed || !a.since.is_empty())).collect();
+    v.sort_by_key(|a| (!a.reviewed, std::cmp::Reverse(&a.since), &a.name));
     v
 }
 
-/// A category, the newest first.
+/// A category in the same order as the full shelf.
 pub fn of(apps: &[App], kind: u8) -> Vec<&App> {
     newest(apps).into_iter().filter(|a| a.kind == kind).collect()
 }
@@ -247,17 +252,18 @@ pub fn by<'a>(apps: &'a [App], who: &str) -> Vec<&'a App> {
 /// What somebody put on the phone and can take off again, by name. (What is part of Violet is no more installed than its clock.)
 pub fn here(apps: &[App]) -> Vec<&App> {
     let mut v: Vec<&App> = apps.iter().filter(|a| a.here && a.removable).collect();
-    v.sort_by_key(|a| a.name.to_lowercase());
+    v.sort_by_key(|a| (!a.reviewed, a.name.to_lowercase()));
     v
 }
 
-/// What `me` made: what is only on this phone first, then what is in the store, the newest first.
+/// Reviewed releases, then local projects and the remaining published apps.
 pub fn made<'a>(apps: &'a [App], me: &str) -> Vec<&'a App> {
     let mut v: Vec<&App> = apps.iter().filter(|a| a.own).collect();
     v.sort_by_key(|a| a.name.to_lowercase());
     if !me.is_empty() {
         v.extend(by(apps, me));
     }
+    v.sort_by_key(|a| !a.reviewed);
     v
 }
 
@@ -265,9 +271,9 @@ pub fn made<'a>(apps: &'a [App], me: &str) -> Vec<&'a App> {
 pub fn search<'a>(apps: &'a [App], words: &str) -> Vec<&'a App> {
     let long = words.trim().chars().count() > 2;
     let begins = |text: &str| words.split_whitespace().all(|w| text.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(&w.to_lowercase())));
-    let rank = |a: &App| find::fits(words, &a.name, &[&a.line, &a.by], KINDS[a.kind as usize].0).or_else(|| (long && begins(&a.text)).then_some(5));
+    let rank = |a: &App| find::fits(words, &a.name, &[&a.line, &a.by, &a.repo, &a.id], KINDS[a.kind as usize].0).or_else(|| (long && begins(&a.text)).then_some(5));
     let mut v: Vec<(usize, &App)> = apps.iter().filter_map(|a| Some((rank(a)?, a))).collect();
-    v.sort_by_key(|(at, _)| *at);
+    v.sort_by_key(|(at, app)| (!app.reviewed, *at));
     v.into_iter().map(|(_, a)| a).collect()
 }
 

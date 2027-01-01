@@ -16,7 +16,8 @@ impl Runtime {
     }
     fn own_facts(&self, i: usize, app: &App) -> lifecycle::Facts {
         let reason = app.path == INSTALLER || app.reason;
-        lifecycle::Facts { front: self.foreground == Some(i), home: self.home == Some(i), reason, shield: false, left_ns: app.used_ns }
+        let front = lifecycle::in_front(self.foreground == Some(i), super::trusted_ui::with(|s| s.asleep));
+        lifecycle::Facts { front, home: self.home == Some(i), reason, shield: false, left_ns: app.used_ns }
     }
     pub fn life_facts(&self, i: usize, app: &App) -> lifecycle::Facts {
         let own = self.own_facts(i, app);
@@ -68,7 +69,7 @@ impl Runtime {
     }
     pub fn lifecycle_tick(&mut self) {
         let now = clock::now_ns();
-        if let Some(f) = self.foreground {
+        if let Some(f) = self.foreground.filter(|_| lifecycle::in_front(true, super::trusted_ui::with(|s| s.asleep))) {
             if let Some(app) = self.apps[f].as_mut() {
                 app.life.state = State::Foreground;
             }
@@ -164,6 +165,7 @@ impl Runtime {
     /// (entropy.rs, vma.rs), and the shipped loader (procmgr.rs `load`). No
     /// app starts while the generator is unseeded.
     pub fn launch(&mut self, path: &str, caller: Option<usize>) -> Result<usize, String> {
+        self.fits_api_level(path)?;
         // An installed bundle's folder runs its entrypoint, and runs as it
         // (App::path: /proc/self/exe, musl's $ORIGIN); its files' bytes are
         // read from Storage (`Store::bundled` here).
@@ -232,6 +234,7 @@ impl Runtime {
             entry: loaded.entry as u32,
             sp: loaded.sp as u32,
             frame_color: None,
+            confined: false,
             gpu_has_frame: false,
         });
         self.gpu_started(slot, caller);

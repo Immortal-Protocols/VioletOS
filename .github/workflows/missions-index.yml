@@ -1,31 +1,131 @@
-name: Publish Missions Index
+name: Publish Missions and Store
 
 on:
+  push:
+    branches: [main]
+    paths: [store/verdicts.json, store/verdicts.sig]
   issues:
     types: [opened, edited, closed, reopened, labeled, unlabeled, deleted, transferred]
+  issue_comment:
+    types: [created]
   # Reconcile missed events, including repository-wide label changes.
   schedule:
     - cron: '23 4 * * *'
+    - cron: '23 0-3,5-23 * * *'
+    # Minute 23 already runs a full reconciliation.
+    - cron: '3,8,13,18,28,33,38,43,48,53,58 * * * *'
   workflow_dispatch:
+    inputs:
+      check_releases:
+        type: boolean
+        description: Check recent releases only (no bootstrap, skip unchanged sites)
+        default: false
+      bootstrap:
+        type: boolean
+        description: Allow a first Store build only on a missing index (404)
+        default: false
+      inspect_only:
+        type: boolean
+        description: Build the complete artifact without deploying
+        default: true
 
 permissions: {}
 
 concurrency:
-  group: github-pages
-  cancel-in-progress: false
+  # Ordinary comments must never displace a waiting Pages publication.
+  group: ${{ (github.event_name != 'issue_comment' || (github.event.sender.id == 375799698 && vars.STORE_DELEGATION_ENABLED == 'true' && startsWith(github.event.comment.body, '/violet-reviewed '))) && 'github-pages' || github.run_id }}
+  # A check must not replace a queued verdict, review or Missions update.
+  queue: max
 
 jobs:
-  build:
+  reproduce:
     if: >-
+      github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+      github.repository == 'Immortal-Protocols/VioletOS' && github.ref == 'refs/heads/main' &&
+      github.event.sender.id == 375799698 && github.event.comment.user.id == 375799698 &&
+      startsWith(github.event.comment.body, '/violet-reviewed ') &&
+      vars.STORE_DELEGATION_ENABLED == 'true' && vars.STORE_INDEX_ENABLED == 'true' &&
+      vars.MISSIONS_OWNS_PAGES == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      # Only the default branch and an allowlisted builder revision. Never check out the PR.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - run: python3 tools/test_store_review.py
+      - run: python3 tools/test_store_build.py
+      - id: builder
+        run: python3 tools/store_review.py resolve
+      - name: Check allowlisted builder commit
+        run: '[[ "${{ steps.builder.outputs.commit }}" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.builder.outputs.commit }}
+          path: trusted-builder
+          persist-credentials: false
+      - run: python3 tools/store_review.py rebuild
+
+  approve:
+    needs: reproduce
+    if: github.event_name == 'issue_comment' && needs.reproduce.result == 'success' && vars.STORE_DELEGATION_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: store-review
+      deployment: false
+    permissions:
+      contents: read
+    outputs:
+      grant: ${{ steps.issue.outputs.grant }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            tools/store_build.py
+            tools/store_review.py
+            tools/store_index.py
+            tools/missions_index.py
+            system/sentinel/common.rs
+            store/
+          sparse-checkout-cone-mode: false
+      - id: issue
+        env:
+          STORE_REVIEW_KEY: ${{ secrets.STORE_REVIEW_KEY }}
+        run: python3 tools/store_review.py issue
+
+  build:
+    needs: approve
+    if: >-
+      !cancelled() &&
+      (github.event_name != 'issue_comment' ||
+       (needs.approve.result == 'success' && needs.approve.outputs.grant != '' && vars.STORE_DELEGATION_ENABLED == 'true')) &&
       github.repository == 'Immortal-Protocols/VioletOS' &&
       github.event.repository.private == false &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'schedule' || github.event.schedule == '23 4 * * *' || vars.STORE_INDEX_ENABLED == 'true') &&
+      (github.event.schedule != '3,8,13,18,28,33,38,43,48,53,58 * * * *' ||
+       (vars.STORE_RELEASE_CHECKS != 'false' && vars.MISSIONS_OWNS_PAGES == 'true')) &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
       (github.event_name != 'issues' ||
        contains(github.event.issue.labels.*.name, 'mission') ||
        github.event.label.name == 'mission' ||
        github.event.action == 'deleted' || github.event.action == 'transferred')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
+    env:
+      RELEASE_CHECK: ${{ github.event.schedule == '3,8,13,18,28,33,38,43,48,53,58 * * * *' || (github.event_name == 'workflow_dispatch' && inputs.check_releases) }}
+    outputs:
+      publish: ${{ steps.upload.outcome == 'success' }}
+    environment:
+      name: github-pages
+      deployment: false
     permissions:
       contents: read
       issues: read
@@ -38,20 +138,66 @@ jobs:
             .github/workflows/missions-index.yml
             tools/missions_index.py
             tools/test_missions_index.py
+            tools/store_index.py
+            tools/test_store_index.py
+            tools/store_updates.py
+            system/sentinel/common.rs
+            store/
           sparse-checkout-cone-mode: false
       - run: python3 tools/test_missions_index.py
       - name: Build public issue status index
+        if: env.RELEASE_CHECK != 'true' && (github.event_name == 'issues' || github.event_name == 'workflow_dispatch' || github.event.schedule == '23 4 * * *')
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/missions_index.py "$RUNNER_TEMP/site"
-      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+      - name: Carry forward the public issue status index
+        if: env.RELEASE_CHECK != 'true' && (github.event_name == 'issue_comment' || github.event_name == 'push' || (github.event_name == 'schedule' && github.event.schedule != '23 4 * * *'))
+        run: python3 tools/store_index.py reuse-missions "$RUNNER_TEMP/site"
+      # Never replace a combined site with a Missions-only artifact on
+      # accidental opt-out. Both public keys ship before the first deployment.
+      - name: Check site ownership
+        if: vars.STORE_INDEX_ENABLED != 'true'
+        run: test ! -s store/index.pub
+      - name: Preserve the signed Store on issue events
+        if: vars.STORE_INDEX_ENABLED == 'true' && github.event_name == 'issues'
+        run: python3 tools/store_index.py reuse-store "$RUNNER_TEMP/site"
+      - name: Apply offline verdict changes without enumerating releases
+        if: vars.STORE_INDEX_ENABLED == 'true' && github.event_name == 'push'
+        run: python3 tools/store_index.py update-verdicts "$RUNNER_TEMP/site"
+      - name: Test the Store publisher
+        if: vars.STORE_INDEX_ENABLED == 'true' && github.event_name != 'issues'
+        run: python3 tools/test_store_index.py
+      - name: Check for recent public app releases
+        id: updates
+        if: vars.STORE_INDEX_ENABLED == 'true' && env.RELEASE_CHECK == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/store_updates.py "$RUNNER_TEMP/site"
+      - name: Discover Store releases
+        if: vars.STORE_INDEX_ENABLED == 'true' && env.RELEASE_CHECK != 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'issue_comment')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STORE_GRANT: ${{ needs.approve.outputs.grant }}
+          BOOTSTRAP: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap }}
+        run: |
+          args=()
+          if [[ "$BOOTSTRAP" == true ]]; then args+=(--bootstrap); fi
+          python3 tools/store_index.py build "$RUNNER_TEMP/site" "${args[@]}"
+      - name: Sign the combined site's catalogue
+        if: vars.STORE_INDEX_ENABLED == 'true' && github.event_name != 'issues' && (env.RELEASE_CHECK != 'true' || steps.updates.outputs.changed == 'true')
+        env:
+          STORE_INDEX_KEY: ${{ secrets.STORE_INDEX_KEY }}
+        run: python3 tools/store_index.py sign "$RUNNER_TEMP/site"
+      - id: upload
+        if: env.RELEASE_CHECK != 'true' || steps.updates.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: ${{ runner.temp }}/site
 
   deploy:
     needs: build
     # A Pages deployment replaces the entire site. Require explicit site ownership.
-    if: vars.MISSIONS_OWNS_PAGES == 'true'
+    if: "!cancelled() && needs.build.result == 'success' && needs.build.outputs.publish == 'true' && vars.MISSIONS_OWNS_PAGES == 'true' && github.ref == 'refs/heads/main' && !inputs.inspect_only"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

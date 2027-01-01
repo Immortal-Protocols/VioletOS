@@ -1,6 +1,8 @@
 //! The likely word in the keyboard's own liquid (`fp.words` = liquid, "Liquid words" in the OS Store; canvas 962). The tray's upper edge sinks round the word a space would write: what is over the keyboard comes down to it, in the
 //! colour of that page: white on white, black on black, and on any other page that one (`page_over`; 1030. The owner, that evening: "on black it also has to be black, basically whatever colour the background is you are on, this key becomes that").
-//! One sees where it ends by the tray round it, which is another tone, and by nothing else: no line and no shadow (`APART`). From word to word it runs along the edge as one wave, lower and wider while it goes; taken, it runs out upwards, and the word goes up with it (said.rs `takes`). At the first and the last word there is no room for a shoulder
+//! One sees where it ends by the tray round it, which is another tone, and by nothing else: no line and no shadow (`APART`). **It comes and goes in the shape it has: only its depth grows, never its width** (the owner, 28 December, of version 27: "the animation of it wiggling to that is weird".
+//! It spread out by a fifth as a low wave and drew together again, each time it came and each time it went). While one types it stands: another word there is carried by it, in one movement with its letters (said.rs `GLIDES`), or, if that is only a little
+//! shorter, it stays as wide as it is. Only to another place of the row, under a finger, it runs along the edge as one wave, lower and wider while it goes; taken, it runs out upwards, and the word goes up with it (said.rs `takes`). At the first and the last word there is no room for a shoulder
 //! beside the tray's own corner: there it runs out to the glass, and the tray gets its corner round the key below, one curve round the other. (The owner, 28 December: "use our liquid design but in the color of the keyboard tones, and then the
 //! most likely auto correction becomes this … looking like it comes from an edge".)
 //!
@@ -12,16 +14,21 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::time::{Duration, Instant};
 
 /// It comes out of the edge in this, goes back in this, and with a word that was taken in this; and so it goes to another word.
-const COMES: Spring = spring(0.44, 1.0);
+const COMES: Spring = spring(0.42, 1.0);
 const LEAVES: Spring = spring(0.36, 1.0);
 const TAKEN: Spring = spring(0.30, 1.0);
 const GOES: Spring = spring(0.46, 1.0);
-/// A word that is only passed by, right for one letter, does not call it. It comes for one that stays for longer than the next letter takes whoever types (so many times as long, within these), or that is still right with it, after this.
-const PATIENCE: f32 = 1.6;
-const WAITS: (f32, f32) = (0.16, 0.32);
-const AGAIN: f32 = 0.12;
-/// One that is away for less than this does not send it off.
+/// As its letters go (said.rs `GLIDES`): one body with them.
+const CARRIES: Spring = spring(0.30, 1.0);
+/// A word that is shorter by no more than this at each side changes nothing (points): it would get narrower and wider with every letter.
+const STAYS: f32 = 14.0;
+/// Whoever types on does not see it at all: it comes as soon as somebody hesitates, once a word stays for so many times as long as a letter takes them (within these). (It came with the second letter for which a word was right, and went back up half way
+/// down with the space.)
+const PATIENCE: f32 = 2.0;
+const WAITS: (f32, f32) = (0.20, 0.40);
+/// One that is away for less than this does not send it off; and while somebody types for no less than so much of the time it waits for one (`waits`): the next letter often brings the same word back.
 const HOLDS: f32 = 0.12;
+const HOLDS_ON: f32 = 0.9;
 /// Under it the tray is so high still, to the keys (points).
 const UNDER: f32 = 5.0;
 /// So much of it is beside the word at each side.
@@ -58,10 +65,9 @@ pub(super) struct Word {
 
 pub(super) struct Liquid {
     wants: Option<Word>,
-    /// Since when there is such a word, or none; and since when it is this one, and whether a letter was typed meanwhile.
+    /// Since when there is such a word, or none; and since when nobody has typed.
     turned: Instant,
-    same: Instant,
-    again: bool,
+    typed: Instant,
     waits: f32,
     /// The place it is at, or on its way to.
     at: Option<u8>,
@@ -69,6 +75,8 @@ pub(super) struct Liquid {
     on: Motion,
     left: Motion,
     right: Motion,
+    /// It is on its way to another place of the row, and not only to another word where it stands.
+    runs: bool,
     taken: bool,
     moves: Option<Instant>,
     /// How much of each pixel the tray covers in the square of its upper left corner.
@@ -152,22 +160,20 @@ fn down(side: &Side, x: f32, from: &mut usize) -> Option<f32> {
 
 impl Liquid {
     pub fn new(now: Instant) -> Liquid {
-        Liquid { wants: None, turned: now, same: now, again: false, waits: WAITS.0, at: None, on: Motion::at(0.0), left: Motion::at(0.0), right: Motion::at(0.0), taken: false, moves: None, corner: OnceCell::new(),
+        Liquid { wants: None, turned: now, typed: now, waits: WAITS.0, at: None, on: Motion::at(0.0), left: Motion::at(0.0), right: Motion::at(0.0), runs: false, taken: false, moves: None, corner: OnceCell::new(),
             tone: Cell::new(None), turned_ink: Cell::new(Motion::at(0.0)), clock: now, covers: RefCell::default() }
     }
 
     /// That is the word a space would write now, or the one a finger is on; None: there is none. `pace`: a letter comes every so many seconds. `still`: it is there at once.
     pub fn goes(&mut self, word: Option<Word>, now: Instant, pace: f32, still: bool) {
+        if !word.as_ref().is_some_and(|w| w.finger) {
+            self.typed = now;
+        }
         if self.wants == word && !still {
-            self.again |= word.is_some();
             return;
         }
         if self.wants.is_some() != word.is_some() {
             self.turned = now;
-        }
-        self.again = matches!((&self.wants, &word), (Some(a), Some(b)) if a.word == b.word);
-        if !self.again {
-            self.same = now;
         }
         self.waits = (PATIENCE * pace).clamp(WAITS.0, WAITS.1);
         self.wants = word;
@@ -190,10 +196,18 @@ impl Liquid {
     }
     fn lies(&mut self, now: Instant) {
         let Some(w) = &self.wants else { return };
-        let (l, r) = (w.middle - w.half, w.middle + w.half);
+        let (was, middle) = ((self.right.target - self.left.target) / 2.0, (self.right.target + self.left.target) / 2.0);
+        let stands = self.at == Some(w.at) && (middle - w.middle).abs() < 0.5 && (w.half..w.half + STAYS).contains(&was);
+        let half = if stands { was } else { w.half };
+        let (l, r) = (w.middle - half, w.middle + half);
         if self.on.value < 0.02 && self.on.target == 0.0 {
             self.left.set(l);
             self.right.set(r);
+            self.runs = false;
+        } else if self.at != Some(w.at) || w.finger {
+            self.runs = true;
+        } else if !self.left.moving() && !self.right.moving() {
+            self.runs = false;
         }
         self.left.aim(l);
         self.right.aim(r);
@@ -210,8 +224,8 @@ impl Liquid {
     /// When it sets off by itself, if it is about to.
     pub fn due(&self) -> Option<Instant> {
         match (&self.wants, self.at) {
-            (Some(w), None) => Some(if w.finger { self.turned } else { after(self.same, if self.again { AGAIN.min(self.waits) } else { self.waits }) }),
-            (None, Some(_)) => Some(after(self.turned, HOLDS)),
+            (Some(w), None) => Some(if w.finger { self.turned } else { after(self.typed, self.waits) }),
+            (None, Some(_)) => Some(after(self.turned, if self.runs { HOLDS } else { HOLDS.max(HOLDS_ON * self.waits) })),
             _ => None,
         }
     }
@@ -239,15 +253,26 @@ impl Liquid {
         let Some(last) = self.moves else { return turns };
         let dt = now.saturating_duration_since(last).as_secs_f32().min(0.05);
         self.on.step(dt, if self.on.target > 0.5 { &COMES } else if self.taken { &TAKEN } else { &LEAVES }, 0.001);
-        self.left.step(dt, &GOES, 0.02);
-        self.right.step(dt, &GOES, 0.02);
+        let goes = if self.runs { &GOES } else { &CARRIES };
+        self.left.step(dt, goes, 0.02);
+        self.right.step(dt, goes, 0.02);
         self.moves = [&self.on, &self.left, &self.right].iter().any(|m| m.moving()).then_some(now);
         true
     }
 
-    /// The place whose letters it may not cut (`Said::ends`).
+    /// The place it is at.
     pub fn place(&self) -> Option<u8> {
         self.at
+    }
+    /// What one sees of it in the picture drawn last (points): its left and its right side 5 under the tray's edge, and how deep it is. None: nothing.
+    #[cfg(test)]
+    pub fn seen(&self) -> Option<[f32; 3]> {
+        let covers = self.covers.borrow();
+        let (w, h) = (covers.0.width() as usize, covers.0.height() as usize);
+        let deep = (0..h).filter(|y| covers.1[y * w..][..w].iter().any(|c| *c > 127)).count();
+        let row = &covers.1.get(10 * w..11 * w)?;
+        let (a, b) = (row.iter().position(|c| *c > 127)?, row.iter().rposition(|c| *c > 127)?);
+        Some([(covers.0.x0 as usize + a) as f32 / SCALE, (covers.0.x0 as usize + b + 1) as f32 / SCALE, deep as f32 / SCALE])
     }
     /// How much there is of a line between two words at `x`.
     pub fn line(&self, x: f32) -> f32 {
@@ -302,8 +327,8 @@ impl Liquid {
         }
     }
 
-    /// It, in the tray whose upper edge is at `top` (device pixels), in the colour of the page over that. `ends`: where the letters of its word are by now; `gone` of it is not to be seen.
-    pub fn draw(&self, c: &mut Canvas, top: i32, (tray, key, ink): (Color, Color, Color), ends: Option<[f32; 2]>, gone: f32) {
+    /// It, in the tray whose upper edge is at `top` (device pixels), in the colour of the page over that. `gone` of it is not to be seen.
+    pub fn draw(&self, c: &mut Canvas, top: i32, (tray, key, ink): (Color, Color, Color), gone: f32) {
         let on = self.on.value * (1.0 - gone);
         self.covers.borrow_mut().0 = Rect::default();
         let tone = self.looks(c, top, tray, key, ink, on >= 0.004);
@@ -311,18 +336,12 @@ impl Liquid {
             return;
         }
         let glass = device::HANDSET.width;
-        let (mut l, mut r) = (self.left.value, self.right.value);
-        if let Some([a, b]) = ends {
-            // (never narrower than its letters are by now, once it is with them)
-            let near = soft(1.0 - ((a + b) / 2.0 - (l + r) / 2.0).abs() / 24.0);
-            (l, r) = (l - (l - a).clamp(0.0, 16.0) * near, r + (b - r).clamp(0.0, 16.0) * near);
-        }
-        let runs = ((self.left.velocity + self.right.velocity).abs() / 2.0 / FAST).clamp(0.0, 1.0);
+        let runs = if self.runs { ((self.left.velocity + self.right.velocity).abs() / 2.0 / FAST).clamp(0.0, 1.0) } else { 0.0 };
         let deep = (board().over - UNDER) * on * (1.0 - 0.30 * runs);
-        let side = BESIDE + 5.0 * runs + 8.0 * (1.0 - on);
-        (l, r) = (l - side, r + side);
-        // (its shoulders are a part of its depth: out of the edge, down its side and round its foot; low, or as it runs, it is one shallow wave with nothing upright in it)
-        let k = soft((on - 0.15) / 0.7) * (1.0 - 0.55 * runs);
+        let side = BESIDE + 5.0 * runs;
+        let (l, r) = (self.left.value - side, self.right.value + side);
+        // (its shoulders are a part of its depth: out of the edge, down its side and round its foot; as it runs it is a shallow wave with less that is upright in it)
+        let k = 1.0 - 0.55 * runs;
         let foot = mix(34.0, 18.0, k).min((r - l) / 2.0);
         let neck = deep * 0.46;
         let round = board().corner + 6.5;
@@ -340,7 +359,7 @@ impl Liquid {
             }).collect();
             if q > 0.01 {
                 let last = foot - off;
-                all.extend((0..=12).map(|i| i as f32 / 12.0).map(|u| [round * u - far, deep + round * q * k * (1.0 - (1.0 - (1.0 - u).powf(2.3)).max(0.0).sqrt())]).filter(|p| p[0] > last));
+                all.extend((0..=12).map(|i| i as f32 / 12.0).map(|u| [round * u - far, deep + round * q * k * on * (1.0 - (1.0 - (1.0 - u).powf(2.3)).max(0.0).sqrt())]).filter(|p| p[0] > last));
             }
             all
         };

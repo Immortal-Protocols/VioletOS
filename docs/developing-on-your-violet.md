@@ -2,6 +2,8 @@
 
 Violet is built for people who both **use** their phone every day and **modify** it. Because every Violet owner can hack on the OS and submit pull requests, VioletOS uses a clean two-track signing and update model so you can develop freely without breaking production security or losing your data.
 
+**Store verification.** To earn Reviewed, build your release with the [Violet Docker builder](../docs/store-releases.md#store-verification) and submit it for independent review. Preview and standard publishing work without Docker.
+
 ## Quick Summary: Which Track Do You Need?
 
 | What you want to change | Track | USB flash needed? | Stays on official OTAs? |
@@ -42,8 +44,8 @@ If you are changing the kernel, supervisor, drivers, compositor, runtime, or bui
    ```
    Flashing `boot_a` (or `--slot b` for `boot_b`) **preserves your `/data`, installed apps, saved Wi-Fi, and Mac pairing**.
 4. **Iterate quickly:**
-   - Turn on **USB access** on the phone: **Settings › USB access**, then **Allow** on the phone's question, and your passcode if you have one. It is off on every image, dev builds too. Until it is on, `fogona-host` can only find the phone, read a short health status and restart it; logs, screenshots, touches and app installs are refused. It stays on after a restart once the phone is unlocked, so turn it off when you are done.
-   - While the passcode pad or one of the phone's own questions is up, the computer can neither see nor touch the screen: answer those by hand. A bench phone that nobody carries can run a test image that lifts this (`VIOLET_TEST_USB_PROMPTS=1`, refused with `VIOLET_RELEASE=1`; see [USB access](../targets/moto-g-play-2024/README.md#usb-access)).
+   - Turn on **USB access** on the phone: **Settings › USB access**, then **Allow** on the phone's question, and your passcode if you have one. It is off on every image, dev builds too. Until it is on, and while the phone is locked, `fogona-host` can only find the phone, read a short health status and restart it; logs, screenshots, touches, app installs and the restart into Fastboot are refused. It stays on after a restart once the phone is unlocked, so turn it off when you are done.
+   - With USB access on and the phone unlocked, the computer can see and answer the phone's ordinary questions (a permission for an app, a pairing, an update). The lock screen, the passcode pad, the question that turns USB access on and the ones about Violet seeing the screen stay private: the computer can neither see nor touch the screen while one is up, so answer those by hand. A bench phone that nobody carries can run a test image that lifts this (`VIOLET_TEST_USB_PROMPTS=1`, refused with `VIOLET_RELEASE=1`; see [USB access](../targets/moto-g-play-2024/README.md#usb-access)).
    - On a Moto G Pure, USB access also allows signed component hot-push with your local Key ID 2.
    - A tool the phone refuses ends with exit code 4 and one sentence that says what to do on the phone (turn on USB access, unlock it, or answer its question first).
    - See `tools/violet_dev.py` for the fast local preview + handset loop.
@@ -89,6 +91,7 @@ VioletOS pins its trusted signing keys inside the boot image (`image/packages/si
 | **Private key location** | Held offline by Immortal Protocols (never committed to git) | Local to your build directory (gitignored) |
 | **Accepts official OTAs?** | **Yes** (`downloads.tellviolet.com/os/fogona/feed.json` or RC channel) | **Yes, if you tap Install** on a higher-version official release (because Key ID 1 is also pinned), letting you return to official OTAs without USB; to keep a dev phone offline from official feeds, set `VIOLET_UPDATE_URL=""` |
 | **Logs, screenshots, touches and app installs over USB** | Off until you turn on **Settings › USB access** | Off until you turn on **Settings › USB access** |
+| **Restart into Fastboot over USB** (`reboot-bootloader`, `tools/moto.py`, `moto-flash`) | With USB access on and the phone unlocked; by the buttons always (hold Power and Volume Down) | With USB access on and the phone unlocked; by the buttons always (hold Power and Volume Down) |
 | **Signed component hot-push (Moto G Pure)** | Disabled | With USB access on (requires matching local Key ID 2 signature) |
 | **System version floor** | Explicit `VIOLET_SYSTEM_VERSION=N` required; anti-rollback enforced | Defaults to `1`; override with `VIOLET_SYSTEM_VERSION=N` when testing OTA |
 
@@ -140,6 +143,8 @@ A slot that is already marked is never restarted by a time limit, however long i
 ---
 
 ## "What's new" Release Notes (LLM-Generated)
+
+For daily candidates, follow the [shared release workflow](daily-releases.md) to pin the same branch and commit for the OS and Mac app.
 
 Before cutting a production OS OTA release (`tools/publish_ota.py`), generate the phone's one-time **"What's new"** screen notes using a two-pass LLM workflow:
 

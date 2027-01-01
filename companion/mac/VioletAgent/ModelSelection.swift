@@ -701,9 +701,7 @@ final class ModelChoices {
     var catalog: ModelCatalog? { codexFetch.catalog }
     var list: ModelListStatus { codexFetch.status }
     var antigravityCatalog: ModelCatalog? { antigravityFetch.catalog }
-    var antigravityList: ModelListStatus { antigravityFetch.status }
     var claudeCatalog: ModelCatalog? { claudeFetch.catalog }
-    var claudeList: ModelListStatus { claudeFetch.status }
 
     /// something the menus show changed
     var onChange: () -> Void = {}
@@ -796,8 +794,6 @@ final class ModelChoices {
 
     /// Nil: nobody picked.
     var pick: ModelRoute? { record.picks[pickKey(for: .codex)] }
-    var antigravityPick: ModelRoute? { record.antigravity?.picks[pickKey(for: .antigravity)] }
-    var claudePick: ModelRoute? { record.claude?.picks[pickKey(for: .claude)] }
     var broPick: ModelRoute? { record.bro }
 
     /// `fill` adds what only the caller knows: the path, the sign-in, the reply being written.

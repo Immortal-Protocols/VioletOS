@@ -212,11 +212,6 @@ struct HermeticBuildResult: Equatable {
     let title: String?
     let seconds: Double
     let output: String
-
-    var tail: String {
-        let lines = output.split(separator: "\n", omittingEmptySubsequences: false)
-        return lines.suffix(24).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
 }
 
 // MARK: - Toolchain

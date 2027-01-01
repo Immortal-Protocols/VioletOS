@@ -110,6 +110,8 @@ pub trait Hardware {
     }
     /// Inform hardware overlay pipe (`DMA0`) how many rows from row 0 it should scan (`BAND_H..=H`).
     fn set_overlay_height(&mut self, _h: u32) {}
+    /// The plane under the transparent one, the Open Runtime's surface, keeps so much of its light (255: all of it), and `white` of 255 comes to it: from the next commit on, together with what is on the plane over it. The display engine does it; nothing of the surface is read or written.
+    fn page_keeps(&mut self, _keep: u8, _white: u8) {}
     /// Active overlay height in rows (`0` unless dual-pipe alpha overlay is active).
     fn overlay_height(&self) -> u32 {
         0
@@ -122,6 +124,8 @@ pub trait Hardware {
     fn want_frame_done(&mut self, _on: bool) {}
     /// Set panel backlight brightness (0..=100 percent; 0 turns backlight off).
     fn set_brightness(&mut self, _percent: u8) {}
+    /// The screen goes off or comes on (not the slider at 0): a panel that can stop driving its pixels does.
+    fn set_panel(&mut self, _on: bool) {}
     /// The Open Runtime's surface `buf` (720 x 1600, the screen's coordinates) as Display may
     /// read it, on a board that maps it so (read-only, cached): the band and the liquid are then
     /// composed over its pixels in Display's own memory and each row written to scanout once,

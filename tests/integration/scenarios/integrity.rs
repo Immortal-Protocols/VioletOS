@@ -103,6 +103,23 @@ fn put(disk: &TestDisk, first: usize, bytes: &[u8]) {
 }
 
 #[test]
+fn store_preflight_keeps_the_installed_copy_and_rechecks_available_space() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let notes = program("notes v1");
+    install(&mut w, &mut store, "notes", &notes);
+    let before = store.target_info(&w.rt.fs);
+    assert!(store.store_query(&w.rt.fs, "notes 131072 1 2 replace".split_whitespace()).starts_with("error "));
+    assert!(store.preflight_bundle(&w.rt.fs, "notes", 131072).is_ok());
+    let size = store.room().1 as u32;
+    assert!(store.preflight_bundle(&w.rt.fs, "notes", size - 65536).is_ok());
+    assert_eq!(store.target_info(&w.rt.fs), before);
+    install(&mut w, &mut store, "other", &[7; 131072]);
+    assert!(store.preflight_bundle(&w.rt.fs, "notes", size - 65536).is_err());
+    assert_eq!(app(&w, "notes"), Some(notes));
+}
+
+#[test]
 fn an_installed_app_comes_back_checked_against_its_sealed_directory() {
     let mut w = phone();
     let mut store = Store::load(&mut w.rt.fs, &mut Io);
@@ -176,10 +193,9 @@ fn an_app_store_put_back_from_an_older_state_is_refused() {
 }
 
 #[test]
-fn the_app_store_and_the_data_record_put_back_together_are_not_noticed() {
-    // The limit docs/encryption-at-rest.md states: the record is on the same
-    // eMMC. Put back with the app store, the older app store opens (the
-    // newer /data is taken as written by a build without integrity, seal.rs).
+fn the_app_store_and_the_data_record_put_back_together_keep_the_phone_locked() {
+    // An older record would let the older app store in, but /data's journal
+    // is newer than that record: refused, not sealed again (seal.rs).
     let mut w = phone();
     let mut store = Store::load(&mut w.rt.fs, &mut Io);
     install(&mut w, &mut store, "notes", &program("notes 1.0"));
@@ -191,10 +207,13 @@ fn the_app_store_and_the_data_record_put_back_together_are_not_noticed() {
     let (image, kept, disk) = off(w);
     put(&disk, APPS, &apps);
     put(&disk, RECORD, &record);
+    let before = disk.image();
     let mut w = on(&image, &kept, 8);
     Store::load(&mut w.rt.fs, &mut Io);
-    assert_eq!(crate::storage::seal_event(), Some(SealEvent::Reanchored));
-    assert_eq!(app(&w, "notes"), Some(program("notes 1.0")));
+    assert_eq!(crate::storage::diag(), "DATA NEWER THAN RECORD");
+    assert_eq!(w.logged("/data: volume closed (DATA NEWER THAN RECORD)"), 1, "{}", w.log());
+    assert_eq!(app(&w, "notes"), None);
+    assert!(crate::storage::disk().unwrap().image() == before, "nothing was written");
 }
 
 /// A directory as the builds before integrity wrote it (no table, no tag).
@@ -939,6 +958,57 @@ fn a_chunked_file_read_a_little_at_a_time_reads_each_chunk_once() {
     assert!(!sealed::check(b.first_sector, 0, &[0; 65536]));
 }
 
+/// A place no bundle reaches. `widen` gives a span of one chunk that is not
+/// in the bundle, `check` refuses what is read there (it once cut the chunk
+/// number to 32 bits, and took a place 2^48 bytes on for chunk 0), and a read
+/// at an offset whose sum does not fit answers nothing. No sum wraps.
+#[test]
+fn a_place_far_past_a_chunked_bundle_is_refused_and_no_sum_wraps() {
+    use crate::open::bundle::{self, sealed, CHUNK_SHIFT};
+    use crate::open::memory::Source;
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let lib: Vec<u8> = (0..200_000u32).map(|i| (i * 11 + i / 777) as u8).collect();
+    let raw = bundle::encode_with("bin/app", "", &[("bin/app", 0o755, b"\x7fELFapp"), ("lib/big.so", 0o644, &lib)], true).unwrap();
+    let mut cursor = 0usize;
+    store
+        .install_bundle_stream(&mut w.rt.fs, &mut Io, "far", "Far", 0, raw.len() as u32, |dst| {
+            let take = dst.len().min(raw.len() - cursor);
+            dst[..take].copy_from_slice(&raw[cursor..cursor + take]);
+            cursor += take;
+            Ok(take)
+        })
+        .unwrap();
+    let b = *w.rt.fs.bundle_file("/apps/far/lib/big.so").unwrap();
+    let first = b.first_sector;
+    let chunk = 1u64 << CHUNK_SHIFT;
+    let start = u64::from(sealed::meta_info(first).unwrap().1);
+    let total = raw.len() as u64;
+    let one = &raw[start as usize..(start + chunk) as usize];
+    assert!(sealed::check(first, start, one));
+    // Chunk numbers 2^32 and 2^32 - 1, and the last place there is.
+    for far in [start + (chunk << 32), start + (chunk << 32) - chunk, (u64::MAX - start) / chunk * chunk + start] {
+        assert!(!sealed::check(first, far, one), "byte {far} taken for a chunk of the bundle");
+    }
+    // Two chunks from the last chunk number of 32 bits: the second has no number.
+    assert!(!sealed::check(first, start + (chunk << 32) - chunk, &raw[start as usize..(start + 2 * chunk) as usize]));
+    for abs in [total, 1 << 40, u64::MAX - 2 * chunk, u64::MAX - chunk, u64::MAX - 1, u64::MAX] {
+        for len in [0, 1, chunk, u64::MAX] {
+            let (a, z) = sealed::widen(first, abs, len).expect("mounted");
+            assert!(a >= total && z == a + chunk && a % chunk == 0, "widen({abs}, {len}) = ({a}, {z})");
+            assert!(!sealed::check(first, a, one));
+        }
+    }
+    // A length that does not fit, from inside the bundle: to its end.
+    assert_eq!(sealed::widen(first, start, u64::MAX), Some((start, total)));
+    // pagein.rs `span`: the file's place in the bundle plus the offset asked.
+    assert!(b.offset > 0);
+    assert_eq!(Source::Bundle(b).read(u64::MAX, 4096), None);
+    assert_eq!(Source::Bundle(b).read(u64::MAX - u64::from(b.offset) + 1, 4096), None);
+    assert_eq!(appstore::read_bundle_slice(&mut Counted(0), &b, u64::MAX, 4096), Some(Vec::new()), "past the file's end: no bytes");
+    sealed::forget("far");
+}
+
 #[test]
 fn failed_store_replacement_keeps_home_cached_process_and_success_retires_it() {
     let mut w = phone();
@@ -1066,6 +1136,10 @@ fn paired_bundle_stream_over_program_limit_keeps_prior_until_verified_finish() {
     assert_eq!(store.push_bundle_finish_verified(&mut w.rt.fs, &mut Io, "game", raw.len() as u32, [0;32], 0), Err("download changed"));
     assert_eq!(app(&w, "game"), Some(prior.clone()));
     for (i, bytes) in raw.chunks(14336).enumerate() { part(&mut w, &mut store, i * 14336, bytes); }
+    assert_eq!(store.push_bundle_finish_verified(&mut w.rt.fs, &mut Io, "game", raw.len() as u32, crate::open::sha256(&raw), 0), Err(appstore::REVIEW_PENDING));
+    assert_eq!(app(&w, "game"), Some(prior));
+    assert_eq!(store.review.as_ref().unwrap().reason, "Adds audio-out");
+    store.review.as_mut().unwrap().answer = Some(true);
     assert_eq!(store.push_bundle_finish_verified(&mut w.rt.fs, &mut Io, "game", raw.len() as u32, crate::open::sha256(&raw), 0), Ok(()));
     assert_eq!(w.rt.fs.resolve_app_entry("/apps/game"), Some("/apps/game/bin/game"));
     let backing = *w.rt.fs.bundle_file("/apps/game/bin/game").unwrap();
@@ -1101,4 +1175,122 @@ fn paired_bundle_stream_does_not_downgrade_a_protected_release() {
     store.abort_bundle_upload("game");
     assert_eq!(app(&w,"game"),Some(prior));
     assert_eq!(store.entries.iter().find(|e|e.name=="game").unwrap().protected,Some(protected));
+}
+
+// Supply an initial empty decision set at the synthetic verification edge.
+// Provisioned Runtime refuses GitHub installs before the first refresh.
+fn initial_store_verdicts(store: &mut Store) {
+    let body = b"VVT1\x01\0\0\0\0\0\0\0\0\0\0\0";
+    store.accept_verdicts(&mut Io, body, b"fixture", |bytes, sig| bytes == body && sig == b"fixture").unwrap();
+}
+
+#[test]
+fn github_binding_survives_reboot_and_only_the_exact_manifest_change_can_commit() {
+    use crate::open::{bundle, sha256};
+    use appstore::{Origin, REVIEW_PENDING};
+    fn push(w: &mut World, store: &mut Store, data: &[u8], owner: u64, repo: u64) -> Result<(), &'static str> {
+        store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", 0, data, 1)?;
+        store.finish_github(&mut w.rt.fs, &mut Io, "demo", data.len() as u32, sha256(data), owner, repo, sha256(data), 1)
+    }
+    let mut w = phone();
+    let old = bundle::encode("bin/demo", "caps: net", &[("bin/demo", 0o755, b"old")]).unwrap();
+    let next = bundle::encode("bin/demo", "caps: net, mic # camera\\ncaps: net", &[("bin/demo", 0o755, b"new")]).unwrap();
+    assert!(Io.write(8, &old) && Io.write(0, &untagged(1, &[("demo", 8, &old)])) && Io.flush());
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    initial_store_verdicts(&mut store);
+    *w.rt.fs.writable("/data/demo.save", true, true, 0).unwrap() = b"score=23".to_vec();
+    assert_eq!(push(&mut w, &mut store, &next, 12, 34), Err(REVIEW_PENDING));
+    assert_eq!(store.review.as_ref().unwrap().reason, "Bind to GitHub owner 12 repo 34. Adds mic");
+    store.review.as_mut().unwrap().answer = Some(false);
+    assert_eq!(push(&mut w, &mut store, &next, 12, 34), Err("install approval denied"));
+    assert_eq!(app(&w, "demo"), Some(b"old".to_vec()));
+    assert_eq!(w.rt.fs.contents("/data/demo.save"), Some(b"score=23".as_slice()));
+    assert_eq!(store.entries[0].origin, Origin::Legacy);
+    assert_eq!(push(&mut w, &mut store, &next, 12, 34), Err(REVIEW_PENDING));
+    store.review.as_mut().unwrap().answer = Some(true);
+    assert!(push(&mut w, &mut store, &old, 12, 34).is_err());
+    assert!(push(&mut w, &mut store, &next, 13, 34).is_err());
+    push(&mut w, &mut store, &next, 12, 34).unwrap();
+    assert_eq!(app(&w, "demo"), Some(b"new".to_vec()));
+    assert_eq!(w.rt.fs.contents("/data/demo.save"), Some(b"score=23".as_slice()));
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 2);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(store.entries[0].origin, Origin::Github { owner: 12, repo: 34 });
+    let digest: String = sha256(&next).iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(store.artifacts(), format!("demo\t{digest}\n"));
+    for (owner, repo) in [(12,35), (15,34), (0,34)] {
+        assert!(push(&mut w, &mut store, &next, owner, repo).is_err());
+    }
+    assert!(store.install_bytes(&mut w.rt.fs, &mut Io, "demo", "Demo", 1, &mut old.clone()).is_err());
+    push(&mut w, &mut store, &next, 12, 34).unwrap();
+    push(&mut w, &mut store, &old, 12, 34).unwrap();
+    assert_eq!(push(&mut w, &mut store, &next, 12, 34), Err(REVIEW_PENDING));
+    assert_eq!(store.review.as_ref().unwrap().reason, "Adds mic");
+    assert_eq!(app(&w, "demo"), Some(b"old".to_vec()));
+}
+
+#[test]
+fn local_origin_survives_restart_and_usb_cannot_skip_growth_approval() {
+    use crate::open::{bundle, sha256};
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    install(&mut w, &mut store, "demo", b"local");
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 3);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(store.entries[0].origin, appstore::Origin::Local);
+    initial_store_verdicts(&mut store);
+    let raw = bundle::encode("bin/demo", "caps: camera", &[("bin/demo", 0o755, b"local2")]).unwrap();
+    let size = raw.len() as u32;
+    store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", 0, &raw, 0).unwrap();
+    assert_eq!(store.finish_github(&mut w.rt.fs, &mut Io, "demo", size, sha256(&raw), 1, 2, sha256(&raw), 0),
+        Err("different install origin, remove first"));
+    store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", 0, &raw, 0).unwrap();
+    assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", size, &[], 0), Err(appstore::REVIEW_PENDING));
+    assert_eq!(store.review.as_ref().unwrap().reason, "Adds camera");
+    store.review.as_mut().unwrap().answer = Some(true);
+    assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", size, &[], 0), Ok(true));
+    assert_eq!(app(&w, "demo"), Some(b"local2".to_vec()));
+}
+
+#[test]
+fn offline_revocations_survive_replay_failed_persistence_and_a_reboot_without_store() {
+    use crate::open::sha256;
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let raw = bundled(b"withdrawn");
+    let hash = sha256(&raw);
+    let verdicts = |seq: u64, blocked: bool| {
+        let mut v = b"VVT1".to_vec();
+        v.extend(seq.to_le_bytes());
+        v.extend([0, 0, if blocked { 2 } else { 0 }, 0]);
+        if blocked {
+            v.extend(0u64.to_le_bytes());
+            v.extend(hash);
+            v.extend(7u64.to_le_bytes());
+            v.extend([0;32]);
+        }
+        v
+    };
+    // Only the cryptographic edge is a fake. The companion ring tests
+    // exercise valid and invalid signatures with independent test keys.
+    let check = |_: &[u8], s: &[u8]| s == b"signed";
+    assert!(store.accept_verdicts(&mut Io, &verdicts(1, true), b"bad", check).is_err());
+    let update = verdicts(2, true);
+    assert!(store.accept_verdicts(&mut Cut::new(0, false), &update, b"signed", check).is_err());
+    assert_eq!(store.install_bytes(&mut w.rt.fs, &mut Io, "demo", "Demo", 1, &mut raw.clone()), Err("release revoked"));
+    store.accept_verdicts(&mut Io, &update, b"signed", check).unwrap();
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 2);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    for seq in [1,2,3] {
+        assert_eq!(store.accept_verdicts(&mut Io, &verdicts(seq, false), b"signed", check), Err("verdict rollback"));
+    }
+    assert_eq!(store.install_bytes(&mut w.rt.fs, &mut Io, "demo", "Demo", 1, &mut raw.clone()), Err("release revoked"));
+    let other = bundled(b"another");
+    store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "demo", "Demo", 0, &other, 0).unwrap();
+    assert_eq!(store.finish_github(&mut w.rt.fs, &mut Io, "demo", other.len() as u32, sha256(&other), 42, 7, sha256(&other), 0), Err("release revoked"));
+    store.accept_verdicts(&mut Io, &verdicts(3, true), b"signed", check).unwrap();
+    store.install_bytes(&mut w.rt.fs, &mut Io, "demo", "Demo", 1, &mut other.clone()).unwrap();
 }

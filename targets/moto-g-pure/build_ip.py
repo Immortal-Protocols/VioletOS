@@ -4,23 +4,25 @@ from pathlib import Path
 import subprocess
 
 
-def android_target(common):
+def android_flags(common):
     """The NDK target whose libc headers these sources compile against, for the
     architecture `common` builds (AArch32 unless it says aarch64)."""
     if "--target=aarch64-none-elf" in map(str, common):
-        return "--target=aarch64-linux-android21"
-    return "--target=armv7a-linux-androideabi21"
+        # The NDK defaults to Bionic's TLS canary. Radio has no Android TLS
+        # and initializes its own __stack_chk_guard in process_entry.
+        return ["--target=aarch64-linux-android21", "-mstack-protector-guard=global"]
+    return ["--target=armv7a-linux-androideabi21"]
 
 def objects(repo, out, common):
     root = repo / "build/sel4/lwip-STABLE-2_2_1_RELEASE/src"
     port = Path(__file__).with_name("ip")
-    dest = out / "lwip"
+    dest = out / (("lwip-lto" if "-flto" in common else "lwip") + ("-guard" if "-fstack-protector-strong" in common else ""))
     dest.mkdir(exist_ok=True)
     flag_strs = set(map(str, common))
     fogona_wide = "-DVIOLET_FOGONA_WIDE_SOCKETS" in flag_strs
     fogona = fogona_wide or out.name.startswith("fogona") or "-DFOGONA_CELL_IPV6" in flag_strs or "-DVIOLET_CELL_IPV6" in flag_strs
     native_vpn = fogona_wide and "--target=aarch64-none-elf" in flag_strs
-    flags = [*common, android_target(common), "-I", port, "-I", root / "include", "-I", root]
+    flags = [*common, *android_flags(common), "-I", port, "-I", root / "include", "-I", root]
     if fogona and "-DFOGONA_CELL_IPV6" not in flag_strs:
         flags.append("-DFOGONA_CELL_IPV6")
     if native_vpn:

@@ -8,8 +8,8 @@
 //! Enterprise (802.1X): the credential carries the identity, the password or
 //! client certificate, the authority the server's certificate must chain to
 //! and the name it must carry; there is no way to skip that check.
-//! Keys and credentials of joined networks are kept in /data/networks, so a
-//! known network joins with one tap.
+//! Keys and credentials of joined networks are kept in the phone's vault
+//! (violet::secret), so a known network joins with one tap.
 use std::time::{Duration, Instant};
 
 use violet::keyboard::{self, Key, Keyboard};
@@ -22,8 +22,9 @@ use violet::{Canvas, Fonts};
 
 /// What they look like in Studio.
 mod page;
-pub use page::{Sees, RELAY};
+pub use page::Sees;
 
+/// Where the list is off the phone, and on a system from before the vault.
 const SAVED: &str = "/data/networks";
 
 /// What a saved network joins with.
@@ -56,14 +57,22 @@ impl Secret {
 
 /// Known networks, most recently joined first. Stored one per line, the SSID
 /// in hex and then "KEY" (WPA2), "open", "sae PMK|- CRED" or "eap CRED", all
-/// in hex; the Open Runtime reads the same file (runtime/open/wifi.rs SAVED)
-/// to rejoin them on its own after a restart.
+/// in hex; the Open Runtime reads the same list (runtime/open/secrets.rs
+/// NETWORKS) to rejoin them on its own after a restart. The flag: the list
+/// could not be opened, so what is here is not all of it.
 #[derive(Default)]
-struct Saved(Vec<(Vec<u8>, Secret)>);
+struct Saved(Vec<(Vec<u8>, Secret)>, bool);
 
 impl Saved {
     fn load() -> Saved {
-        Saved::parse(&std::fs::read_to_string(SAVED).unwrap_or_default())
+        match violet::secret::load(SAVED) {
+            Ok(d) => Saved::parse(&String::from_utf8_lossy(&d)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
+            Err(e) => {
+                println!("wifi: could not read the saved networks: {e}");
+                Saved(Vec::new(), true)
+            }
+        }
     }
     /// The file's lines; a line that cannot be read is skipped, and only the
     /// first line for an SSID counts.
@@ -98,10 +107,27 @@ impl Saved {
         }
         s
     }
-    fn store(&self) {
-        if let Err(e) = std::fs::write(SAVED, self.text()) {
+    fn store(&mut self) {
+        if self.1 {
+            // Never a short list over one that was only out of reach.
+            let old = Saved::load();
+            if old.1 {
+                return println!("wifi: could not save networks: the list cannot be read");
+            }
+            self.merge(old);
+        }
+        if let Err(e) = violet::secret::save(SAVED, self.text().as_bytes()) {
             println!("wifi: could not save networks: {e}");
         }
+    }
+    /// Add what `old` has and this does not, after it.
+    fn merge(&mut self, old: Saved) {
+        for (ssid, key) in old.0 {
+            if !self.contains(&ssid) {
+                self.0.push((ssid, key));
+            }
+        }
+        self.1 = old.1;
     }
     fn text(&self) -> String {
         self.0
@@ -341,12 +367,10 @@ impl App {
         dirty | self.busy()
     }
 
-    /// The joined network's name, or Phone Internet, for the Settings menu.
+    /// The joined network's name, for the Settings menu.
     pub fn summary() -> String {
         let s = wifi::state();
-        if s.hosting {
-            "Phone Internet".into()
-        } else if s.connected != 0 && !s.ssid.is_empty() {
+        if s.connected != 0 && !s.ssid.is_empty() {
             String::from_utf8_lossy(&s.ssid).into_owned()
         } else if s.connected != 0 {
             "Connected".into()
@@ -361,7 +385,6 @@ impl App {
             nets: &self.nets,
             state: &self.state,
             connected_name: String::from_utf8_lossy(&self.state.ssid).into_owned(),
-            hosting: self.state.hosting,
             busy: self.state.busy.as_deref(),
             joining: self.joining.as_ref().map(|j| j.net.id),
             saved: self.saved.0.iter().map(|(s, _)| s.as_slice()).collect(),
@@ -460,7 +483,7 @@ impl App {
 
     /// The keyboard of a page one types on: in Studio it stands there as the page comes, and its last key joins.
     fn keys() -> Keyboard {
-        if studio::on() { Keyboard::with_action("join").without_emoji().without_words() } else { Keyboard::default().without_emoji().without_words() }
+        if studio::on() { Keyboard::with_action("join").without_emoji().without_words().leading() } else { Keyboard::default().without_emoji().without_words() }
     }
 
     /// The Enterprise page, filled in from `form` (a failed attempt) or empty.
@@ -794,6 +817,17 @@ impl App {
         }
     }
 
+    /// Something is written on this page now.
+    pub(super) fn types(&self) -> bool {
+        matches!(self.page, Page::Password { .. }) || matches!(&self.page, Page::Enterprise { form, .. } if form.focus.is_some())
+    }
+    /// What the keyboard says was typed.
+    pub(super) fn keyed(&mut self, keys: Vec<Key>) {
+        for key in keys {
+            if key == Key::Go { self.activate(Hit::Connect) } else { self.type_key(key) }
+        }
+    }
+
     /// Networks as a scan would find them, all asking for a password (the tests' Wi-Fi page).
     #[cfg(test)]
     pub fn show(&mut self, names: &[&str]) {
@@ -810,7 +844,7 @@ impl App {
     pub fn cancel_touch(&mut self) {
         self.touch = None;
         self.pressed = None;
-        self.keyboard.pressed = None;
+        self.keyboard.cancel();
         self.held_back = None;
         self.field.cancel();
         self.pages.cancel();
@@ -818,13 +852,26 @@ impl App {
 
     /// `t_us`: when the touch was sampled (`Event::t_us`).
     pub fn touch(&mut self, kind: u16, x: i32, y: i32, t_us: u64) {
-        let typing = matches!(self.page, Page::Password { .. }) || matches!(&self.page, Page::Enterprise { form, .. } if form.focus.is_some());
+        let typing = self.types();
         let on_keys = typing && y >= keyboard::TOP;
         let from_keys = on_keys && kind == TOUCH_DOWN || kind != TOUCH_DOWN && typing && self.touch.as_ref().is_some_and(|t| t.start.1 >= keyboard::TOP);
         if studio::on() && !from_keys {
             self.touch = None;
             if !self.touch_field(kind, x, y) {
                 self.touch_studio(kind, x, y, t_us);
+            }
+            return;
+        }
+        if studio::on() {
+            // (28 December: the keyboard has its fingers itself, as on every other page: what is held, its two menus, the space bar that leads the caret. Until then this page looked up which key was meant, and none of that was here)
+            if kind == TOUCH_DOWN {
+                self.touch = Some(Touch { start: (x, y), last: (x, y), scroll0: 0, dragging: false, net: None });
+            }
+            let before = self.written().map_or(String::new(), |w| self.field.before(w.0).to_string());
+            let keys = self.keyboard.touch(kind, x, y, &before);
+            self.keyed(keys);
+            if kind == TOUCH_UP {
+                self.touch = None;
             }
             return;
         }
@@ -1128,6 +1175,17 @@ mod tests {
         assert_eq!(Saved::parse(&messy).0, vec![(b"Home".to_vec(), Secret::Psk([3; 32]))]);
     }
 
+    /// A list that could not be opened when Settings started is not lost to
+    /// the first network joined after that.
+    #[test]
+    fn a_list_out_of_reach_is_added_to_and_not_replaced() {
+        let mut s = Saved(Vec::new(), true);
+        s.put_first(b"Home", Secret::Psk([2; 32]));
+        s.merge(Saved(vec![(b"Cafe".to_vec(), Secret::Open), (b"Home".to_vec(), Secret::Psk([1; 32]))], false));
+        assert_eq!(s.0, vec![(b"Home".to_vec(), Secret::Psk([2; 32])), (b"Cafe".to_vec(), Secret::Open)]);
+        assert!(!s.1);
+    }
+
     #[test]
     fn a_tap_joins_with_what_fits_the_networks_security() {
         let sae = Secret::Sae(Some([2; 32]), vec![1]);
@@ -1225,7 +1283,7 @@ mod preview {
         };
         let idle = wifi::State::default();
         let base = |page: &'static Page| ui::View {
-            page, nets: &nets, state: &joined, connected_name: "LouieDog".into(), hosting: false, busy: None,
+            page, nets: &nets, state: &joined, connected_name: "LouieDog".into(), busy: None,
             joining: None, saved: vec![b"LouieDog".as_slice()], message: None, scroll: 0, detail_scroll: 0, pressed: None, presses: &presses, keyboard: &kb,
         };
         let list: &'static Page = Box::leak(Box::new(Page::List));

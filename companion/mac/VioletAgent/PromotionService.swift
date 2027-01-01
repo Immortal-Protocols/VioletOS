@@ -739,6 +739,26 @@ final class PromotionService: ObservableObject {
         }
     }
 
+    /// Compare and replace under the queue lock. A late response for the
+    /// dismissed card must never acknowledge the new approval request.
+    func restageChatOffer(_ old: StagedPromotion) -> StagedPromotion? {
+        mutateStore {
+            guard old.kind == .app, old.chatOffer != nil, old.state == .dismissed || old.state == .failed,
+                  let index = lockedItems.lastIndex(where: { $0.slotKey == old.slotKey }),
+                  lockedItems[index] == old else { return (false, nil) }
+            let next = StagedPromotion(id: UUID().uuidString, kind: .app, targetName: old.targetName,
+                title: old.title, summary: old.summary, revision: old.revision + 1,
+                screenshotPath: old.screenshotPath, state: .staged, createdAt: Date(), supersedesId: old.id,
+                artifactPath: old.artifactPath, workspacePath: old.workspacePath, diffSummary: old.diffSummary,
+                localSeq: nextLocalSeq, targetPhoneKey: old.targetPhoneKey, chatOffer: old.chatOffer)
+            nextLocalSeq += 1
+            lockedItems[index].state = .superseded
+            lockedItems.append(next)
+            Self.pruneHistoryIfNeeded(&lockedItems)
+            return (true, next)
+        }
+    }
+
     // MARK: - PhoneLink Offer Bridge
 
     /// Builds the `staged_offer` PhoneLink JSON payload for a promotion.

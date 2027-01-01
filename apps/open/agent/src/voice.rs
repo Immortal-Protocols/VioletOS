@@ -464,6 +464,43 @@ impl PlayLog {
     }
 }
 
+/// Which samples of which piece of speech (`seg`) play when, for the words that go with them (said.rs).
+#[derive(Default)]
+pub struct Timeline(std::collections::VecDeque<Span>);
+#[derive(Clone, Copy)]
+struct Span {
+    seg: u32,
+    from: usize,
+    n: usize,
+    start: Instant,
+    end: Instant,
+}
+impl Timeline {
+    /// `n` samples of `seg`, from the sample `from` of it on, play from `start` to `end`.
+    pub fn push(&mut self, seg: u32, from: usize, n: usize, start: Instant, end: Instant) {
+        // (a minute of it: what was played longer ago has been read)
+        while self.0.front().is_some_and(|s| s.end + Duration::from_secs(60) < start) {
+            self.0.pop_front();
+        }
+        self.0.push_back(Span { seg, from, n, start, end });
+    }
+    /// How many samples of `seg` were played at `t`.
+    pub fn played(&self, seg: u32, t: Instant) -> usize {
+        self.0.iter().filter(|s| s.seg == seg && s.start < t).map(|s| {
+            let part = t.saturating_duration_since(s.start).as_secs_f32() / (s.end - s.start).as_secs_f32().max(1e-6);
+            s.from + (s.n as f32 * part.min(1.)) as usize
+        }).max().unwrap_or(0)
+    }
+    /// The player was stopped at `t`: what was to come does not.
+    fn cut(&mut self, t: Instant) {
+        self.0.retain(|s| s.start < t);
+        if let Some(last) = self.0.back_mut().filter(|s| s.end > t) {
+            let part = (t - last.start).as_secs_f32() / (last.end - last.start).as_secs_f32().max(1e-6);
+            (last.n, last.end) = ((last.n as f32 * part) as usize, t);
+        }
+    }
+}
+
 pub enum Speech {
     /// A piece of a segment: 24 kHz s16le mono (one message from the Mac).
     Pcm(u32, Vec<u8>),
@@ -493,6 +530,7 @@ pub fn upsample(pcm: &[i16], last: &mut i16) -> Vec<u8> {
 }
 
 struct Piece {
+    from: usize,
     id: u64,
     seg: u32,
     pcm: Vec<i16>,
@@ -541,11 +579,12 @@ fn played_of(chunks: &std::collections::VecDeque<Chunk>, piece: u64, now: Instan
 /// `level`: the peak of what the speaker plays around now (24 kHz sample
 /// units, 0 when quiet), for the screen; `log`: every part written, for the
 /// microphone gate's echo check.
-pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<AtomicU32>, log: Arc<PlayLog>) {
+pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<AtomicU32>, log: Arc<PlayLog>, line: Arc<Mutex<Timeline>>) {
     std::thread::spawn(move || {
         use std::collections::VecDeque;
         let mut out: Option<File> = None;
         let mut last = 0i16;
+        let mut come = (0u32, 0usize);
         let mut pieces: VecDeque<Piece> = VecDeque::new();
         let mut chunks: VecDeque<Chunk> = VecDeque::new();
         let (mut gain, mut paused) = (1.0f32, false);
@@ -564,9 +603,14 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
             let now = Instant::now();
             match msg {
                 Some(Speech::Pcm(seg, bytes)) => {
-                    let pcm = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+                    let pcm: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
                     next_id += 1;
-                    pieces.push_back(Piece { id: next_id, seg, pcm, written: 0 });
+                    if come.0 != seg {
+                        come = (seg, 0);
+                    }
+                    let from = come.1;
+                    come.1 += pcm.len();
+                    pieces.push_back(Piece { id: next_id, seg, from, pcm, written: 0 });
                 }
                 Some(Speech::Control(kind, g)) => match kind.as_str() {
                     "duck" => gain = g,
@@ -580,6 +624,7 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                         let head = pieces.iter().find(|p| played_of(&chunks, p.id, now) < p.pcm.len());
                         let (seg, at) = head.map_or((-1i64, 0), |p| (p.seg as i64, played_of(&chunks, p.id, now)));
                         let _ = played.send(Played::Report(format!("{{\"type\":\"stopped\",\"seg\":{seg},\"samples\":{at}}}")));
+                        line.lock().unwrap().cut(now);
                         pieces.clear();
                         chunks.clear();
                         tail.clear();
@@ -621,6 +666,7 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                     let dur = Duration::from_micros(n as u64 * 1_000_000 / RATE as u64);
                     let peak = part.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
                     chunks.push_back(Chunk { piece: p.id, first: p.written, n, start: ahead_until, end: ahead_until + dur, peak });
+                    line.lock().unwrap().push(p.seg, p.from + p.written, n, ahead_until, ahead_until + dur);
                     log.push(ahead_until, ahead_until + dur, peak);
                     p.written += n;
                 }
@@ -673,7 +719,7 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
     });
 }
 
-fn open_audio() -> Option<File> {
+pub(crate) fn open_audio() -> Option<File> {
     let f = OpenOptions::new().write(true).open("/dev/violet/audio").ok()?;
     // AudioConfig: 48 kHz, mono, s16le, stop in the background.
     let config: [u32; 4] = [48_000, 1, 1, 0];

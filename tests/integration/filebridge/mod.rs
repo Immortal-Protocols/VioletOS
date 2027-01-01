@@ -23,9 +23,23 @@ pub mod mapsync;
 pub mod small;
 #[path = "../../../runtime/open/twin.rs"]
 pub mod twin;
+#[path = "../../../runtime/open/paths.rs"]
+pub mod paths;
 #[path = "../../../runtime/open/vfs.rs"]
 pub mod vfs;
 pub use vfs::{Files, Who};
+/// A path for an app's call as the tests here make it: asked of the bridge
+/// as it is, with no check before (the bridge's own check is what they test).
+pub fn seen(path: &str) -> paths::Seen<'_> {
+    paths::Seen::own(path)
+}
+pub fn writ(path: &str) -> paths::Writ<'_> {
+    paths::Writ::own(path)
+}
+#[path = "../../../runtime/open/entropy.rs"]
+pub mod entropy;
+#[path = "../../../runtime/open/secrets.rs"]
+pub mod secrets;
 pub mod syscall {
     pub const ENOENT: i32 = -2;
     pub const EEXIST: i32 = -17;
@@ -131,7 +145,11 @@ pub fn restart(b: &Rc<RefCell<Bridge>>, rt: &mut Runtime) {
 /// disk as it was (what no commit covered is gone, and no file is open), a
 /// new bridge, /data read in.
 pub fn power_cut(b: &Rc<RefCell<Bridge>>, rt: &mut Runtime) {
-    let image = crate::storage::disk().expect("a disk").image();
+    power_cut_to(crate::storage::disk().expect("a disk").image(), b, rt)
+}
+/// The same, with what the medium holds afterwards given (testdisk.rs `sweep`).
+pub fn power_cut_to(image: Vec<u8>, b: &Rc<RefCell<Bridge>>, rt: &mut Runtime) {
+    secrets::restarted();
     crate::storage::start(crate::testdisk::TestDisk::from_image(image), crate::storage::mount::Root::Given(crate::storage::root_key()));
     bridge::data::after_fault();
     b.borrow_mut().server = bridge::server::Server::new(1);

@@ -4,6 +4,8 @@
 #include "tasks.h"
 #include "mcs.h"
 #include "service_core.h"
+#include "incident.h"
+#include "../../services/wipe.h"
 #include <stddef.h>
 
 #if VM_AARCH64 && defined(VIOLET_MOTO)
@@ -24,6 +26,7 @@ extern const struct package recovery_manager;
 extern int memcmp(const void *, const void *, size_t);
 extern void *memset(void *, int, size_t);
 extern void *memcpy(void *, const void *, size_t);
+#include "hwseed.h"
 enum {
   BASE = 0x100000,
   PAGE = 4096,
@@ -77,7 +80,8 @@ enum { FIRST_WORKER = COUNT, USB_DIAG = COUNT + 6, AUDIO = COUNT + 7, OPEN_RT = 
 // there), 64 KiB of private heap, and two windows shared with the Open
 // Runtime: requests (the runtime writes, the Sentinel reads) and replies (the
 // Sentinel writes, the runtime reads). No device but, on QEMU, the root key
-// blob's page read-only (its sealing key), and no other endpoint. A catalog
+// blob's page read-only (its sealing key; on the Moto G Play a page Storage
+// writes, STORAGE_SENTINEL_KEY), and no other endpoint. A catalog
 // with an Open Runtime and no Sentinel is refused (parse).
 enum { SENTINEL = CAMERA + 1, OPEN_SLOT_SENTINEL = 9, SENTINEL_HEAP = 0x02800000,
        SENTINEL_HEAP_BYTES = 0x10000, SENTINEL_WINDOW_PAGES = 2,
@@ -165,7 +169,8 @@ enum { NET = PROCMGR + 1, OPEN_SLOT_NET = 17, NET_HEAP = 0x02800000, NET_HEAP_BY
 // Runtime keeps the host itself and its catalog has no such package.
 enum { BT = COUNT + 8, OPEN_SLOT_BT = 19, BT_SLOT_DISPLAY = 2, BT_SLOT_TCB = 12, BT_HEAP = 0x02800000, BT_HEAP_BYTES = 0xf0000,
        BT_WINDOW = 0x09300000, OPEN_BT_WINDOW = 0x091a0000, BT_WINDOW_PAGES = 16, BT_STACK_PAGES = 16,
-       BT_HCI = 0x09440000, BT_HCI_END = 0x09442000, BT_SEAL_KEY = 0x09320000, STORAGE_BT_KEY = 0x0d330000 };
+       BT_HCI = 0x09440000, BT_HCI_END = 0x09442000, BT_SEAL_KEY = 0x09320000, STORAGE_BT_KEY = 0x0d330000,
+       STORAGE_SENTINEL_KEY = 0x0d331000 };
 // The file bridge (29, services/files/), AArch64 only: open apps' /data and
 // its write-back to Storage. It maps Storage's 64 KiB window (the installed
 // apps' extent and /data's requests: at 0x0d300000 in Storage, here at
@@ -191,7 +196,10 @@ enum { FINGERPRINT = FILES + 1, FP_SLOT_STORAGE = 5,
        FP_CMD_VA = 0x09300000, FP_STORAGE_VA = 0x09310000, FP_STATE_VA = 0x09320000,
        STORAGE_FP_WINDOW = 0x0d350000,
        OPEN_FP_STATE_VA = 0x09121000, OPEN_FP_CMD_VA = 0x091c0000,
-       DISPLAY_FP_STATE_VA = 0x09813000 };
+       DISPLAY_FP_STATE_VA = 0x09813000,
+       // Display's orders to it (enrol, delete), given once the passcode was typed.
+       // Display writes the page, the service reads it, and nobody else has it.
+       FP_ORDER_VA = 0x09330000, DISPLAY_FP_ORDER_VA = 0x09814000 };
 // Optional EL0 GPU service (31, services/gpu/), AArch64 only when built with
 // a GPU backend (Fogona --gpu-firmware). Owns GPU MMIO, SMMU CB0, and the
 // 48 MiB GPU DRAM window; Open Runtime talks to it over OPEN_SLOT_GPU + a
@@ -203,12 +211,12 @@ enum { GPU = FINGERPRINT + 1, OPEN_SLOT_GPU = 28, GPU_SLOT_IRQ = 2,
        GPU_OPEN_PAGES = 16, GPU_MMIO_VA = 0x0a000000, GPU_DRAM_VA = 0x10000000 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
-// its image may run on up to 0x1c0000 (768 KiB), still below its IPC buffer
+// its image may run on up to 0x1d0000 (832 KiB), still below its IPC buffer
 // at 0x200000; nothing else of it is mapped there. The services (own_stack)
 // keep their stacks out of the image too, and get 512 KiB (SERVICE_WINDOW,
 // also the most a USB upload may be: only Radio and USB Diagnostics are
 // uploaded, never the Open Runtime).
-enum { OPEN_WINDOW = 0xc0000, SERVICE_WINDOW = 0x80000 };
+enum { OPEN_WINDOW = 0xd0000, SERVICE_WINDOW = 0x80000 };
 // Display's capabilities beside its endpoint (services/display/process.rs),
 // and the badge Touch's signal reaches it with (handset). Display's thread
 // has a notification of its own bound to it: the timekeeper's deadlines and
@@ -442,13 +450,11 @@ static bool own_stack(unsigned id) {
 static unsigned package_window(unsigned id) {
   return id == RUNTIME ? 0x38000 : id == OPEN_RT ? OPEN_WINDOW : own_stack(id) ? SERVICE_WINDOW : 0x3e000;
 }
-// A package's signed ABI word names its architecture in the top byte
-// (image/packages/package_format.py ARCH_ABI): none for AArch32, 0x64 for
-// AArch64. Only exact words of this supervisor's own architecture are accepted.
+// Signed ABI top byte (image/packages/package_format.py): 0 for AArch32, 0x64 for AArch64.
 #define ABI_ARCH (VM_AARCH64 ? 0x64000000u : 0u)
+extern void package_sha256(const unsigned char *, size_t, unsigned char *);
 #ifdef VIOLET_MOTO
 extern const unsigned char touch_assets[], touch_assets_end[];
-extern void package_sha256(const unsigned char *, size_t, unsigned char *);
 enum { TOUCH_ASSET_VA = 0x180000, TOUCH_ASSET_ABI = 6 | ABI_ARCH };
 
 static bool touch_assets_match(const struct package *p) {
@@ -468,6 +474,8 @@ static bool valid_package(const struct package *p, unsigned limit) {
   if (limit < sizeof(*p) + SIGNATURE) return false;
   bool abi_ok=p->abi==((p->id==RUNTIME ? 2u : 1u) | ABI_ARCH);
 #ifdef VIOLET_MOTO
+  // A boot_a update may leave an older Open Runtime in boot_b that cannot read VLZ1.
+  if (VM_AARCH64 && p->id == OPEN_RT) abi_ok = p->abi == (7 | ABI_ARCH);
   if (p->id == TOUCH && p->abi == TOUCH_ASSET_ABI) abi_ok = true;
   // The handset's Radio: ABI 3 has 128 KiB of private RAM, ABI 4 has 192 KiB.
   if (p->id==RADIO && (p->abi==(3|ABI_ARCH) || p->abi==(4|ABI_ARCH))) abi_ok=true;
@@ -612,6 +620,18 @@ static void fill_frame(seL4_CPtr frame, const unsigned char *data, unsigned n) {
   check(seL4_ARM_Page_Unify_Instruction(scratch_slot, 0, PAGE));
   check(seL4_ARM_Page_Unmap(scratch_slot));
   check(seL4_CNode_Delete(seL4_CapInitThreadCNode, scratch_slot, SEL4_DEPTH));
+}
+// A seed from the phone's hardware random source (hwseed.h) for each service
+// that makes keys, in a page only it maps; it takes the seed and wipes it at
+// its start. The Bluetooth service gets a new one when it alone is started
+// again (the Open Runtime keeps its generator then).
+enum { OPEN_SEED = 0x09122000, STORAGE_SEED = 0x0d341000, BT_SEED = 0x09321000 };
+static struct hwseed hwseed;
+static seL4_CPtr bt_seed;
+static void seed_page(seL4_CPtr frame, unsigned id) {
+  unsigned char page[HWSEED_PAGE];
+  fill_frame(frame, page, hwseed_page(&hwseed, id, page));
+  violet_wipe(page, sizeof page);
 }
 static void private_page(struct process *p, unsigned va,
                          const unsigned char *data, unsigned n, bool exec) {
@@ -761,7 +781,10 @@ static void prepare_process(unsigned id) {
     // Display overlay painting and Files' directory merge/sort need more
     // than two pages. Files' main/file frames alone use about 5 KiB; keep
     // room for bounded sorting recursion and a guard page below the stack.
-    for (unsigned i = 1; i <= 4; i++)
+    // Display 32 KiB: the passcode's Argon2id holds three 1 KiB blocks on
+    // the stack while it runs (crypt/argon2.rs `step`), under the server's
+    // own frames.
+    for (unsigned i = 1; i <= (id == DISPLAY ? 8u : 4u); i++)
       private_page(p, stack_top(id) - i * PAGE, 0, 0, false);
   } else {
     private_page(p, stack_top(id) - 2 * PAGE, 0, 0, false);
@@ -1467,6 +1490,17 @@ static seL4_CPtr spare_ram_in(unsigned type, unsigned bits, bool shared) {
 static seL4_CPtr spare_ram(unsigned type, unsigned bits) {
   return spare_ram_in(type, bits, true);
 }
+// Argon2id's memory for the passcode (services/storage/crypt/kdf.rs
+// BUILD_MIB; services/display/process.rs KDF_MEMORY; mapped where Display is
+// set up): 16 MiB, AArch64 only (the 32-bit kernels' RAM has no 16 MiB to
+// spare, and their Display sets PBKDF2 as before), mapped read-write and
+// never executable into Display and nothing else, from the kernel's RAM,
+// which the kernel zeroes as it makes the frames.
+// Display fills it to check a passcode and zeroes it after. A board that
+// cannot spare it stops here: Display without it could neither set a
+// passcode nor check one, and a phone that does not boot falls back to its
+// other slot, where one that boots locked would not.
+enum { DISPLAY_KDF_VA = 0x10000000, DISPLAY_KDF_BITS = 21, DISPLAY_KDF_BYTES = 16u << 20 };
 #ifdef VIOLET_MOTO
 #if VM_AARCH64
 // 1 MiB is no frame size on AArch64: a section is 256 pages in consecutive
@@ -1602,6 +1636,35 @@ static void open_surface(unsigned pa, unsigned n) {
 }
 // How far Open Runtime setup got, and the root CNode's use, for the boot harness.
 volatile unsigned open_setup[4], open_fault[6];
+static struct vr_note vr_last;
+static volatile unsigned *vr_page;
+static void vr_connect(volatile unsigned *page) {
+  vr_page = page;
+  vr_publish(page, &vr_last);
+}
+static void vr_fault(unsigned lane, bool stall, seL4_MessageInfo_t msg) {
+  if (lane >= TOTAL) return;
+  unsigned id = lane >= FIRST_WORKER && lane < USB_DIAG ? RUNTIME : lane;
+  const struct package *p = procs[id].package;
+  if (!p || p->id != id || p->size > package_window(id) || code_bytes(p) < code_padding(p)) return;
+  unsigned label = seL4_MessageInfo_get_label(msg);
+  unsigned words = seL4_MessageInfo_get_length(msg);
+  if (!stall && !label) return; // runtime stops itself after an earlier fault
+  struct vr_note next = {.serial = vr_last.serial + 2u, .kind = stall ? VR_STALL : VR_SERVICE, .id = id};
+  if (!next.serial) next.serial = 2;
+  if (!stall && words && (label == seL4_Fault_VMFault || label == seL4_Fault_UserException)) {
+    unsigned code = code_bytes(p) - code_padding(p);
+    bool thumb = !VM_AARCH64 && label == seL4_Fault_UserException && words >= 3 && (seL4_GetMR(2) & 32);
+    // AArch32 traps.S always saves LR - 4 for UDF. Adjust a Thumb UDF by two.
+    if (code <= p->size) next.pc = vr_site((uint64_t)seL4_GetMR(0) + (thumb ? 2 : 0), code);
+    if (next.pc && label == seL4_Fault_UserException &&
+        vr_panic(p->bytes, code, next.pc, VM_AARCH64, thumb))
+      next.kind = VR_PANIC;
+    if (next.pc) package_sha256((const unsigned char *)p, sizeof(*p) + p->size + SIGNATURE, (unsigned char *)next.hash);
+  }
+  vr_last = next;
+  vr_publish(vr_page, &vr_last);
+}
 #if VM_AARCH64
 volatile unsigned last_fault[6];
 // Whether this build mapped the process manager's status page at PM_STATUS_VIEW.
@@ -1671,9 +1734,14 @@ static void procmgr_setup(struct task *t, struct task *pm) {
   map_shared(status, t, OPEN_PM_STATUS, seL4_CanRead);
   // Not on Fogona: its supervisor's USB controller pages are at 0x0e000000
   // (fogona_supervisor.h FG_VA_DWC3_C000) and its catalog at 0x09700000.
-#if VM_AARCH64 && !defined(VIOLET_FOGONA)
-  map_shared(status, &bootstrap, PM_STATUS_VIEW, seL4_CanRead);
+#ifndef VIOLET_FOGONA
+  // The trusted supervisor writes only the reserved tail. The process manager
+  // uses the first ST_WORDS. Open keeps a read-only mapping of this page.
+  map_shared(status, &bootstrap, PM_STATUS_VIEW, seL4_AllRights);
+  vr_connect((volatile unsigned *)PM_STATUS_VIEW + VR_PM_WORD);
+#if VM_AARCH64
   pm_status_view = true;
+#endif
 #endif
 }
 #ifdef VIOLET_FOGONA
@@ -2234,6 +2302,34 @@ static void storage_dma(void) {
 #ifdef VIOLET_MOTO
 #include "loadmeter.h"
 #endif
+#ifdef VIOLET_MOTO
+static int ellis_random(unsigned words[4]);
+// The MediaTek generator, through the secure monitor: 16 bytes a call.
+static void seed_gather(void) {
+  unsigned words[HWSEED_RAW / 4] = {0};
+  unsigned n = 0;
+  // A call that repeats the last one's words is no random source.
+  while (n < HWSEED_RAW / 4 && ellis_random(words + n) && (!n || memcmp(words + n, words + n - 4, 16))) n += 4;
+  hwseed_add(&hwseed, (const unsigned char *)words, 4 * n);
+  violet_wipe(words, sizeof words);
+}
+#elif !defined(VIOLET_FOGONA)
+#include "../../targets/qemu/virtio_rng.h"
+extern unsigned ticks_per_ms;
+static unsigned seed_ticks(void) { return (unsigned)vm_counter(); }
+// virtio-rng, before Radio has it: `devices` are mapped here until wire()
+// gives them out, each at 0x0c000000 + its row.
+static void seed_gather(void) {
+  volatile unsigned *rng = 0, *dma = 0;
+  for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
+    if (devices[i].pa == VIRTIO_RNG_PA) rng = (void *)(uintptr_t)(0x0c000000 + i * PAGE);
+    if (devices[i].pa == VIRTIO_RNG_DMA_PA) dma = (void *)(uintptr_t)(0x0c000000 + i * PAGE);
+  }
+  unsigned char raw[32];
+  if (rng && dma && virtio_rng_read(rng, dma, raw, seed_ticks, ticks_per_ms * 1000)) hwseed_add(&hwseed, raw, sizeof raw);
+  violet_wipe(raw, sizeof raw);
+}
+#endif
 static void wire(void) {
   build_group();
 #ifdef CONFIG_KERNEL_MCS
@@ -2263,6 +2359,7 @@ static void wire(void) {
     if (bits == 16) check(seL4_ARM_Page_Unmap(devices[i].frame));
 #endif
   }
+  seed_gather();
 #if VM_AARCH64
   device_attrs = seL4_ARM_PageCacheable;
 #endif
@@ -2300,6 +2397,7 @@ static void wire(void) {
 #endif
 #else
   report = handset_report;
+  seed_gather();
   factory_usb = procs[USB_DIAG].package;
   check(!factory_usb);
   // 0x43c00000-0x43e00000: the installed catalog the loader read from its
@@ -2402,6 +2500,16 @@ static void wire(void) {
       }
     }
   }
+  if (procs[STORAGE].task.pd) {
+    seL4_CPtr seed_frame = create(ram, seL4_ARM_SmallPageObject);
+    seed_page(seed_frame, STORAGE);
+    map_shared(seed_frame, &procs[STORAGE].task, STORAGE_SEED, seL4_AllRights);
+  }
+  if (procs[OPEN_RT].task.pd) {
+    seL4_CPtr seed_frame = create(ram, seL4_ARM_SmallPageObject);
+    seed_page(seed_frame, OPEN_RT);
+    map_shared(seed_frame, &procs[OPEN_RT].task, OPEN_SEED, seL4_AllRights);
+  }
   if (procs[BT].package && procs[OPEN_RT].package) {
     // Only the Open Runtime calls the Bluetooth service, and the service
     // calls only Display (the pairing prompt). It runs while the Open
@@ -2428,6 +2536,12 @@ static void wire(void) {
       }
     }
   }
+  bt_seed = 0;
+  if (procs[BT].task.pd) {
+    bt_seed = create(ram, seL4_ARM_SmallPageObject);
+    seed_page(bt_seed, BT);
+    map_shared(bt_seed, &procs[BT].task, BT_SEED, seL4_AllRights);
+  }
   if (procs[STORAGE].task.pd) {
     unsigned frame = create(ram, seL4_ARM_SmallPageObject);
     map_shared(frame, &procs[STORAGE].task, STORAGE_READY, seL4_AllRights);
@@ -2445,6 +2559,17 @@ static void wire(void) {
     map_shared(frame, &procs[STORAGE].task, STORAGE_BT_KEY, seL4_AllRights);
     if (procs[BT].task.pd) map_shared(frame, &procs[BT].task, BT_SEAL_KEY, seL4_CanRead);
   }
+#ifdef VIOLET_FOGONA
+  // The Moto G Play: the root key the Sentinel seals under is this phone's
+  // own, on the disk, so Storage writes it here once /data is open
+  // (storage.rs publish_sentinel_key). The Sentinel only reads it, where
+  // QEMU maps it the device root key's page. Nobody else's.
+  if (procs[STORAGE].task.pd) {
+    unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(frame, &procs[STORAGE].task, STORAGE_SENTINEL_KEY, seL4_AllRights);
+    if (procs[SENTINEL].task.pd) map_shared(frame, &procs[SENTINEL].task, SENTINEL_ROOT_KEY, seL4_CanRead);
+  }
+#endif
 #endif
   if (procs[FILES].package && procs[OPEN_RT].package) {
     // Only the Open Runtime calls the file bridge, and the bridge calls only
@@ -2568,8 +2693,12 @@ static void wire(void) {
     map_shared(state_frame, &procs[FINGERPRINT].task, FP_STATE_VA, seL4_AllRights);
     if (procs[OPEN_RT].task.pd)
       map_shared(state_frame, &procs[OPEN_RT].task, OPEN_FP_STATE_VA, seL4_CanRead);
-    if (procs[DISPLAY].task.pd)
+    unsigned order_frame = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(order_frame, &procs[FINGERPRINT].task, FP_ORDER_VA, seL4_CanRead);
+    if (procs[DISPLAY].task.pd) {
       map_shared(state_frame, &procs[DISPLAY].task, DISPLAY_FP_STATE_VA, seL4_CanRead);
+      map_shared(order_frame, &procs[DISPLAY].task, DISPLAY_FP_ORDER_VA, seL4_AllRights);
+    }
 #ifdef VIOLET_FOGONA
     fogona_fp_attach(state_frame, cmd_frame);
 #endif
@@ -2583,7 +2712,8 @@ static void wire(void) {
     }
   }
   // Display is the compositor and the trusted UI (system/compositor): it
-  // samples Touch itself (it routes every touch before the Open Runtime sees
+  // stretches the passcode with Argon2id over memory of its own
+  // (display_kdf_memory), samples Touch itself (it routes every touch before the Open Runtime sees
   // one), checks the passcode with Storage's key block through a page only
   // the two share (Storage at 0x0d320000, Display at 0x09810000), and cleans
   // its cached scanout (its own VSpace, on AArch32). It runs when called, on
@@ -2601,6 +2731,14 @@ static void wire(void) {
       map_shared(window, &procs[STORAGE].task, 0x0d320000, seL4_AllRights);
       map_shared(window, d, 0x09810000, seL4_AllRights);
     }
+#if VM_AARCH64
+    // (in numbers, as tools/cap_verify reads them: DISPLAY_KDF_VA, 16 MiB in 2 MiB pages)
+    _Static_assert(DISPLAY_KDF_VA == 0x10000000 && DISPLAY_KDF_BYTES == 0x01000000 && DISPLAY_KDF_BITS == 21, "as below");
+    for (unsigned off = 0; off < 0x01000000; off += 0x00200000) {
+      seL4_CPtr kdf_frame = create(ram, seL4_ARM_LargePageObject);
+      map_shared(kdf_frame, d, 0x10000000 + off, seL4_AllRights);
+    }
+#endif
     check(seL4_TCB_SetPriority(d->thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
     seL4_CPtr note = create(ram, seL4_NotificationObject);
     if (!seL4_TCB_BindNotification(d->thread, note)) display_note = note;
@@ -3051,6 +3189,7 @@ static void dismantle(void) {
   loadmeter_stop();
 #endif
   display_note = 0;
+  vr_page = 0;
 #if VM_AARCH64
   pm_status_view = false; // its page goes with the revoke below
 #endif
@@ -3143,6 +3282,7 @@ static bool bt_warm_restart(void) {
   if (!procs[BT].task.thread ||
       !open_warm_allowed(&bt_warm, ticks64(), (unsigned long long)OPEN_WARM_QUIET_MS * ticks_per_ms))
     return false;
+  if (bt_seed) seed_page(bt_seed, BT);
   seL4_UserContext regs = {.pc = BASE, .sp = stack_top(BT), .VM_ARG0 = BT};
   return !seL4_TCB_WriteRegisters(procs[BT].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
 }
@@ -3810,6 +3950,7 @@ void root_main(seL4_BootInfo *bi) {
     for (;;) {
       // A whole word: the kernel stores one there (64 bits on AArch64).
       seL4_Word badge = 0;
+      bool timed_out = false;
 #ifdef VIOLET_TEST_ISOLATION
       seL4_MessageInfo_t msg = IPC_RECV(life, &badge, root_reply);
 #else
@@ -3858,9 +3999,10 @@ void root_main(seL4_BootInfo *bi) {
         }
 #endif
         unsigned id = stalled(limit);
-        if (id)
+        if (id) {
+          timed_out = true;
           badge = 16 + id;
-        else {
+        } else {
           if (ticks() - healthy_since > limit) {
             faults = 0;
             // A healthy period ends the catalog's trial and keeps its floors.
@@ -3901,14 +4043,16 @@ void root_main(seL4_BootInfo *bi) {
         }
       }
 #endif
+      if (badge >= 16 && badge < 16 + TOTAL)
+        vr_fault((unsigned)badge - 16, timed_out, msg);
       // An Open Runtime fault stops open apps only: record it and suspend. A
       // just-installed catalog still rolls back, as for any other component.
       if (badge == 16 + OPEN_RT && source != 1) {
         // The first fault's label and words are kept: the runtime's own stop
         // after a fault it cannot contain (label 0) would hide them.
-        if (!open_fault[0] || seL4_MessageInfo_get_label(msg)) {
-          open_fault[1] = seL4_MessageInfo_get_label(msg);
-          for (unsigned i = 0; i < 4; i++) open_fault[2 + i] = seL4_GetMR(i);
+        if (timed_out || !open_fault[0] || seL4_MessageInfo_get_label(msg)) {
+          open_fault[1] = timed_out ? 0 : seL4_MessageInfo_get_label(msg);
+          for (unsigned i = 0; i < 4; i++) open_fault[2 + i] = !timed_out && i < seL4_MessageInfo_get_length(msg) ? seL4_GetMR(i) : 0;
         }
         open_fault[0] = 0x544c4146; // "FALT"
 #ifdef VIOLET_MOTO
@@ -3916,6 +4060,9 @@ void root_main(seL4_BootInfo *bi) {
 #endif
         if (open_warm_restart()) continue; // contained: the runtime closes one app and goes on
         check(seL4_TCB_Suspend(procs[OPEN_RT].task.thread));
+#ifdef VIOLET_FOGONA
+        if (vr_last.id == OPEN_RT) fg_note_fault(vr_last.kind);
+#endif
 #ifndef VIOLET_TEST_ISOLATION
         open_stopped = true;
 #endif
@@ -3926,12 +4073,13 @@ void root_main(seL4_BootInfo *bi) {
         // The last fault: who, the fault's label and its first message words
         // (on AArch64 a VM fault is pc, address, prefetch, status).
         last_fault[0] = (unsigned)badge - 16;
-        last_fault[1] = seL4_MessageInfo_get_label(msg);
-        for (unsigned i = 0; i < 4; i++) last_fault[2 + i] = (unsigned)seL4_GetMR(i);
+        last_fault[1] = timed_out ? 0 : seL4_MessageInfo_get_label(msg);
+        for (unsigned i = 0; i < 4; i++) last_fault[2 + i] = !timed_out && i < seL4_MessageInfo_get_length(msg) ? (unsigned)seL4_GetMR(i) : 0;
         // A process manager panic: in place of the handler's pc and stack,
         // the return addresses it found on its stack, two to a word
         // ((address - 0x100000) / 4, low half first; README "Faults").
-        if (badge == 16 + PROCMGR && pm_status_view) {
+        if (!timed_out && badge == 16 + PROCMGR && pm_status_view &&
+            last_fault[1] == seL4_Fault_UserException && vr_last.id == PROCMGR && vr_last.kind == VR_PANIC) {
           volatile unsigned *pm = (void *)PM_STATUS_VIEW;
           if (pm[PM_PANIC] == PM_PANIC_MAGIC)
             for (unsigned i = 0; i < 4; i++) last_fault[2 + i] = pm[PM_PANIC + 1 + i];
@@ -3979,8 +4127,12 @@ void root_main(seL4_BootInfo *bi) {
           source=volume_bank?3:0;
         }
 #endif
-        if (++faults >= 5)
+        if (++faults >= 5) {
+#ifdef VIOLET_FOGONA
+          fg_note_fault(vr_last.kind);
+#endif
           stop();
+        }
         unsigned failed = badge - 16;
         report[4] = failed >= FIRST_WORKER && failed < USB_DIAG ? RUNTIME : failed;
 #ifdef VIOLET_QEMU
@@ -4058,7 +4210,7 @@ void root_main(seL4_BootInfo *bi) {
           unsigned words[9];
           for (unsigned i = 0; i < 9; ++i) words[i] = seL4_GetMR(4+i);
           if (key == 0x6a && val && n && n <= 32) {
-            memset(profile_key, 0, sizeof(profile_key));
+            violet_wipe(profile_key, sizeof(profile_key));
             memcpy(profile_name, words, n);
             profile_length = n;
             profile_transaction = val;

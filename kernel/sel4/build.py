@@ -10,6 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/"tools"))
+import violet_symbols as symbols
 import violet_toolchain as tc
 PORT = ROOT / "platform/sel4"
 BUILD = ROOT / "build/sel4"
@@ -52,6 +53,15 @@ def source(package, destination):
         with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
             subprocess.run(["tar", "xf", archive, "-C", tmp], check=True)
             (Path(tmp) / name).rename(destination)
+
+def fetch_moto_radio():
+    """Both Moto G Pure architectures compile these into Radio."""
+    supplicant = ("wpa_supplicant-2.11", "https://w1.fi/releases/wpa_supplicant-2.11.tar.gz",
+                  "912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a")
+    source(supplicant, BUILD/supplicant[0])
+    lwip = ("lwip-STABLE-2_2_1_RELEASE", "https://codeload.github.com/lwip-tcpip/lwip/tar.gz/refs/tags/STABLE-2_2_1_RELEASE",
+            "ce0b7461c0ad9602c376f0bf07c5eb7253b48c7bf66f011c6bf3e2a96731c539")
+    source(lwip, BUILD/lwip[0])
 
 def fetch_shared():
     """The pinned sources every target compiles against (dtc's libfdt, BearSSL),
@@ -116,12 +126,7 @@ def build_target(target,out):
     bear=BEARSSL
     source(bear,BUILD/bear[0])
     if target == "moto":
-        supplicant = ("wpa_supplicant-2.11", "https://w1.fi/releases/wpa_supplicant-2.11.tar.gz",
-                      "912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a")
-        source(supplicant, BUILD/supplicant[0])
-        lwip = ("lwip-STABLE-2_2_1_RELEASE", "https://codeload.github.com/lwip-tcpip/lwip/tar.gz/refs/tags/STABLE-2_2_1_RELEASE",
-                "ce0b7461c0ad9602c376f0bf07c5eb7253b48c7bf66f011c6bf3e2a96731c539")
-        source(lwip, BUILD/lwip[0])
+        fetch_moto_radio()
     board=PORT/"board"
     plat=src/"src/plat/ellis"
     plat.mkdir(exist_ok=True)
@@ -170,7 +175,7 @@ def build_target(target,out):
     delta.enforce_tree(src,BUILD/"downloads"/(KERNEL[0]+".tar.gz"),derived)
     kernel=out/"kernel"
     run(cmake or "cmake","-GNinja","-S",src,"-B",kernel,"-DCMAKE_TOOLCHAIN_FILE="+str(src/"llvm.cmake"),
-        "-DTRIPLE=arm-none-eabi","-DPYTHON3="+str(py),"-DKernelPlatform=ellis",
+        symbols.kernel_flags(src),"-DTRIPLE=arm-none-eabi","-DPYTHON3="+str(py),"-DKernelPlatform=ellis",
         "-DVioletQemuBoard="+("ON" if target=="qemu" else "OFF"),"-DKernelSel4Arch=aarch32","-DKernelIsMCS="+("ON" if os.environ.get("VIOLET_MCS")=="1" else "OFF"),"-DKernelPrinting=OFF",
         "-DKernelDebugBuild=OFF","-DKernelVerificationBuild=OFF","-DKernelArmExportVCNTUser=ON",
         # MCS (VIOLET_MCS=1): scheduling contexts give the app in front a budget

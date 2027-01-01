@@ -55,6 +55,68 @@ fn an_app_left_behind_home_runs_through_its_grace_then_freezes() {
     assert_eq!(w.state(home), State::Visible);
 }
 
+/// The screen off: the app in front left the screen then (power.rs
+/// `screen_off` stamps it), so it freezes like one behind Home, with its
+/// other processes, and runs again the moment the screen is on. Before, it
+/// ran all night with the screen off.
+#[test]
+fn the_app_in_front_freezes_while_the_screen_is_off() {
+    use crate::open::trusted_ui;
+    let mut w = World::boot(Image::new().app("ticker", "").app("jobs", "").app("music", "caps: audio-out\n"));
+    let jobs = w.open_app("jobs");
+    let child = w.fork(jobs);
+    w.advance_secs(120);
+    assert_eq!((w.state(jobs), w.state(child)), (State::Foreground, State::Visible), "the screen on: never");
+    let off = |w: &mut World, i: usize| {
+        trusted_ui::screen_off();
+        w.rt.apps[i].as_mut().unwrap().used_ns = crate::kernel::clock::now_ns();
+    };
+    off(&mut w, jobs);
+    w.advance_secs(4);
+    assert_eq!((w.state(jobs), w.state(child)), (State::Visible, State::Visible), "its grace, to save state");
+    w.advance_secs(8);
+    assert_eq!(w.state(jobs), State::Cached);
+    w.advance_secs(5);
+    assert_eq!((w.state(jobs), w.state(child)), (State::Frozen, State::Frozen));
+    w.advance_secs(3600);
+    assert_eq!((w.state(jobs), w.state(child)), (State::Frozen, State::Frozen));
+    assert_eq!(w.rt.foreground, Some(jobs), "still the app the screen comes back to");
+    trusted_ui::screen_on();
+    w.settle();
+    assert_eq!(w.state(jobs), State::Foreground, "at once");
+    w.advance_secs(1);
+    assert_eq!(w.state(child), State::Visible);
+
+    // Home in front, and an app with a reason to run (music playing), are not frozen by it.
+    w.front(None);
+    let home = w.rt.home.unwrap();
+    off(&mut w, home);
+    w.advance_secs(600);
+    assert_eq!(w.state(home), State::Visible);
+    trusted_ui::screen_on();
+    let music = w.open_app("music");
+    assert!(w.app(music).open("/dev/violet/audio", O_RDWR).is_ok());
+    off(&mut w, music);
+    w.advance_secs(600);
+    assert_eq!(w.state(music), State::Visible, "it plays on with the screen off");
+    trusted_ui::screen_on();
+    w.settle();
+    assert_eq!(w.state(music), State::Foreground);
+}
+
+/// With the screen off the loop looks after its timeouts on shared moments (waitset.rs `doze`):
+/// never early, at most 20 ms late, and what is due close together on one pass.
+#[test]
+fn a_dozing_loop_rounds_deadlines_up_to_shared_moments() {
+    use crate::open::waitset::doze;
+    const MS: u64 = 1_000_000;
+    for due in [1, 19 * MS, 20 * MS, 20 * MS + 1, 1_234_567_891] {
+        assert!(doze(due) >= due && doze(due) - due < 20 * MS);
+    }
+    assert_eq!((doze(41 * MS), doze(59 * MS), doze(60 * MS)), (60 * MS, 60 * MS, 60 * MS));
+    assert_eq!(doze(u64::MAX) / MS, u64::MAX / MS, "no deadline stays none");
+}
+
 #[test]
 fn the_child_of_the_app_in_front_is_never_frozen() {
     let mut w = phone();
@@ -263,4 +325,17 @@ fn committed_replacement_matches_only_exact_app_roots() {
         (3, "/apps/game2/main"), (4, "/apps/home"), (5, "/bin/game"), (6, "/apps/gam")];
     assert_eq!(crate::open::lifecycle::replaced_processes(true, "game", paths.into_iter()), [0,1,2]);
     assert!(crate::open::lifecycle::replaced_processes(false, "game", paths.into_iter()).is_empty());
+}
+
+#[test]
+fn configured_standalone_and_paired_agent_start_once_without_inspecting_auth() {
+    use crate::open::lifecycle::start_agent;
+    assert!(start_agent(true, false, true, false), "unpaired standalone trial starts behind Home");
+    assert!(start_agent(true, true, false, false), "existing paired startup remains");
+    assert!(start_agent(true, true, true, false), "combined configuration still needs one Agent");
+    assert!(!start_agent(false, false, true, false), "explicit startup suppression wins");
+    assert!(!start_agent(false, true, false, false), "paired recovery/resume also stays suppressed");
+    assert!(!start_agent(true, false, false, false), "no backend configuration does not start Agent");
+    assert!(!start_agent(true, false, true, true), "standalone restart does not create a duplicate");
+    assert!(!start_agent(true, true, false, true), "paired restart does not create a duplicate");
 }

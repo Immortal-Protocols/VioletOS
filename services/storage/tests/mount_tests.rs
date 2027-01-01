@@ -10,6 +10,10 @@ use crate::testdisk::*;
 use crate::vfsproto::*;
 use std::collections::BTreeMap;
 
+// The Moto G Play's move to a root key of its own.
+#[path = "root_tests.rs"]
+mod root_tests;
+
 /// QEMU's disk of 16 MiB: the volume goes after the installed apps.
 const QEMU: usize = 32768;
 /// A handset's claimed userdata, in the stand-in's numbering.
@@ -19,6 +23,8 @@ std::thread_local! {
     /// What the runtime's random bytes are made from: the same every boot
     /// unless a test changes it.
     static ENTROPY_SEED: std::cell::Cell<u8> = const { std::cell::Cell::new(3) };
+    /// Storage's seed from the hardware random source this boot, if any.
+    static HARDWARE: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
 }
 
 /// Storage's server is a 55 KB static. While it starts as zeros its package
@@ -51,6 +57,9 @@ impl Boot {
         }
         let mut m = Box::new(Mount::new());
         m.set_root(root);
+        if let Some(seed) = HARDWARE.with(|h| h.get()) {
+            m.stir = crate::crypt::Stir::new(seed);
+        }
         let mut why = String::from_utf8_lossy(m.open(&mut d)).into_owned();
         let mut b = Boot { m, d, win: vec![0; WINDOW], epoch: 0 };
         if why.is_empty() {
@@ -102,12 +111,11 @@ pub fn test_root() -> crate::crypt::RootKey {
     crate::crypt::RootKey::new(&core::array::from_fn(|i| 0x40 + i as u8))
 }
 fn record(dev: &TestDisk) -> Option<(Place, bool)> {
-    let image = dev.image();
-    let s: [u8; 512] = image[RECORD * 512..RECORD * 512 + 512].try_into().unwrap();
+    let s: [u8; 512] = dev.bytes(RECORD * 512..RECORD * 512 + 512).try_into().unwrap();
     mount::parse(&s)
 }
 fn region(dev: &TestDisk, p: Place) -> Vec<u8> {
-    dev.image()[p.first as usize * 512..(p.first + p.count) as usize * 512].to_vec()
+    dev.bytes(p.first as usize * 512..(p.first + p.count) as usize * 512)
 }
 fn old_lock(dev: &TestDisk) {
     let mut s = Store::new(dev);
@@ -150,7 +158,7 @@ fn the_first_boot_places_the_volume_moves_the_old_files_in_and_says_so() {
     assert_eq!(record(&dev), Some((qemu, true)));
     assert_eq!(b.read(".lock"), Ok(b"old passcode".to_vec()));
     // The volume is where extent.rs says and nowhere else: through the shipped adapter.
-    let header = &dev.image()[extent::QEMU_FIRST * 512..extent::QEMU_FIRST * 512 + 24];
+    let header = &dev.bytes(extent::QEMU_FIRST * 512..extent::QEMU_FIRST * 512 + 24);
     assert_eq!(header, b"VioletOS data volume v1\n");
     b.put(".lock", b"new passcode");
     drop(b);
@@ -357,7 +365,7 @@ fn a_passcode_set_through_storage_is_needed_counted_and_changed_without_rewritin
     let k = setpin(&mut b, None, Some(secret(1)));
     assert!(k.state == crate::vfsproto::OPEN && k.pin_set && k.alnum && k.iterations == 1000 && k.salt == [3; 16]);
     assert!(!b.win[REPLY + KEYINFO..].windows(32).any(|w| w == secret(1)), "the secret is not left in the window");
-    let data = |dev: &TestDisk| dev.image()[(QEMU - 4096 + 16) * 512..].to_vec();
+    let data = |dev: &TestDisk| dev.bytes((QEMU - 4096 + 16) * 512..QEMU * 512);
     // The next boot: locked; the wrong secret counted; the right one opens it.
     let (mut c, why) = Boot::new(&dev, None);
     assert_eq!(why, "");
@@ -422,7 +430,7 @@ fn usb_access_is_displays_to_change_and_only_over_an_open_volume() {
     let dev = TestDisk::new(QEMU);
     let (mut b, _) = Boot::new(&dev, None);
     let ask = |b: &mut Boot, data: &[u8], who: mount::Caller| -> Option<KeyInfo> {
-        let r = Req { op: USB_ACCESS, ..Req::default() };
+        let r = Req { op: SET_ACCESS, ..Req::default() };
         let n = encode(&mut b.win, &r, b"", b"", b"", data).unwrap();
         b.m.serve(&mut b.d, &mut b.win, n, 0, who).then(|| {
             let a = answer(&b.win);
@@ -437,13 +445,26 @@ fn usb_access_is_displays_to_change_and_only_over_an_open_volume() {
         assert_eq!(ask(&mut b, &[1], who), None, "{who:?}");
         assert_eq!(ask(&mut b, &[1u8; ENTROPY], who), None, "{who:?}");
     }
-    // Display, but nothing other than one byte of 0 or 1.
-    for bad in [&[][..], &[2], &[1, 0], &[1; 4]] {
+    // Display, but nothing other than one byte that names an approval.
+    for bad in [&[][..], &[6], &[8], &[255], &[1, 0], &[1; 4]] {
         assert_eq!(ask(&mut b, bad, mount::Caller::Display).unwrap().state, CLOSED);
     }
     assert_eq!(dev.image(), image, "nothing was written");
     let k = ask(&mut b, &[1], mount::Caller::Display).unwrap();
-    assert!(k.state == open && k.usb);
+    assert!(k.state == open && k.usb && !k.screen);
+    // Violet seeing the screen is another bit, on and off by itself.
+    for on in [1, 0] {
+        let k = ask(&mut b, &[GIVE_SCREEN | on], mount::Caller::Display).unwrap();
+        assert!(k.state == open && k.usb && k.screen == (on == 1));
+        assert_eq!(ask(&mut b, &[GIVE_SCREEN | 1], mount::Caller::Runtime), None);
+        assert_eq!(Boot::new(&dev, None).0.unlock(None).screen, on == 1);
+    }
+    // So is a finger opening the phone, which goes with the passcode (below).
+    let k = ask(&mut b, &[GIVE_FINGER | 1], mount::Caller::Display).unwrap();
+    assert!(k.state == open && k.usb && k.finger && !k.screen);
+    for who in [mount::Caller::Runtime, mount::Caller::Fingerprint] {
+        assert_eq!(ask(&mut b, &[GIVE_FINGER | 1], who), None, "{who:?}");
+    }
     // The next start says it again, once the volume is open.
     let (mut c, _) = Boot::new(&dev, None);
     assert!(c.unlock(None).usb);
@@ -545,6 +566,38 @@ fn preserving_a_plaintext_volume_refuses_unlock_without_changing_any_sector() {
 }
 
 #[test]
+fn a_hardware_seed_goes_into_new_keys_and_changes_none_that_are_there() {
+    // A handset's first boot, with the same bytes from the runtime each time:
+    // what it writes with this hardware seed.
+    let first = |hardware: Option<[u8; 32]>| {
+        HARDWARE.with(|h| h.set(hardware));
+        let dev = TestDisk::from_image(vec![0; (PART.first + PART.count) as usize * 512]);
+        let (mut b, why) = Boot::start(&dev, Some(PART), mount::Root::OnDisk);
+        assert_eq!(why, "");
+        b.put("kept", b"from the first boot");
+        dev
+    };
+    let root = |dev: &TestDisk| dev.bytes(mount::ROOT_SECTOR * 512..(mount::ROOT_SECTOR + 2) * 512);
+    let sent: Vec<u8> = (48..80u8).map(|i| i.wrapping_mul(29).wrapping_add(3)).collect();
+    let made_of = |dev: &TestDisk| root(dev).windows(32).any(|w| w == sent);
+    let (without, with, other) = (first(None), first(Some([1; 32])), first(Some([2; 32])));
+    assert!(made_of(&without), "with no hardware source, the runtime's bytes, as before");
+    assert!(!made_of(&with) && !made_of(&other));
+    assert_ne!(root(&with), root(&other));
+    // Later boots, with another seed or none: the same keys, nothing made again.
+    for dev in [&without, &with] {
+        let keys = root(dev);
+        for hardware in [Some([3; 32]), None] {
+            HARDWARE.with(|h| h.set(hardware));
+            let (mut b, why) = Boot::start(dev, Some(PART), mount::Root::OnDisk);
+            assert_eq!((why.as_str(), b.read("kept")), ("", Ok(b"from the first boot".to_vec())));
+            assert_eq!(root(dev), keys);
+        }
+    }
+    HARDWARE.with(|h| h.set(None));
+}
+
+#[test]
 fn an_earlier_plaintext_volume_is_made_again_from_any_cut_and_never_mounted() {
     let marker = b"OLD-PLAINTEXT-VOLUME-MARKER";
     let given = || mount::Root::Given(test_root());
@@ -636,7 +689,7 @@ fn a_volume_under_a_lost_root_key_is_made_again_from_any_cut() {
                     let (mut b, why) = Boot::start(&d, Some(PART), mount::Root::OnDisk);
                     assert_eq!(why, "", "cut at {cut} of {ops}");
                     assert_eq!(b.read("old"), Err(ENOENT), "cut at {cut}");
-                    assert!(d.image()[mount::ROOT_SECTOR * 512..].starts_with(b"VioletOS root key v1\n"), "cut at {cut}: a key kept");
+                    assert!(d.bytes(mount::ROOT_SECTOR * 512..(mount::ROOT_SECTOR + 1) * 512).starts_with(b"VioletOS root key v1\n"), "cut at {cut}: a key kept");
                     assert_eq!(record(&d), Some((PART, true)), "cut at {cut}");
                 }
             });
@@ -757,4 +810,99 @@ fn live_mount_credential_wire_checks_badges_and_reboot() {
     let saved=b.read("vaultproof.vlt").unwrap();
     assert_eq!(saved,sealed);
     assert_eq!(call(&mut b,VAULT_UNWRAP,epoch,Caller::Runtime,Some(&binding),&saved),Some(Ok(key.to_vec())));
+}
+
+/// The fingerprint templates are the Fingerprint service's alone: the Open Runtime can neither
+/// read them, take them away nor put an older copy back, by any request that names a path.
+#[test]
+fn the_fingerprint_templates_are_out_of_the_open_runtimes_reach() {
+    let dev = TestDisk::new(QEMU);
+    let (mut b, _) = Boot::new(&dev, None);
+    let ask = |b: &mut Boot, who, op, flags, path: &str, path2: &str, data: &[u8]| {
+        let mode = if op == READ { DATA_MAX as u32 } else { 0o600 };
+        let r = Req { op, flags, offset: 0, len: 0, mode, time: 9, epoch: b.epoch };
+        let n = encode(&mut b.win, &r, path.as_bytes(), path2.as_bytes(), b"", data).unwrap();
+        assert!(b.m.serve(&mut b.d, &mut b.win, n, 0, who), "op {op} {path}");
+        let a = answer(&b.win);
+        (a.status, b.win[REPLY..REPLY + a.len].to_vec())
+    };
+    let (finger, open) = (mount::Caller::Fingerprint, mount::Caller::Runtime);
+    assert_eq!(ask(&mut b, finger, PUT, FIRST | LAST, ".fp.db", "", b"two fingers").0, 0);
+    b.put("/old", b"three fingers");
+    for path in ["/.fp.db", ".fp.db", "/.fp.db.tmp"] {
+        for (op, flags) in [(STAT, 0), (READ, 0), (REMOVE, 0), (PUT, FIRST | LAST), (PUT, FIRST | LAST | FORCE), (WRITE, CREATE), (MKDIR, 0), (HOPEN, WANT_READ), (HOPEN, CREATE | TRUNC | WANT_WRITE)] {
+            assert_ne!(ask(&mut b, open, op, flags, path, "", b"").0, 0, "op {op} {path}");
+        }
+        assert_ne!(ask(&mut b, open, RENAME, 0, "/old", path, b"").0, 0);
+        assert_ne!(ask(&mut b, open, RENAME, 0, path, "/new", b"").0, 0);
+    }
+    assert_eq!(b.read("/old").unwrap(), b"three fingers");
+    // And the service still has them, whoever asked last.
+    assert_eq!(ask(&mut b, finger, READ, 0, ".fp.db", "", b""), (0, b"two fingers".to_vec()));
+    assert_eq!(ask(&mut b, open, READ, 0, "/.fp.db", "", b"").0, -2);
+}
+
+/// The system's own secrets (saved Wi-Fi, the Agent's identity, WireGuard)
+/// open whenever the volume does: after a restart nobody unlocked, behind the
+/// lock screen, and whatever the programs' bytes are now. Nothing else can be
+/// named that way, and neither class opens the other's wrapper.
+#[test]
+fn system_secrets_need_the_open_volume_and_nothing_else() {
+    use mount::credential::{Origin,binding::{Binding,SYSTEM},wire::*};
+    use mount::Caller;
+    fn call(b:&mut Boot,op:u32,epoch:u32,who:Caller,binding:&Binding,value:&[u8])->Option<Result<Vec<u8>,i32>> {
+        let n=encode_request(&mut b.win,epoch,op,binding,value).unwrap();
+        if !b.m.serve(&mut b.d,&mut b.win,n,0,who){return None;}
+        let a=answer(&b.win);
+        Some(if a.status!=0{Err(a.status)}else{Ok(b.win[REPLY..REPLY+a.len].to_vec())})
+    }
+    let dev=TestDisk::from_image(vec![0;QEMU*512]);
+    // The runtime's own unlock at boot: Display has confirmed nothing.
+    let boot=||{let (mut b,_)=Boot::new(&dev,None);
+        let n=encode_empty(&mut b.win,VAULT_LOCK).unwrap();
+        assert!(b.m.serve(&mut b.d,&mut b.win,n,0,Caller::Display));b};
+    let mut b=boot();
+    let key=[0x53;32];
+    let mut sealed=Vec::new();
+    for (owner,slot) in SYSTEM {
+        let binding=Binding::system(owner,slot).unwrap();
+        let wrapped=call(&mut b,VAULT_WRAP,0,Caller::Runtime,&binding,&key).unwrap().unwrap();
+        assert_eq!(call(&mut b,VAULT_UNWRAP,0,Caller::Runtime,&binding,&wrapped),Some(Ok(key.to_vec())));
+        for who in [Caller::Display,Caller::Fingerprint] {
+            assert_eq!(call(&mut b,VAULT_UNWRAP,0,who,&binding,&wrapped),None);
+        }
+        sealed.push((binding,wrapped));
+    }
+    let networks=&sealed[0];
+    assert_eq!(call(&mut b,VAULT_UNWRAP,0,Caller::Runtime,&sealed[1].0,&networks.1),Some(Err(-13)),"another secret's wrapper");
+    // The same names as an app's credential: still behind the unlock, and another key.
+    let epoch=b.epoch;
+    let app=Binding::from_runtime("settings",&[0x42;32],Origin::Image,"networks").unwrap();
+    assert_eq!(call(&mut b,VAULT_UNWRAP,epoch,Caller::Runtime,&app,&networks.1),Some(Err(-13)));
+    assert_eq!(b.unlock(None).state,crate::vfsproto::OPEN);
+    assert_eq!(call(&mut b,VAULT_UNWRAP,epoch,Caller::Runtime,&app,&networks.1),Some(Err(-13)));
+    let apps=call(&mut b,VAULT_WRAP,epoch,Caller::Runtime,&app,&key).unwrap().unwrap();
+    assert_eq!(call(&mut b,VAULT_UNWRAP,0,Caller::Runtime,&networks.0,&apps),Some(Err(-13)));
+    // Only the list, with no digest, no epoch, and nothing but wrap and unwrap.
+    assert!(Binding::system("notes","networks").is_err() && Binding::system("settings","identity").is_err());
+    assert!(Binding::from_runtime("settings",&[1;32],Origin::System,"networks").is_err());
+    assert!(Binding::from_runtime("settings",&[0;32],Origin::Image,"networks").is_err());
+    assert!(encode_request(&mut b.win,epoch,VAULT_WRAP,&networks.0,&key).is_err());
+    assert!(encode_request(&mut b.win,0,VAULT_WRAP,&app,&key).is_err());
+    assert!(encode_request(&mut b.win,0,VAULT_VALIDATE,&networks.0,&networks.1).is_err());
+    // A frame changed on its way: another name, or an app's origin without an epoch.
+    let n=encode_request(&mut b.win,0,VAULT_WRAP,&networks.0,&key).unwrap();
+    let frame=b.win[..n].to_vec();
+    let data=crate::vfsproto::HEAD;
+    for (at,byte) in [(data+DIGEST_END,b'x'),(data+1,Origin::Image as u8),(data+4,1)] {
+        let mut changed=frame.clone();changed[at]=byte;
+        assert!(decode(&changed,n).is_err() && !relay_allowed(&changed,n));
+    }
+    assert!(relay_allowed(&frame,n));
+    // After a restart, before anyone unlocks.
+    drop(b);
+    let mut b=boot();
+    for (binding,wrapped) in &sealed {
+        assert_eq!(call(&mut b,VAULT_UNWRAP,0,Caller::Runtime,binding,wrapped),Some(Ok(key.to_vec())));
+    }
 }

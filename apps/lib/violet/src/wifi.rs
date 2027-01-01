@@ -1,5 +1,6 @@
 //! Wi-Fi through the "wifi" commands in /dev/violet/sys (runtime/open/wifi.rs).
-//! Anyone may scan and read the state; only /apps/wifi may join or leave.
+//! Any app reads the state. Scanning and listing networks needs `location` in
+//! its manifest, the person's yes and the app in front; only Settings joins or leaves.
 #[cfg(feature = "net")]
 use std::num::NonZeroU32;
 
@@ -115,8 +116,6 @@ pub struct State {
     /// The joined network's profile ID, 0 for none.
     pub connected: u32,
     pub ssid: Vec<u8>,
-    /// Radio is hosting Phone Internet instead of joining a network.
-    pub hosting: bool,
     /// The last request and its outcome: ("join", false, reason).
     pub last: Option<(String, bool, u32)>,
     /// How the joined network was joined: its key management (8 for WPA3's
@@ -165,7 +164,6 @@ pub fn state() -> State {
         busy: Some(get("state")).filter(|s| !s.is_empty() && *s != "idle").map(String::from),
         connected: get("connected").parse().unwrap_or(0),
         ssid: unhex(get("ssid")).unwrap_or_default(),
-        hosting: get("hosting") == "1",
         last: match get("last") {
             "" | "-" => None,
             what => Some((what.to_string(), get("result") == "ok", get("reason").parse().unwrap_or(0))),

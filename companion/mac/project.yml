@@ -20,7 +20,10 @@ targets:
       - path: MacGames
         type: folder
         buildPhase: resources
-      - ../ios/App/Socks5Server.swift
+      - path: ../../store/index.pub
+        buildPhase: resources
+      - path: ../../store/verdict.pub
+        buildPhase: resources
       - path: ../../docs/missions.json
         buildPhase: resources
       - path: scripts/publishing_account.py
@@ -120,6 +123,7 @@ targets:
           CODE_SIGN_IDENTITY: "-"
           DEVELOPMENT_TEAM: ""
         Release:
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
           DEPLOYMENT_POSTPROCESSING: YES
           STRIP_INSTALLED_PRODUCT: YES
           COPY_PHASE_STRIP: YES

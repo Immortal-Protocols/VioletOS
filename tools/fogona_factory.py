@@ -14,7 +14,6 @@ import tempfile
 import json
 from pathlib import Path
 import subprocess
-import sys
 
 import fogona_recover as recover
 import fogona_repair as repair
@@ -219,6 +218,13 @@ def populate(serial, out, firmware, *, apply=False, approved=None, release_size=
 
 
 def release_image(path):
+    """Read an official .vota or its offline .vkit without loading model payloads."""
+    import agent_release
+    image, receipt, _ = agent_release.read_release(path, verifier=_release_vota)
+    return image, receipt
+
+
+def _release_vota(path):
     import ota_bundle
     import phone_image
     from ota_bundle import sign

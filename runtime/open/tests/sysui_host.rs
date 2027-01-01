@@ -8,9 +8,21 @@
 #![allow(dead_code)]
 extern crate alloc;
 
+#[allow(dead_code)]
+#[path = "../abi.rs"]
+mod abi;
 #[path = "../sysui.rs"]
 mod sysui;
 use sysui::*;
+
+/// sysui.rs `may`, asked with a command's first two words, as these tests name them.
+fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str> {
+    sysui::may(&Command { verb, arg, third: None, line: verb }, c).map(|_| ())
+}
+/// sysui.rs `direct_usb_blocked`, asked with a line. A line with no word is no command.
+fn direct_usb_blocked(line: &str, agent: bool) -> bool {
+    Command::parse(line).is_some_and(|cmd| sysui::direct_usb_blocked(&cmd, agent))
+}
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -29,6 +41,11 @@ struct Model {
     /// The disk fails: every answer is Closed.
     broken: bool,
     calls: u32,
+    /// Moves to Argon2id asked for, and what the next one answers instead
+    /// of moving (a write cut short: Unsure, after which either block may be in
+    /// effect; here the old one stays).
+    upgrades: u32,
+    upgrade_fails: Option<State>,
 }
 impl Model {
     fn info(&self, state: State) -> Info {
@@ -36,7 +53,7 @@ impl Model {
             Some((_, salt, n, a)) => (true, salt, n, a),
             None => (false, [0; 16], 0, false),
         };
-        Info { state, pin_set, alnum, failures: self.failures, iterations, wait: backoff_secs(self.failures), salt, usb: false }
+        Info { state, pin_set, alnum, failures: self.failures, iterations, wait: backoff_secs(self.failures), salt, ..Info::default() }
     }
     fn check(&mut self, secret: Option<&[u8; 32]>) -> Result<(), Info> {
         if self.broken {
@@ -66,11 +83,23 @@ impl Vault for Model {
         self.pin = new.map(|n| (n.secret, n.salt, n.iterations, n.alnum));
         self.info(State::Open)
     }
+    fn upgrade(&mut self, current: &[u8; 32], new: &NewSecret) -> Info {
+        self.upgrades += 1;
+        if let Err(i) = self.check(Some(current)) {
+            return i;
+        }
+        if let Some(state) = self.upgrade_fails.take() {
+            return self.info(state);
+        }
+        let Some((_, _, _, alnum)) = self.pin else { return Info { state: State::Closed, ..Info::default() } };
+        self.pin = Some((new.secret, new.salt, new.iterations, alnum));
+        self.info(State::Open)
+    }
 }
 
 fn drive(p: &mut Pass, now: u64, v: &mut Model) -> u8 {
     let mut acts = 0;
-    while p.busy() {
+    while p.working() {
         acts |= p.work(5000, now, v);
     }
     acts
@@ -479,14 +508,30 @@ fn battery_details_are_only_for_settings_while_visible() {
 }
 
 #[test]
+fn only_the_uncovered_top_edge_may_switch_radios() {
+    let edge = Caller { system: true, edge: true, ..Default::default() };
+    for arg in [None, Some("wifi"), Some("bluetooth")] {
+        assert!(may("radios", arg, &edge).is_ok());
+        for caller in [
+            Caller { edge: false, front: true, ..edge },
+            Caller { usb: true, ..edge },
+            Caller { locked: true, ..edge },
+            Caller { covered: true, ..edge },
+        ] {
+            assert!(may("radios", arg, &caller).is_err());
+        }
+    }
+}
+
+#[test]
 fn sys_command_table() {
     let app = Caller::default();
     let front = Caller { front: true, ..app };
     let system = Caller { system: true, ..app };
     let opener = Caller { system: true, opener: true, ..app };
     let usb = Caller { usb: true, ..app };
-    let settings = Caller { front: true, system: true, settings: true, ..app };
-    let home = Caller { front: true, system: true, opener: true, home: true, ..app };
+    let settings = Caller { front: true, system: true, settings: true, own: own("settings"), ..app };
+    let home = Caller { front: true, system: true, opener: true, home: true, own: own("home"), ..app };
     // Synthetic touches only from the developer's cable, never onto system UI.
     for c in [app, front, system, opener, settings, home] {
         assert!(may("bench", None, &c).is_err());
@@ -508,15 +553,23 @@ fn sys_command_table() {
 
     assert!(may("open", None, &app).is_err());
     assert!(may("launch", None, &app).is_err());
-    assert!(may("open", None, &front).is_ok());
-    assert!(may("open", None, &opener).is_ok());
-    assert!(may("open", None, &Caller { locked: true, ..home }).is_err());
-    // Power off: the app on screen, and not while locked.
-    assert!(may("power", Some("off"), &front).is_ok());
-    assert!(may("power", Some("off"), &app).is_err());
-    assert!(may("power", Some("off"), &Caller { locked: true, ..front }).is_err());
-    assert!(may("power", None, &app).is_ok(), "plain power (the state) is anyone's");
-    assert!(may("open", None, &Caller { covered: true, ..opener }).is_err());
+    // (the Sentinel keeps `open` and `launch` for `system`: `may` goes by its answer, and says what it said)
+    let held = |c: Caller| Caller { sys: true, ..c };
+    assert_eq!((may("open", None, &front), may("launch", None, &front)), (Err("error not allowed (needs system)\n"), Err("error not allowed (needs system)\n")));
+    assert!(may("open", None, &held(front)).is_ok() && may("launch", None, &held(front)).is_ok());
+    assert!(may("open", None, &held(opener)).is_ok());
+    assert!(may("open", None, &held(app)).is_err(), "behind the others, whatever it holds");
+    assert!(may("open", None, &Caller { locked: true, ..held(home) }).is_err());
+    // Power off: Home or Settings on screen (or the top edge), and not while locked.
+    let keys = Caller { power: true, ..front };
+    assert!(may("power", Some("off"), &keys).is_ok());
+    assert_eq!(may("power", Some("off"), &front), Err("error not allowed\n"), "an app in front that is none of them");
+    assert!(may("power", Some("off"), &app).is_err() && may("power", Some("off"), &Caller { front: false, ..keys }).is_err());
+    assert_eq!(may("power", Some("off"), &Caller { locked: true, ..keys }), Err("error locked\n"));
+    assert_eq!(may("power", Some("off"), &Caller { locked: true, ..front }), Err("error locked\n"), "locked is said first, as before");
+    assert!(may("power", Some("reboot"), &Caller { own: own("settings"), power: true, ..app }).is_ok() && may("power", Some("reboot"), &Caller { own: 1, ..app }).is_err());
+    assert!(may("power", None, &app).is_err() && may("power", None, &Caller { own: own("myviolet"), ..app }).is_ok(), "plain power (the state): the image's apps");
+    assert!(may("open", None, &Caller { covered: true, ..held(opener) }).is_err());
     // what an application of one's own looks like: for the page a person looks at, on an unlocked phone
     assert!(may("picture", None, &front).is_ok() && may("picture", None, &app).is_err() && may("picture", None, &system).is_err());
     assert!(may("picture", None, &Caller { locked: true, ..front }).is_err() && may("picture", None, &Caller { covered: true, ..front }).is_err());
@@ -537,7 +590,7 @@ fn sys_command_table() {
     assert!(may("set", Some("relay"), &front).is_err());
     assert!(may("set", Some("relay"), &usb).is_ok() && may("set", Some("stun"), &system).is_ok());
     // Whose an app is: the App Store's to say behind Home too, and nobody else's; from there it says nothing else.
-    let store = Caller { store: true, ..app };
+    let store = Caller { store: true, own: own("store"), ..app };
     assert!(may("set", Some("fp.mine.tides"), &store).is_ok());
     assert!(may("set", Some("fp.mine.tides"), &app).is_err());
     assert!(["fp.mineApps", "fp.look", "fp.unlock", "relay", "time.city"].iter().all(|k| may("set", Some(k), &store).is_err()));
@@ -558,10 +611,140 @@ fn sys_command_table() {
     assert!(may("notifications", None, &front).is_err());
     assert!(may("notifications", None, &home).is_ok());
     assert!(may("notifications", None, &Caller { locked: true, ..home }).is_err());
-    // Everything else is as before.
-    for verb in ["status", "get", "notify", "consent", "log", "frames", "wifi", "install"] {
+    for verb in ["status", "get", "notify", "consent", "log", "wifi", "memory", "wakelock", "get-prefix", "app-api"] {
         assert!(may(verb, None, &app).is_ok(), "{verb}");
     }
+}
+
+/// The words device.rs `system` answers, from its source: the arms of its outer match.
+fn answered() -> Vec<&'static str> {
+    let device = include_str!("../device.rs");
+    let body = device.split("    pub fn system(&mut self, i: usize, line: &str) -> String {").nth(1).unwrap();
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    let mut words = Vec::new();
+    for arm in body.lines().filter_map(|l| l.strip_prefix("            Some(")) {
+        let pattern = arm.split(" if ").next().unwrap().split("=>").next().unwrap();
+        words.extend(pattern.split('"').skip(1).step_by(2));
+    }
+    words.sort();
+    words.dedup();
+    words
+}
+
+/// What an app that came from the Store may give, all of it. A command added to device.rs is refused until it is given a rule, and
+/// whoever opens one to every app changes this list.
+#[test]
+fn a_command_without_a_rule_is_refused() {
+    let words = answered();
+    assert!(words.len() > 60 && words.contains(&"home") && words.contains(&"gesture"), "{words:?}");
+    let front = Caller { front: true, ..Default::default() };
+    let behind = Caller::default();
+    let plain = |c: &Caller| words.iter().copied().filter(|w| may(w, None, c).is_ok()).collect::<Vec<_>>();
+    assert_eq!(plain(&behind), [
+        "api", "app-api", "consent", "device", "get", "get-prefix", "haptic", "log", "memory", "multitouch", "notify", "passcode", "python-fault", "running",
+        "status", "time", "usb", "wakelock", "wifi",
+    ]);
+    let more: Vec<_> = plain(&front).into_iter().filter(|w| !plain(&behind).contains(w)).collect();
+    // (`install-app`, `location`, `mic`, `sound` and `volume` need a capability besides: decide.rs `sys_cap`. `open`, `launch` and
+    // `shield-link` need `system`, which no app from the Store holds, so `may` gives it none of them)
+    assert_eq!(more, ["apps", "home", "install-app", "location", "lock", "mic", "open-here", "picture", "set", "sound", "volume"]);
+    // Nobody at all gives a command that is in no table: not the cable, not Settings.
+    let everything = Caller { front: true, system: true, opener: true, settings: true, home: true, store: true, edge: true, usb: true, own: own("settings"), locked: false, covered: false, sys: true, power: true, bare: true, vpn: true, data: true };
+    for verb in ["camera", "sudo", "", "Set", "get ", "powers"] {
+        assert_eq!(may(verb, None, &everything), Err("error not allowed\n"), "{verb:?}");
+        assert_eq!(may(verb, None, &everything), Err(UNLISTED), "{verb:?}");
+    }
+    // Each command device.rs answers can be given by somebody, or it has no caller left.
+    let callers = [front, everything, Caller { own: own("settings"), front: true, system: true, settings: true, ..behind }, Caller { usb: true, ..behind }, Caller { edge: true, system: true, own: own("topedge"), ..behind }];
+    for w in &words {
+        assert!(callers.iter().any(|c| [None, Some("off")].iter().any(|a| may(w, *a, c).is_ok())), "{w} has no rule");
+    }
+}
+
+/// A command is the line's words, as `split_whitespace` gives them: the rules and device.rs read the same ones.
+#[test]
+fn a_command_is_the_words_of_its_line() {
+    for line in ["home", "  wifi   list ", "\tset\tagent.cmd\thome7:offer_try\n", "install-app x abc Some Title", "top take\r\n", "a b c d e"] {
+        let cmd = Command::parse(line).unwrap();
+        let mut w = line.split_whitespace();
+        assert_eq!((Some(cmd.verb), cmd.arg, cmd.third), (w.next(), w.next(), w.next()), "{line:?}");
+        assert_eq!(cmd.line, line);
+        assert_eq!(cmd.words().collect::<Vec<_>>(), line.split_whitespace().skip(1).collect::<Vec<_>>(), "{line:?}");
+    }
+    for line in ["", " ", "\t\n", "   \r\n"] {
+        assert!(Command::parse(line).is_none(), "{line:?}");
+    }
+    assert_eq!((UNLISTED, NO_WORD), ("error not allowed\n", "error unknown command\n"));
+    assert_eq!(core::mem::size_of::<Permit>(), 0);
+}
+
+#[test]
+fn the_networks_in_reach_are_for_the_app_a_person_looks_at() {
+    let front = Caller { front: true, ..Default::default() };
+    let settings = Caller { settings: true, system: true, own: own("settings"), ..Default::default() };
+    for arg in ["scan", "list"] {
+        assert!(may("wifi", Some(arg), &front).is_ok() && may("wifi", Some(arg), &settings).is_ok(), "{arg}");
+        for c in [Caller::default(), Caller { locked: true, ..front }, Caller { covered: true, ..front }] {
+            assert!(may("wifi", Some(arg), &c).is_err(), "{arg}");
+        }
+    }
+    assert!(may("wifi", Some("join"), &front).is_err() && may("wifi", Some("join"), &settings).is_ok());
+}
+
+#[test]
+fn the_public_commands_stay_open_to_every_app() {
+    let front = Caller { front: true, ..Default::default() };
+    assert_eq!(abi::SYS_COMMANDS.len(), 14);
+    for verb in abi::SYS_COMMANDS {
+        let arg = match *verb { "top" => Some("playing"), "set" => Some("time.city"), "get" => Some("fp.theme"), _ => None };
+        assert!(may(verb, arg, &front).is_ok(), "{verb}");
+    }
+}
+
+#[test]
+fn only_the_phones_own_apps_steer_it() {
+    let app = |name: &str| Caller { front: true, own: own(name), system: matches!(name, "home" | "settings" | "agent" | "topedge"), ..Default::default() };
+    let set = |key: &str, c: &Caller| may("set", Some(key), c).is_ok();
+    let installed = Caller { front: true, ..Default::default() };
+    let usb = Caller { usb: true, ..Default::default() };
+    for key in [
+        "agent.cmd", "agent.hold", "agent.voice", "agent.mode", "agent.ui", "agent.custom_os", "agent.anything", "fp.theme", "fp.rev", "fp.lang", "fp.agentAutoApps",
+        "fp.agentHold", "fp.names.notes", "fp.phoneName", "fp.mineApps", "fp.mine.tides", "fp.icon1", "fp.mapStyle", "fp.missionsGithub", "ui.settings", "ui.agent", "ui.store", "ui.update", "ui.new",
+    ] {
+        assert!(!set(key, &installed), "{key}");
+        assert!(may("get", Some(key), &installed).is_ok(), "{key} is read by any app");
+        assert!(set(key, &usb), "{key}");
+    }
+    // Its own preferences, and what every app shares, as before.
+    for key in ["chess.phone", "sound.meld", "time.city", "agents", "fpx", "uix"] {
+        assert!(set(key, &installed), "{key}");
+    }
+    // Each of the phone's apps what it has a control for (a grep for "set KEY" in apps/ finds them).
+    for (name, keys) in [
+        ("home", &["agent.cmd", "agent.hold", "fp.names.notes", "ui.settings", "ui.agent", "ui.store", "ui.update", "ui.whatsnew", "home.edit"][..]),
+        ("settings", &["agent.cmd", "agent.custom_os", "fp.theme", "fp.rev", "fp.agentAutoApps", "fp.forgot", "fp.preset1", "fp.langs", "ui.settings", "ui.agent", "ui.update"]),
+        ("agent", &["agent.voice", "agent.hold", "agent.mode", "agent.isle", "agent.line", "agent.ui", "agent.build", "agent.os_restart", "agent.custom_os", "ui.update", "ui.whatsnew", "ui.agent", "ui.settings"]),
+        ("topedge", &["agent.cmd", "agent.hold", "fp.controls", "fp.work", "fp.appearance", "fp.rev", "ui.settings", "ui.agent"]),
+        ("store", &["agent.cmd", "fp.mineApps", "fp.keyboard", "fp.rev", "ui.store", "home.restore"]),
+        ("myviolet", &["fp.names.notes", "fp.phoneName", "fp.mineHome", "fp.openSource", "fp.closedSource", "ui.settings", "ui.agent", "ui.store"]),
+        ("missions", &["fp.missionsGithub", "fp.missionsGithubOn"]),
+        ("pixels", &["fp.icon1", "fp.iconpic12", "fp.rev"]),
+        ("maps", &["fp.mapStyle", "fp.rev"]),
+        ("music", &["ui.settings", "fp.lang", "fp.rev", "sound.music"]),
+    ] {
+        for key in keys {
+            assert!(set(key, &app(name)), "{name} {key}");
+        }
+    }
+    // And no more than that.
+    for (name, key) in [
+        ("music", "fp.theme"), ("music", "agent.cmd"), ("notes", "ui.agent"), ("missions", "fp.names.notes"), ("maps", "fp.theme"), ("store", "agent.ui"),
+        ("home", "fp.agentAutoApps"), ("agent", "fp.agentAutoApps"), ("agent", "fp.theme"), ("topedge", "fp.agentAutoApps"), ("settings", "agent.ui"), ("home", "ui.new"),
+    ] {
+        assert!(!set(key, &app(name)), "{name} {key}");
+    }
+    // In front, except the four that work behind others too.
+    assert!(!set("ui.settings", &Caller { front: false, ..app("music") }) && set("agent.cmd", &Caller { front: false, ..app("topedge") }));
 }
 
 #[test]
@@ -733,7 +916,6 @@ fn band_look_resolves_studio_elfenbein_dark_and_classic_ground_policy() {
 
 #[test]
 fn agent_unpair_requires_unlocked_foreground_settings() {
-    use sysui::{Caller, may};
     let mut settings = Caller { settings: true, system: true, front: true, ..Default::default() };
     assert!(may("agent-unpair", None, &settings).is_ok());
     settings.front = false;
@@ -767,11 +949,54 @@ fn home_delete_requires_unlocked_foreground_home() {
     assert!(may("uninstall", Some("notes"), &Caller { system: true, ..Default::default() }).is_ok());
     // Undo is touched at the top edge, whatever is in front by then; not on a locked phone.
     let settings = Caller { settings: true, system: true, covered: true, ..Default::default() };
-    for (verb, arg, caller) in [("uninstall", "undo", Caller { front: false, covered: true, ..home }), ("uninstall", "undo", settings), ("install-app", ".undo", Caller::default())] {
+    for (verb, arg, caller) in [("uninstall", "undo", Caller { front: false, covered: true, ..home }), ("uninstall", "undo", settings), ("install-app", ".undo", Caller { own: own("myviolet"), ..Default::default() })] {
         assert!(may(verb, Some(arg), &caller).is_ok());
         assert!(may(verb, Some(arg), &Caller { locked: true, ..caller }).is_err());
     }
     assert!(may("install-app", Some(".remove"), &Caller::default()).is_err());
+    // The words with a dot: My Violet and the installers of the image, as device.rs `sys_remove_app` and `sys_install_app` ask.
+    // Anybody else is refused, and a locked phone is said first.
+    let front = Caller { front: true, ..Default::default() };
+    let mine = Caller { own: own("myviolet"), ..front };
+    let store = Caller { own: own("store"), store: true, ..front };
+    assert_eq!(may("install-app", Some(".undo"), &Caller::default()), Err("error not allowed\n"));
+    assert_eq!(may("install-app", Some(".undo"), &Caller { locked: true, ..Caller::default() }), Err("error locked\n"));
+    for word in [".remove", ".clear", ".undo"] {
+        assert_eq!(may("install-app", Some(word), &front), Err("error not allowed\n"), "{word}");
+        assert!(may("install-app", Some(word), &mine).is_ok() && may("install-app", Some(word), &store).is_ok(), "{word}");
+    }
+    assert!(may("install-app", Some(".bundle-chunk"), &store).is_ok());
+    assert_eq!(may("install-app", Some(".bundle-chunk"), &mine), Err("error not allowed\n"), "My Violet installs nothing");
+    assert!(may("install-app", Some("notes"), &front).is_ok(), "a name with no dot: the capability alone says");
+}
+
+/// What the arms asked after `may`, `may` asks: the App Store's commands are no commands to anyone else, `storage` is for who
+/// holds `system` or `phone-data`, and the tunnel is Settings' and the VPN service's. Each with the answer its arm gave.
+#[test]
+fn the_conditions_of_the_arms_are_asked_by_may() {
+    let image = Caller { own: 1, bare: true, ..Default::default() };
+    let store = Caller { own: own("store"), store: true, bare: true, ..Default::default() };
+    for verb in ["store-fit", "store-status", "store-artifacts", "store-verdicts"] {
+        assert!(may(verb, None, &store).is_ok(), "{verb}");
+        assert_eq!(may(verb, None, &image), Err(NO_WORD), "{verb}");
+        assert_eq!(may(verb, None, &Caller { bare: false, ..store }), Err(NO_WORD), "{verb}: a layer over the image's store");
+        assert_eq!(may(verb, None, &Caller::default()), Err("error not allowed\n"), "{verb}");
+    }
+    assert!(may("store-target", None, &store).is_ok() && may("store-target", None, &Caller { own: own("home"), ..Default::default() }).is_ok());
+    assert_eq!(may("store-target", None, &image), Err(NO_WORD));
+    assert_eq!(may("storage", None, &image), Err("error not allowed (needs phone-data)\n"));
+    assert_eq!(may("storage", Some("notes"), &image), Err("error not allowed (needs phone-data)\n"));
+    assert!(may("storage", None, &Caller { data: true, ..image }).is_ok() && may("storage", Some("notes"), &Caller { data: true, ..image }).is_ok());
+    let more = Command { verb: "storage", arg: Some("notes"), third: Some("more"), line: "storage notes more" };
+    assert_eq!(sysui::may(&more, &Caller { data: true, ..image }).map(|_| ()), Err(NO_WORD));
+    assert_eq!(may("storage", None, &Caller { data: true, ..Default::default() }), Err("error not allowed\n"));
+    let settings = Caller { own: own("settings"), settings: true, system: true, sys: true, ..Default::default() };
+    assert!(may("vpn", Some("status"), &settings).is_ok() && may("vpn", Some("status"), &Caller { sys: true, vpn: true, ..image }).is_ok());
+    assert_eq!(may("vpn", Some("status"), &Caller { sys: true, ..image }), Err("error not allowed\n"));
+    assert_eq!(may("vpn", Some("status"), &Caller { vpn: true, ..image }), Err("error not allowed (needs system)\n"));
+    assert_eq!(may("vpn", Some("status"), &Caller { sys: true, vpn: true, ..Default::default() }), Err("error not allowed\n"));
+    assert_eq!(may("shield-link", None, &Caller::default()), Err("error not allowed (needs system)\n"));
+    assert!(may("shield-link", None, &Caller { sys: true, ..Default::default() }).is_ok());
 }
 
 /// USB access: Settings on screen asks for the question or turns it off, nobody else, and not
@@ -816,56 +1041,24 @@ fn installs_over_the_cable_need_usb_access() {
     }
 }
 
-/// What an app's own page agrees to about the system, and how long the cable's last touch counts.
 #[test]
-fn the_cable_does_not_agree_to_an_install() {
-    use sysui::{needs_a_hand, CableTouches, CABLE_TOUCH_NS};
+fn raw_usb_commands_are_distinct_from_ui_taps() {
     // Settings and Home both install an official update from one tap, keep the system being
     // tried and go back to the one before. (The Agent's systems wait for Display's own question.)
     for line in ["update hand", "update manifest", "update ask", "update ask try", "update keep", "update back"] {
-        assert!(needs_a_hand(line, false) && !needs_a_hand(line, true), "{line}");
+        assert!(direct_usb_blocked(line, false) && !direct_usb_blocked(line, true), "{line}");
     }
     for line in ["meter allow", "meter revoke", "set agent.cmd home7:offer_accept", "set agent.cmd home7:offer_try"] {
-        assert!(needs_a_hand(line, false) && needs_a_hand(line, true), "{line}");
+        assert!(direct_usb_blocked(line, false) && direct_usb_blocked(line, true), "{line}");
     }
     // (back-apply only follows the person's yes to Display)
     for line in ["update info", "update answer", "update can-back", "update back-apply", "update", "set agent.cmd home7:talk", "set agent.cmd offer_accept", "set other x:offer_accept", "get agent.cmd", ""] {
-        assert!(!needs_a_hand(line, false), "{line}");
+        assert!(!direct_usb_blocked(line, false), "{line}");
     }
-    let mut t = CableTouches::default();
-    t.seen(0, 5);
-    assert!(!t.recent(5));
-    t.seen(2, 100);
-    t.seen(2, 100 + CABLE_TOUCH_NS / 2);
-    assert!(t.recent(100) && t.recent(99 + CABLE_TOUCH_NS) && !t.recent(100 + CABLE_TOUCH_NS));
-    assert_eq!([100, 99 + CABLE_TOUCH_NS, 100 + CABLE_TOUCH_NS].map(|now| t.wait(now)), [60, 1, 0]);
-    t.seen(0, 1000 + CABLE_TOUCH_NS); // another generation of the page
-    assert!(t.recent(1000 + CABLE_TOUCH_NS));
 }
 
 #[test]
-fn usb_tap_ordinary_app_offer_allowlist_and_agent_offer_authority() {
-    use sysui::{is_ordinary_app_offer, may, usb_tap_may_accept_app_offer, Caller};
-
-    for ok in ["app|ready|0|Timer", "app|building|40|Timer", "app|failed|0|Timer"] {
-        assert!(is_ordinary_app_offer(Some(ok)), "{ok}");
-    }
-    for no in [
-        "app|installing|20|Timer",
-        "os|ready|0|My~system",
-        "os_full|ready|0|My~system",
-        "os_overlay|ready|0|Blue~Home",
-        "mixed|ready|0|Combo",
-        "unknown|ready|0|Mystery",
-        "-",
-        "",
-        "app|ready|101|Timer",
-        "app|ready|0|-",
-    ] {
-        assert!(!is_ordinary_app_offer(Some(no)), "{no}");
-    }
-    assert!(!is_ordinary_app_offer(None));
-
+fn agent_offer_authority() {
     let home_front = Caller { front: true, system: true, opener: true, home: true, ..Caller::default() };
     let settings_front = Caller { front: true, system: true, settings: true, ..Caller::default() };
     let agent = Caller { system: true, opener: true, ..Caller::default() };
@@ -878,30 +1071,364 @@ fn usb_tap_ordinary_app_offer_allowlist_and_agent_offer_authority() {
         assert_eq!(may("set", Some("agent.offer"), &other), Err("error not allowed\n"));
     }
 
-    // Ordinary app offer accept from Home in front with USB access ON is allowed immediately.
-    assert!(usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &home_front, true, Some("app|ready|0|Timer")));
-    // USB access OFF, direct USB caller, non-Home, background, locked, or covered: all denied.
-    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &home_front, false, Some("app|ready|0|Timer")));
-    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { usb: true, ..home_front }, true, Some("app|ready|0|Timer")));
-    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &settings_front, true, Some("app|ready|0|Timer")));
-    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &third_party, true, Some("app|ready|0|Timer")));
-    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { front: false, ..home_front }, true, Some("app|ready|0|Timer")));
-    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { locked: true, ..home_front }, true, Some("app|ready|0|Timer")));
-    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { covered: true, ..home_front }, true, Some("app|ready|0|Timer")));
-    // Non-ordinary offers, offer_try, OS updates, meter, and malformed tokens: all denied.
-    for (line, offer) in [
-        ("set agent.cmd home1:offer_try", Some("app|ready|0|Timer")),
-        ("set agent.cmd :offer_accept", Some("app|ready|0|Timer")),
-        ("set agent.cmd home1:offer_accept extra", Some("app|ready|0|Timer")),
-        ("update manifest", Some("app|ready|0|Timer")),
-        ("update keep", Some("app|ready|0|Timer")),
-        ("update back", Some("app|ready|0|Timer")),
-        ("meter allow", Some("app|ready|0|Timer")),
-        ("set agent.cmd home1:offer_accept", Some("os|ready|0|My~system")),
-        ("set agent.cmd home1:offer_accept", Some("mixed|ready|0|Combo")),
-        ("set agent.cmd home1:offer_accept", Some("unknown|ready|0|Mystery")),
-        ("set agent.cmd home1:offer_accept", None),
+
+}
+
+#[test]
+fn only_visible_unlocked_settings_can_read_the_runtime_incident() {
+    let c = Caller { settings: true, system: true, front: true, ..Default::default() };
+    for (incident, code) in [
+        (Incident::for_signal(11), "V1-A11"), (Incident::for_signal(4), "V1-A04"),
+        (Incident::for_signal(6), "V1-A06"), (Incident::for_signal(7), "V1-A00"),
+        (Incident::RuntimeRecovered, "V1-R01"), (Incident::OutOfMemory, "V1-M01"),
     ] {
-        assert!(!usb_tap_may_accept_app_offer(line, &home_front, true, offer), "{line} / {offer:?}");
+        assert_eq!(incident.visible_code(&c), Some(code));
+        for denied in [
+            Caller { settings: false, ..c }, Caller { front: false, ..c },
+            Caller { covered: true, ..c }, Caller { locked: true, ..c },
+            Caller { usb: true, ..c },
+        ] {
+            assert_eq!(incident.visible_code(&denied), None);
+        }
     }
+}
+
+#[test]
+fn only_an_explicit_on_phone_action_can_inspect_or_clear_details() {
+    let owner = Caller { settings: true, system: true, front: true, ..Default::default() };
+    for arg in ["details", "clear"] {
+        assert!(may("incident", Some(arg), &owner).is_ok());
+        assert!(direct_usb_blocked(&format!("incident {arg}"), false));
+        for denied in [
+            Caller { settings: false, ..owner }, Caller { locked: true, ..owner },
+            Caller { front: false, ..owner }, Caller { covered: true, ..owner },
+            Caller { usb: true, ..owner },
+        ] {
+            assert!(may("incident", Some(arg), &denied).is_err());
+        }
+    }
+    assert!(may("python-fault", Some("42"), &Caller { usb: true, ..owner }).is_err());
+}
+
+#[test]
+fn only_main_text_pcs_are_relocated_and_interpreter_hints_are_scoped() {
+    use incident::Program;
+    for base in [0, 0x3310_0000, 0x7234_5600_0000] {
+        let text = Some((base, 0x10000, 4096));
+        let mut program = Program::identify(text, true, false, Some([1; 32]));
+        assert_eq!(program.linked_pc(base + 0x10ffc), Some(0x10ffc));
+        for outside in [0, base + 0xffff, base + 0x11000, u64::MAX] {
+            assert!(program.linked_pc(outside).is_none());
+        }
+        assert!(!program.traceback("42"));
+        assert!(Program::identify(text, true, false, None).linked_pc(base + 0x10000).is_none());
+        let mut script = Program::identify(text, false, true, Some([2; 32]));
+        assert_eq!(script.linked_pc(base + 0x10000), None);
+        for invalid in ["", "0", "12 SECRET", "-1", "1000001", "é", "2\n3"] {
+            assert!(!script.traceback(invalid));
+        }
+        assert!(script.traceback("123") && matches!(script, Program::Python { line: 123, digest } if digest == [2; 32]));
+    }
+}
+
+#[test]
+fn one_bounded_record_no_identifiers_on_disk_or_flood_of_writes() {
+    use incident::{Book, Location};
+    let here = Some(Location { digest: [0xbe; 32], value: 0xdeadc0de });
+    let mut book = Book::default();
+    assert_eq!(book.save_due(0), None);
+    book.note(Incident::BadAccess, here);
+    book.note(Incident::BadAccess, here);
+    assert_eq!(book.count, 2);
+    let saved = book.save_due(1).unwrap();
+    assert_eq!(&saved, &[b'V', 1, 1, 2, 0]);
+    book.note(Incident::BadAccess, Some(Location { digest: [0xcf; 32], value: 0xdeadc0de }));
+    assert_eq!(book.count, 1);
+    book.note(Incident::Python, here);
+    assert_eq!(book.save_due(200), None);
+    assert!(book.save_due(60_000_000_001).is_some());
+    let mut later = Book::default();
+    for bad in [&[][..], &[b'V', 1, 255, 2, 0], &[b'V', 1, 1, 0, 0], &[b'V', 2, 1, 1, 0], &[b'V', 1, 1, 1, 0, 1]] {
+        later.restore(bad);
+        assert_eq!(later.last, None);
+    }
+    later.restore(&saved);
+    assert_eq!(later.last, Some(Incident::BadAccess));
+    assert!(later.previous && later.location.is_none() && later.count == 2);
+    later.note(Incident::BadAccess, None);
+    assert!(!later.previous && later.count == 1);
+    later.restore(&saved);
+    assert_eq!(later.count, 1);
+    later.count = u16::MAX;
+    later.note(Incident::BadAccess, None);
+    assert_eq!(later.count, u16::MAX);
+}
+
+#[test]
+fn only_a_confirmed_boot_probe_is_consumed() {
+    let mut page = [0x1111_1111; 13];
+    page[..5].copy_from_slice(&[6, 0x31524956, 3, 29, 0x100084]);
+    let mut book = incident::Book::default();
+    book.acknowledge_probe(4, 29, |i| page[i]);
+    book.restore(&[b'V', 1, 2, 2, 0]);
+    book.supervisor(|i| page[i]);
+    assert_eq!(book.last, Some(Incident::IllegalInstruction));
+    assert!(book.previous && book.count == 2 && book.location.is_none());
+    for (before, id, kind) in [(4, 28, 3), (2, 29, 3), (4, 29, 2)] {
+        page[2] = kind;
+        let mut other = incident::Book::default();
+        other.acknowledge_probe(before, id, |i| page[i]);
+        other.supervisor(|i| page[i]);
+        assert_eq!(other.service, Some(29));
+    }
+    assert_eq!(incident::instruction_pc(0x100100, false), 0x100100);
+    assert_eq!(incident::instruction_pc(0x100100, true), 0x100102);
+    assert!(incident::instruction_pc(u32::MAX, true) > u64::from(u32::MAX));
+}
+
+#[test]
+fn service_evidence_is_typed_stable_and_consumed_once() {
+    let owner = Caller { settings: true, front: true, ..Default::default() };
+    let mut book = incident::Book::default();
+    let mut page = [0x1111_1111; 13];
+    page[..5].copy_from_slice(&[2, 0x31524956, 3, 24, 0x100084]);
+    let mut reads = 0;
+    book.supervisor(|i| {
+        if i == 0 {
+            reads += 1;
+            return reads * 2; // writer replaced the record during the copy
+        }
+        page[i]
+    });
+    assert!(book.last.is_none());
+    book.supervisor(|i| page[i]);
+    assert_eq!(book.last.unwrap().visible_code(&owner), Some("V1-S03"));
+    assert_eq!(book.service, Some(24));
+    assert_eq!(book.location, Some(incident::Location { digest: [0x11; 32], value: 0x100084 }));
+    book.supervisor(|i| page[i]);
+    assert_eq!(book.count, 1);
+    book.clear();
+    book.supervisor(|i| page[i]);
+    assert!(book.last.is_none());
+    for (serial, kind, id, code) in [(4, 2, 3, "V1-S02"), (6, 1, 3, "V1-S01"), (8, 4, 0, "V1-B01")] {
+        page[0] = serial;
+        page[2] = kind;
+        page[3] = id;
+        if kind == 1 {
+            page[4] = 0x700000; // not a service PC
+        }
+        book.supervisor(|i| page[i]);
+        assert_eq!(book.last.unwrap().visible_code(&owner), Some(code));
+        assert!(book.location.is_none());
+    }
+    assert!(book.previous);
+}
+
+#[test]
+fn night_light_controls() {
+    let settings = Caller { settings: true, system: true, front: true, ..Caller::default() };
+    let edge = Caller { edge: true, system: true, ..Caller::default() };
+    for key in ["fp.nightPause", "fp.nightAdaptive", "fp.nightWhen", "fp.nightHours", "fp.nightWarm", "fp.nightLight"] {
+        let allowed = |c| may("set", Some(key), &c).is_ok();
+        assert!(allowed(settings));
+        assert_eq!(allowed(edge), matches!(key, "fp.nightLight" | "fp.nightWarm"));
+        assert!(!allowed(Caller { locked: true, ..settings }));
+        assert!(!allowed(Caller { covered: true, ..settings }));
+        assert!(!allowed(Caller { front: false, ..settings }));
+        assert!(!allowed(Caller { front: true, ..Caller::default() }));
+    }
+}
+
+#[test]
+fn phone_voice_settings_belong_to_system_controls_and_cancellation_survives_covering() {
+    for owner in ["/apps/home", "/apps/agent", "/apps/topedge"] {
+        assert_eq!(phone_voice_setting_allowed(owner,"agent.voice","ptt",false),owner == "/apps/agent");
+        assert_eq!(phone_voice_setting_allowed(owner,"agent.voice","phone-live",false),owner == "/apps/agent");
+        assert!(phone_voice_setting_allowed(owner,"agent.hold","home-1:down",false));
+        assert!(!phone_voice_setting_allowed(owner,"agent.hold","home-1:down",true));
+        assert!(phone_voice_setting_allowed(owner,"agent.hold","home-1:cancel",true));
+        assert!(phone_voice_setting_allowed(owner,"agent.hold","home-1:send",true));
+    }
+    for owner in ["/apps/game", "/apps/agent-copy", ""] {
+        assert!(!phone_voice_setting_allowed(owner,"agent.hold","game:down",false));
+        assert!(!phone_voice_setting_allowed(owner,"agent.voice","ptt",false));
+        assert!(phone_voice_setting_allowed(owner,"weather.city","Paris",false));
+    }
+    assert!(phone_voice_value_allowed("agent.hold","-",true));
+    assert!(!phone_voice_value_allowed("agent.hold",":down",false));
+    assert!(phone_voice_value_allowed("agent.voice","phone-live",false));
+    assert!(!phone_voice_value_allowed("agent.voice","whatever",false));
+}
+
+#[test]
+fn settings_requests_are_sent_by_settings_and_consumed_by_agent() {
+    let settings = Caller { settings: true, system: true, front: true, ..Default::default() };
+    let agent = Caller { system: true, opener: true, ..Default::default() };
+    let allowed = |c: &Caller| may("set", Some("agent.prefs"), c).is_ok();
+    assert!(allowed(&settings) && allowed(&agent));
+    assert!(!allowed(&Caller { locked: true, ..settings }));
+    assert!(!allowed(&Caller { front: false, ..settings }));
+    assert!(!allowed(&Caller { covered: true, ..settings }));
+    assert!(!allowed(&Caller { home: true, ..agent }));
+    assert!(!allowed(&Caller { edge: true, ..agent }));
+    assert!(!allowed(&Caller { front: true, ..Default::default() }));
+}
+
+// ---- Argon2id, and moving an earlier build's PBKDF2 passcode to it ----
+
+/// Argon2id over 1 MiB, one pass: quick here (the phone: kdf::BUILD_MIB, timed passes).
+const A2: u32 = 0x8000_0100 | 1;
+fn lent(p: &mut Pass, mib: usize) {
+    p.lend(Box::leak(vec![[0u64; argon2::BLOCK_WORDS]; mib * 1024].into_boxed_slice()));
+}
+fn argon(code: &[u8], salt: &[u8; 16]) -> [u8; 32] {
+    kdf::argon2id(code, salt, 1, 1, &mut vec![[0u64; argon2::BLOCK_WORDS]; 1024]).unwrap()
+}
+/// A phone an earlier build left: a PBKDF2 passcode, after a restart on this build.
+fn earlier_build(code: &[u8], alnum: bool) -> (Pass, Model) {
+    let v = Model { pin: Some((kdf::pbkdf2(code, &[5; 16], N), [5; 16], N, alnum)), ..Model::default() };
+    let mut p = reboot(&v, 0);
+    lent(&mut p, 1);
+    p.new_iterations = A2;
+    assert!(p.locked);
+    (p, v)
+}
+
+#[test]
+fn a_pbkdf2_passcode_moves_to_argon2id_at_its_next_unlock() {
+    let (mut p, mut v) = earlier_build(b"2468", false);
+    enter(&mut p, "2468", 0);
+    // The PBKDF2 check opens the phone first; the move follows, in the background.
+    let mut acts = 0;
+    while p.busy() {
+        acts |= p.work(5000, 0, &mut v);
+    }
+    assert!(acts & UNLOCKED != 0 && !p.locked && v.upgrades == 0);
+    assert!(p.working(), "the move runs after the unlock");
+    drive(&mut p, 0, &mut v);
+    assert_eq!(v.upgrades, 1);
+    assert_eq!(v.pin, Some((argon(b"2468", &[5; 16]), [5; 16], A2, false)), "the same passcode and salt, Argon2id's value");
+    assert_eq!(p.stored, Stored::Set { salt: [5; 16], iterations: A2, alnum: false });
+    // From now on the lock screen checks it with Argon2id, and moves nothing.
+    p.lock();
+    enter(&mut p, "1111", 0);
+    drive(&mut p, 0, &mut v);
+    assert_eq!(p.note, "WRONG PASSCODE");
+    enter(&mut p, "2468", 0);
+    assert!(drive(&mut p, 0, &mut v) & UNLOCKED != 0);
+    assert_eq!(v.upgrades, 1);
+    // And after a restart too.
+    let mut q = reboot(&v, 0);
+    lent(&mut q, 1);
+    q.new_iterations = A2;
+    enter(&mut q, "2468", 0);
+    assert!(drive(&mut q, 0, &mut v) & UNLOCKED != 0 && v.upgrades == 1);
+}
+
+#[test]
+fn a_keyboard_passcode_moves_and_stays_on_the_keyboard() {
+    let (mut p, mut v) = earlier_build(b"Violet-pass.2026", true);
+    assert!(p.keyboard);
+    enter(&mut p, "Violet-pass.2026", 0);
+    drive(&mut p, 0, &mut v);
+    assert_eq!(v.pin, Some((argon(b"Violet-pass.2026", &[5; 16]), [5; 16], A2, true)));
+    p.lock();
+    assert!(p.keyboard);
+}
+
+#[test]
+fn only_a_right_passcode_at_the_lock_screen_is_moved() {
+    let (mut p, mut v) = earlier_build(b"2468", false);
+    let before = v.pin;
+    enter(&mut p, "1357", 0);
+    drive(&mut p, 0, &mut v);
+    assert!(p.locked && v.upgrades == 0 && v.pin == before, "a wrong one moves nothing");
+    // A lock before the move is done drops it: the next unlock starts it again.
+    enter(&mut p, "2468", 0);
+    while p.busy() {
+        p.work(5000, 0, &mut v);
+    }
+    assert!(p.working() && !p.locked);
+    p.work(1, 0, &mut v);
+    p.lock();
+    assert!(!p.working() && v.upgrades == 0 && v.pin == before);
+    enter(&mut p, "2468", 0);
+    drive(&mut p, 0, &mut v);
+    assert_eq!(v.upgrades, 1);
+    assert_eq!(v.pin.unwrap().2, A2);
+    // The passcode asked for to allow something moves nothing.
+    // (unlocked first with no memory lent, so with no move)
+    let v0 = Model { pin: Some((kdf::pbkdf2(b"2468", &[5; 16], N), [5; 16], N, false)), ..Model::default() };
+    let (mut p, mut v) = (reboot(&v0, 0), v0);
+    p.new_iterations = A2;
+    enter(&mut p, "2468", 0);
+    assert!(drive(&mut p, 0, &mut v) & UNLOCKED != 0);
+    lent(&mut p, 1);
+    assert!(p.approve(trusted::What::Allowed));
+    enter(&mut p, "2468", 0);
+    assert!(drive(&mut p, 0, &mut v) & APPROVED != 0);
+    assert!(v.upgrades == 0 && v.pin.unwrap().2 == N);
+}
+
+#[test]
+fn a_move_cut_short_leaves_the_passcode_working() {
+    for fail in [State::Unsure, State::Closed] {
+        let (mut p, mut v) = earlier_build(b"2468", false);
+        v.upgrade_fails = Some(fail);
+        enter(&mut p, "2468", 0);
+        drive(&mut p, 0, &mut v);
+        assert!(!p.locked && v.upgrades == 1, "{fail:?}");
+        assert_eq!(v.pin.unwrap().2, N, "{fail:?}: the old block is in effect");
+        assert_eq!(p.stored, Stored::Set { salt: [5; 16], iterations: N, alnum: false }, "{fail:?}: and the lock screen knows it");
+        // The next unlock checks it with PBKDF2, as the key block says, and moves it.
+        p.lock();
+        enter(&mut p, "2468", 0);
+        assert!(drive(&mut p, 0, &mut v) & UNLOCKED != 0, "{fail:?}");
+        assert_eq!(v.pin.unwrap().2, A2, "{fail:?}");
+    }
+}
+
+#[test]
+fn a_new_passcode_is_argon2id_and_one_needing_more_memory_says_so() {
+    let (mut p, mut v) = open();
+    lent(&mut p, 1);
+    p.new_iterations = A2;
+    assert!(p.begin(Some([7; 16])));
+    enter(&mut p, "13579", 0);
+    enter(&mut p, "13579", 0);
+    assert_eq!(drive(&mut p, 0, &mut v) & CHANGED, CHANGED);
+    assert_eq!(v.pin, Some((argon(b"13579", &[7; 16]), [7; 16], A2, false)));
+    // The calibration: this build's memory or what was lent, passes within bounds.
+    let mut t = 0u64;
+    let cost = p.calibrate(&mut || {
+        t += 10_000_000;
+        t
+    });
+    // (each 128-block slice of the probe "takes" 10 ms: 80 ms a pass over 1 MiB, 12 to the second)
+    assert_eq!(cost.map(kdf::Cost::decode), Some(kdf::Cost::Argon2id { mib: 1, passes: 12 }));
+    // A slice the core spent elsewhere does not count: the fastest one does.
+    let mut calls = 0u64;
+    let mut t = 0u64;
+    let cost = p.calibrate(&mut || {
+        calls += 1;
+        t += if calls == 4 { 5_000_000_000 } else { 10_000_000 };
+        t
+    });
+    assert_eq!(cost.map(kdf::Cost::decode), Some(kdf::Cost::Argon2id { mib: 1, passes: 12 }));
+    assert_eq!(Pass::new().calibrate(&mut || 0), None, "no memory, no Argon2id");
+    // A passcode set with 2 MiB on a build that has 1: refused before anything is asked.
+    v.pin = Some(([9; 32], [7; 16], 0x8000_0200 | 1, false));
+    let mut q = reboot(&v, 0);
+    lent(&mut q, 1);
+    let calls = v.calls;
+    enter(&mut q, "13579", 0);
+    assert!(!q.busy() && q.note == "NEEDS THE 64-BIT SYSTEM" && v.calls == calls);
+    // No memory lent at all (a board without it): a new Argon2id passcode cannot be saved.
+    let (mut r, mut w) = open();
+    r.new_iterations = A2;
+    assert!(r.begin(Some([7; 16])));
+    enter(&mut r, "13579", 0);
+    enter(&mut r, "13579", 0);
+    drive(&mut r, 0, &mut w);
+    assert!(w.pin.is_none() && r.note == "CANNOT SAVE - TRY AGAIN");
 }

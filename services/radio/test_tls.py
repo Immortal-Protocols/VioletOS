@@ -7,7 +7,6 @@ BearSSL's source (build/sel4/bearssl-0.6, there after an image build) and a
 trust anchor made here in place of ISRG Root X1, then fetches the UUID page
 from a local server. Local only (`make test-radio-tls`), not in CI.
 """
-import os
 import shutil
 import socket
 import ssl
@@ -131,7 +130,7 @@ def client(d):
     (d / "harness.c").write_text(HARNESS)
     objects = d / "bearssl"
     objects.mkdir(exist_ok=True)
-    flags = ["cc", "-O1", "-w", "-I", BEARSSL / "inc", "-I", BEARSSL / "src"]
+    flags = ["cc", "-O1", "-w", "-I", BEARSSL / "inc", "-I", BEARSSL / "src", "-I", ROOT / "services/radio"]
 
     def compile(source):
         target = objects / (source.stem + ".o")

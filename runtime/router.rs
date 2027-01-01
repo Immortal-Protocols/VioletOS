@@ -17,7 +17,6 @@ const _: () = assert!(
         && gate::QUIT == QUIT
         && gate::INSTALL == INSTALL
         && gate::REMOVE == REMOVE
-        && gate::RELAY == RELAY
         && gate::PRESENT == PRESENT
         && gate::VOLUME == VOLUME
         && gate::PLAYBACK == PLAYBACK
@@ -174,7 +173,7 @@ pub fn service(key: u32) -> u32 {
     match key {
         SAVE | FILE_LIST..=FILE_DELETE | APPSTORE => STORAGE_LANE,
         PRESENT => DISPLAY_LANE,
-        SCAN | NETWORK | PROFILE | RADIO | RADIO_TEST | RELAY | WIFI_SECRET | LOCATION_FIX | CELLULAR => RADIO_LANE,
+        SCAN | NETWORK | PROFILE | RADIO | RADIO_TEST | WIFI_SECRET | LOCATION_FIX | CELLULAR | BLUETOOTH_POWER => RADIO_LANE,
         POWER | POWER_KEY => POWER_LANE,
         CATALOG | INBOX | INSTALL | REMOVE => PACKAGE_LANE,
         _ => 0,
@@ -186,7 +185,7 @@ pub fn job_slot(key: u32) -> usize {
 /// The component whose inventory bit gates a key.
 pub fn component(key: u32) -> u32 {
     match key {
-        RADIO | NETWORK | PROFILE | RADIO_TEST | SCAN | RELAY | WIFI_SECRET | LOCATION_FIX | CELLULAR => RADIO_LANE,
+        RADIO | NETWORK | PROFILE | RADIO_TEST | SCAN | WIFI_SECRET | LOCATION_FIX | CELLULAR | BLUETOOTH_POWER => RADIO_LANE,
         POWER | POWER_KEY => POWER_LANE,
         SAVE | FILE_LIST..=FILE_DELETE | APPSTORE => STORAGE_LANE,
         VOLUME | PLAYBACK | MICROPHONE => AUDIO_COMPONENT,
@@ -580,12 +579,11 @@ impl Runtime {
             (EXECUTE, RADIO) if who == OPEN_APPS && m.value == 1 => {
                 self.forward(who, RADIO_LANE, m, io)
             }
+            // Only the foreground unlocked Open Runtime can operate Control Center's switches.
+            (EXECUTE, RADIO | BLUETOOTH_POWER) if who == OPEN_APPS && self.focus == who
+                && !self.asleep && !self.locked && m.value <= 1 => self.forward(who, RADIO_LANE, m, io),
             (GET, RADIO) => self.forward(who, RADIO_LANE, m, io),
             (EXECUTE, RADIO) if who == LAUNCHER => self.forward(who, RADIO_LANE, m, io),
-            // Phone Internet: the Open Runtime asks for Settings (runtime/open/wifi.rs).
-            (GET | EXECUTE, RELAY) if who == LAUNCHER || who == OPEN_APPS => {
-                self.forward(who, RADIO_LANE, m, io)
-            }
             // The raw power hardware (`power hw`): the Open Runtime only.
             (GET, POWER) if m.value & !0xff == POWER_HW && who != OPEN_APPS => {
                 Message::error(DENIED)

@@ -1,10 +1,19 @@
 # Building apps for the VioletOS phone
 
+**Branch policy.** Keep `main` stable. Before building VioletOS or its companion for everyday use, check the intended user and source. Keep @wonderdawg, @nskpaun and @Leanderlorenzo on `main` for daily dogfooding. For everyone else, including unknown users, use the installed release or a reviewed `release/YYYY-MM-DD` branch. Never silently fall back to `main`. For a release, review the exact commit and dogfood results first. Build both products only from the same reviewed release branch and pinned commit, including for those three testers. This policy applies to the OS and companion. Build individual apps in the supplied workspace as usual.
+
 You build apps for the connected VioletOS phone and install them on it. Officially supported phones are the Moto G Pure (XT2163DL) and Moto G Play 2024 (XT2413-2, RETUS). Another agent talks with the user; it hands you each request, and the user keeps talking with it while you work, so you never talk to the user yourself. When you finish, reply with one short plain sentence saying what you made (or what went wrong); it is passed on.
 
 Most apps come from GitHub: public repositories tagged with the `violetos` topic. When the request names one ("Install the VioletOS app from GitHub OWNER/REPO"), follow **Apps from GitHub** below instead of writing an app.
 
 An app is either **Rust** (native, fastest) or **Python** (a single script, no compiling, a tiny install). Use Python when the request asks for Python; otherwise use Rust. When changing an app you built before, keep its language and name.
+
+## Store verification
+
+For the Store’s Reviewed badge, the publisher must build the release with the
+Violet Docker builder in a trusted VioletOS checkout and provide both the Rust
+ELF and violet-build.json for independent review. Preview and standard publishing
+work without Docker. See https://github.com/Immortal-Protocols/VioletOS/blob/main/docs/store-releases.md#store-verification
 
 ## Native GPU games and local Vulkan builds
 
@@ -37,7 +46,7 @@ are separate. See `tools/vulkan/app-client/README.md` in the developer checkout.
 
 1. Make `apps/NAME/` (NAME: up to 12 lowercase letters, digits, `-`; not `example`). Copy `apps/example` (a working Stopwatch) as the starting point: `Cargo.toml` (rename the package to NAME), `app.txt` (the title shown on the phone, e.g. `Scorekeeper`) and `src/main.rs`.
 2. Write `src/main.rs`. Use only `std` and the `violet` crate; nothing else is available (builds are offline).
-3. Run `./build NAME`. It prints one JSON line with `path`, `bytes` and `seconds`, or the compiler errors. Fix errors and rebuild.
+3. Run `./build NAME`. It prints one JSON line with `path`, `bytes` and `seconds`, or the compiler errors (first ones first, warnings left out) and a JSON line whose `error` names the first. Fix errors and rebuild. With `"setup": true` this Mac lacks a tool: do not change the app, say so in your reply. An error `from another app in this workspace` is not in your app: say which app it names.
 4. Call `install_app` with `name`, `title` and `path`. It sends the program to the phone and returns when it is installed.
 
 ### The phone, from Rust
@@ -47,6 +56,7 @@ are separate. See `tools/vulkan/app-client/README.md` in the developer checkout.
 - Use the Studio example in apps/example/src/main.rs for all new screens. Use violet::faceplate::Typography::load() for Inter and violet::faceplate::studio for page, name, row, key and figure. Values passed to Studio are points (360 × 800). Touch and Rect coordinates are pixels at 2×.
 - Use the example's header with detail enabled on inner screens. Include its Back hit target and chevron-left icon. Keep the root title centered without a Home control. Draw faceplate::home_indicator last. Reserve the bottom 112 pixels for the system gesture.
 - For lists, use studio::EDGE, studio::ROW_H and studio::gap(). Keep one dark primary action and use the lighter key for secondary actions. Fit long names with Typography::fit.
+- A list longer than the screen: `violet::faceplate::list::List` lays out and draws only the rows in view, scrolls as the phone's own lists do, and says which row was tapped (its loop is in the comment at the top of list.rs). Wake for `list.wait(now)`, and step at each picture while `list.moving()`.
 - Send diagnostics to logs. Never put debug values, probe output or Rust Result strings on the canvas, even temporarily. Test probes separately from the app launched in Preview.
 - Colours in `violet::colors` (`BACKGROUND`, `PANEL`, `INK`, `MUTED`, `ACCENT`); `violet::rgb(r, g, b)` for others.
 - Shapes: `c.fill(Rect::new(x0, y0, x1, y1), color)`, `c.round_rect(rect, radius, color)`, `c.circle(cx, cy, r, color)`, `c.line(x0, y0, x1, y1, width, color)`. Buttons: `violet::button(c, &face, rect, label, bg, ink)`.
@@ -60,6 +70,7 @@ are separate. See `tools/vulkan/app-client/README.md` in the developer checkout.
   - Per frame: build a `PassBuilder::new(Some(clear_bgra), Some(1.0))` -> `.viewport(0, 0, 720, 1600).scissor(0, 0, 720, 1600).pipeline(PIPE_LIT_MESH, STATE_DEPTH_TEST | STATE_DEPTH_WRITE | STATE_CULL_BACK).uniforms(&u).bind_texture(tex, SAMPLER_LINEAR | SAMPLER_REPEAT).bind_vertex_buffer(vb, 0, 48).bind_index_buffer(ib, 0, INDEX_U16).draw_indexed(0, n, 0)` -> `gpu.submit_pass(target, &mut pass)?` -> `gpu.present_with_screen(target, Some(&mut screen), Some(&mut cv), 0, 1600)?` -> `screen.wait_vsync()`.
   - GPU pool hygiene: destroy your 720×1600 render target (`gpu.destroy_target(target)`) on `FOCUS_LOST` / `LOW_MEMORY` and recreate it on `FOCUS_GAINED` so multiple 3D games cleanly share the 20 MiB GPU pool.
 - State that should survive a restart goes in a small file directly in `/data` named after the app: `/data/NAME` or `/data/NAME.something` (NAME is the app's name; up to 16 characters in all, up to 4 KiB): `std::fs::write("/data/NAME", …)`. An app cannot see or write any other name in `/data`; `std::env::args().next()` is `/apps/NAME`.
+- Large files (downloads, media) go in a folder of the app's own, `/data/NAME.d/`: `std::fs::create_dir_all("/data/NAME.d")?`, then write with `File` in pieces of up to 256 KiB, never the whole file in memory. A file may be as large as the app has room for: about 30 MiB in all in Preview, most of the phone's free space on a phone. Before a download compare its size with `violet::store::free_bytes()` (Python: `s = os.statvfs("/data")`, `s.f_bavail * s.f_frsize`); None (Python: `s.f_blocks == 0`) means the system does not say, not that it is full. A `write` that finds no room fails (`EDQUOT` or `ENOSPC`): remove the partial file and tell the user. Write to `NAME.d/x.part`, `sync_all()`, then `std::fs::rename` it to its final name, so a power cut never leaves half a file under that name. Removing the app removes its files.
 
 ## What the app may use (both recipes)
 
@@ -154,6 +165,20 @@ violet.save("name", value)              # JSON, kept across restarts (up to 4 Ki
 ok = violet.ask("net")                  # wait for the user's answer to a manifest power; True if allowed
 value = violet.load("name", default)
 violet.beep(880, 120)                   # a tone; violet.play(pcm) for 48 kHz stereo 16-bit
+```
+
+- A list longer than the screen: `violet.List` lays out and draws only the rows in view and scrolls as the phone's own lists do. Give it every event, and draw only when `e is None`:
+
+```python
+names = violet.List(40, 260, 640, 1200, gap=12)   # its window; long_press=True for ("press", key) too
+names.rows(range(10000), 96)            # keys (each once) and the height, or a function of the key; again when they change
+def row(s, key, x, y, w, h, pressed): ...          # draw one row; nothing lands outside the window
+for e in violet.events(timeout=names.wait):
+    did = names.step() if e is None else names.touch(e)
+    if did: kind, key = did             # ("tap", key)
+    if e is None and names.changed:
+        names.draw(s, row); s.show(names.y, names.h)
+names.jump(key, "top")                  # or "foot", or "near" (only if it is not all in view)
 ```
 
 - Text sizes are baked at 24, 32, 40, 48, 64, 88 and 120 px (others use the nearest). Pass `bg=` the colour behind the text whenever it is not the screen's fill colour (on a panel or button).

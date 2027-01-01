@@ -10,8 +10,6 @@ mod wlan_image;
 mod passive_scan;
 #[path = "radio_io.rs"]
 mod radio_io;
-#[path = "softap.rs"]
-mod softap;
 mod station;
 mod pmf;
 #[path = "wlan_axi.rs"]
@@ -57,8 +55,17 @@ impl join::Env for RadioEnv {
         unsafe { JOIN_TIME }.max(u64::from(wpa::unix_time()))
     }
     fn eap_slot(&mut self) -> &mut Option<eap::Eap> {
-        static mut EAP: Option<eap::Eap> = None;
-        unsafe { &mut *core::ptr::addr_of_mut!(EAP) }
+        // (as `= None` it is 4.5 KB of zeros and one byte that is not, all of it in the package)
+        static mut EAP: core::mem::MaybeUninit<Option<eap::Eap>> = core::mem::MaybeUninit::uninit();
+        static mut THERE: bool = false;
+        unsafe {
+            let slot = &mut *core::ptr::addr_of_mut!(EAP);
+            if !THERE {
+                slot.write(None);
+                THERE = true;
+            }
+            slot.assume_init_mut()
+        }
     }
     fn handshake(
         &mut self,
@@ -169,9 +176,6 @@ pub fn run() -> ! {
     let dev = core::ptr::addr_of_mut!(DEVICE);
     let mut connected = 0u32;
     let mut usb_job = Message::default();
-    // A pairing code from Home's Phone Internet page, kept until hosting starts or fails.
-    let mut relay_job: Option<[u8; RELAY_CODE_LEN]> = None;
-    let relay_failure = core::cell::Cell::new(0u32);
     let run_test = core::cell::Cell::new(0);
     // Only the antenna profile comes from boot. Read memory policy live.
     let profile = unsafe { (0x095ffff8 as *const u32).read_volatile() };
@@ -193,46 +197,17 @@ pub fn run() -> ! {
     // so the Open Runtime's auto-connector scans and joins afresh (wifi.rs).
     let gave_up = core::cell::Cell::new(false);
     let mut dispatch = |m: Message| {
+        if (m.op, m.key) == (EXECUTE, BLUETOOTH_POWER) {
+            // Bluetooth uses this board's shared powered domain. Serialize with
+            // Radio's own WMT traffic, at the same priority as the initial start.
+            if !active.get() || reconnecting.get() || m.value > 1 { return Message::error(OFFLINE); }
+            unsafe { crate::protocol::hold_cpu(1) };
+            let applied = bt::switch(m.value != 0);
+            unsafe { crate::protocol::hold_cpu(0) };
+            return if applied { Message::result(m.value) } else { Message::error(OFFLINE) };
+        }
         if (m.op, m.key) == (EXECUTE, WIFI_SECRET) {
             return join::secret(unsafe { &mut *core::ptr::addr_of_mut!(CREDENTIAL) }, &m);
-        }
-        if (m.op, m.key, m.value) == (EXECUTE, RELAY, 2) {
-            let mut bytes = [0u8; RELAY_CODE_LEN / 2];
-            if unsafe { wpa::radio_random(bytes.as_mut_ptr(), bytes.len()) } != 0 {
-                return Message::error(OFFLINE);
-            }
-            let mut code = [0u8; RELAY_CODE_LEN];
-            for (i, b) in bytes.iter().enumerate() {
-                code[2 * i] = b"0123456789ABCDEF"[(b >> 4) as usize];
-                code[2 * i + 1] = b"0123456789ABCDEF"[(b & 15) as usize];
-            }
-            let mut r = Message::result(1);
-            r.put_text(&code);
-            return r;
-        }
-        let relay_request = (m.op, m.key, m.value) == (EXECUTE, RELAY, 1);
-        if relay_request {
-            let text = m.text();
-            if !valid_relay_code(&text) {
-                return Message::error(INVALID);
-            }
-            if connected != 0 {
-                // Already hosting (or joined to a network): report the current state.
-                let mut r = Message::result(relay_state());
-                r.arg = relay_failure.get();
-                return r;
-            }
-            relay_job = Some(text[..RELAY_CODE_LEN].try_into().unwrap());
-            if m.arg == 0 {
-                relay_failure.set(0);
-                probed = false;
-                join_target = None;
-            }
-        }
-        if (m.op, m.key) == (GET, RELAY) && connected == 0 {
-            let mut r = Message::result(RELAY_OFF);
-            r.arg = relay_failure.get();
-            return r;
         }
         if (m.op, m.key, m.value, m.arg) == (EXECUTE, RADIO, 1, 0) {
             usb_job = Message::new(GET, 0x4060, 0).call(7);
@@ -250,24 +225,7 @@ pub fn run() -> ! {
             }
         }
         if connected != 0 {
-            // A USB join of an ordinary network while hosting the relay: stop hosting
-            // first (the next join request then joins it).
-            let relaying = unsafe { (*core::ptr::addr_of!(RELAY_AP)).is_some() };
-            let usb_ssid = &usb_job.data[..(usb_job.value as usize).min(32)];
-            let leave_relay = usb_job.arg != 0 && relaying && !usb_ssid.starts_with(b"VioletRelay");
-            if leave_relay {
-                record(65, 60);
-                usb_job = Message::default();
-            } else if usb_job.arg != 0 && relaying {
-                // Relay hosting: any join request re-runs the HTTPS test through the phone.
-                run_test.set(usb_job.arg);
-                unsafe {
-                    if let Some(r) = (*core::ptr::addr_of_mut!(RELAY_AP)).as_mut() {
-                        r.started = radio_io::now();
-                    }
-                }
-                usb_job = Message::default();
-            } else if usb_job.arg != 0 {
+            if usb_job.arg != 0 {
                 if scan.aps[..scan.ap_count].iter().any(|ap| {
                     ap.profile_id() == connected
                         && ap.ssid_len == usb_job.value as usize
@@ -279,22 +237,17 @@ pub fn run() -> ! {
                 }
                 usb_job = Message::default();
             }
-            let leave = leave_relay
-                || (m.op == EXECUTE && matches!(m.key, PROFILE | RADIO | RELAY) && m.value == 0)
+            let leave = (m.op == EXECUTE && matches!(m.key, PROFILE | RADIO) && m.value == 0)
                 || ((m.op, m.key) == (GET, PROFILE) && gave_up.replace(false));
             let alive = reconnecting.get() || unsafe { wpa::poll() };
-            let relaying = unsafe { (*core::ptr::addr_of!(RELAY_AP)).is_some() };
-            if !alive && !relaying && joined.get().is_some() {
+            if !alive && joined.get().is_some() {
                 // Leave it to the event loop's rejoin (radio::relink).
                 reconnecting.set(true);
             }
-            // Losing the iPhone's IP link is not an AP shutdown. relay_step
-            // resets the client state and keeps listening for it to rejoin.
-            if leave || (!alive && !relaying && joined.get().is_none()) {
+            if leave || (!alive && joined.get().is_none()) {
                 reconnecting.set(false);
                 joined.set(None);
                 unsafe { wpa::close() };
-                unsafe { RELAY_AP = None };
                 bt::power_off();
                 let _dev_off = unsafe { (*dev).shutdown() };
                 // Always power down the connectivity domain via 0x4054 even if graceful
@@ -330,18 +283,7 @@ pub fn run() -> ! {
                 (GET, NETWORK) | (GET, RADIO) | (EXECUTE, RADIO) => {
                     let mut r = Message::result(1);
                     r.arg = RADIO_DIAGNOSTIC;
-                    r.put_text(match relay_state() {
-                        RELAY_OFF if reconnecting.get() => b"WIFI RECONNECTING" as &[u8],
-                        RELAY_OFF => b"WIFI CONNECTED",
-                        RELAY_ONLINE => b"PHONE INTERNET ON",
-                        RELAY_JOINED => b"PHONE JOINED",
-                        _ => b"WAITING FOR PHONE",
-                    });
-                    r
-                }
-                (GET, RELAY) => {
-                    let mut r = Message::result(relay_state());
-                    r.arg = relay_failure.get();
+                    r.put_text(if reconnecting.get() { b"WIFI RECONNECTING" as &[u8] } else { b"WIFI CONNECTED" });
                     r
                 }
                 (EXECUTE, RADIO_TEST) => {
@@ -356,6 +298,14 @@ pub fn run() -> ! {
                 (GET, SCAN) => scan_entry(scan, m.value),
                 _ => Message::error(BUSY),
             };
+        }
+        if (m.op, m.key, m.value) == (EXECUTE, RADIO, 0) {
+            // With no active link a completed scan already powered down the chip.
+            // Drop its ready-to-join state too, so GET PROFILE reports Wi-Fi off.
+            if probe_status == 44 { return Message::error(OFFLINE); }
+            probed = false;
+            probe_status = 0;
+            return Message::result(0);
         }
         let joining = m.op == EXECUTE && m.key == PROFILE && m.value != 0;
         if joining && m.arg == 0 {
@@ -387,7 +337,7 @@ pub fn run() -> ! {
             probed = false;
             join_target = None;
         }
-        if firmware && !probed && ((m.op, m.key, m.value) == (EXECUTE, RADIO, 1) || joining || relay_request) {
+        if firmware && !probed && ((m.op, m.key, m.value) == (EXECUTE, RADIO, 1) || joining) {
             if m.arg == 0 {
                 requested = true;
                 memory_policy = memory_request(EXECUTE);
@@ -475,61 +425,6 @@ pub fn run() -> ! {
                 } else if usb_job.arg != 0 {
                     scan.preferred_ssid = usb_job.data;
                     scan.preferred_len = usb_job.value as usize;
-                }
-                let mut app_name = [0u8; 32];
-                let usb_name = &usb_job.data[..(usb_job.value as usize).min(32)];
-                // Home's pairing code wins over a USB join job; both host a relay network.
-                let pairing = relay_job.take().map(|code| {
-                    let n = relay_ssid(&code, &mut app_name);
-                    let mut password = [0u8; 16];
-                    password[..8].copy_from_slice(&code[4..]);
-                    (n, Some(code), password)
-                });
-                let relay = pairing.is_some()
-                    || (usb_job.arg != 0 && usb_name.starts_with(b"VioletRelay"));
-                if relay {
-                    let result = wmt_enable(files[2], profile, stage).and_then(|()| match pairing {
-                        Some((n, _, password)) => relay_start(axi, &app_name[..n], files[3], None, &password[..8]),
-                        None => {
-                            let pmk = wpa::profile_key(usb_name).ok_or(50u32)?;
-                            let mut password = [0u8; 16];
-                            for (i, b) in pmk[..8].iter().enumerate() {
-                                password[2 * i] = b"0123456789abcdef"[(b >> 4) as usize];
-                                password[2 * i + 1] = b"0123456789abcdef"[(b & 15) as usize];
-                            }
-                            relay_start(axi, usb_name, files[3], Some(pmk), &password)
-                        }
-                    });
-                    if pairing.is_some() {
-                        relay_failure.set(result.err().unwrap_or(0));
-                    }
-                    probe_status = result.err().unwrap_or(43);
-                    record(11, probe_status);
-                    record(12, axi.mgmt_frames);
-                    if probe_status == 43 {
-                        connected = 0x5245_4c59;
-                        active.set(true);
-                        run_test.set(usb_job.arg);
-                        usb_job = Message::default();
-                        record(3, 54);
-                        let mut r = Message::result(connected);
-                        r.arg = RADIO_RETAIN_POWER;
-                        return r;
-                    }
-                    unsafe { wpa::close() };
-                    bt::power_off();
-                    let stopped = axi.shutdown()
-                        && Message::new(EXECUTE, 0x4054, 0).call(7).value == 1;
-                    record(15, if stopped { 0 } else { 44 });
-                    if usb_job.arg != 0 {
-                        record(65, probe_status);
-                        usb_job = Message::default();
-                    }
-                    let mut reply = Message::error(OFFLINE);
-                    if !stopped {
-                        reply.arg = RADIO_RETAIN_POWER;
-                    }
-                    return reply;
                 }
                 let result = wmt_enable(files[2], profile, stage)
                     .and_then(|()| axi.scan(files[3], scan, stage))
@@ -814,28 +709,12 @@ pub fn run() -> ! {
     let relink_wait = |failures: u32| if failures < 3 { 500 } else { (2000u32 << (failures - 3).min(5)).min(60_000) };
     loop {
         let mut m = Message::default();
-        wpa::tick_clock();
-        // 1 on a joined network, 2 through the phone's relay once it reaches the internet.
-        let online = if !active.get() || reconnecting.get() {
-            0
-        } else if let Some(relay) = unsafe { (*core::ptr::addr_of!(RELAY_AP)).as_ref() } {
-            if relay.online { 2 } else { 0 }
-        } else {
-            1
-        };
+        // 1 on a joined network.
+        let online = if !active.get() || reconnecting.get() { 0 } else { 1 };
         unsafe { open_sockets_poll(SOCKETS, online) };
         if active.get() {
             bt::service();
-            let relaying = unsafe { (*core::ptr::addr_of!(RELAY_AP)).is_some() };
-            let leased = relaying && relay_step(dev);
-            if relaying && !leased && run_test.get() != 0 {
-                let started = unsafe { (*core::ptr::addr_of!(RELAY_AP)).as_ref().map_or(0, |r| r.started) };
-                if radio_io::expired(started, 150_000) {
-                    run_test.set(0);
-                    record(65, 59);
-                }
-            }
-            let job = if !relaying || leased { run_test.replace(0) } else { 0 };
+            let job = run_test.replace(0);
             if job != 0 {
                 let mut uuid = [0; 36];
                 let ok = unsafe { wpa::uuid(&mut uuid) };
@@ -853,7 +732,7 @@ pub fn run() -> ! {
                 // One attempt per pass, so requests are answered between them:
                 // the first three 500 ms apart, then 2 s, 4, 8... up to a minute
                 // (out of range), for as long as the network stays joined.
-                if !alive && !relaying {
+                if !alive {
                     if let Some(ap) = joined.get() {
                         reconnecting.set(true);
                         if relink_failures == 0 || radio_io::expired(relink_last, relink_wait(relink_failures)) {
@@ -920,122 +799,6 @@ unsafe fn relink(dev: *mut wlan_axi::Axi, ap: &passive_scan::AccessPoint) -> boo
     }
     // associate() drops the old link's key state, so the handshake starts clean.
     axi.associate(ap).is_ok() && (ap.open || wpa::authorize(axi, ap).is_ok()) && wpa::join_ip(dev)
-}
-
-/// Relay access point that stays up between requests while the phone comes and goes.
-struct Relay {
-    pmk: [u8; 32],
-    password: [u8; 16],
-    password_len: usize,
-    wpa2: bool,
-    net_up: bool,
-    /// The phone answered a time request through its relay, so internet works.
-    online: bool,
-    last_time_try: u32,
-    started: u32,
-}
-static mut RELAY_AP: Option<Relay> = None;
-
-/// Host `ssid` as an access point. Names starting with "VioletRelayOpen" are open
-/// networks; others use WPA2-PSK. The phone is served from Radio's event loop.
-/// `pmk` is the USB-provisioned key (WPA2 networks need it); `password` is what the
-/// phone's SOCKS relay expects.
-fn relay_start(
-    axi: &mut wlan_axi::Axi,
-    ssid: &[u8],
-    image: &[u8],
-    pmk: Option<[u8; 32]>,
-    password: &[u8],
-) -> Result<(), u32> {
-    let wpa2 = !ssid.starts_with(b"VioletRelayOpen");
-    if wpa2 && pmk.is_none() {
-        return Err(50);
-    }
-    axi.boot(image, stage)?;
-    stage(56);
-    axi.start_ap(ssid, 6, wpa2)?;
-    stage(58);
-    let mut stored = [0u8; 16];
-    let password_len = password.len().min(16);
-    stored[..password_len].copy_from_slice(&password[..password_len]);
-    unsafe {
-        RELAY_AP = Some(Relay {
-            pmk: pmk.unwrap_or([0; 32]),
-            password: stored,
-            password_len,
-            wpa2,
-            net_up: false,
-            online: false,
-            last_time_try: 0,
-            started: radio_io::now(),
-        })
-    };
-    Ok(())
-}
-
-/// RELAY_OFF when not hosting, otherwise how far the phone has got.
-fn relay_state() -> u32 {
-    match unsafe { (*core::ptr::addr_of!(RELAY_AP)).as_ref() } {
-        None => RELAY_OFF,
-        Some(r) if r.online => RELAY_ONLINE,
-        Some(r) if r.net_up && wpa::leased() => RELAY_JOINED,
-        Some(_) => RELAY_WAITING,
-    }
-}
-
-/// Service the access point once. Returns true when the phone holds a DHCP lease.
-fn relay_step(dev: *mut wlan_axi::Axi) -> bool {
-    let Some(relay) = (unsafe { (*core::ptr::addr_of_mut!(RELAY_AP)).as_mut() }) else { return false };
-    let axi = unsafe { &mut *dev };
-    let ready = axi.client_state == 2 && !axi.new_client && (!relay.wpa2 || wpa::authenticated());
-    if relay.net_up && !ready {
-        // The phone left or is associating again: drop IP state and wait for it.
-        unsafe { wpa::close_net() };
-        relay.net_up = false;
-        relay.online = false;
-        stage(58);
-    }
-    if !relay.net_up {
-        if !relay.wpa2 {
-            axi.new_client = false; // open network: association alone admits the phone
-        }
-        let mut frame = [0; 1518];
-        let mut key = [0; 1536];
-        for _ in 0..8 {
-            let Ok((_, eapol)) = axi.ap_poll(&mut frame, &mut key) else { break };
-            if relay.wpa2 && axi.client_state == 2 {
-                let _ = wpa::authenticator_step(axi, &relay.pmk, &key[..eapol]);
-            }
-            if eapol == 0 {
-                break;
-            }
-        }
-        record(12, axi.mgmt_frames | axi.rx_mgmt << 16);
-        record(13, wpa::handshake_report());
-        if !relay.wpa2 {
-            axi.new_client = false;
-        }
-        let ready = axi.client_state == 2 && !axi.new_client && (!relay.wpa2 || wpa::authenticated());
-        if ready {
-            stage(61);
-            relay.net_up = unsafe { wpa::host_ip(dev, &relay.password[..relay.password_len]) };
-        }
-        return false;
-    }
-    unsafe { wpa::poll() };
-    let leased = wpa::leased();
-    if leased {
-        stage(63);
-        // Ask the phone for the time (every 5 s until it answers). TLS needs it, and an
-        // answer proves the relay reaches the internet side of the phone.
-        if !relay.online && (relay.last_time_try == 0 || radio_io::expired(relay.last_time_try, 5000)) {
-            relay.last_time_try = radio_io::now() | 1;
-            relay.online = unsafe { wpa::phone_time() };
-        }
-    } else {
-        relay.online = false;
-    }
-    leased
 }
 
 fn scan_entry(scan: &passive_scan::Results, index: u32) -> Message {

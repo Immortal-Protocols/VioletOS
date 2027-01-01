@@ -5,6 +5,7 @@
 //! ("" nobody but a finger, "sun" from sunset to sunrise in the city the clock goes by, "HH:MM-HH:MM"). The hours only turn the switch
 //! at their two ends, so a finger always has the last word until the next one.
 //!
+//! `fp.nightPause` masks the result while the schedule runs. `fp.nightAdaptive` lets a dedicated sensor reduce warmth during those hours.
 //! Display does it (SCREEN_NIGHT): on the Moto G Play 2024 its display engine multiplies the three colours of every pixel on the way
 //! to the glass (DSPP_0's colour matrix, services/display/process.rs), at no cost. Where Display says that it cannot, the frames are
 //! multiplied here as the last thing done to them (scanout.rs `compose_top`).
@@ -68,7 +69,7 @@ fn acosf(x: f32) -> f32 {
 /// Sunset and sunrise there on the `day`-th day of the year (from 1), as minutes of the city's own day; `offset` its clock's minutes
 /// before UTC. None: the sun does not set, or does not rise. Good to about three minutes.
 pub fn sun(city: usize, day: u32, offset: i32) -> Option<(u32, u32)> {
-    let (.., north, east) = *super::tz::TOWNS.get(city)?;
+    let (north, east) = super::tz::place(city)?;
     let turn = 6.283_185_3 * (day as f32 - 81.0) / 365.0;
     let tilt = 23.45 * sinf(turn);
     // (how far the sun's noon is off the clock's)
@@ -113,6 +114,36 @@ const STEP_NS: u64 = 33_000_000;
 /// The hours are looked at so often.
 const LOOK_NS: u64 = 20_000_000_000;
 
+/// No current board supplies illuminance. Only a dedicated light sensor belongs here.
+pub fn ambient_lux() -> Option<f32> { None }
+
+/// Adapted from padresb's Night Light policy in VioletOS #420. Filter light
+/// independently of the screen fade. A missing sensor leaves the schedule alone.
+struct Ambient {
+    gain: f32,
+    last: Option<u64>,
+}
+
+impl Default for Ambient {
+    fn default() -> Self { Self { gain: 1.0, last: None } }
+}
+
+impl Ambient {
+    fn sample(&mut self, now: u64, lux: Option<f32>) {
+        let dt = self.last.map_or(1.0, |last| now.saturating_sub(last).min(2_000_000_000) as f32 / 1e9);
+        self.last = Some(now);
+        let target = match lux.filter(|v| (0.0..=200_000.0).contains(v)) {
+            Some(v) => 1.0 - 0.75 * ((v - 15.0) / 200.0).clamp(0.0, 1.0),
+            None => 1.0,
+        };
+        let change = target - self.gain;
+        if change.abs() >= 0.01 || target == 1.0 {
+            self.gain += change * dt / (20.0 + dt);
+            if 1.0 - self.gain < 0.0001 { self.gain = 1.0; }
+        }
+    }
+}
+
 /// Where the light is and where it goes.
 #[derive(Default)]
 pub struct Night {
@@ -131,9 +162,20 @@ pub struct Night {
     said: Option<Gains>,
     /// The display engine does it.
     pub hardware: bool,
+    paused: bool,
+    adaptive: bool,
+    ambient: Ambient,
 }
 
 impl Night {
+    /// Pause masks the output only. The existing clock keeps the desired
+    /// switch up to date, including across a midnight or a reboot.
+    pub fn configure(&mut self, on: bool, warm: u32, paused: bool, adaptive: bool, now: u64) {
+        self.paused = paused;
+        self.adaptive = adaptive;
+        self.set(on && !paused, warm, now);
+    }
+
     /// What is set. True when something of it changes on the screen.
     pub fn set(&mut self, on: bool, warm: u32, now: u64) {
         let warm = warm.min(100);
@@ -148,6 +190,7 @@ impl Night {
     }
     /// While a finger moves how warm it is: at once, and on.
     pub fn show(&mut self, warm: u32, now: u64) {
+        if self.paused { return; }
         (self.on, self.warm, self.next) = (true, warm.min(100), now);
         if self.there < 1.0 && !self.goes {
             (self.from, self.since) = (self.there, now);
@@ -189,7 +232,15 @@ impl Night {
             self.goes = t < 1.0;
             self.next = now + STEP_NS;
         }
-        let g = gains(self.warm, self.there);
+        if self.adaptive && self.on && self.inside == Some(true) {
+            // Use the existing display tick. No extra wakeup on a board without a sensor.
+            if self.ambient.last.is_none_or(|t| now.saturating_sub(t) >= 1_000_000_000) {
+                self.ambient.sample(now, ambient_lux());
+            }
+        } else {
+            self.ambient = Ambient::default();
+        }
+        let g = gains(self.warm, self.there * self.ambient.gain);
         (self.said != Some(g) && !(self.said.is_none() && g == DAY)).then(|| {
             self.said = Some(g);
             g
@@ -209,6 +260,44 @@ mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
+
+    #[test]
+    fn night_light_pause_schedule_resume_and_wake() {
+        let mut n = Night::default();
+        let hours = Some((1320, 420));
+        n.configure(true, 72, false, true, 0);
+        assert_eq!(n.hour(hours, 1370, Some(true), 0), None);
+        assert_eq!(n.step(1000 * MS), Some(gains(72, 1.0)));
+        n.configure(true, 72, true, true, 1100 * MS);
+        n.show(95, 1200 * MS);
+        assert_eq!(n.step(2200 * MS), Some(DAY));
+        assert_eq!(n.hour(hours, 430, Some(true), 2300 * MS), Some(false));
+        assert_eq!(n.hour(hours, 1330, Some(false), 2400 * MS), Some(true));
+        assert_eq!(n.step(3500 * MS), None);
+        n.configure(true, 72, false, true, 3600 * MS);
+        assert_eq!(n.step(4700 * MS), Some(gains(72, 1.0)));
+        n.again();
+        assert_eq!(n.step(4800 * MS), Some(gains(72, 1.0)));
+    }
+
+    #[test]
+    fn night_light_lux_is_bounded_smooth_and_optional() {
+        let mut a = Ambient::default();
+        for lux in [None, Some(f32::NAN), Some(-1.0), Some(300_000.0)] {
+            a.sample(0, lux);
+            assert_eq!(a.gain, 1.0);
+        }
+        a.sample(3600_000 * MS, Some(500.0));
+        assert!((0.93..1.0).contains(&a.gain));
+        for i in 1..=200 { a.sample((3600 + i) * 1000 * MS, Some(100.0)); }
+        let before = a.gain;
+        for i in 1..=30 {
+            a.sample((3800 + i) * 1000 * MS, Some(if i % 2 == 0 { 99.0 } else { 101.0 }));
+            assert!((before - a.gain).abs() < 0.01);
+        }
+        for i in 1..=200 { a.sample((3830 + i) * 1000 * MS, None); }
+        assert_eq!(a.gain, 1.0);
+    }
 
     #[test]
     fn white_gets_warmer_and_black_stays_black() {

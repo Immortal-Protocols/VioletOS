@@ -11,7 +11,6 @@
 use super::policy::{Cap, Decision};
 use super::sysui::{self, Mode};
 use super::Runtime;
-use crate::display::SLOT_DISPLAY;
 use crate::kernel::clock;
 use crate::protocol::*;
 use crate::storage::{writeback, Port};
@@ -19,7 +18,7 @@ use std::cell::RefCell;
 
 pub const LOCK_FILE: &str = "/data/.lock";
 /// The colours Display draws in (system/compositor/ui.rs).
-pub use crate::display::ui::{ACCENT, BAND_BG, BG, HOME_BAND_BG, INK, PANEL, SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
+pub use crate::display::ui::{ACCENT, BAND_BG, BG, HOME_BAND_BG, INK, PANEL, share_lamp, SCREEN_SHARE_PILL};
 
 pub struct State {
     pub consent: sysui::Consent,
@@ -50,9 +49,6 @@ pub struct State {
     pub answers: u32,
     pub system: sysui::SystemAsk,
     pub usb_asking: bool,
-    pub cable: sysui::CableTouches,
-    /// Word 56 of the install control page: the touches the USB worker took.
-    pub cable_sent: u32,
     /// For the diary: the time (seconds since 1970) when the phone started, once a network has said it, the charge, and
     /// whether a Mac is paired.
     pub wall: Option<i64>,
@@ -61,7 +57,7 @@ pub struct State {
 }
 thread_local!(static STATE: RefCell<State> = RefCell::new(fresh()));
 fn fresh() -> State {
-    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, screen_share: None, screen_prompt: None, screen_denied: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None, answers: 0, system: sysui::SystemAsk::default(), usb_asking: false, cable: sysui::CableTouches::default(), cable_sent: 0, wall: None, charge: None, paired: None }
+    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, screen_share: None, screen_prompt: None, screen_denied: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None, answers: 0, system: sysui::SystemAsk::default(), usb_asking: false, wall: None, charge: None, paired: None }
 }
 pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
@@ -73,7 +69,7 @@ pub fn reset() {
 
 /// trusted_ui.rs `call`: a call to Display; its state word is kept.
 pub fn call(m: Message) -> Message {
-    let r = m.call(SLOT_DISPLAY);
+    let r = super::services::call(super::services::Service::Display, m);
     with(|s| s.word = r.value);
     if m.key == SCREEN_SYNC && r.op == OK && r.arg & EV_PROMPT_GONE != 0 {
         let gone = u32::from_le_bytes(r.data[16..20].try_into().unwrap());
@@ -138,9 +134,17 @@ pub fn ask_system(by: &str, what: sysui::System) -> u32 {
     }
     r.op
 }
-/// trusted_ui.rs `usb_access`, `ask_usb` and `cable_touched`.
+/// trusted_ui.rs `usb_access`, `ask_usb`.
 pub fn usb_access() -> bool {
     with(|s| s.word & ST_USB != 0)
+}
+/// trusted_ui.rs `word`.
+pub fn word() -> u32 {
+    with(|s| s.word)
+}
+/// trusted_ui.rs `screen_allowed`.
+pub fn screen_allowed() -> bool {
+    with(|s| s.word & ST_SCREEN_ALLOWED != 0)
 }
 fn ask_usb() -> &'static str {
     if with(|s| s.consent.prompt.is_some()) {
@@ -155,15 +159,6 @@ fn ask_usb() -> &'static str {
         INVALID => "error no storage\n",
         _ => "error not now\n",
     }
-}
-fn cable_touched(now: u64) -> bool {
-    cable_wait(now) != 0
-}
-fn cable_wait(now: u64) -> u64 {
-    with(|s| {
-        s.cable.seen(s.cable_sent, now);
-        s.cable.wait(now)
-    })
 }
 pub fn system_ask<R>(f: impl FnOnce(&mut sysui::SystemAsk) -> R) -> R {
     with(|s| f(&mut s.system))
@@ -267,7 +262,6 @@ pub fn unlock(entropy: &mut super::entropy::Drbg) -> Option<sysui::Info> {
             match k.seal {
                 1 => crate::log!("/data: metadata checked against the integrity record"),
                 2 => crate::log!("/data: integrity record made (none was there)"),
-                3 => crate::log!("/data: integrity record made again: a build without integrity wrote /data since"),
                 _ => {}
             }
             Some(sysui::Info { pin_set: k.pin_set, ..Default::default() })
@@ -348,7 +342,8 @@ impl Runtime {
     /// trusted_ui.rs `caller`.
     pub fn caller(&self, i: usize) -> sysui::Caller {
         let path = self.apps[i].as_ref().map_or("", |a| a.path.as_str());
-        let image = self.apps[i].as_ref().is_some_and(|a| !a.new_hash) && !self.fs.from_layer(path);
+        // (a program over the image's with `new_hash` false is one that overlay.rs or hotswap.rs vouches for: `is_authentic_layer`)
+        let image = self.apps[i].as_ref().is_some_and(|a| !a.new_hash);
         let is = |p: &str| image && path == p;
         let (home, settings, agent) = (is(super::HOME_APP), is(super::SETTINGS_APP), is(super::INSTALLER));
         let edge = is("/apps/topedge");
@@ -362,8 +357,16 @@ impl Runtime {
             store: is("/apps/store"),
             edge,
             usb: with(|s| s.usb),
+            own: if image { path.strip_prefix("/apps/").map_or(0, sysui::own) } else { 0 },
             locked: locked(),
             covered,
+            // What the arms asked after `may` (power.rs `power_command`, device.rs `image_store`, `vpn_service`); the top
+            // edge here is the program at its path. `ui_may` fills in `sys` and `data`.
+            sys: false,
+            power: path == super::HOME_APP || path == super::SETTINGS_APP || path == "/apps/topedge",
+            bare: image && !self.fs.from_layer(path),
+            vpn: image && path == "/apps/wireguard" && self.apps[i].as_ref().is_some_and(|a| a.owner == "wireguard"),
+            data: false,
         }
     }
     pub fn request_screen_share(&mut self, fg: usize, one_shot: bool) -> &'static str {
@@ -391,22 +394,27 @@ impl Runtime {
             "busy"
         }
     }
-    /// trusted_ui.rs `ui_may`.
-    pub fn ui_may(&self, i: usize, line: &str) -> Result<(), &'static str> {
-        let mut w = line.split_whitespace();
-        let Some(verb) = w.next() else { return Ok(()) };
-        let caller = self.caller(i);
-        sysui::may(verb, w.next(), &caller)?;
+    /// trusted_ui.rs `ui_may`. `sys`: manifest.rs `sys_refused` said the command needs `system` and the app holds it.
+    pub fn ui_may(&self, i: usize, cmd: &sysui::Command, sys: bool) -> Result<sysui::Permit, &'static str> {
+        let mut caller = self.caller(i);
+        caller.sys = sys;
+        if cmd.verb == "storage" && cmd.third.is_none() && caller.own != 0 {
+            caller.data = self.holds(i, super::policy::Cap::System) || self.holds(i, super::policy::Cap::PhoneData);
+        }
+        let permit = sysui::may(cmd, &caller)?;
         let agent = self.apps[i].as_ref().is_some_and(|a| a.path == super::INSTALLER);
-        let offer = self.setting("agent.offer");
-        if sysui::needs_a_hand(line, agent)
-            && (caller.usb || cable_touched(clock::now_ns()))
-            && !sysui::usb_tap_may_accept_app_offer(line, &caller, usb_access(), offer.as_deref())
-        {
-            crate::log!("trusted ui: refused: the last touch came from the cable");
+        if caller.usb && sysui::direct_usb_blocked(cmd, agent) {
+            crate::log!("trusted ui: refused: direct USB command");
             return Err("error touch the phone\n");
         }
-        Ok(())
+        Ok(permit)
+    }
+    /// `ui_may` of a line, for the scenarios that ask without giving the command. A line with no word is refused by nobody.
+    /// (`sys` as `sys_refused` would give it to one that holds `system`, with nothing asked of a person.)
+    pub fn ui_may_line(&self, i: usize, line: &str) -> Result<(), &'static str> {
+        let Some(cmd) = sysui::Command::parse(line) else { return Ok(()) };
+        let sys = super::policy::sys_cap_of(cmd.verb, cmd.arg) == Some(super::policy::Cap::System) && self.holds(i, super::policy::Cap::System);
+        self.ui_may(i, &cmd, sys).map(|_| ())
     }
     /// trusted_ui.rs `usb_may_install`, as written there.
     pub fn usb_may_install(&self, name: &str, offset: usize, data: &[u8]) -> bool {
@@ -459,11 +467,11 @@ impl Runtime {
                 m.put_text(&salts);
                 let r = call(m);
                 if r.op == OK && what == "set" {
-                    crate::log!("trusted ui: passcode KDF {} iterations", r.arg);
+                    crate::log!("trusted ui: passcode KDF {:?}", sysui::kdf::Cost::decode(r.arg));
                 }
                 ok(r.op == OK)
             }
-            ("usb", None) => format!("on={} busy={} here=1 wait={}\n", usb_access() as u8, with(|s| s.usb_asking) as u8, cable_wait(clock::now_ns())),
+            ("usb", None) => format!("on={} busy={} here=1 wait=0\n", usb_access() as u8, with(|s| s.usb_asking) as u8),
             ("usb", Some("on")) => String::from(ask_usb()),
             ("usb", Some("off")) => String::from(if call(Message::new(EXECUTE, SCREEN_USB, 0)).op == OK { "ok\n" } else { "error not saved\n" }),
             ("lock", _) => ok(call(Message::new(EXECUTE, SCREEN_LOCK, 0)).arg == 1),

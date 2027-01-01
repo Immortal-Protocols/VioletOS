@@ -114,7 +114,6 @@ def generated(out):
     env = dict(os.environ, VIOLET_GLYPHS_RS=str(out / "glyphs.rs"), VIOLET_FIRMWARE_RS=str(out / "firmware.rs"),
                VIOLET_CATALOG_VOLUME_RS=str(REPO / "system/package-manager/catalog_volume.rs"),
                VIOLET_PACKAGE_KEYS_RS=str(out / "package_keys.rs"))
-    env.setdefault("VIOLET_BUILD_EPOCH", "1795000000")
     return env
 
 
@@ -232,7 +231,7 @@ def compile_rust(cas, tool, env, target, out, crate):
     compile_env = {
         k: env[k]
         for k in ("VIOLET_GLYPHS_RS", "VIOLET_FIRMWARE_RS", "VIOLET_CATALOG_VOLUME_RS",
-                  "VIOLET_PACKAGE_KEYS_RS", "VIOLET_BUILD_EPOCH")
+                  "VIOLET_PACKAGE_KEYS_RS")
         if k in env
     }
     ok, stderr, _ = cas.compile_rustc(
@@ -270,10 +269,11 @@ def c_flags(cc):
 
     -mstrict-align is AArch64's -mno-unaligned-access: services touch device
     memory, where an unaligned access faults."""
-    return [cc, *violet_arch.clang_flags({"VIOLET_ARCH": "aarch64"}), "-mstrict-align", "-Oz", "-ffreestanding",
-            "-fno-builtin", "-fno-stack-protector", "-fno-unwind-tables", "-fno-pic", "-ffunction-sections",
-            "-fdata-sections", "-Werror=incompatible-pointer-types", "-Werror=asm-operand-widths",
-            "-Werror=implicit-function-declaration", "-Werror=int-conversion"]
+    return violet_arch.service_c([
+        cc, *violet_arch.clang_flags({"VIOLET_ARCH": "aarch64"}), "-mstrict-align", "-Oz", "-ffreestanding",
+        "-fno-builtin", "-fno-stack-protector", "-fno-unwind-tables", "-fno-pic", "-ffunction-sections",
+        "-fdata-sections", "-Werror=incompatible-pointer-types", "-Werror=asm-operand-widths",
+        "-Werror=implicit-function-declaration", "-Werror=int-conversion"])
 
 
 def compile_c(cas, common, incs, out, with_open):

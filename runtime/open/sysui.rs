@@ -79,6 +79,10 @@ pub struct Ask {
     pub cap: Cap,
 }
 
+/// The prompt that is up, and a cache of the last 32 answers of this boot.
+/// The grants book is what keeps an answer (manifest.rs `record_consent`,
+/// /data/.grants), and it is asked first (manifest.rs `app_decision`): an
+/// answer that leaves this list is still held there.
 #[derive(Default)]
 pub struct Consent {
     pub prompt: Option<Ask>,
@@ -92,8 +96,11 @@ impl Consent {
     }
     /// An app asks. `front`: the caller is the app on screen; `blocked`: the
     /// phone is locked or the passcode pad is up. Only the app in front can
-    /// raise a prompt, one at a time; an answer is kept for the boot, so a
-    /// denied app cannot ask again and again.
+    /// raise a prompt, one at a time. An answer is kept here while the list
+    /// of 32 has room for it, so a denied app cannot ask again and again.
+    /// Full, the list gives up its oldest grant for a new answer, and its
+    /// oldest denial if it holds denials only (`answer`): the prompt is
+    /// raised all the same, and the grants book still holds what left.
     pub fn request(&mut self, pid: u32, owner: &str, cap: Cap, front: bool, blocked: bool) -> Decision {
         if let Some(allowed) = self.decided(owner, cap) {
             return if allowed { Decision::Allow } else { Decision::Deny };
@@ -112,8 +119,10 @@ impl Consent {
     }
     pub fn answer(&mut self, allow: bool) {
         if let Some(p) = self.prompt.take() {
+            // Full: the oldest grant goes, or the oldest denial if all 32 are denials.
+            // The grants book keeps either.
             if self.answers.len() >= 32 {
-                self.answers.remove(0);
+                self.answers.remove(self.answers.iter().position(|a| a.2).unwrap_or(0));
             }
             self.answers.push((p.owner, p.cap.0, allow));
         }
@@ -276,73 +285,50 @@ pub fn usb_install(name: &str, offset: usize, len: usize, s: UsbState) -> bool {
     (offset, len) == (65, 0) || (offset, len) == (0, 65) && (!s.key_there || s.same_key)
 }
 
-/// Touches a computer sent over the cable: what an app's own page agrees to
-/// (`needs_a_hand`) is not agreed to with one of those.
-#[derive(Default)]
-pub struct CableTouches {
-    count: u32,
-    at: Option<u64>,
+/// A line written to /dev/violet/sys, split into its words once (device.rs
+/// `system`): the word that names the command, the two after it, and the
+/// line as it came, for the commands that read the rest themselves.
+#[derive(Clone, Copy)]
+pub struct Command<'a> {
+    pub verb: &'a str,
+    pub arg: Option<&'a str>,
+    pub third: Option<&'a str>,
+    pub line: &'a str,
 }
-/// How long after the last one a person's own touch is asked for.
-pub const CABLE_TOUCH_NS: u64 = 60_000_000_000;
-impl CableTouches {
-    /// The worker's count of them, as it stands now.
-    pub fn seen(&mut self, count: u32, now: u64) {
-        if count != self.count {
-            self.count = count;
-            self.at = Some(now);
-        }
+impl<'a> Command<'a> {
+    /// None when the line has no word.
+    #[inline]
+    pub fn parse(line: &'a str) -> Option<Self> {
+        let mut w = line.split_whitespace();
+        let verb = w.next()?;
+        Some(Command { verb, arg: w.next(), third: w.next(), line })
     }
-    pub fn recent(&self, now: u64) -> bool {
-        self.wait(now) != 0
-    }
-    /// Seconds until a touch counts as a hand's again, begun ones too.
-    pub fn wait(&self, now: u64) -> u64 {
-        self.at.map_or(0, |t| CABLE_TOUCH_NS.saturating_sub(now.saturating_sub(t)).div_ceil(1_000_000_000))
+    /// The words after the verb.
+    #[inline]
+    pub fn words(&self) -> core::str::SplitWhitespace<'a> {
+        let mut w = self.line.split_whitespace();
+        w.next();
+        w
     }
 }
 
-/// The commands a tap on an app's page gives about the system: the official
-/// update in Settings and on Home, an offer on Home, to install or only to
-/// try, and Display's questions as those two raise them (keeping the system
-/// being tried, going back to the one before). Not the Agent's update: its
-/// systems were agreed to on Home, and wait for Display's question (update.rs).
-/// Both apps ask "update hand" as the key is tapped, before anything is fetched.
-pub fn needs_a_hand(line: &str, agent: bool) -> bool {
-    let mut w = line.split_whitespace();
-    match (w.next(), w.next(), w.next()) {
-        (Some("meter"), Some("allow" | "revoke"), _) => true,
-        (Some("update"), Some("hand" | "manifest" | "ask" | "keep" | "back"), _) => !agent,
-        (Some("set"), Some("agent.cmd"), Some(value)) => value.split_once(':').is_some_and(|(_, verb)| matches!(verb, "offer_accept" | "offer_try")),
+/// That `may` allowed a command. Only `may` makes one, and it has no size.
+pub struct Permit(());
+
+/// The answer to a command that is in no table: refused.
+pub const UNLISTED: &str = "error not allowed\n";
+/// The answer to a line with no word in it.
+pub const NO_WORD: &str = "error unknown command\n";
+
+/// Reserve these commands for the phone UI, never raw USB @sys requests.
+pub fn direct_usb_blocked(cmd: &Command, agent: bool) -> bool {
+    match (cmd.verb, cmd.arg, cmd.third) {
+        ("incident", _, _) => true,
+        ("meter", Some("allow" | "revoke"), _) => true,
+        ("update", Some("hand" | "manifest" | "ask" | "keep" | "back"), _) => !agent,
+        ("set", Some("agent.cmd"), Some(value)) => value.split_once(':').is_some_and(|(_, verb)| matches!(verb, "offer_accept" | "offer_try")),
         _ => false,
     }
-}
-
-/// True when `agent.offer` is an ordinary app install card (never OS, mixed, unknown, or empty).
-pub fn is_ordinary_app_offer(offer: Option<&str>) -> bool {
-    let Some(raw) = offer.map(str::trim) else { return false };
-    let mut parts = raw.splitn(4, '|');
-    let Some("app") = parts.next() else { return false };
-    let Some(state) = parts.next() else { return false };
-    let Some(_) = parts.next().and_then(|p| p.parse::<u8>().ok()).filter(|&p| p <= 100) else { return false };
-    let Some(_) = parts.next().map(str::trim).filter(|t| !t.is_empty() && *t != "-") else { return false };
-    matches!(state, "building" | "ready" | "failed")
-}
-
-/// True when Home's `set agent.cmd <tok>:offer_accept` is accepting a pending ordinary app
-/// install card while existing USB access is enabled (never `offer_try`, never OS/mixed/unknown,
-/// and never Moto G Pure's direct cable `@sys`).
-pub fn usb_tap_may_accept_app_offer(line: &str, c: &Caller, usb_on: bool, pending_offer: Option<&str>) -> bool {
-    if !usb_on || c.usb || !c.home || !c.front || c.locked || c.covered {
-        return false;
-    }
-    let mut w = line.split_whitespace();
-    let is_accept = matches!(
-        (w.next(), w.next(), w.next(), w.next()),
-        (Some("set"), Some("agent.cmd"), Some(value), None)
-            if value.split_once(':').is_some_and(|(tok, verb)| !tok.is_empty() && verb == "offer_accept")
-    );
-    is_accept && is_ordinary_app_offer(pending_offer)
 }
 
 // ---- notifications ----
@@ -402,6 +388,17 @@ pub fn manifest_why(text: &str) -> ([u8; WHY], usize) {
     (out, n)
 }
 
+/// The lowest API level a manifest says its app needs ("min-api: 2", as the
+/// other lines are written; abi.rs `API_LEVEL`). 0 when it names none or the
+/// line is not a number: an app that says nothing runs on any system.
+pub fn manifest_min_api(text: &str) -> u32 {
+    text.lines()
+        .filter_map(|l| l.split('#').next().unwrap_or("").split_once(':'))
+        .find(|(key, _)| key.trim() == "min-api")
+        .and_then(|(_, rest)| rest.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// A number in decimal (smaller than formatting it).
 pub fn dec(mut n: u64) -> String {
     let mut b = [0u8; 20];
@@ -435,50 +432,138 @@ pub struct Caller {
     pub edge: bool,
     /// USB Diagnostics' "@sys" (handset): the developer at the cable.
     pub usb: bool,
+    /// Which app from the boot image it is (`own`); 0 for an installed one.
+    pub own: u16,
     pub locked: bool,
     /// A prompt, the passcode pad or the lock screen is up.
     pub covered: bool,
+    /// The command needs the `system` capability and the Sentinel gave it to
+    /// this app (manifest.rs `sys_refused`, asked once for each command).
+    pub sys: bool,
+    /// It runs as Home or Settings, or is the top edge the runtime started:
+    /// who turns the phone off (power.rs `power_command`).
+    pub power: bool,
+    /// From the boot image itself, with no layer over it (device.rs `image_store`).
+    pub bare: bool,
+    /// The image's WireGuard under its own name (device.rs `vpn_service`).
+    pub vpn: bool,
+    /// Holds `system` or `phone-data`. Asked for `storage` alone (trusted_ui.rs `ui_may`).
+    pub data: bool,
 }
 
 /// Who may give a command: any of these callers (bits), and whether it is
 /// refused while the phone is locked or system UI is up.
-const FRONT: u8 = 1;
-const SYSTEM: u8 = 2;
-const OPENER: u8 = 4;
-const USB: u8 = 8;
-const HOME: u8 = 16;
-const NOT_LOCKED: u8 = 32;
-const NOT_COVERED: u8 = 64;
-const RULES: [(&str, u8); 21] = [
+const FRONT: u16 = 1;
+const SYSTEM: u16 = 2;
+const OPENER: u16 = 4;
+const USB: u16 = 8;
+const HOME: u16 = 16;
+const NOT_LOCKED: u16 = 32;
+const NOT_COVERED: u16 = 64;
+/// Any app from the boot image, in front or not.
+const IMAGE: u16 = 128;
+/// Whoever asks: the command's own conditions come after (`may`, at its end).
+const ANYBODY: u16 = 256;
+/// What any app may give, installed ones too, with or without words after it.
+/// abi.rs `SYS_COMMANDS` are the public ones (those with a rule of their own
+/// are below or in `may`); the rest are what the app library uses.
+const ANYONE: &str = "api consent device get get-prefix haptic log memory multitouch notify python-fault running status time wakelock app-api";
+/// Rows of (who, words), kept as the whos and one string with a line for each row: a row
+/// of its own would take 24 bytes, and the Open Runtime's package window is nearly full.
+macro_rules! rows {
+    ($(($who:expr, $words:literal),)*) => { (&[$($who),*], concat!($($words, "\n"),*)) };
+}
+/// Every other command, by what it takes. One that is in no table is refused (`may`).
+const RULES: (&[u16], &str) = rows![
+    // `power` and `installed` are read by the phone's own applications; `meter` and `loop` measure: the cable, and the image's own bench apps.
+    (IMAGE | USB, "power installed meter loop"),
+    // Read by Home, Settings, the top edge, Music, the App Store; by My Violet (`diary`, with `phone-data`) and WireGuard
+    // (`vpn`, with `system`): decide.rs `sys_cap`.
+    (IMAGE, "audio storage store-status store-target store-fit store-artifacts store-verdicts screen-access diary vpn"),
+    (USB, "frames"),
+    (SYSTEM | USB, "wakelocks voice"),
+    (SYSTEM, "bluetooth relay cellular wifi auto-internet consents consent-set shield shield-agent shield-local shield-mode shield-release \
+        update overlay install uninstall bundle-digest support-package ui-tree twin-state twin-apps twin-prefs brightness night warm"),
     // Synthetic touches: never from an app, never onto system UI.
-    ("bench", USB | NOT_COVERED),
+    (USB | NOT_COVERED, "bench"),
     // The Bluetooth host from the Mac (btlink.rs `usb`): a developer's client,
     // a system one (bonds, pairing, connections encrypted with the bonds'
     // keys), so never while the phone is locked.
-    ("bt", USB | NOT_LOCKED),
-    ("open", FRONT | OPENER | USB | NOT_LOCKED | NOT_COVERED),
-    // Out of a place on the page a person touches: from that page alone (and device.rs asks whether it may have Home open something).
-    ("open-here", FRONT | NOT_LOCKED | NOT_COVERED),
-    // What an application of one's own looks like, for the page a person looks at (device.rs `picture_of` says whose, and for whom).
-    ("picture", FRONT | NOT_LOCKED | NOT_COVERED),
-    ("launch", FRONT | OPENER | USB | NOT_LOCKED | NOT_COVERED),
-    ("install-app", FRONT | SYSTEM | NOT_LOCKED | NOT_COVERED),
-    ("home", FRONT | NOT_LOCKED | NOT_COVERED),
-    ("apps", FRONT | NOT_LOCKED | NOT_COVERED),
-    ("volume", FRONT | SYSTEM),
-    ("sound", FRONT | SYSTEM),
-    ("mic", FRONT | NOT_LOCKED),
-    ("lock", FRONT | SYSTEM),
-    ("brightness", SYSTEM),
-    ("night", SYSTEM),
-    ("warm", SYSTEM),
-    ("notifications", HOME | NOT_LOCKED),
-    ("voice", SYSTEM | USB),
+    (USB | NOT_LOCKED, "bt"),
+    (FRONT | OPENER | USB | NOT_LOCKED | NOT_COVERED, "open launch"),
+    // `open-here`: out of a place on the page a person touches, from that page alone (and device.rs asks whether it may have Home open something).
+    // `picture`: what an application of one's own looks like, for the page a person looks at (device.rs `picture_of` says whose, and for whom).
+    (FRONT | NOT_LOCKED | NOT_COVERED, "open-here picture home apps"),
+    (FRONT | SYSTEM | NOT_LOCKED | NOT_COVERED, "install-app"),
+    (FRONT | SYSTEM, "volume sound lock"),
+    (FRONT | NOT_LOCKED, "mic"),
+    (HOME | NOT_LOCKED, "notifications"),
     // Agent screen-share / vision commands: never while locked or covered.
-    ("screenshot", SYSTEM | NOT_LOCKED | NOT_COVERED),
-    ("front", SYSTEM | NOT_LOCKED | NOT_COVERED),
-    ("gesture", SYSTEM | NOT_LOCKED | NOT_COVERED),
+    (SYSTEM | NOT_LOCKED | NOT_COVERED, "screenshot front gesture"),
 ];
+/// The first row with a word that fits.
+#[inline(never)]
+fn row((who, words): (&[u16], &str), fits: &dyn Fn(&str) -> bool) -> Option<u16> {
+    words.lines().zip(who).find(|(l, _)| l.split(' ').any(fits)).map(|(_, w)| *w)
+}
+/// Is `word` one of `words`?
+fn among(words: &str, word: &str) -> bool {
+    words.split(' ').any(|w| w == word)
+}
+
+/// The image's apps that may change a setting the phone's own apps go by.
+const OWN: &str = "home settings agent topedge store myviolet missions pixels maps";
+/// `Caller::own` of the image's app at /apps/NAME.
+pub fn own(name: &str) -> u16 {
+    1 | OWN.split(' ').position(|n| n == name).map_or(0, |k| 2 << k)
+}
+const ANY: u16 = 1;
+pub const HOME_: u16 = 2;
+pub const SETTINGS: u16 = 4;
+pub const AGENT: u16 = 8;
+pub const EDGE: u16 = 16;
+pub const STORE: u16 = 32;
+const MYVIOLET: u16 = 64;
+const MISSIONS: u16 = 128;
+const PIXELS: u16 = 256;
+const MAPS: u16 = 512;
+/// `agent.*`, `fp.*` and `ui.*` steer the phone's own applications: what the
+/// agent does, how the phone looks, which page opens. Only the apps named
+/// here set them, each what it has a control for; the first line that fits
+/// counts ('*' ends a prefix). Any app reads them.
+const KEYS: (&[u16], &str) = rows![
+    (HOME_ | SETTINGS | AGENT | EDGE | STORE, "agent.cmd"),
+    (HOME_ | AGENT | EDGE, "agent.hold"),
+    (SETTINGS | AGENT, "agent.custom_os"),
+    (AGENT, "agent.*"),
+    // The keyboard stands in every app: its language, and its way into Settings.
+    (ANY, "fp.lang fp.rev ui.settings"),
+    (HOME_ | SETTINGS | AGENT | EDGE | MYVIOLET, "ui.agent"),
+    (HOME_ | STORE | MYVIOLET, "ui.store"),
+    (HOME_ | SETTINGS | AGENT, "ui.update"),
+    (HOME_ | AGENT, "ui.whatsnew"),
+    (0, "ui.*"),
+    // Whether an app may ask the agent without a question is the person's to say, in Settings.
+    (SETTINGS, "fp.agentAutoApps"),
+    (HOME_ | SETTINGS | MYVIOLET, "fp.names.* fp.phoneName"),
+    (MYVIOLET, "fp.openSource fp.closedSource fp.mineHome"),
+    (STORE, "fp.mine*"),
+    (MISSIONS, "fp.missionsGithub*"),
+    (HOME_ | SETTINGS | EDGE | STORE | PIXELS, "fp.icon*"),
+    (SETTINGS | MAPS, "fp.mapStyle"),
+    (HOME_ | SETTINGS | EDGE | STORE, "fp.*"),
+];
+/// Whether `key` is one of those, and `c` none of its apps.
+fn not_its_key(key: &str, c: &Caller) -> bool {
+    let fits = |k: &str| k.strip_suffix('*').map_or(k == key, |p| key.starts_with(p));
+    row(KEYS, &fits).is_some_and(|who| who & c.own == 0)
+}
+
+#[path = "incident.rs"]
+pub mod incident;
+pub use incident::Incident;
+
+pub const AUDIO_ROUTE_FILE: &str = "/data/.audio-route";
 
 /// The existing status percentage is public. Only the visible Settings image
 /// gets the more precise voltage and current measurements.
@@ -494,6 +579,30 @@ pub fn screen_share_target_allowed(owner: &str, image: bool, privileged_caps: bo
         return false;
     }
     !(image && privileged_caps)
+}
+
+/// Phone-voice controls are owned by the existing system surfaces. Generic
+/// foreground applications may share ordinary preferences but cannot start
+/// microphone turns or claim the voice backend. The authorized USB path
+/// calls write_setting directly after its existing access check.
+pub fn phone_voice_setting_allowed(owner: &str, key: &str, value: &str, covered: bool) -> bool {
+    if !matches!(key, "agent.hold" | "agent.voice") { return true; }
+    (if key == "agent.voice" { owner == "/apps/agent" } else { matches!(owner, "/apps/home" | "/apps/agent" | "/apps/topedge") })
+        && phone_voice_value_allowed(key, value, covered)
+}
+pub fn phone_voice_value_allowed(key: &str, value: &str, covered: bool) -> bool {
+    match key {
+        "agent.voice" => matches!(value, "ptt" | "phone-live" | "live" | "text"),
+        "agent.hold" if value == "-" => true,
+        "agent.hold" => value.split_once(':').is_some_and(|(owner, action)| {
+            !owner.is_empty() && match action {
+                "down" => !covered,
+                "send" | "cancel" => true,
+                _ => false,
+            }
+        }),
+        _ => true,
+    }
 }
 
 /// Unpair is authorized as a command from Settings, never a general setting.
@@ -516,16 +625,28 @@ pub fn wears_the_look(path: &str) -> bool {
     matches!(path, "/apps/settings" | "/apps/myviolet" | "/apps/store" | "/apps/missions" | "/apps/arcade")
 }
 
-/// Ok, or the answer that refuses the command.
-pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str> {
-    let rule = match (verb, arg) {
+/// A permit, or the answer that refuses the command. A permit says this caller may run this command: nothing after `may` asks again
+/// who the caller is for the commands decided at its end. What a command does with its words is still its own.
+pub fn may(cmd: &Command, c: &Caller) -> Result<Permit, &'static str> {
+    let verb = cmd.verb;
+    let rule = match (verb, cmd.arg) {
         // Where the agent connects: the developer or a system app only.
         ("set", Some("relay" | "stun")) => SYSTEM | USB,
-        ("set", Some("agent.offer")) => return if c.opener && !c.home && !c.usb { Ok(()) } else { Err("error not allowed\n") },
-        ("set", Some("fp.unlock")) => return if (c.settings && c.front && !c.locked) || c.usb { Ok(()) } else { Err("error not allowed\n") },
+        ("set", Some("agent.prefs")) => return if (c.settings && c.front && !c.locked && !c.covered) || (c.opener && !c.home && !c.edge && !c.usb) { Ok(Permit(())) } else { Err("error not allowed\n") },
+        ("set", Some("agent.offer")) => return if c.opener && !c.home && !c.usb { Ok(Permit(())) } else { Err("error not allowed\n") },
+        ("set", Some(key)) if key.starts_with("fp.night") => {
+            let manual = matches!(key, "fp.nightLight" | "fp.nightWarm");
+            return if (c.settings && c.front || c.edge && manual) && !c.usb && !c.locked && !c.covered {
+                Ok(Permit(()))
+            } else {
+                Err("error not allowed\n")
+            };
+        }
+        ("set", Some("fp.unlock")) => return if (c.settings && c.front && !c.locked) || c.usb { Ok(Permit(())) } else { Err("error not allowed\n") },
         // Which apps somebody made themselves (`fp.mine.ID`, for My Violet): the App Store finds it out behind Home too, and
         // says nothing else from there.
-        ("set", Some(key)) if c.store && key.starts_with("fp.mine.") => return Ok(()),
+        ("set", Some(key)) if c.store && key.starts_with("fp.mine.") => return Ok(Permit(())),
+        ("set", Some(key)) if !c.usb && not_its_key(key, c) => return Err("error not allowed\n"),
         ("set", _) => FRONT | SYSTEM | USB,
         // Power off (power.rs): from the app on screen, never past the lock screen.
         // (the control center's power sign, held, and its slider pulled to the end: the edge is never in front. Not on a locked phone, nor under a question of the system's)
@@ -535,40 +656,54 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         // The top edge: only it says how it stands and hears what happens; only the phone's own
         // applications say something there themselves (any other notifies).
         // (the search in what is pulled down there is Home's own: over whatever is in front)
+        ("radios", _) => return if c.edge && !c.usb && !c.locked && !c.covered { Ok(Permit(())) } else { Err("error not allowed\n") },
         ("home", Some("search")) if c.edge => SYSTEM | NOT_LOCKED | NOT_COVERED,
-        ("top", Some("take" | "tell" | "ground" | "gives")) => return if c.edge { Ok(()) } else { Err("error not allowed\n") },
+        ("top", Some("take" | "tell" | "ground" | "gives" | "calls")) => return if c.edge { Ok(Permit(())) } else { Err("error not allowed\n") },
         // What an application plays, under its own name and sign, and what was answered to it: anyone's to say of itself.
-        ("top", Some("playing" | "live" | "answers")) => return Ok(()),
+        ("top", Some("playing" | "live" | "answers")) => return Ok(Permit(())),
         // That something was copied: one word of the phone's own, from whichever application is on screen (topedge.rs; no text comes along).
         ("top", Some("copied")) => FRONT | NOT_LOCKED | NOT_COVERED,
         ("top", _) => SYSTEM,
         // Screen-share revocation is always allowed from the app in front or system/USB.
         ("screenshot", Some("display")) => SYSTEM,
-        ("agent-unpair", _) => return if c.settings && c.front && !c.locked && !c.covered { Ok(()) } else { Err("error not allowed\n") },
+        ("audio-route", _) => return if c.settings && c.front && !c.locked && !c.covered && !c.usb {
+            Ok(Permit(()))
+        } else {
+            Err("error not allowed\n")
+        },
+        ("incident", _) => return if incident::allowed(c) { Ok(Permit(())) } else { Err("error not allowed\n") },
+        ("python-fault", _) if c.usb => return Err("error not allowed\n"),
+        ("agent-unpair", _) => return if c.settings && c.front && !c.locked && !c.covered { Ok(Permit(())) } else { Err("error not allowed\n") },
         // Home's delete confirmation is meaningful only while Home is visible.
         // Agent and Settings keep their existing capability-checked install path.
         // (Undo stands at the phone's top edge, over whatever is in front by then: it only puts back what was deleted a moment ago, in
         // Home or in Settings, and not on a locked phone)
         ("uninstall", Some("undo")) if c.home || c.settings => NOT_LOCKED | HOME | SYSTEM,
-        ("install-app", Some(".undo")) => return if c.locked { Err("error locked\n") } else { Ok(()) },
-        ("uninstall", _) if c.home => return if c.front && !c.locked && !c.covered { Ok(()) } else { Err("error not allowed\n") },
-        ("screen-access", Some("on" | "off")) => return if c.settings && c.front && !c.locked { Ok(()) } else { Err("error not allowed\n") },
+        ("install-app", Some(".undo")) => NOT_LOCKED | ANYBODY,
+        ("uninstall", _) if c.home => return if c.front && !c.locked && !c.covered { Ok(Permit(())) } else { Err("error not allowed\n") },
+        ("screen-access", Some("on" | "off")) => return if c.settings && c.front && !c.locked { Ok(Permit(())) } else { Err("error not allowed\n") },
         ("screen-share", Some("stop")) => FRONT | SYSTEM | USB,
         ("screen-share", _) => SYSTEM | USB,
         // The governor, the raw power hardware and suspend to RAM (powerctl.rs): the cable or a system app.
         ("power", Some("dvfs" | "hw" | "spm" | "watch" | "suspend" | "spm-firmware" | "spm-start" | "spm-park" | "spm-mcdi")) => SYSTEM | USB,
         // USB access: turned on by Display's question alone, which Settings may ask for.
-        ("usb", None) => return Ok(()),
-        ("usb", _) => return if c.settings && c.front && !c.usb { Ok(()) } else { Err("error not allowed\n") },
+        ("usb", None) => return Ok(Permit(())),
+        ("usb", _) => return if c.settings && c.front && !c.usb { Ok(Permit(())) } else { Err("error not allowed\n") },
         // Anyone may ask whether a passcode is set; only Settings in front changes it.
-        ("passcode", None) => return Ok(()),
-        ("passcode", _) => return if c.settings && c.front { Ok(()) } else { Err("error not allowed\n") },
+        ("passcode", None) => return Ok(Permit(())),
+        ("passcode", _) => return if c.settings && c.front { Ok(Permit(())) } else { Err("error not allowed\n") },
         // The Shield's link to the Mac (shield.rs `link_sys`): the same.
-        ("shield-link", None) => return Ok(()),
-        ("shield-link", _) => return if c.settings && c.front { Ok(()) } else { Err("error not allowed\n") },
-        _ => match RULES.iter().find(|r| r.0 == verb) {
-            Some(r) => r.1,
-            None => return Ok(()),
+        ("shield-link", None) => ANYBODY,
+        ("shield-link", _) => return if c.settings && c.front { Ok(Permit(())) } else { Err("error not allowed\n") },
+        // An app says what it can do (any may); only the agent and system apps look and call.
+        ("app-api", Some(what)) if among("discover call result cancel disconnect", what) => SYSTEM,
+        ("wifi", None) => return Ok(Permit(())),
+        // Which networks are in reach is where the phone is: as `location`, for the app a person looks at. Settings, to join one.
+        ("wifi", Some(what)) if !c.settings && among("scan list", what) => FRONT | NOT_LOCKED | NOT_COVERED,
+        _ if among(ANYONE, verb) => return Ok(Permit(())),
+        _ => match row(RULES, &|w| w == verb) {
+            Some(who) => who,
+            None => return Err(UNLISTED),
         },
     };
     if rule & NOT_LOCKED != 0 && c.locked {
@@ -577,8 +712,31 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
     if rule & NOT_COVERED != 0 && c.covered {
         return Err("error busy\n");
     }
-    let who = (c.front as u8) * FRONT | (c.system as u8) * SYSTEM | (c.opener as u8) * OPENER | (c.usb as u8) * USB | (c.home as u8) * HOME;
-    if rule & who != 0 { Ok(()) } else { Err("error not allowed\n") }
+    let who = (c.front as u16) * FRONT | (c.system as u16) * SYSTEM | (c.opener as u16) * OPENER | (c.usb as u16) * USB | (c.home as u16) * HOME
+        | (c.own != 0) as u16 * IMAGE | ANYBODY;
+    if rule & who == 0 {
+        return Err("error not allowed\n");
+    }
+    // What the Sentinel and the arm that runs the command ask besides (manifest.rs `sys_refused`, device.rs, power.rs), each with the
+    // answer it gives there. They come last, as they did there: whoever was refused above hears what it heard before.
+    const INSTALLERS: u16 = HOME_ | SETTINGS | AGENT | STORE;
+    Err(match (verb, cmd.arg) {
+        // The Sentinel keeps these for `system`.
+        ("open" | "launch" | "vpn", _) | ("shield-link", None) if !c.sys => "error not allowed (needs system)\n",
+        // Only Settings and the VPN service manage the tunnel.
+        ("vpn", _) if !c.settings && !c.vpn => "error not allowed\n",
+        ("power", Some("off" | "reboot")) if !c.power => "error not allowed\n",
+        // The words with a dot are the installers'; My Violet deletes, takes back and clears, and no more.
+        ("install-app", Some(w)) if w.starts_with('.') && c.own & (INSTALLERS | if matches!(w, ".remove" | ".undo" | ".clear") { MYVIOLET } else { 0 }) == 0 => {
+            "error not allowed\n"
+        }
+        // To anyone else the App Store's commands are no commands, and so is `storage` with more than a name.
+        ("store-target", _) if c.own & INSTALLERS == 0 => NO_WORD,
+        ("store-fit" | "store-status" | "store-artifacts" | "store-verdicts", _) if !(c.store && c.bare) => NO_WORD,
+        ("storage", _) if cmd.third.is_some() => NO_WORD,
+        ("storage", _) if !c.data => "error not allowed (needs phone-data)\n",
+        _ => return Ok(Permit(())),
+    })
 }
 
 // ---- theme / ground resolution for the status band ----

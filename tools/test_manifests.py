@@ -53,7 +53,7 @@ class Manifests(unittest.TestCase):
             for a in apps:
                 self.assertEqual(f"@{a.name}\n" in text, (a / "manifest.txt").exists(), a)
         text = build_initfs.pack_manifests([a for a in (ROOT / "apps/open").iterdir() if a.is_dir()])
-        self.assertIn("@settings\ncaps: net wifi-admin system audio-out bluetooth biometrics\ndata: networks relay certificates\n", text)
+        self.assertIn("@settings\ncaps: net wifi-admin system audio-out bluetooth biometrics\ndata: networks certificates\n", text)
         self.assertIn("@home\ncaps: net system\n", text)
 
     def test_phone_workspaces_clone_the_warm_template_without_copying_another_phone(self):
@@ -289,6 +289,7 @@ class Manifests(unittest.TestCase):
             apps = [folder(t, "srv", "caps: net\nserve: apps, lan # loopback and the wildcard\n")]
             self.assertEqual(build_initfs.pack_manifests(apps), "@srv\ncaps: net\nserve: apps lan\n")
         self.assertEqual(build_initfs.read_manifest("serve: lan", "x"), ["serve: lan"])
+        self.assertEqual(build_initfs.read_manifest("serve: ladybird", "x"), ["serve: ladybird"])
         for text in ["serve: world", "serve: apps internet", "serves: lan"]:
             with self.assertRaises(SystemExit, msg=text):
                 build_initfs.read_manifest(text, "x")
@@ -312,7 +313,9 @@ class Manifests(unittest.TestCase):
         # why: is kept as written, its commas too (Studio's prompt prints it: sysui.rs manifest_why)
         self.assertEqual(build_initfs.read_manifest("why: Type these figures on it,  then press Enter. # a note", "x"),
                          ["why: Type these figures on it, then press Enter."])
-        for text in ["why:", "why: Café au lait", "why: " + "a" * 97]:
+        longest = "why: " + "a" * 160
+        self.assertEqual(build_initfs.read_manifest(longest, "x"), [longest])
+        for text in ["why:", "why: Café au lait", longest + "a"]:
             with self.assertRaises(SystemExit, msg=text):
                 build_initfs.read_manifest(text, "x")
         text = build_initfs.pack_manifests([a for a in (ROOT / "apps/open").iterdir() if a.is_dir()])
@@ -320,7 +323,7 @@ class Manifests(unittest.TestCase):
 
     def test_reserved_tmp_names_are_declared_by_both_ends(self):
         text = build_initfs.pack_manifests([a for a in (ROOT / "apps/open").iterdir() if a.is_dir()])
-        self.assertIn("@settings\ncaps: net wifi-admin system audio-out bluetooth biometrics\ndata: networks relay certificates\ntmp: .ota-chunk .faceplate-ask .faceplate-open .agent-models.json .home-tiles .home-wants .clip\n", text)
+        self.assertIn("@settings\ncaps: net wifi-admin system audio-out bluetooth biometrics\ndata: networks certificates\ntmp: .ota-chunk .faceplate-ask .faceplate-open .agent-models.json .home-tiles .home-wants .clip\n", text)
         def tmp_names(app):
             section = text.split(f"@{app}\n", 1)[1].split("@", 1)[0]
             return {name for line in section.splitlines() if line.startswith("tmp:") for name in line[4:].split()}
@@ -335,6 +338,13 @@ class Manifests(unittest.TestCase):
             src = (ROOT / f"apps/open/{app}/src/{file}").read_text()
             self.assertNotIn('"/tmp/locomo', src)
             self.assertIn('"/tmp/.locomo.', src)
+
+    def test_min_api(self):
+        self.assertEqual(build_initfs.read_manifest("min-api : 2 # future API\ncaps: net", "app"),
+                         ["min-api: 2", "caps: net"])
+        for value in ("", "two", "-1", "1,2", "4294967296", "1\nmin-api: 2"):
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                build_initfs.read_manifest("min-api: " + value, "app")
 
     def test_envelope(self):
         blob = build_initfs.envelope("caps: net camera # scans codes\n", b"#!/bin/python3\n")

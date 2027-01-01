@@ -63,7 +63,7 @@ fn an_app_gets_its_own_touches_and_none_from_the_band() {
 fn an_app_may_not_give_the_systems_sys_commands() {
     let mut w = phone();
     let probe = w.open_app("uiprobe");
-    for line in ["bench press 360 800 1", "set relay 10.0.0.1:1", "notifications", "passcode off", "passcode set"] {
+    for line in ["bench press 360 800 1", "set relay 10.0.0.1:1", "notifications", "passcode off", "passcode set", "incident details", "incident clear"] {
         let answer = w.app(probe).sys(line);
         assert!(answer.starts_with("error"), "an app was allowed: '{line}' -> {answer:?}");
     }
@@ -78,6 +78,32 @@ fn an_app_may_not_give_the_systems_sys_commands() {
     let settings = w.open_app("settings");
     w.front(None);
     assert_eq!(w.app(settings).sys("passcode set"), "error not allowed");
+}
+
+/// A line with no word in it is no command: it has one answer, whoever writes it (device.rs `system`).
+#[test]
+fn a_line_with_no_word_is_no_command() {
+    let mut w = phone();
+    let (home, settings) = (w.open_app("home"), w.open_app("settings"));
+    for line in ["", "  ", "\t\n"] {
+        assert_eq!(w.rt.system(home, line), crate::open::sysui::NO_WORD, "{line:?}");
+        assert_eq!(w.rt.system(settings, line), "error unknown command\n", "{line:?}");
+    }
+}
+
+#[test]
+fn only_trusted_settings_in_front_can_request_problem_details() {
+    let mut w = phone();
+    let settings = w.open_app("settings");
+    for action in ["incident details", "incident clear"] {
+        assert!(w.rt.ui_may_line(settings, action).is_ok());
+        w.front(None);
+        assert!(w.rt.ui_may_line(settings, action).is_err());
+        w.front(Some(settings));
+    }
+    assert_eq!(w.app(settings).sys("passcode set"), "ok");
+    w.settle();
+    assert!(w.rt.ui_may_line(settings, "incident details").is_err());
 }
 
 #[test]
@@ -156,6 +182,27 @@ fn a_prompt_takes_the_touches_and_the_screen_and_only_the_user_answers_it() {
     assert_eq!(w.mode(), Mode::App);
 }
 
+/// Outside Studio a question is a box over part of each row. On a board with
+/// two print buffers it may be drawn into the one that is behind; the rows
+/// copied over at the commit must not take the box away again.
+#[test]
+fn a_question_stays_on_a_print_buffer_that_was_behind() {
+    use crate::display::scene::{Damage, Rect, H, W};
+    let mut w = phone();
+    w.install("recorder", "caps: mic\n");
+    let app = w.open_app("recorder");
+    w.present(app, RED);
+    let mut stale = Damage::new();
+    stale.add(Rect::new(0, 0, W, H));
+    crate::display::with(|_, b| b.behind = Some((stale, b.screen.clone())));
+    assert_eq!(w.app(app).sys("consent mic"), "pending");
+    w.settle();
+    assert_eq!(w.mode(), Mode::Prompt);
+    assert_eq!(w.screen.pixel(360, 700), PANEL, "the last frame was copied over the question");
+    w.answer_prompt(true);
+    assert_eq!(w.app(app).sys("consent mic"), "allow");
+}
+
 /// (9 Dec) An app of the image that asks (Compass, where you are: the one thing the image's apps
 /// are asked about) gives Display its picture's name and why it asks, in its manifest's words,
 /// with the prompt; an app the agent installed gives neither.
@@ -184,6 +231,8 @@ fn an_image_apps_prompt_says_why_in_its_manifests_words() {
 #[test]
 fn installed_clients_consent_to_network_access_independently() {
     let mut w = phone();
+    let prefs = w.open_app("settings");
+    assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
     for (name, allow) in [("sketchfeed", true), ("scorekeeper", false)] {
         w.install(name, "caps: net\n");
         let app = w.open_app(name);
@@ -256,7 +305,7 @@ fn a_passcode_locks_the_next_boot_with_a_back_off() {
     assert!(w.locked());
     assert!((200..520).step_by(2).any(|x| (440..462).any(|y| w.screen.pixel(x, y) == INK)), "the lock screen does not show the notification count");
     crate::open::trusted_ui::with(|s| assert_eq!(s.notes.summary(), "1 NOTIFICATION"));
-    assert_eq!(w.app(probe).sys("notifications"), "error locked", "its text is not shown or handed out while locked");
+    assert_eq!(w.app(probe).sys("notifications"), "error not allowed (needs system)", "its text is not shown or handed out while locked");
     w.enter("1357");
     assert!(!w.locked());
     assert_eq!(w.logged("trusted ui: unlocked"), 3);
@@ -328,4 +377,88 @@ fn usb_serial_permission_is_per_app_and_distinct_from_screen_capture() {
         assert_eq!(w.app(app).holds(Cap::UsbSerial), allow);
         assert!(!w.app(app).holds(Cap::Camera));
     }
+}
+
+#[test]
+fn night_light_preferences_survive_reboot() {
+    let mut w = phone();
+    let settings = w.open_app("settings");
+    for line in ["set fp.nightAdaptive 1", "set fp.nightWhen 21:45-07:30", "set fp.nightPause 1"] {
+        assert_eq!(w.app(settings).sys(line), "ok");
+    }
+    let mut w = w.reboot();
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("get fp.nightAdaptive"), "1");
+    assert_eq!(w.app(settings).sys("get fp.nightWhen"), "21:45-07:30");
+    assert_eq!(w.app(settings).sys("get fp.nightPause"), "1");
+}
+
+/// sysui.rs `Consent` keeps a cache of 32 answers. Full, it gives up its oldest grant for a new answer, so an app that was told
+/// no is not forgotten while a grant is held. Full of denials, it asks the next app as it asks any, and gives up its oldest
+/// denial: no app is refused with no prompt. The grants book keeps that denial (`policy::a_denial_consent_no_longer_holds_is_still_the_grants_books`).
+#[test]
+fn a_full_list_of_answers_gives_up_a_grant_first_and_refuses_nobody_unasked() {
+    use crate::open::sysui::{Cap, Consent, Decision};
+    let mut c = Consent::default();
+    assert_eq!(c.request(1, "first", Cap::MIC, true, false), Decision::Prompt);
+    c.answer(false);
+    for n in 0..40u32 {
+        assert_eq!(c.request(100 + n, &format!("app{n}"), Cap::CAMERA, true, false), Decision::Prompt, "app{n}");
+        c.answer(true);
+        assert_eq!(c.decided("first", Cap::MIC), Some(false), "after app{n}");
+        assert_eq!(c.request(1, "first", Cap::MIC, true, false), Decision::Deny, "after app{n}");
+        assert!(c.prompt.is_none());
+    }
+    // The 31 newest grants are held beside it; the older ones made room.
+    assert_eq!((c.decided("app8", Cap::CAMERA), c.decided("app9", Cap::CAMERA), c.decided("app39", Cap::CAMERA)), (None, Some(true), Some(true)));
+    // 31 more denials: each takes the place of a grant.
+    for n in 0..31u32 {
+        assert_eq!(c.request(200 + n, &format!("no{n}"), Cap::MIC, true, false), Decision::Prompt, "no{n}");
+        c.answer(false);
+    }
+    // 32 denials. The next app is asked all the same, and its answer takes the place of the oldest denial alone.
+    assert_eq!(c.request(300, "late", Cap::MIC, true, false), Decision::Prompt);
+    assert_eq!(c.decided("first", Cap::MIC), Some(false), "nothing goes before the answer");
+    c.answer(false);
+    assert_eq!((c.decided("late", Cap::MIC), c.decided("first", Cap::MIC)), (Some(false), None));
+    assert!((0..31u32).all(|n| c.decided(&format!("no{n}"), Cap::MIC) == Some(false)));
+}
+
+/// The trusted UI's own state (system/compositor/trusted.rs `Ui`), with nothing of Display's server around it. A prompt put up
+/// in place of another is not armed by the arming of the first, and a touch under the sheet for a screen capture answers no
+/// prompt beneath it. Display's server did both for it before, and still does.
+#[test]
+fn a_prompt_counts_no_touch_before_it_is_armed_itself_nor_under_the_capture_sheet() {
+    use crate::open::sysui::trusted::{self, Ask, Ui, ALLOW, CAP_CAMERA, CAP_MIC, QUIET_NS};
+    let [x, y, width, height] = trusted::prompt_rect(ALLOW);
+    let (x, y) = ((x + width / 2) as i32, (y + height / 2) as i32);
+    let tap = |ui: &mut Ui, at: u64| {
+        ui.touch(x, y, true, at);
+        ui.touch(x, y, false, at + 1_000_000);
+    };
+    const T0: u64 = 1_000_000_000_000;
+
+    let mut ui = Ui::new();
+    assert!(ui.ask(Ask::new(5, CAP_MIC, b"compass", true)));
+    ui.arm(T0, false);
+    assert!(ui.withdraw(5));
+    assert!(ui.ask(Ask::new(6, CAP_CAMERA, b"lens", true)));
+    tap(&mut ui, T0 + QUIET_NS);
+    assert_eq!(ui.answer, None, "the second prompt was answered on the first one's arming");
+    ui.arm(T0 + 2 * QUIET_NS, false);
+    tap(&mut ui, T0 + 3 * QUIET_NS);
+    assert_eq!(ui.answer, Some((6, true)), "armed itself, it is answered");
+
+    let mut ui = Ui::new();
+    assert!(ui.ask(Ask::new(5, CAP_MIC, b"compass", true)));
+    ui.snapshot_prompt = true;
+    ui.arm(T0, false);
+    tap(&mut ui, T0 + QUIET_NS);
+    assert_eq!(ui.answer, None, "answered beneath the sheet");
+    assert!(ui.prompt.is_some());
+    // The sheet gone, its arming is not the prompt's either way: Display arms the prompt anew.
+    ui.snapshot_prompt = false;
+    ui.arm(T0 + 2 * QUIET_NS, false);
+    tap(&mut ui, T0 + 3 * QUIET_NS);
+    assert_eq!(ui.answer, Some((5, true)));
 }

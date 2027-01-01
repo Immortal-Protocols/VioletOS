@@ -33,18 +33,14 @@ class FakeDevice:
             app = args["name"]
             self.calls.append(("open_app", {"name": app}))
             return {"ok": True, "opened": app}
+        if name == "list_apps":
+            self.calls.append((name, args))
+            return {"ok": True, "apps": [{"name": "coin-flip", "title": "Coin Flip"},
+                                         {"name": "kiwi-tap", "title": "Kiwi Tap"}]}
         if name != "phone":
             return {"status": "unsupported"}
         action, a = args["action"], args["args"]
         self.calls.append((action, a))
-        if action == "list_apps":
-            return {
-                "status": "ok",
-                "apps": [
-                    {"package": "coin-flip", "label": "Coin Flip"},
-                    {"package": "kiwi-tap", "label": "Kiwi Tap"},
-                ],
-            }
         if action == "screenshot_display":
             if not self.screen_access_on:
                 return {
@@ -179,6 +175,16 @@ class VioletPhoneTest(unittest.TestCase):
         typed = view.execute("type_text", {"frame_id": view.frame_id, "text": "hi", "replace": True, "purpose": "text"})
         self.assertFalse(typed["ok"])
         self.assertNotIn("screenshot", [c[0] for c in self.device.calls])
+
+    def test_delete_tap_uses_the_same_frame_checks_as_other_actions(self):
+        view = self.phone.session("app-2", independent=True, visual=True)
+        view.execute("open_app", {"app": "coin-flip"})
+        tap = {"frame_id": view.frame_id, "x": 500, "y": 500, "target": "Delete note",
+               "label": "Delete", "icon": "trash", "effect": "delete"}
+        for effect in ("send_message", "purchase", "publish", "security"):
+            self.assertFalse(view.execute("tap_point", dict(tap, effect=effect))["ok"])
+        self.assertTrue(view.execute("tap_point", tap)["ok"])
+        self.assertFalse(view.execute("tap_point", tap)["ok"])
 
     def test_sends_stay_with_the_owner(self):
         view = self.phone.session("app-2", independent=True, visual=True)
@@ -415,6 +421,38 @@ class VioletPhoneTest(unittest.TestCase):
         self.assertEqual(tool_body["status"], "denied")
         self.assertEqual(tool_body["errorCode"], "screen_access_off")
         self.assertIn("off", tool_body["error"].lower())
+
+
+class AppAPIToolTest(unittest.TestCase):
+    def test_conductor_exposes_single_target_agnostic_app_api_tool(self):
+        from violet_voice.conductor import VIOLET_TOOLS, VioletConductor
+        from violet_voice.local_inkling import VIOLET_LOCAL_TOOLS
+
+        api_tools = [t for t in VIOLET_TOOLS if "app_api" in t["name"]]
+        self.assertEqual([t["name"] for t in api_tools], ["app_api"])
+        props = api_tools[0]["inputSchema"]["properties"]
+        self.assertEqual(props["action"]["enum"], ["discover", "call"])
+        self.assertNotIn("id", props)
+        self.assertNotIn("waitMs", props)
+
+        local_api_tools = [t["function"] for t in VIOLET_LOCAL_TOOLS if "app_api" in t["function"]["name"]]
+        self.assertEqual([t["name"] for t in local_api_tools], ["app_api"])
+        self.assertEqual(local_api_tools[0]["parameters"]["properties"]["action"]["enum"], ["discover", "call"])
+
+        calls = []
+
+        class FakeBridge:
+            def call(self, name, args, timeout=20):
+                calls.append((name, args, timeout))
+                return {"ok": True, "status": "ok", "pid": 7, "app": "calculator", "methods": ["value", "clear"]}
+
+        conductor = VioletConductor.__new__(VioletConductor)
+        conductor.bridge = FakeBridge()
+        res, img = conductor._conversation_tool("app_api", {"action": "discover"})
+        self.assertIsNone(img)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["app"], "calculator")
+        self.assertEqual(calls, [("app_api", {"action": "discover"}, 15)])
 
 
 if __name__ == "__main__":

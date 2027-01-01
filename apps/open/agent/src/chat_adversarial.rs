@@ -311,7 +311,9 @@ fn picker_one_tap_and_send_block_preserve_exact_connected_draft() {
     a.receive_chat_models(&picker_snapshot("local", "updated-options"));
     assert_eq!(a.composer.message, "An unrelated send failure");
     assert!(a.model_tap(160., 610., 600., false));
-    assert!(a.model_tap(80., 450., 600., false));
+    // Standalone builds add the phone route above the paired Mac services.
+    let codex_y = if option_env!("VIOLET_CHATGPT_TRIAL") == Some("1") { 492. } else { 450. };
+    assert!(a.model_tap(80., codex_y, 600., false));
     assert!(!a.models.open);
     assert_eq!(a.models.selected.as_deref(), Some("local"));
     assert!(a.models.pending());

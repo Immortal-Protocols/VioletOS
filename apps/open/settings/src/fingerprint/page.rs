@@ -157,7 +157,9 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
         self.pages.lively(&self.sheet()).into_iter().chain(name).collect()
     }
     pub fn wait(&self) -> Option<Duration> {
-        self.pages.wait().into_iter().chain(self.field.due().filter(|_| matches!(self.screen, Screen::Rename(_)))).min()
+        // (its keyboard goes on by itself as well: a word that is thought about, a delete that is held)
+        let keys = self.keyboard.next_tick().map(|at| at.saturating_duration_since(std::time::Instant::now()));
+        self.pages.wait().into_iter().chain(self.field.due().into_iter().chain(keys).filter(|_| matches!(self.screen, Screen::Rename(_)))).min()
     }
     /// The page in view was drawn away.
     pub fn left(&mut self) {
@@ -176,7 +178,12 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             (self.opened, self.screen) = (None, Screen::Main);
         }
         self.pages.go(self.depth());
-        let name = matches!(self.screen, Screen::Rename(_)) && self.field.step(&self.rename_text, &self.keyboard);
+        // (the keyboard's own time: a key that is held, its menus. Until 28 December nobody gave it that here)
+        let names = matches!(self.screen, Screen::Rename(_));
+        let (keys, again) = if names { self.keyboard.tick() } else { Default::default() };
+        let typed = again || !keys.is_empty();
+        keys.into_iter().for_each(|key| self.hardware_key(key));
+        let name = matches!(self.screen, Screen::Rename(_)) && self.field.step(&self.rename_text, &self.keyboard) | typed;
         if self.field.took() {
             self.pages.cancel();
         }

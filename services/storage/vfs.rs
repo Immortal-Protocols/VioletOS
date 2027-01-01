@@ -41,6 +41,7 @@ use crate::blockdev::BlockDev;
 use super::vfsproto::*;
 use super::violetfs::{crc32, Error, Fs, Inode, Usage, NAME_MAX, ROOT, S_DIR, S_FILE, S_IFMT, UNLIMITED};
 use super::volume::{self, Stack};
+use super::reseal;
 
 /// The 32 slots of files.rs, as the move reads them (legacy.rs).
 pub trait Legacy {
@@ -57,9 +58,14 @@ const DIRTY: usize = 32;
 pub const OWNERS: usize = 120;
 const REC: usize = 32;
 const SYS: &[u8] = b".vfs";
+/// The fingerprint templates and their next copy (services/fingerprint/process.rs): there for
+/// that service alone (`Vfs::fingers`), so nobody else takes a finger away or puts one back.
+const FINGERS: [&[u8]; 2] = [b".fp.db", b".fp.db.tmp"];
 /// Names the runtime keeps for Settings (wifi.rs; shared to it by its
 /// manifest), not an app's own: the system's, like the dot names, so that
-/// the reserve keeps saving them on a full volume.
+/// the reserve keeps saving them on a full volume. "relay" held Phone
+/// Internet's choice, which is gone; volumes that have the file keep its
+/// owner, so the name stays the system's.
 const SYSTEM: [&[u8]; 2] = [b"networks", b"relay"];
 const LEGACY_SLOTS: u32 = 32;
 
@@ -95,7 +101,7 @@ impl Text {
 
 fn errno(e: Error) -> i32 {
     match e {
-        Error::Io | Error::Corrupt | Error::Full | Error::Failed | Error::Integrity => EIO,
+        Error::Io | Error::Corrupt | Error::Full | Error::Failed | Error::Integrity | Error::Newer => EIO,
         Error::NotFormatted => ENODEV,
         Error::NoSpace | Error::NoInodes => ENOSPC,
         Error::Quota => EDQUOT,
@@ -177,6 +183,8 @@ pub struct Vfs<D: BlockDev> {
     /// mounted again before the next request, which is then answered ESTALE.
     broken: bool,
     pub epoch: u32,
+    /// The request being served is the Fingerprint service's (mount.rs `serve`).
+    pub fingers: bool,
     /// Why /data is not available (`diag`). Kept by value so that the whole
     /// server starts as zeros.
     why: [u8; 24],
@@ -230,6 +238,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
             ready: false,
             broken: false,
             epoch: 0,
+            fingers: false,
             why: [0; 24],
             why_len: 0,
             fault: [0; FAULT],
@@ -301,6 +310,20 @@ impl<D: BlockDev + Clone> Vfs<D> {
         self.why_len = why.len().min(self.why.len()) as u8;
         self.why[..self.why_len as usize].copy_from_slice(&why[..self.why_len as usize]);
         self.ready = why.is_empty();
+    }
+
+    /// Before anything is served: move a sealed system file to another key
+    /// (reseal.rs). `Err`: it is as it was.
+    pub fn reseal(&mut self, name: &[u8], label: &[u8], old: &[u8; 32], new: &[u8; 32]) -> Result<reseal::Found, Error> {
+        let r = reseal::file(&mut self.fs, self.sys, name, label, old, new, &mut self.buf);
+        self.buf.fill(0);
+        match r {
+            // Nothing was written: the volume as it is goes on.
+            Ok(reseal::Found::NoRoom) => return Err(Error::NoSpace),
+            Err(_) => drop(self.remount()),
+            _ => {}
+        }
+        r
     }
 
     fn ck<T>(&mut self, r: Result<T, Error>) -> R<T> {
@@ -792,7 +815,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
         if p.is_empty() {
             return Ok((0, ROOT, p));
         }
-        if top(p) == SYS {
+        if top(p) == SYS || (!self.fingers && FINGERS.contains(&top(p))) {
             return Err(ENOENT);
         }
         let mut dir = ROOT;

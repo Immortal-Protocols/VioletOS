@@ -26,7 +26,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import vsh1  # noqa: E402
-from schema import ACTIONS, TASK_PREFIX, THREAT_TAGS, VERDICTS  # noqa: E402
+from schema import ACTIONS, THREAT_TAGS, VERDICTS  # noqa: E402
 from windows import WINDOW_KINDS, AppTrack, Record, add_record, window_for  # noqa: E402
 
 
@@ -99,9 +99,6 @@ class Companion:
             if host == "sentinel.violet":
                 c.sendall(b"\x05\x00\x00\x01" + bytes(6))
                 return self.sentinel(c)
-            if host == "time.violet":
-                c.sendall(b"\x05\x00\x00\x01" + bytes(6) + struct.pack(">I", int(time.time())))
-                return c.close()
             target = f"{host.lower()}:{port}"
             with self.lock:
                 flow = {"target": target, "started": time.time(), "up": 0, "down": 0, "sock": c, "flagged": False}

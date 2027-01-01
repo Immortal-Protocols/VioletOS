@@ -95,7 +95,7 @@ fn info(k: &KeyInfo) -> super::super::sysui::Info {
         writeback::proto::UNSURE => State::Unsure,
         _ => State::Closed,
     };
-    super::super::sysui::Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt, usb: k.usb }
+    super::super::sysui::Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt, usb: k.usb, screen: k.screen, finger: k.finger }
 }
 fn closed() -> super::super::sysui::Info {
     super::super::sysui::Info { state: super::super::sysui::State::Closed, ..Default::default() }
@@ -121,7 +121,6 @@ fn key_call(op: u32, data: &[u8]) -> Option<super::super::sysui::Info> {
             match k.seal {
                 1 => log!("/data: metadata checked against the integrity record"),
                 2 => log!("/data: integrity record made (none was there)"),
-                3 => log!("/data: integrity record made again: a build without integrity wrote /data since"),
                 _ => {}
             }
             Some(info(&k))
@@ -217,20 +216,4 @@ fn wipe(b: &mut [u8]) {
     for x in b.iter_mut() {
         unsafe { core::ptr::write_volatile(x, 0) };
     }
-}
-
-
-// Narrow credential calls use the existing Storage lane. They never pass a
-// file path or a user-selected identity, and the response window is wiped.
-#[cfg(target_os = "none")]
-pub fn credential_call(op:u32, epoch:u32, payload:&[u8], expected:usize)->Option<(u32,Vec<u8>)> {
-    let mut port=Storage(0);
-    let answer=port.call(&Req{op,epoch,..Req::default()},b"",payload);
-    let bytes=port.data();
-    let result=if answer.status==0 && answer.epoch!=0 && (epoch==0||answer.epoch==epoch)
-        && answer.value==0 && !answer.more && bytes.len()==expected {
-        Some((answer.epoch,Vec::from(bytes)))
-    } else { None };
-    super::wipe_credential_window();
-    result
 }

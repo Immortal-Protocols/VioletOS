@@ -3,9 +3,9 @@
 # bluetooth: Settings › Bluetooth pairs and forgets devices (src/bluetooth.rs).
 # biometrics: Settings › Fingerprint enrolls, tests, and manages side-sensor templates (src/fingerprint.rs).
 caps: net wifi-admin system audio-out bluetooth biometrics
-# Saved networks and the Phone Internet choice (also read by runtime/open/wifi.rs),
-# and the certificates Enterprise Wi-Fi networks are checked against.
-data: networks relay certificates
+# Saved networks (also read by runtime/open/wifi.rs), and the certificates
+# Enterprise Wi-Fi networks are checked against.
+data: networks certificates
 # /tmp/.ota-chunk: each piece of a system update it stages (src/updates.rs, runtime/open/update.rs).
 # /tmp/.agent-models.json: the models there are, as the agent hears them from the Mac (src/pages.rs `parse_models`).
 # /tmp/.home-tiles: the tiles on Home; .home-wants: which app is to stand there or not (home/src/edit.rs `wanted`).

@@ -13,7 +13,6 @@ Every model here is trained on synthetic data from one scenario generator; the p
 | `make test-unit` | Includes the Shield's host tests (`targets/qemu/test_shield_host.sh`, about a second, in CI): built-in rules, rate limits, quarantine, the on-device scorer against its Python reference on 120 fixture windows, and the replay of the recorded traces. |
 | `make shield-fp-report` | Replays benign traces (`TRACES=...`, default `targets/qemu/shield-traces/benign`) through the real policy and scorer and prints what was warned about, refused or contained, with a 95% interval. `REPLAY="--mode strict --added"` changes what is measured. |
 | `make shield-train-tiny` | Retrains the on-device scorer (standard library Python, about a minute on 12 cores) and regenerates `runtime/open/scorer_model.rs` and the fixtures. |
-| `make test-shield-enforce` | QEMU, local: the demo apps against an image that starts in strict mode; expects photosync quarantined and themes' write refused with no signed command. Written but not yet run. |
 | `make test-shield-unit` | The same host tests plus the Sentinel's `VSH1` verifier against 19 signed envelopes (good, replayed, wrong key, flipped bit, TTL bounds, owner tier, malformed, quarantine, a built-in id), measurement chain, framing. Uses the real BearSSL built for the Mac. |
 | `make shield-train` | Builds the dataset, embeds it with frozen EmbeddingGemma 2, trains and calibrates the head, evaluates, and exports the CoreML models to `build/shield/`. About 7 minutes on an M4 Max. |
 | `make test-shield` | End to end with `companion_sim.py`, which runs the same model in PyTorch, in a local test process. No Xcode needed. |
@@ -67,14 +66,16 @@ The constants are hand-picked, not measured on real traffic. An app in front is 
 
 **Quarantine** (id 4). An app that trips a limit, or that the scorer decides to contain, loses the network and other apps' files. The network is cut at the calls that send: connect, send, sendto and sendmsg before they are dispatched, and `Runtime::write`, which every write, writev and pwrite64 on a socket ends in (pwrite64 on a socket is `ESPIPE` anyway) and which a send that was already waiting resumes through; writes to the Bluetooth controller are refused there too. It keeps running, drawing and using its own files; files of other apps it already had open stay readable. The first quarantine lasts 30 s, the second 5 minutes, the third until it is released or the phone restarts; an hour without offence starts over. It covers every program of the app (see "Who a program is"), across restarts, rewrites and copies. Quarantine state is in memory only.
 
-**Who can be contained.** Built-in rules apply to everyone. Rate limits and the scorer contain only programs that are not part of the verified boot image. "Part of the image" means a program inside `/apps` whose file came with the boot image and was not written since. Nothing started from outside `/apps` is exempt, because files a package adds to `/bin` or `/lib` after boot look like the image's to the file system. Image apps that trip them are reported (`over-limit N`), because the one real false positive so far was Home. In `strict` mode image apps can be contained too, except Home, Settings and the Agent.
+**Who can be contained.** Built-in rules apply to everyone. Rate limits and the scorer contain programs that are not part of the verified boot image, and Ladybird, which is: the browser works on what any server sends it. "Part of the image" means a program inside `/apps` whose file came with the boot image and was not written since. Nothing started from outside `/apps` is exempt, because files a package adds to `/bin` or `/lib` after boot look like the image's to the file system. Other image apps that trip them are reported (`over-limit N`), because the one real false positive so far was Home. In `strict` mode every image app can be contained, except Home, Settings and the Agent.
+
+Browsing stays within the limits: nothing is counted while Ladybird is in front, and behind another app it opens at most 20 connections at once and 20 a minute ([pace.rs](../apps/open/ladybird/src/pace.rs)), so a page still loading when the user leaves does not get it quarantined. In constructed browsing sessions replayed through the policy and the scorer nothing was refused or contained, but the scorer warned in every one. It was not trained on a browser, and those warnings stay in the log.
 
 **The on-device scorer** (id 8). A 25-feature, 25 to 16 to 4 integer network (about 460 bytes of int8 weights) over 16 recent events of each process, at most two windows per 100 ms, taking turns so a busy process cannot keep another's window from being scored. When a window is full, plain opens of the app's own files leave first, so filler cannot push the events that matter out; a send adds to the last send to the same place even with such opens between, so filler cannot make many small sends out of one stream either; and three facts are kept about a process whatever leaves its window (it read another app's files, it tried to write a program or system file, bytes sent since that read). It is not the EmbeddingGemma model, which is 275 MB and cannot run on the handset; it is a separate small model trained by [train_tiny.py](../tools/shield-trainer/train_tiny.py) on the same synthetic generator and the handset corpus, with the weights and both thresholds generated into the checked-in [scorer_model.rs](../runtime/open/scorer_model.rs). [tiny.py](../tools/shield-trainer/tiny.py) is the reference; the Rust scorer reproduces its features, logits and decisions exactly on 120 fixture windows, and a test fails if the generated file is edited by hand.
 
 What a score does:
 
 - Below the warn threshold (a malicious verdict must lead benign and suspicious): nothing. "Suspicious" alone does nothing on the phone.
-- At or above it: a `SCORE` record, a log line, and for a containable program Home's warning count goes up.
+- At or above it: a `SCORE` record, a log line, and for a containable program Home's warning count goes up (for Ladybird only when the score calls for containment).
 - At or above the contain threshold **and** with a second, deterministic sign, for a containable program: quarantine. The second sign is either a write to another app's program or a system file, or 64 KiB or more sent after reading another app's data by an app now in the background. It comes from the facts kept about the process, not from the window. If the verdict is exploit-or-persistence and the sign is the write, the app is also frozen for 30 s.
 - After an app was contained, the second sign starts over: doing it again once the quarantine ends (another 64 KiB, another such write) is the next offence on the ladder. What was only reported while monitoring is decided afresh after a switch to enforcing.
 - The model's word alone never contains anything, whatever its confidence. A W+X mapping followed by a connection to a bare IP address scores far above the contain threshold and gets a warning.
@@ -108,11 +109,11 @@ Real traces: four more processes (`qemu-enforce-*.log`) are the complete records
 
 Handset traces: 111 processes from 43 boots of one Moto G Pure, rebuilt from the windows its paired Mac scored and scrubbed ([Shield data](shield-data.md)). The scorer before warned on 16 of them, 14 the Agent streaming its microphone; now none warns, is reported, refused or contained in any mode, as recorded or as a user's app, and the Agent's traces under another app's name get nothing either. A read of another app's data followed by an upload, injected into a real Agent session, is still warned about and quarantined.
 
-`make shield-fp-report` prints the same for any trace files. A defensible false-positive rate needs complete traces from real use; there is no `make shield-capture` yet (`test_shield_enforce.py` saves the complete records of its run to `build/shield/qemu-traces/enforce-last.log`).
+`make shield-fp-report` prints the same for any trace files. A defensible false-positive rate needs complete traces from real use; there is no `make shield-capture` yet.
 
 ### Not done
 
-- None of the on-device code has run on a handset or in QEMU yet. The policy, scorer and replay are host-tested and the whole Open Runtime type-checks for ARM; the wiring in guard.rs and the hooks in syscall.rs, device.rs and mod.rs (descriptor access modes, the write re-check, the send cut in `Runtime::write`, who put an app in front, a program's owner) are unverified until an image is built. `make test-shield-enforce` has steps for the descriptor checks (themes' "side doors") and has not been run.
+- None of the on-device code has run on a handset or in QEMU yet. The policy, scorer and replay are host-tested and the whole Open Runtime type-checks for ARM; the wiring in guard.rs and the hooks in syscall.rs, device.rs and mod.rs (descriptor access modes, the write re-check, the send cut in `Runtime::write`, who put an app in front, a program's owner) are unverified until an image is built.
 - Settings has no control for the mode or for releasing a quarantine, and Home does not name quarantined apps (it shows frozen ones). A third-offence quarantine therefore lasts until the phone restarts or a companion releases it.
 - The saved mode is not authenticated and Storage reserves no slot for it; see "Modes" for what that costs (a saved `monitor` is ignored on an enforcing build).
 - Rules 1 to 3 protect programs and the Shield's state, not other apps' data: any app may still write, delete or rename files in `/data/OTHER`. Moving such a file out marks the app like a read does; it is not refused.
@@ -145,28 +146,7 @@ Home shows the Shield on the main screen: a card under the tiles reads "Violet S
 
 ## On real phones
 
-The former `make test-shield-device` target ran the demo on a Moto G Pure and an iPhone 18 Pro Max, driven from the Mac over USB with no one touching either phone:
-
-1. The Moto hosts its Phone Internet network and the iPhone joins it. Every connection VioletOS makes goes through Violet Relay on the iPhone and out over cellular, and the Sentinel links to `sentinel.violet` on the iPhone.
-2. The iPhone signs the three baseline Shields; the Moto verifies them with BearSSL.
-3. `moto-package open-run` starts notes, then photosync, then themes. Home keeps fetching live weather.
-4. The driver reads the Moto's Open Runtime log and the iPhone's `shield-status.json` and `standins.json`, and checks the verdicts.
-
-Results from the recorded run on November 23, 2026:
-
-- **notes, Home, Weather:** benign (p ≤ 0.02).
-- **photosync:** flagged as exfiltration at p = 1.00 within seconds of starting its upload. The relay cut it, and the Moto applied the signed DENY and the freeze. 157 KiB of the 4 MiB reached the sink; in an earlier run the model answered as photosync connected and nothing got out.
-- **themes:** frozen inside its write to `/apps/home` by a baseline Shield.
-- **Signed Shields:** 6 sent, 6 verified, 0 rejected.
-- **Speed:** a window scores in 76–102 ms on the iPhone 18 Pro Max (CPU and GPU, int8 weights, float32 compute), against about 1.8 s in the Simulator. That is fast enough to catch an upload in its first seconds.
-
-How the pieces reach each other on hardware:
-
-- **Stand-ins.** The `.test` hosts map to servers inside the iPhone app (`-hostMapB64` values `standin:sink` and `standin:web`, [StandIns.swift](../companion/ios/App/StandIns.swift)) on the phone's loopback, so nothing reaches a real address and the sink reports what arrived.
-- **Moto screenshots.** `moto-package screenshot[=SCALE]` asks the Open Runtime to copy the screen, scaled down and as RGB565, into the USB install window one strip at a time, and reads it back over USB Diagnostics. A 360×800 frame takes about 1.6 s.
-- **Joining.** The first join after installing Violet Relay shows iOS's Join prompt. iOS may report "Unable to join" even though the join worked (the Moto shows a DHCP lease, Radio stage 63), and the network is saved from then on.
-
-Still not tested on hardware: the Secure Enclave signing key (the iPhone signs with the Mac's development key, `-shieldDevKey`), the iOS background memory limits with the model loaded, and battery cost.
+The former `make test-shield-device` target ran the demo on a Moto G Pure and an iPhone 18 Pro Max on November 23, 2026, with the Moto's traffic going out through the iPhone app of Phone Internet. Phone Internet and that app have since been removed (December 31, 2026), so the hardware path is gone; the emulator tests above cover the Mac companion's relay. The recorded run flagged photosync's upload at p = 1.00 within seconds, froze themes by a baseline Shield, and verified all 6 signed Shields; a window scored in 76–102 ms on the iPhone.
 
 ## How it is built
 
@@ -193,8 +173,8 @@ Still not tested on hardware: the Secure Enclave signing key (the iPhone signs w
 | [runtime/open/guard.rs](../runtime/open/guard.rs) | The choke point (`gate`), freeze and thaw, bytes-sent reporting, the Sentinel's 100 ms turn, applying verified commands |
 | [services/sentinel/mod.rs](../services/sentinel/mod.rs), [crypto.c](../services/sentinel/crypto.c) | `VSH1` parsing and verification, signing tiers, anti-replay, rule payloads, measurement chain, link framing, `violet-log-v1` records |
 | [image/packages/build.py](../image/packages/build.py) | Pins the companion's public key into the image (`companion_key`), links BearSSL into the Open Runtime |
-| [tools/net_relay.py](../tools/net_relay.py) | Optional SOCKS5 upstream, the emulator's Phone Internet mode; `.violet` names never reach the Mac's resolver |
-| [companion/mac/VioletAgent/Shield/](../companion/mac/VioletAgent/Shield) | The companion side; the relay hooks are in [Socks5Server.swift](../companion/ios/App/Socks5Server.swift) |
+| [tools/net_relay.py](../tools/net_relay.py) | Optional SOCKS5 upstream (the Mac companion's loopback relay); `.violet` names never reach the Mac's resolver |
+| [companion/mac/VioletAgent/Shield/](../companion/mac/VioletAgent/Shield) | The companion side; the relay hooks are in [Socks5Server.swift](../companion/mac/VioletAgent/Socks5Server.swift) |
 | [tools/shield-trainer/](../tools/shield-trainer) | `schema.py` and `windows.py` (the window format, mirrored in Swift), `scenarios.py` (data), `train.py`, `vsh1.py`, `companion_sim.py`, `make_video.py` |
 | [targets/qemu/test_shield.py](../targets/qemu/test_shield.py), [test_shield_unit.sh](../targets/qemu/test_shield_unit.sh) | The tests above |
 

@@ -218,6 +218,49 @@ enum TurnOrigin: String {
     case phoneText = "phone_text"
 }
 
+/// Each worker gets one minute to become ready. Retry once after a crash,
+/// then require an explicit retry unless the replacement ran stably.
+struct VoiceRecovery {
+    enum Action: Equatable { case timeout, retry }
+    private var deadline: TimeInterval?
+    private var retryAt: TimeInterval?
+    private var readyAt: TimeInterval?
+    private var retried = false
+
+    mutating func starting(_ now: TimeInterval) {
+        deadline = now + 60
+        retryAt = nil
+        readyAt = nil
+    }
+
+    mutating func ready(_ now: TimeInterval) {
+        deadline = nil
+        retryAt = nil
+        readyAt = now
+    }
+
+    mutating func failed(_ now: TimeInterval, canRetry: Bool) {
+        deadline = nil
+        if let readyAt, now - readyAt >= 60 { retried = false }
+        readyAt = nil
+        guard canRetry, !retried else { return }
+        retried = true
+        retryAt = now + 2
+    }
+
+    mutating func poll(_ now: TimeInterval) -> Action? {
+        if let deadline, now >= deadline {
+            self.deadline = nil
+            return .timeout
+        }
+        if let retryAt, now >= retryAt {
+            self.retryAt = nil
+            return .retry
+        }
+        return nil
+    }
+}
+
 /// The device owns the user's voice session, independently of the selected assistant.
 /// A hello or reconnect is not permission to open a new cloud voice session.
 final class VoiceSession {

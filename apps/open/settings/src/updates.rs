@@ -759,14 +759,13 @@ impl App {
     pub fn moving(&self) -> bool {
         self.presses.moving() || studio::on() && self.pages.moving()
     }
-    /// Asked as a key is tapped: the last touch did not come from a computer on the cable. Else
-    /// the page says so until a hand's tap counts again, or one taps.
+    /// Surface a direct-command refusal without blocking another tap.
     fn by_hand(&self, key: Option<MacKey>) -> bool {
         self.heard(key, &violet::sys("update hand"))
     }
     fn heard(&self, key: Option<MacKey>, answer: &str) -> bool {
         let by_hand = answer != violet::TOUCH_THE_PHONE;
-        *self.tapped.lock().unwrap() = (!by_hand).then(|| (key, std::time::Instant::now() + violet::hand_wait()));
+        *self.tapped.lock().unwrap() = (!by_hand).then(|| (key, std::time::Instant::now() + violet::HAND_NOTICE));
         by_hand
     }
     /// The key a computer tapped, while the system refuses it.
@@ -865,7 +864,7 @@ impl App {
                 Err(e) => {
                     println!("settings: update failed: {e}");
                     if e == violet::A_HAND {
-                        *tapped.lock().unwrap() = Some((None, std::time::Instant::now() + violet::hand_wait()));
+                        *tapped.lock().unwrap() = Some((None, std::time::Instant::now() + violet::HAND_NOTICE));
                         set(Phase::Idle);
                     } else {
                         set(Phase::Failed(e));
@@ -980,7 +979,7 @@ impl App {
                 Err(why) => {
                     println!("settings: {why}");
                     if why == violet::A_HAND {
-                        *tapped.lock().unwrap() = Some((Some(if keep { MacKey::Keep } else { MacKey::GoBack }), std::time::Instant::now() + violet::hand_wait()));
+                        *tapped.lock().unwrap() = Some((Some(if keep { MacKey::Keep } else { MacKey::GoBack }), std::time::Instant::now() + violet::HAND_NOTICE));
                     } else {
                         *phase.lock().unwrap() = Phase::Failed(why.into());
                     }
@@ -1909,20 +1908,20 @@ mod tests {
     }
 
     /// Keep, Go back and Go back now after a touch from the cable: the page names the key for a
-    /// minute or until a hand taps, and what else went wrong is not taken away by that.
+    /// moment or until the next tap, and what else went wrong is not taken away by that.
     #[test]
     fn a_key_tapped_by_a_computer_says_so_until_a_hand_taps() {
         let _look = violet::faceplate::look::hold_worn();
         fp::look::wear(fp::look::Settings::default());
         let mut app = App::new();
-        for (key, says) in [(None, violet::A_HAND), (Some(MacKey::Keep), "A computer tapped Keep. Wait a minute, then tap again")] {
+        for (key, says) in [(None, violet::A_HAND), (Some(MacKey::Keep), "A computer tapped Keep. Tap on the phone")] {
             app.trying = key.map(|_| true);
             assert!(!app.heard(key, violet::TOUCH_THE_PHONE));
             assert_eq!(app.line(&app.phase()), (says.into(), true));
             assert!(app.heard(key, "ok") && app.tapped().is_none() && !app.line(&app.phase()).1);
-            // the minute is over
+            // the notice has cleared
             app.heard(key, violet::TOUCH_THE_PHONE);
-            app.tapped.lock().unwrap().as_mut().unwrap().1 -= violet::hand_wait();
+            app.tapped.lock().unwrap().as_mut().unwrap().1 -= violet::HAND_NOTICE;
             assert!(app.tapped().is_none() && !app.line(&app.phase()).1);
         }
         *app.phase.lock().unwrap() = Phase::Failed("The phone cannot keep it now".into());

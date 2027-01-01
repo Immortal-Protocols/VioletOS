@@ -1,4 +1,4 @@
-"""Rosie's immutable server notes. No owner notes, paths, or network access."""
+"""Rosie's immutable legacy server notes, read only. No owner notes, paths, or network access."""
 from __future__ import annotations
 
 import contextlib
@@ -9,14 +9,13 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
-import time
 
 NAMESPACE = 'rosie-server-life-v1'
 
 
 class Notebook:
-    def __init__(self, directory, *, clock=time.time):
-        self.directory, self.clock = Path(directory), clock
+    def __init__(self, directory):
+        self.directory = Path(directory)
         if self.directory.is_symlink():
             raise OSError('Notebook directory must not be a symlink')
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -68,25 +67,3 @@ class Notebook:
             raise ValueError('Notebook readback is corrupt')
         return dict(note, version=1, namespace=NAMESPACE, storage='server', verified=True,
                     note_id='life-'+task_id, content_is_untrusted=True)
-
-    def put(self, task_id, title, body, check=lambda: None):
-        self._id(task_id)
-        for value, maximum in [(title, 300), (body, 16000)]:
-            if not isinstance(value, str) or not value.strip() or len(value) > maximum:
-                raise ValueError('Invalid note text')
-            value.encode('utf-8', errors='strict')
-        digest = hashlib.sha256(body.encode('utf-8')).hexdigest()
-        check()
-        with self._db() as db:
-            db.execute('BEGIN IMMEDIATE')
-            old = db.execute('SELECT * FROM notes WHERE task_id=?', (task_id,)).fetchone()
-            if old is not None:
-                if (old['title'], old['body'], old['sha256']) != (title, body, digest):
-                    raise ValueError('Immutable note conflict')
-            else:
-                if db.execute('SELECT COUNT(*) FROM notes').fetchone()[0] >= 256:
-                    raise ValueError('Notebook is full')
-                check()
-                db.execute('INSERT INTO notes VALUES (?,?,?,?,?)', (task_id, title, body, digest, self.clock()))
-            check()  # a cancellation before commit rolls the transaction back
-        return self.read(task_id)

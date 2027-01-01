@@ -14,13 +14,11 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime
-import hashlib
 import json
 import os
 import platform
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tarfile
@@ -495,19 +493,6 @@ def python_bootstrap_artifacts(stdlib: Path) -> list[Path]:
             if archive.testzip() is not None:
                 raise ValueError(f"Corrupt bundled pip wheel: {wheel.name}")
     return sorted(p for name in ("venv", "ensurepip") for p in (stdlib / name).rglob("*") if p.is_file())
-
-
-def stage_python_bootstrap(python_root: Path, stdlib_destination: Path) -> list[Path]:
-    """Copy only pure Python venv/ensurepip resources into an existing toolchain."""
-    source = python_root / "lib/python3.12"
-    python_bootstrap_artifacts(source)
-    stdlib_destination.mkdir(parents=True, exist_ok=True)
-    for name in ("venv", "ensurepip"):
-        target = stdlib_destination / name
-        remove_path(target)
-        shutil.copytree(source / name, target, symlinks=True)
-        _scrub_python_tree(target)
-    return python_bootstrap_artifacts(stdlib_destination)
 
 
 def _stage_python(python_root: Path, stage_dir: Path, repo_root: Path, lock: dict, *, skip_pip: bool = False) -> None:
@@ -1195,7 +1180,6 @@ def bundle_into_app(app: Path, source: Path) -> dict:
         dirs[:] = sorted(d for d in dirs if d != "__pycache__")
         files.sort()
         cur_p = Path(cur)
-        rel_dir = cur_p.relative_to(source)
         for d in dirs:
             dp = cur_p / d
             if dp.is_symlink():

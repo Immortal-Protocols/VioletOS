@@ -118,12 +118,20 @@ class TestRealFogonaExtraction(unittest.TestCase):
         total_pool_bytes = sum(o.size_bytes or 0 for o in pools)
         self.assertEqual(total_pool_bytes, 2 * 1024 * 1024 * 1024)
 
-        # Verify FG_PA_ROOT_KEY is RO in STORAGE and SENTINEL only
+        # Verify FG_PA_ROOT_KEY (the key every G Play shared) is RO in STORAGE only
         rks = graph.objects_by_tag("root_key")
         self.assertEqual(len(rks), 1)
         self.assertEqual(rks[0].paddr, 0xC5013000)
         rk_holders = graph.holders_of_object(rks[0].obj_id)
-        self.assertEqual(rk_holders, {"STORAGE": Rights.READ, "SENTINEL": Rights.READ})
+        self.assertEqual(rk_holders, {"STORAGE": Rights.READ})
+
+        # This phone's: Storage writes it, the Sentinel reads it, nobody else has it
+        sks = graph.objects_by_tag("storage_sentinel_key")
+        self.assertEqual(len(sks), 1)
+        self.assertEqual(
+            graph.holders_of_object(sks[0].obj_id),
+            {"STORAGE": Rights.READ | Rights.WRITE, "SENTINEL": Rights.READ},
+        )
 
         # Verify Fingerprint 14 badged SMC caps + Power 2 badged SMC caps (power-off + PSCI SYSTEM_RESET)
         smc_edges = [e for e in graph.edges if e.obj_id == "smc_root" and e.subject != "SUPERVISOR"]
@@ -156,6 +164,19 @@ class TestRealFogonaExtraction(unittest.TestCase):
         self.assertTrue(all(not e.executable for e in mappings))
         for report in (self.daily_report,self.minimal_report):
             self.assertFalse(any(e.obj_id == 'tk_page_gpu' for e in report.graph.edges))
+
+    def test_fingerprint_sleeps_on_a_timekeeper_page_of_its_own(self) -> None:
+        # Without one its delay_ms is a loop of yields and its core never idles.
+        graph = self.full_report.graph
+        kicks = [e for e in graph.edges if e.obj_id == 'ntfn_tk' and e.badge == (1 << 21)]
+        self.assertEqual([(e.subject,e.slot,e.rights) for e in kicks], [('FINGERPRINT',30,Rights.WRITE)])
+        waits = [e for e in graph.edges if e.subject == 'FINGERPRINT' and e.slot == 29]
+        self.assertEqual([(e.obj_id,e.rights) for e in waits], [('ntfn_tk_fingerprint',Rights.READ)])
+        mappings = [e for e in graph.edges if e.obj_id == 'tk_page_fingerprint' and e.vaddr is not None]
+        self.assertEqual({e.subject for e in mappings}, {'FINGERPRINT','SUPERVISOR'})
+        self.assertTrue(all(not e.executable for e in mappings))
+        for report in (self.daily_report,self.minimal_report):
+            self.assertFalse(any(e.obj_id == 'tk_page_fingerprint' for e in report.graph.edges))
 
     def test_conditional_profiles_exclude_disabled_services(self) -> None:
         daily = self.daily_report.graph
@@ -237,12 +258,15 @@ class TestLiveSourceMutationDetection(unittest.TestCase):
             ("1a", "sup", "seL4_CapRights_new(!server, 0, server, !server)", "seL4_CapRights_new(!server, 1, server, !server)", None, "replace"),
             ("1b", "sup", "grant(&procs[OPEN_RT].task, OPEN_SLOT_SENTINEL, procs[SENTINEL].ep, OPEN_RUNTIME_BADGE, false);", "give_open(OPEN_SLOT_SENTINEL, procs[SENTINEL].ep);", None, "replace"),
             ("5", "sup", None, "map_shared(window, d, 0x09810000, seL4_AllRights);\n      map_shared(window, &procs[OPEN_RT].task, 0x09810000, seL4_CanRead);", "map_shared(window, d, 0x09810000, seL4_AllRights);", "anchor"),
+            ("11", "sup", None, "map_shared(order_frame, &procs[FINGERPRINT].task, FP_ORDER_VA, seL4_CanRead);\n    map_shared(order_frame, &procs[OPEN_RT].task, 0x091c1000, seL4_AllRights);", "map_shared(order_frame, &procs[FINGERPRINT].task, FP_ORDER_VA, seL4_CanRead);", "anchor"),
             ("7", "sup",
              "  check(\n      seL4_ARM_Page_Map(copy, t->pd, va, rights,\n                        seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));",
              "  check(\n      seL4_ARM_Page_Map(copy, t->pd, va, seL4_AllRights,\n                        seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));",
              None, "replace"),
         ]
-        fg_2a_anchor = "if (d.pa == FG_PA_ROOT_KEY && procs[SENTINEL].task.pd) {"
+        sup_2c = "if (procs[SENTINEL].task.pd) map_shared(frame, &procs[SENTINEL].task, SENTINEL_ROOT_KEY, seL4_CanRead);"
+        sup_tasks.append(("2c", "sup", sup_2c, sup_2c + "\n    map_shared(frame, &procs[OPEN_RT].task, 0x09810000, seL4_CanRead);", None, "replace"))
+        fg_2a_anchor = "if (d.pa == FG_PA_TOUCH_MBOX) {"
         fg_2a_leak = (
             "if (d.pa == FG_PA_ROOT_KEY && procs[OPEN_RT].task.pd) {\n"
             "      seL4_CPtr leak_copy = next_slot++;\n"
@@ -314,13 +338,21 @@ class TestLiveSourceMutationDetection(unittest.TestCase):
         self.assertFalse(report.theorem("C").passed)
 
     def test_mutation_1b_grant_on_sentinel_endpoint_caught(self) -> None:
-        """Giving OPEN_RT Grant on procs[SENTINEL].ep must fail D1, D, AND C (transitive root key leak!)."""
+        """Giving OPEN_RT Grant on procs[SENTINEL].ep must fail D1, D, AND C (transitive leak of the Sentinel's root key!)."""
         report = self._report("1b")
         self.assertFalse(report.theorem("D1").passed)
         self.assertTrue(any(v.obj_id == "ep_sentinel" for v in report.theorem("D1").violations))
         self.assertFalse(report.theorem("C").passed)
         self.assertTrue(
-            any("FG_PA_ROOT_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+            any("STORAGE_SENTINEL_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+        )
+
+    def test_mutation_2c_sentinel_root_key_mapped_into_open_rt_caught(self) -> None:
+        """Mapping the page Storage hands the Sentinel its root key in into OPEN_RT must fail Theorem C."""
+        report = self._report("2c")
+        self.assertFalse(report.theorem("C").passed)
+        self.assertTrue(
+            any("STORAGE_SENTINEL_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
         )
 
     def test_mutation_2a_root_key_mapped_into_open_rt_code_caught(self) -> None:
@@ -389,6 +421,14 @@ class TestLiveSourceMutationDetection(unittest.TestCase):
         self.assertFalse(report.theorem("C").passed)
         self.assertTrue(
             any("passcode page" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+        )
+
+    def test_mutation_11_fingerprint_orders_from_open_rt_caught(self) -> None:
+        """Only Display orders a finger enrolled or deleted: its page mapped into OPEN_RT must fail Theorem C."""
+        report = self._report("11")
+        self.assertFalse(report.theorem("C").passed)
+        self.assertTrue(
+            any("Display->Fingerprint orders" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
         )
 
     def test_mutation_6_pool_overlap_with_root_key_caught(self) -> None:
