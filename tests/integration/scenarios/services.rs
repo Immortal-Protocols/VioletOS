@@ -56,3 +56,39 @@ fn the_scan_sees_the_calls_it_is_for() {
     assert!(!calls_out("let r = with(|l| l.call(m));"));
     assert!(!calls_out("services::call(Service::Display, m)"));
 }
+
+/// The Sentinel's first look at a request (system/sentinel/process.rs
+/// `run`): the badge contract, twice. The carrier first, then the question
+/// in its frame: asking about apps and scoring are every runtime's; loading
+/// the consent store, recording an answer, forgetting, exporting and
+/// sealing are the system runtime's. A refusal is V_BAD, never silence.
+#[test]
+fn the_sentinel_answers_runtimes_only_and_each_the_questions_the_contract_gives_it() {
+    use crate::open::policy::wire as sentinel;
+    use crate::open::services::{admits_question, gate, Service, Tier};
+    use crate::protocol::{Message, EXECUTE};
+    let src = std::fs::read_to_string("system/sentinel/process.rs").unwrap();
+    let lp = &src[src.find("    loop {").unwrap()..];
+    let gated = lp.find("contract::gate(Service::Sentinel, caller, &m)").expect("the loop asks the gate");
+    let asked = lp.find("contract::services::admits_question(caller, frame[8])").expect("and the question");
+    let served = lp.find("engine.serve(").unwrap();
+    assert!(gated < asked && asked < served, "both checks come before the question is answered");
+    assert!(!lp[..gated].contains("continue;"), "nothing is dropped before the gate");
+    let carrier = Message::new(EXECUTE, sentinel::REQ_MAGIC, 1);
+    assert!(matches!(gate(Service::Sentinel, 9, &carrier), Ok(Tier::Sys)));
+    assert!(matches!(gate(Service::Sentinel, 10, &carrier), Ok(Tier::App)) && matches!(gate(Service::Sentinel, 11, &carrier), Ok(Tier::Jit)));
+    for badge in [0, 3, 12, 24, 0x100] {
+        assert!(gate(Service::Sentinel, badge, &carrier).is_err(), "badge {badge}");
+        assert!(!admits_question(badge, sentinel::OP_ASK));
+    }
+    let every = [sentinel::OP_ASK, sentinel::OP_PATH, sentinel::OP_DEVICE, sentinel::OP_SYS, sentinel::OP_EXEC, sentinel::OP_SCORE];
+    let system = [sentinel::OP_LOAD, sentinel::OP_RECORD, sentinel::OP_FORGET, sentinel::OP_EXPORT, sentinel::OP_SEAL, sentinel::OP_UNSEAL];
+    for op in every {
+        assert!(admits_question(9, op) && admits_question(10, op) && admits_question(11, op), "op {op}");
+    }
+    for op in system {
+        assert!(admits_question(9, op) && !admits_question(10, op) && !admits_question(11, op), "op {op}");
+    }
+    // A byte that is no question is the system runtime's to get V_BAD for from the engine, and no other's to ask.
+    assert!(admits_question(9, 0xee) && !admits_question(10, 0xee));
+}
