@@ -162,6 +162,22 @@ enum AppSessionHost {
         precondition(phone.map(t) == ["live_error", "live_error"] && phone.allSatisfy { $0["code"] as? String == "invalid" } && s.live != nil)
         reset()
 
+        // Aside (call waiting): on and off reach the voice server; another session's is dropped;
+        // a bad one is refused and the session goes on.
+        s.receive(["t": "live_aside", "id": 5, "on": true])
+        s.receive(["t": "live_aside", "id": 4, "on": false])  // an older session
+        s.receive(["t": "live_aside", "id": 5, "on": "yes"])
+        s.receive(["t": "live_aside", "id": 5])
+        precondition(phone.map(t) == ["live_error", "live_error"] && phone.allSatisfy { $0["code"] as? String == "invalid" && $0["id"] as? Int == 5 }
+                     && s.live?.id == 5, "\(phone)")
+        s.receive(["t": "live_aside", "id": 5, "on": false])
+        precondition(server.map(t) == ["app_session_aside", "app_session_aside"] && server[0]["on"] as? Bool == true
+                     && server[1]["on"] as? Bool == false && server.allSatisfy { $0["id"] as? Int == 5 && $0["t"] == nil }, "\(server)")
+        // The session's events still come through after an aside.
+        s.event(["ev": "app_session_state", "id": 5, "phase": "listening", "barge_in": false])
+        precondition(phone.count == 3 && t(phone[2]) == "live_state")
+        reset()
+
         // Tool calls: answered in time, late, exempt, and a late answer that is dropped.
         s.event(["ev": "app_session_tool", "id": 5, "call": "c1", "name": "workout_command", "arguments": ["set": "1"]])
         s.event(["ev": "app_session_tool", "id": 5, "call": "c2", "name": "workout_command", "arguments": "{\"set\":\"2\"}"])

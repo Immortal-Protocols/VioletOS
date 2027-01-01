@@ -749,6 +749,11 @@ class AppSessionConductor:
         self.ended = threading.Event()
         self.muted = False
         self.online = True
+        # An aside (docs/app-sessions.md section 5): the user talks to Violet; the session waits.
+        self.in_aside = False
+        self._aside_from = 0.0
+        self._after_aside: list[_Turn] = []  # turns that came during an aside (a handoff's kickoff), begun after it
+        self._await_start = False  # after an aside, words already under way were for Violet
         self._lock = threading.RLock()
         self._rids = itertools.count(1)
         self._turn: _Turn | None = None  # the running model turn, or the last one while it is still heard
@@ -862,6 +867,9 @@ class AppSessionConductor:
         """One ``app_session_*`` command (not start) for this session. Never blocks the frame reader."""
         if cmd == "app_session_end":
             return self.end("end")
+        if cmd == "app_session_aside":  # at once: the voice server hands the listener over right after
+            self.aside(c.get("on") is True)
+            return
         self.post(("command", cmd, c))
 
     def _command(self, cmd: str, c: dict) -> None:
@@ -945,11 +953,59 @@ class AppSessionConductor:
                 self._user_speaking = self._suspect = self._owner_confirmed = False
                 self._speech_seq += 1  # a barge timer still pending does nothing
             # Muted, the listener's turn_end that would resume a barge-paused player never comes: the coach goes on.
-            if self.speaker is not None and (getattr(self.speaker, "paused", False)
+            # In an aside the player is Violet's: hers to pause and resume.
+            if self.speaker is not None and not self.in_aside and (getattr(self.speaker, "paused", False)
                                              or getattr(self.speaker, "ducked", False)):
                 self.speaker.resume()
                 self.speaker.unduck()
         self._set_phase(None)
+
+    def aside(self, on: bool) -> bool:
+        """The user asks Violet mid-session, like call waiting (docs/app-sessions.md section 5). On: the
+        coach's turn is cut as for a barge (what was heard is kept), its nudges wait, and it neither hears nor
+        says anything; the voice server gives the listener and the speaker to Violet's conductor. Off: the coach
+        gets a note of how long it was and goes on; a mute set before stays. True when it changed."""
+        if self.ended.is_set():
+            return False
+        turn = u = None
+        with self._lock:
+            if on == self.in_aside:
+                return False
+            self.in_aside = on
+            if on:
+                self._aside_from = time.monotonic()
+                turn = self._turn
+                if turn is not None and not turn.finished:
+                    turn.cancelled = True  # nothing more of it is spoken, and no thinking sound
+                    u = turn.utterance
+                else:
+                    turn = None
+            else:
+                seconds = round(time.monotonic() - self._aside_from)
+                self._notes.append(f"{CONTEXT}The user talked to Violet for {seconds} s.")
+                deferred, self._after_aside = self._after_aside, []
+        with self._barge_lock:
+            self._user_speaking = self._suspect = self._owner_confirmed = False
+            self._speech_seq += 1  # a barge timer still pending does nothing
+        if on:
+            self._await_start = False
+            self._thinking_off()
+            if u is not None:
+                u.cancel()
+            if self.speaker is not None and (getattr(self.speaker, "audible", False)
+                                             or getattr(self.speaker, "paused", False)
+                                             or getattr(self.speaker, "ducked", False)):
+                self.speaker.stop()  # now, before Violet speaks: the player is hers until the aside ends
+            if turn is not None:
+                self._jobs.put(lambda: self._cancel(turn, "aside"))
+            self.log(f"[violet] app session: {self.app} waits while the user talks to Violet")
+        else:
+            self._await_start = True
+            for t in deferred:
+                self._jobs.put(lambda t=t: self._begin(t))
+            self.log(f"[violet] app session: {self.app} goes on after {seconds} s with Violet")
+        self._set_phase(None)
+        return True
 
     def interrupt(self) -> None:
         """A tap: stop the coach now. What was heard stays; nothing more is said this turn."""
@@ -1058,8 +1114,12 @@ class AppSessionConductor:
         return bool((turn is not None and not turn.finished) or (self.speaker and self.speaker.audible))
 
     def on_listen(self, ev) -> None:
-        if self.ended.is_set() or not self.ready.is_set() or self.muted:
+        if self.ended.is_set() or not self.ready.is_set() or self.muted or self.in_aside:
             return
+        if self._await_start:  # the rest of an utterance that began for Violet is not the coach's
+            if ev.kind != "speech_start":
+                return
+            self._await_start = False
         if ev.kind == "speech_start":
             live = bool(self.speaker and ev.data.get("live"))
             with self._barge_lock:
@@ -1174,13 +1234,14 @@ class AppSessionConductor:
         for call in turn.pending_calls:
             call.answered = True
         heard = ""
+        mine = not self.in_aside  # in an aside, aside() already stopped the coach; the player is Violet's now
         if u is not None:
             u.cancel()
-            if self.speaker is not None:
+            if self.speaker is not None and mine:
                 self.speaker.stop()
             u.done.wait(1.0)
             heard = u.heard().strip()
-        elif self.speaker is not None and getattr(self.speaker, "audible", False):
+        elif self.speaker is not None and mine and getattr(self.speaker, "audible", False):
             self.speaker.stop()
         if not turn.generated:
             self._quiet(self.backend.interrupt, turn)
@@ -1198,6 +1259,9 @@ class AppSessionConductor:
         if self.ended.is_set():
             return
         with self._lock:
+            if self.in_aside:  # the coach waits for the aside's end
+                self._after_aside.append(turn)
+                return
             notes, self._notes = self._notes, []
             self._turn = turn
         text = "\n".join(notes + [turn.body])
@@ -1375,7 +1439,7 @@ class AppSessionConductor:
         for t, c in late:
             self.tool_result(c.id, TIMED_OUT, True)
         with self._lock:  # against _cancel: a cancelled turn never turns the thinking sound on
-            if turn is not None and not turn.finished and not turn.cancelled:
+            if turn is not None and not turn.finished and not turn.cancelled and not self.in_aside:
                 pending = turn.pending_calls
                 if pending and not self._thinking and now - min(c.started for c in pending) >= THINKING_AFTER_S \
                         and not (self.speaker and self.speaker.audible):
@@ -1385,7 +1449,7 @@ class AppSessionConductor:
 
     def _dispatch_nudges(self, now: float) -> None:
         with self._lock:
-            if not self._nudges or self._user_speaking:
+            if not self._nudges or self._user_speaking or self.in_aside:
                 return
             turn = self._turn
             busy = (turn is not None and not turn.finished) or bool(self.speaker and self.speaker.audible)
@@ -1428,7 +1492,7 @@ class AppSessionConductor:
                 turn = self._turn
             if not self.ready.is_set():
                 phase = "connecting"
-            elif self.muted:
+            elif self.muted or self.in_aside:  # in an aside the session hears nothing (the phone shows Violet)
                 phase = "muted"
             elif not self.online:
                 phase = "lost"

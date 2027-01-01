@@ -131,6 +131,12 @@ final class AppSessionService {
         case "live_mute":
             guard let on = o["on"] as? Bool else { return }
             forward(["cmd": "app_session_mute", "id": id, "on": on])
+        case "live_aside":
+            // The user asks Violet mid-session (call waiting): the voice server holds the
+            // session and gives the listener to Violet's own conversation until `on:false`.
+            guard let on = o["on"] as? Bool else { return refuse("invalid", "The aside could not be read.") }
+            log("app session: \(current.app) \(on ? "waits while the user talks to Violet" : "goes on after Violet")")
+            forward(["cmd": "app_session_aside", "id": id, "on": on])
         case "live_interrupt":
             forward(["cmd": "app_session_interrupt", "id": id])
         case "live_end":

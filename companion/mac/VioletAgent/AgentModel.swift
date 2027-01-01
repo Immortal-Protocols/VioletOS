@@ -5238,7 +5238,7 @@ final class AgentModel: ObservableObject {
         case "tts_cancel":
             if let id = o["id"] as? Int { appSpeech.cancel(id: id) }
         case "live_start", "live_tool_result", "live_nudge", "live_cancel_nudge", "live_context",
-             "live_instructions", "live_mute", "live_interrupt", "live_end":
+             "live_instructions", "live_mute", "live_interrupt", "live_aside", "live_end":
             // An app's live session: checked and forwarded to the voice server, never kept in a chat.
             appSession.receive(o)
         case "locomo_browse":

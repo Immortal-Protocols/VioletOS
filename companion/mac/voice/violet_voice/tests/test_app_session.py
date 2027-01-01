@@ -710,6 +710,77 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(len(h.events), count)
         self.assertEqual(len(holder["client"].submitted()), 2)
 
+    def test_aside_cuts_the_coach_holds_nudges_and_hears_nothing(self):
+        backend, holder = bridge([[("say", "Hi.")], [("say", "Your next set is ten squats at sixty kilos."), ("wait",)],
+                                  [("say", "Welcome back.")]])
+        h = Harness(self, backend)
+        h.speaker.play_while_streaming = True
+        h.started(self)
+        h.live.on_listen(heard("what now"))
+        self.assertTrue(h.wait(lambda: len(h.speaker.utterances) == 2 and "kilos" in h.speaker.utterances[1].text))
+        h.live.command("app_session_aside", {"id": 7, "on": True})
+        self.assertTrue(h.live.in_aside)
+        self.assertTrue(h.speaker.utterances[1].interrupted)  # at once, before Violet speaks
+        self.assertTrue(h.wait(lambda: h.live._turn is None))
+        self.assertIn(("coach", "Your next set is ten squats at sixty kilos."), h.live.history)  # what was heard stays
+        self.assertTrue(h.wait(lambda: h.of("state")[-1]["phase"] == "muted"))
+        stops = h.speaker.stops
+        h.live.nudge("The rest timer finished.")
+        h.live.nudge("Now!", urgent=True)
+        h.live.on_listen(speech_start())
+        h.live.on_listen(heard("Violet, what's the weather"))
+        time.sleep(0.3)
+        self.assertEqual(len(holder["client"].submitted()), 2)  # no nudge turn, and Violet's words are not the coach's
+        self.assertFalse(any("weather" in f["text"] for f in h.of("user")))
+        self.assertEqual(h.speaker.stops, stops)  # the player is Violet's: the session leaves it alone
+        self.assertEqual(h.of("state")[-1]["phase"], "muted")
+        h.live.command("app_session_aside", {"id": 7, "on": True})  # again: nothing changes
+        self.assertTrue(h.live.in_aside)
+
+    def test_aside_off_gives_the_note_and_nudges_resume(self):
+        backend, holder = bridge([[("say", "Hi.")], [("say", "Rest is over.")], [("say", "Okay.")]])
+        h = Harness(self, backend).started(self)
+        h.live.command("app_session_mute", {"id": 7, "on": True})
+        self.assertTrue(h.wait(lambda: h.live.muted))
+        h.live.command("app_session_aside", {"id": 7, "on": True})
+        h.live.nudge("The rest timer finished.")
+        time.sleep(0.2)
+        self.assertEqual(len(holder["client"].submitted()), 1)
+        h.live._aside_from -= 12  # twelve seconds with Violet (and the 0.2 s above)
+        h.live.command("app_session_aside", {"id": 7, "on": False})
+        self.assertFalse(h.live.in_aside)
+        self.assertTrue(h.wait(lambda: len(holder["client"].submitted()) == 2))
+        text = holder["client"].submitted()[1]
+        self.assertIn("[Context] The user talked to Violet for 12 s.", text)
+        self.assertTrue(text.endswith("[App event] The rest timer finished."))
+        self.assertTrue(h.live.muted)  # a mute set before stays
+        self.assertTrue(h.wait(lambda: h.live._turn is None))
+        self.assertEqual(h.of("state")[-1]["phase"], "muted")
+        h.live.command("app_session_mute", {"id": 7, "on": False})
+        self.assertTrue(h.wait(lambda: h.of("state")[-1]["phase"] == "listening"))
+        # The end of an utterance that began for Violet is not the coach's; the next one is.
+        h.live.on_listen(heard("thanks Violet"))
+        time.sleep(0.1)
+        self.assertEqual(len(holder["client"].submitted()), 2)
+        h.live.on_listen(speech_start())
+        h.live.on_listen(heard("next set"))
+        self.assertTrue(h.wait(lambda: len(holder["client"].submitted()) == 3))
+        self.assertTrue(holder["client"].submitted()[2].endswith("next set"))
+
+    def test_a_handoff_kickoff_during_an_aside_waits_for_its_end(self):
+        backend, holder = bridge([[("say", "Hi.")], [("say", "I am the planner.")]])
+        h = Harness(self, backend).started(self)
+        h.live.command("app_session_aside", {"id": 7, "on": True})
+        h.live.instructions({"system": "You are the planner.", "tools": [], "kickoff": "Say hi.", "persona": "planner"})
+        self.assertTrue(h.wait(lambda: len(holder["client"].opened()) == 2))
+        time.sleep(0.2)
+        self.assertEqual(len(holder["client"].submitted()), 1)
+        self.assertEqual(len(h.speaker.utterances), 1)
+        h.live.command("app_session_aside", {"id": 7, "on": False})
+        self.assertTrue(h.wait(lambda: len(holder["client"].submitted()) == 2))
+        self.assertIn("talked to Violet", holder["client"].submitted()[1])
+        self.assertTrue(h.wait(lambda: "I am the planner." in h.coach_finals()))
+
     def test_loudspeaker_listening_is_stricter_and_restored(self):
         backend, _ = bridge([[("say", "Hi.")]])
         h = Harness(self, backend)
@@ -918,8 +989,8 @@ class HostRoutingTests(unittest.TestCase):
             def set_conversation_context(self, lines, reset=False):
                 self.contexts.append(lines)
 
-            def hold(self, on):
-                self.holds.append(on)
+            def hold(self, on, aside=False):
+                self.holds.append((on, aside) if aside else on)
 
         class NoStore:
             def append(self, *a, **k):
@@ -975,6 +1046,56 @@ class HostRoutingTests(unittest.TestCase):
         s.bus_out({"kind": "partial", "text": "Violet again"})
         sent = [e["msg"] for e in self.evs("bus")]
         self.assertEqual([m["kind"] for m in sent], ["turn_end", "warning", "partial"])
+
+    def test_an_aside_gives_the_listener_to_violet_and_back(self):
+        s = self.server
+        s.app_session_command("app_session_start", {"id": 3, "app": "trainer", "session": session_dict()})
+        self.assertTrue(wait_for(lambda: self.evs("app_session_ready")))
+        self.assertTrue(wait_for(lambda: any(e["final"] for e in self.evs("app_session_coach"))))
+        live = s.app_session
+        s.app_session_command("app_session_aside", {"id": 99, "on": True})  # another session's: ignored
+        self.assertFalse(live.in_aside)
+        s.app_session_command("app_session_aside", {"id": 3, "on": True})
+        self.assertTrue(live.in_aside)
+        self.assertEqual(s.conductor.holds, [True, (True, True)])  # Violet speaks again; announcements still wait
+        s._on_listen(heard("Violet, how long have I been training"))
+        self.assertEqual(s.conductor.listened, ["Violet, how long have I been training"])
+        s.bus_out({"kind": "turn_end", "text": "Violet's words"})  # hers: they reach the Mac
+        self.assertEqual([e["msg"]["kind"] for e in self.evs("bus")], ["turn_end"])
+        s.app_session_command("app_session_aside", {"id": 3, "on": True})  # repeated: no change
+        self.assertEqual(s.conductor.holds, [True, (True, True)])
+        s.app_session_command("app_session_aside", {"id": 3, "on": False})
+        self.assertEqual(s.conductor.holds, [True, (True, True), True])
+        s.bus_out({"kind": "turn_end", "text": "the coach's words"})
+        self.assertEqual(len(self.evs("bus")), 1)
+        s._on_listen(speech_start())
+        s._on_listen(heard("four reps"))
+        self.assertTrue(wait_for(lambda: any("I heard: four reps." in e["text"] for e in self.evs("app_session_coach")
+                                             if e["final"])))
+        self.assertEqual(s.conductor.listened, ["Violet, how long have I been training"])
+        s.app_session_command("app_session_end", {"id": 3})
+
+    def test_end_or_replace_during_an_aside_restores_violet(self):
+        s = self.server
+        s.app_session_command("app_session_start", {"id": 3, "app": "trainer", "session": session_dict()})
+        self.assertTrue(wait_for(lambda: self.evs("app_session_ready")))
+        s.app_session_command("app_session_aside", {"id": 3, "on": True})
+        s.app_session_command("app_session_end", {"id": 3})
+        self.assertEqual(s.conductor.holds, [True, (True, True), False])
+        self.assertIsNone(s.app_session)
+        s._on_listen(heard("hello Violet"))
+        self.assertEqual(s.conductor.listened, ["hello Violet"])
+        s.conductor.holds.clear()
+        s.app_session_command("app_session_start", {"id": 4, "app": "trainer", "session": session_dict()})
+        self.assertTrue(wait_for(lambda: s.app_session is not None and s.app_session.ready.is_set()))
+        s.app_session_command("app_session_aside", {"id": 4, "on": True})
+        s.app_session_command("app_session_start", {"id": 5, "app": "trainer", "session": session_dict()})
+        self.assertEqual(s.conductor.holds, [True, (True, True), True])  # the new session holds Violet fully
+        self.assertFalse(s.app_session.in_aside)
+        s._on_listen(heard("for the new coach"))
+        self.assertEqual(s.conductor.listened, ["hello Violet"])
+        s.app_session_command("app_session_end", {"id": 5})
+        self.assertEqual(s.conductor.holds[-1], False)
 
     def test_start_refusals(self):
         s = self.server

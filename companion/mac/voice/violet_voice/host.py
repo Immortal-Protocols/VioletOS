@@ -455,7 +455,18 @@ class VoiceServer:
         if cmd == "app_session_start":
             return self._start_app_session(sid, str(c.get("app") or "app"), c.get("session"))
         if current is not None and current.id == sid:
+            if cmd == "app_session_aside":
+                return self._app_session_aside(current, c.get("on") is True)
             current.command(cmd, c)
+
+    def _app_session_aside(self, live, on: bool) -> None:
+        """The user asks Violet mid-session (docs/app-sessions.md section 5): while on, the session waits and
+        Violet's conductor has the listener and speaks as in her own push-to-talk call; off gives them back."""
+        with self._app_lock:  # against the session's end, which releases Violet's hold itself
+            if self.app_session is not live or not live.aside(on):
+                return
+            if self.conductor is not None and hasattr(self.conductor, "hold"):
+                self.conductor.hold(True, aside=on)
 
     def _start_app_session(self, sid, app, session) -> None:
         from violet_voice.app_session import AppSessionConductor, make_backend, parse_session
@@ -495,7 +506,8 @@ class VoiceServer:
     def bus_out(self, msg: dict) -> None:
         """A bus event for Violet Agent, unless it is noise or an app session's."""
         kind = msg.get("kind")
-        if kind in QUIET or (self.app_session is not None and kind in SESSION_QUIET):
+        live = self.app_session  # in an aside the listener's and speaker's events are Violet's own again
+        if kind in QUIET or (live is not None and not live.in_aside and kind in SESSION_QUIET):
             return
         frames.event(ev="bus", msg=msg)
 
@@ -558,7 +570,7 @@ class VoiceServer:
 
     def _on_listen(self, ev) -> None:
         live = self.app_session
-        if live is not None:  # an app's live session has the microphone
+        if live is not None and not live.in_aside:  # an app's live session has the microphone
             live.on_listen(ev)
             return
         route = self.chat_route()  # at the end of speech, not after a chat switch this may wait for

@@ -228,6 +228,7 @@ class TaskAnnouncement:
 class CodexConductor:
     model_per_turn = False  # ChatGPT answers every turn on the owner's choice (VioletConductor)
     held = False  # a phone app's live session has the microphone and speaker (app_session.py)
+    aside = False  # ... except while the user asks Violet mid-session: then she hears and answers
     barge_pause_s = 0.2  # speech this long pauses a ducked reply
     suspect_barge_s = 1.0  # speech under Violet's own voice barges in after this long with no words to judge
 
@@ -416,17 +417,20 @@ class CodexConductor:
                 if self.speaker:
                     self.speaker.stop()
 
-    def hold(self, on: bool) -> None:
+    def hold(self, on: bool, aside: bool = False) -> None:
         """While an app's live session is up: no announcements, no idle journal work, and typed turns answer in
-        text only. Queued announcements are spoken after it."""
+        text only. Queued announcements are spoken after it. ``aside``: the user talks to Violet mid-session
+        (docs/app-sessions.md section 5): her turns speak again as in her own push-to-talk call, while
+        announcements and journal work still wait. ``hold(True)`` after an aside stops a reply still playing."""
         self.held = bool(on)
-        if self.held:
+        self.aside = self.held and bool(aside)
+        if self.held and not self.aside:
             s = self.sessions.get('conversation')
             if s is not None and (s.busy or (s.utterance and not s.utterance.done.is_set())):
                 self._background(self._interrupt_reply, 'app session')
 
     def _should_speak(self, origin: str) -> bool:
-        if self.held:
+        if self.held and not self.aside:
             return False
         if origin == 'mac_text':
             with self._lock:
