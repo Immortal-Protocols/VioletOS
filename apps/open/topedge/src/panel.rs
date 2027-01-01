@@ -291,6 +291,7 @@ fn tile_key(s: &Stands) -> Option<(&str, bool)> {
         What::Note { key, light, .. } if !key.is_empty() => Some((key, *light)),
         What::Timer { .. } => Some(("Stop", false)),
         What::Music { playing, .. } => Some((if *playing { "pause" } else { "play" }, false)),
+        What::Call { muted, .. } => Some((crate::card::mute_word(*muted), *muted)),
         What::Try { yes, .. } => Some((yes, true)),
         _ => None,
     }
@@ -679,7 +680,7 @@ fn tile_at(cv: &mut Canvas, f: &Typography, t: &Tones, tl: &Tile, e: &Edge, now:
             drain(cv, t, x + 33.0, y + 33.0, 13.0, 2.4, ms as f32 / (*of_s as f32 * 1000.0).max(1.0));
             large(cv, f, THIN26, &clock_of(ms), line_x, y + 18.0, WHITE);
         }
-        What::Note { title, line, .. } | What::Music { title, line, .. } | What::Ask { title, line, .. } => {
+        What::Note { title, line, .. } | What::Music { title, line, .. } | What::Ask { title, line, .. } | What::Call { title, line, .. } => {
             let what = if s.sign.is_empty() { if matches!(s.what, What::Music { .. }) { "app:music" } else { "ring" } } else { &s.sign };
             sign(cv, f, t, what, title, (x + 33.0, y + 33.0, IN_TILE), (now, f64::MAX), tl.grown.is());
             two(cv, f, t, title, line, line_x, row, right - line_x);

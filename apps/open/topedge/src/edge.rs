@@ -747,7 +747,8 @@ impl Edge {
                 !again
             }
             None => {
-                let (music, silent) = (matches!(s.what, What::Music { .. }), matches!(s.what, What::Music { playing: false, .. }));
+                // (an app's live session stands there small as long as it goes on, as music does)
+                let (music, silent) = (matches!(s.what, What::Music { .. } | What::Call { .. }), matches!(s.what, What::Music { playing: false, .. }));
                 self.lasting.push(Lasting { key: key.into(), say: s.clone(), small: word || music, away: silent || first, until, out: false });
                 false
             }
@@ -1278,6 +1279,7 @@ impl Edge {
                 _ if stands.small() => l.away = pushed,
                 What::Note { ref then, .. } => (l.small, l.away) = (true, then.is_empty()),
                 What::Music { playing, .. } => (l.small, l.away) = (true, !playing),
+                What::Call { .. } => (l.small, l.away) = (true, pushed),
                 _ => l.small = true,
             }
         } else {
@@ -2714,6 +2716,8 @@ impl Edge {
                         self.next();
                     }
                     (Stands::Said(Say { what: What::Music { .. }, .. }), n) => self.tell(&key, if n == 1 { "next" } else { "key" }),
+                    // (the phone's own: runtime/open/topedge.rs `session_answer`)
+                    (Stands::Said(Say { what: What::Call { .. }, .. }), n) => self.tell(&key, if n == 1 { "end" } else { "key" }),
                     _ => self.act(&key, &stands, true, ""),
                 }
             }
@@ -2756,7 +2760,7 @@ impl Edge {
                 self.shows = None;
                 return self.close();
             }
-            (What::Music { .. }, true) => return self.tell(key, "key"),
+            (What::Music { .. } | What::Call { .. }, true) => return self.tell(key, "key"),
             _ => {}
         }
         if by_key && !self.still && matches!(s.what, What::Note { runs: true, .. }) {

@@ -1275,6 +1275,44 @@ impl Runtime {
         self.dispatch_voice_action(now, VoiceAction::ToggleStop, "power press")
     }
 
+    /// Mute or unmute an app's live session and keep it (a press of the power key, or the top edge's tile): `…:mute`, which the
+    /// Agent takes as a toggle during a session (docs/app-sessions.md; `talk` would bring the app to the front as well). The
+    /// header shows the state it toggles to at once, and the Agent's report, which acknowledges the token, says what it is.
+    /// Nothing while no call is on: this never starts one.
+    pub fn toggle_agent_mute(&mut self, now: u64) -> &'static str {
+        let (seq, muted) = {
+            let s = st();
+            let v = &mut s.voice;
+            if !v.active {
+                return "none";
+            }
+            v.cmd_seq = v.cmd_seq.wrapping_add(1);
+            let muted = !v.muted;
+            v.command(&alloc::format!("t{}", v.cmd_seq), if muted { "mute" } else { "talk" }, now);
+            s.told[6] = u32::MAX;
+            (v.cmd_seq, muted)
+        };
+        self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("t{seq}:mute"));
+        if self.ephemeral_settings.get("agent.ui").is_none_or(|cur| !cur.starts_with("0|")) {
+            self.ephemeral_settings.insert(String::from("agent.ui"), String::from(if muted { "1|muted|0" } else { "1|listening|0" }));
+        }
+        crate::log!("session: voice {}", if muted { "muted" } else { "unmuted" });
+        if muted { "mute" } else { "unmute" }
+    }
+
+    /// End the live call (the top edge's session tile). Nothing while none is on.
+    pub fn end_agent_voice_call(&mut self, now: u64) -> &'static str {
+        if !st().voice.active {
+            return "none";
+        }
+        self.dispatch_voice_action(now, VoiceAction::ToggleStop, "session end")
+    }
+
+    /// Whether the live call's microphone is muted, as the Agent last said (or as it was last told).
+    pub fn agent_muted(&self) -> bool {
+        st().voice.active && st().voice.muted
+    }
+
     /// The power key held: start the live Agent voice call; if it is on already, leave it on.
     pub fn summon_agent_voice_call(&mut self, now: u64) -> &'static str {
         if st().voice.active {

@@ -40,6 +40,7 @@ One of the phone's own applications uses `violet::top` ([top.rs](../../lib/viole
 | Home | what the OS Store changed with its Undo, a new Violet, what came of a system or an app from the Mac (Restart, Keep, Again, Go back): nothing of that stands over Home's tiles any more |
 | Bitchat, Music | who wrote; the next song, with pause and next |
 | the phone itself | the volume while its keys are pressed, that it charges (once, small, when the cable goes in while the phone can be seen; nothing larger comes of it), 15 and 5 per cent with Dim |
+| the phone itself, for an app's live session | the app's name and sign with Mute and End while the Agent carries its call ([docs/app-sessions.md](../../../docs/app-sessions.md)); small beside the camera as long as it goes on, not while the app is in front |
 | Home, for the OS Store | what is tried: it shows itself, then asks with Go back and Keep (`Say::tries`), and is there until the phone is locked |
 
 The more urgent comes first: the volume, a question, messages one after the other, then the word of what goes on. A message that leads somewhere lies in what is pulled down until it is touched, thrown to the side, or its application comes to the front.

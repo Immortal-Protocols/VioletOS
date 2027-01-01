@@ -1,6 +1,9 @@
 //! The power key and power off.
 //!
 //! With live voice, double-tap to sleep. A press while asleep only wakes.
+//! While the Agent carries an app's live session (`agent.voice` = `app`) a tap
+//! mutes or unmutes it, a double tap puts the screen out and keeps the call,
+//! and neither the lock nor the screen going out ends it (lock.rs `action`).
 //! Turning the screen off locks the phone if a passcode is set: the trusted
 //! UI (trusted_ui.rs) then owns the screen and every touch until the right
 //! passcode is typed on its own keypad. Hold to record a voice message.
@@ -48,6 +51,7 @@ impl Runtime {
         if blocked || trusted_ui::covers() {
             self.power.lock_tip.clear();
         }
+        // (the phone's own voice ends with the lock; the Mac's live call and an app's session go on)
         if blocked && !self.power.phone_blocked && matches!(self.voice_route(),Some("ptt"|"phone-live")) {
             self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("lock{now}:end"));
             self.finish_hold(true);
@@ -81,8 +85,9 @@ impl Runtime {
                     mac: lock::mac_controls(self.voice_route(), self.ephemeral_settings.get("agent.mode").map(String::as_str), option_env!("VIOLET_CHATGPT_TRIAL") == Some("1")),
                     voice_on: self.agent_on(),
                     waking: self.power.waking_press,
+                    session: self.voice_route() == Some("app"),
                 };
-                let enabled = context.awake && !context.covered && context.mac && context.shortcut;
+                let enabled = lock::waits_for_double(&context);
                 if let Some(press) = self.power.taps.update(press, down, asked, enabled) {
                     self.power.lock_tip.observe(press, enabled, context.voice_on, now);
                     match lock::action(press, context) {
@@ -98,6 +103,11 @@ impl Runtime {
                                 let verb=self.toggle_agent_voice_call(now);
                                 log!("power key pressed: the agent goes ({verb})");
                             }
+                        }
+                        // (an app's live session: the microphone, as the app's own button and the top edge's)
+                        lock::KeyAction::Mute => {
+                            let verb = self.toggle_agent_mute(now);
+                            log!("power key pressed: the session's microphone ({verb})");
                         }
                         lock::KeyAction::Hold => self.power_hold(now),
                         lock::KeyAction::Nothing => (),

@@ -1,0 +1,123 @@
+//! An installed app's live session through the Agent (docs/app-sessions.md), the phone's side: who may name it
+//! (`agent.voice` = `app`, `agent.session`), what the Agent may ask of who is in front, what the power key does
+//! during it (lock.rs), the top edge's tile (toplayer.rs `session_say`), and that the app keeps running with the
+//! screen off while it holds its sound. Power's wake-lock exemption is in scenarios/power.rs, the one scenario that
+//! may use powerctl.rs.
+use crate::open::lock::{self, KeyAction, KeyContext, Press};
+use crate::open::sysui::{self, Caller};
+use crate::open::lifecycle::State;
+use crate::world::*;
+
+/// sysui.rs `may`, asked with a command's first two words.
+fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str> {
+    sysui::may(&sysui::Command { verb, arg, third: None, line: verb }, c).map(|_| ())
+}
+
+#[test]
+fn only_the_agent_names_an_app_session() {
+    let covered = false;
+    for (owner, ok) in [("/apps/agent", true), ("/apps/home", false), ("/apps/topedge", false), ("/apps/trainer", false), ("/apps/settings", false)] {
+        assert_eq!(sysui::phone_voice_setting_allowed(owner, "agent.voice", "app", covered), ok, "{owner}");
+        assert_eq!(sysui::phone_voice_setting_allowed(owner, "agent.session", "trainer", covered), ok, "{owner}");
+        assert_eq!(sysui::phone_voice_setting_allowed(owner, "agent.session", "-", covered), ok, "{owner}");
+    }
+    // What it may name: an app's folder, or nobody; never the Agent itself, nor a path or words.
+    for value in ["trainer", "-", "my-app_2"] {
+        assert!(sysui::phone_voice_value_allowed("agent.session", value, covered), "{value}");
+    }
+    for value in ["", "agent", "../home", "/apps/trainer", "a b", "x".repeat(33).as_str(), "trainer:end"] {
+        assert!(!sysui::phone_voice_value_allowed("agent.session", value, covered), "{value}");
+    }
+    assert!(sysui::phone_voice_value_allowed("agent.voice", "app", covered));
+    assert!(!sysui::phone_voice_value_allowed("agent.voice", "apps", covered));
+    // The Agent may ask who is in front and whether the phone is open while it is locked; nobody else may.
+    let agent = Caller { system: true, opener: true, sys: true, own: sysui::own("agent"), locked: true, covered: true, ..Default::default() };
+    assert_eq!(may("front", Some("session"), &agent), Ok(()));
+    assert_eq!(may("front", Some("phone_call"), &agent), Ok(()));
+    assert_eq!(may("front", None, &agent), Err("error locked\n"), "bare `front` still names the app only on an open phone");
+    let trainer = Caller { front: true, ..Default::default() };
+    assert!(may("front", Some("session"), &trainer).is_err());
+    assert!(may("front", Some("phone_call"), &trainer).is_err());
+    // An app cannot steer the Agent's call itself.
+    assert!(may("set", Some("agent.cmd"), &trainer).is_err());
+    assert!(may("set", Some("agent.session"), &trainer).is_err());
+}
+
+fn session() -> KeyContext {
+    KeyContext { awake: true, covered: false, shortcut: true, mac: lock::mac_controls(Some("app"), None, false), voice_on: true, waking: false, session: true }
+}
+
+#[test]
+fn during_an_app_session_the_power_key_mutes_and_sleeps_but_never_ends() {
+    assert!(lock::mac_controls(Some("app"), Some("text"), true), "the session is the Mac's");
+    // A pocket: the screen goes off, the lock comes, taps wake and mute.
+    let steps = [
+        (Press::Short, session(), KeyAction::Mute),
+        (Press::Double, session(), KeyAction::Sleep),
+        (Press::Short, KeyContext { awake: false, covered: true, ..session() }, KeyAction::Wake),
+        (Press::Short, KeyContext { covered: true, ..session() }, KeyAction::Mute),
+        (Press::Double, KeyContext { covered: true, ..session() }, KeyAction::Sleep),
+        (Press::Long, session(), KeyAction::Hold),
+        (Press::Short, KeyContext { shortcut: false, ..session() }, KeyAction::Mute),
+    ];
+    for (press, c, want) in steps {
+        assert_eq!(lock::action(press, c), want, "{press:?}");
+        assert!(!matches!(lock::action(press, c), KeyAction::EndAndSleep | KeyAction::ToggleVoice));
+    }
+    // It waits for a second press also under the lock, so a double press is not read as two mutes.
+    let mut taps = lock::Taps::default();
+    let c = KeyContext { covered: true, ..session() };
+    const MS: u64 = 1_000_000;
+    assert_eq!(taps.update(Some(Press::Short), false, 0, lock::waits_for_double(&c)), None);
+    assert_eq!(taps.update(Some(Press::Short), false, 200 * MS, lock::waits_for_double(&c)), Some(Press::Double));
+    assert_eq!(taps.update(Some(Press::Short), false, 1000 * MS, lock::waits_for_double(&c)), None);
+    assert_eq!(taps.update(None, false, 1300 * MS, lock::waits_for_double(&c)), Some(Press::Short));
+    // Violet's own Mac call is as it was: the screen going out ends it.
+    let violet = KeyContext { session: false, mac: lock::mac_controls(Some("live"), None, false), ..session() };
+    assert_eq!(lock::action(Press::Double, violet), KeyAction::EndAndSleep);
+}
+
+#[test]
+fn the_session_tile_is_said_as_the_edge_reads_it() {
+    use crate::open::toplayer::session_say;
+    // (apps/lib/violet/src/top.rs `an_app_cannot_show_a_call_or_the_agent_s_sign` reads this line)
+    assert_eq!(session_say("trainer", "Trainer", true), r#"{"c":"Trainer","l":"Muted","mu":true,"s":"app:trainer","open":"/apps/trainer"}"#);
+    assert_eq!(session_say("trainer", "Trainer", false), r#"{"c":"Trainer","l":"Live","mu":false,"s":"app:trainer","open":"/apps/trainer"}"#);
+    // A title that would pass for Violet's is the app's folder name; quotes cannot break out of it.
+    assert!(session_say("coach", "Violet Coach", false).starts_with(r#"{"c":"coach","#));
+    assert!(session_say("coach", "", false).starts_with(r#"{"c":"coach","#));
+    assert!(session_say("coach", r#"A"B\"#, false).starts_with(r#"{"c":"A\"B\\","#));
+}
+
+/// Trainer holds its sound for the whole session (docs/app-sessions.md): in front with the screen off, and behind
+/// another app, it is not frozen, however long the workout. The Agent, which carries the microphone, is never frozen.
+#[test]
+fn a_session_app_with_its_sound_open_runs_on_with_the_screen_off() {
+    use crate::open::trusted_ui;
+    let mut w = World::boot(Image::new().app("trainer", "caps: llm mic audio-out\n").app("music", "caps: audio-out\n").app("notes", ""));
+    let agent = w.open_app("agent");
+    assert!(w.app(agent).open("/dev/violet/mic", O_RDONLY).is_ok());
+    let trainer = w.open_app("trainer");
+    assert!(w.app(trainer).open("/dev/violet/audio", O_RDWR).is_ok());
+    // In front, the screen goes off in a pocket.
+    trusted_ui::screen_off();
+    w.rt.apps[trainer].as_mut().unwrap().used_ns = crate::kernel::clock::now_ns();
+    for _ in 0..45 {
+        w.advance_secs(60);
+        assert_eq!(w.state(trainer), State::Visible);
+        assert_eq!(w.state(agent), State::Visible);
+    }
+    trusted_ui::screen_on();
+    w.settle();
+    assert_eq!(w.state(trainer), State::Foreground);
+    // Behind music and another app, the screen off again.
+    let music = w.open_app("music");
+    assert!(w.app(music).open("/dev/violet/audio", O_RDWR).is_ok());
+    let notes = w.open_app("notes");
+    trusted_ui::screen_off();
+    w.rt.apps[notes].as_mut().unwrap().used_ns = crate::kernel::clock::now_ns();
+    w.advance_secs(20 * 60);
+    assert_eq!((w.state(trainer), w.state(music), w.state(agent)), (State::Visible, State::Visible, State::Visible));
+    assert_eq!(w.state(notes), State::Frozen, "an app without a reason freezes as always");
+    trusted_ui::screen_on();
+}

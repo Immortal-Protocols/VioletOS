@@ -144,8 +144,31 @@ fn long(m: &Message, i: usize) -> u64 {
     u64::from(word(m, i)) | u64::from(word(m, i + 1)) << 32
 }
 
+/// The pid of the Agent while it carries an app's live session (0: none), as Power was last told.
+static mut SESSION: u32 = 0;
+
+/// The Agent with this pid names an app's live session in `agent.session` (Some), or says none is live (None): Power
+/// exempts its wake lock from the screen-off bound for as long (services/power/policy.rs `WakeLocks::session`), so a
+/// workout with the phone in a pocket keeps a CPU that follows the load past thirty minutes. Said to Power only when it
+/// changes. The lock itself is the Agent's to take.
+pub fn session(pid: u32, live: bool) {
+    // The Open Runtime is single-threaded.
+    let was = unsafe { core::ptr::addr_of_mut!(SESSION).replace(if live { pid } else { 0 }) };
+    if live && was != pid && pid != 0 {
+        request_with(EXECUTE, POWER, POWER_LOCK | 3 << 4, pid);
+        crate::log!("wakelock: pid {} carries a live session", pid);
+    } else if !live && was != 0 {
+        request_with(EXECUTE, POWER, POWER_LOCK | 4 << 4, was);
+        crate::log!("wakelock: pid {} carries no live session", was);
+    }
+}
+
 /// The app with this pid exited: release what it held.
 pub fn app_gone(pid: u32) {
+    // (Power forgets the session with the owner's locks, and hears of it below only if it held one)
+    if pid != 0 && unsafe { core::ptr::addr_of!(SESSION).read() } == pid {
+        session(pid, false);
+    }
     if let Some(h) = holders().iter_mut().find(|h| h.0 == pid && pid != 0) {
         h.0 = 0;
         request_with(EXECUTE, POWER, POWER_LOCK | 2 << 4, pid);

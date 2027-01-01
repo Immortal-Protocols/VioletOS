@@ -2818,6 +2818,19 @@ impl Runtime {
                 if !self.is_image_installer(i) {
                     return String::from("error only the agent may query the foreground app\n");
                 }
+                // `front session`: "ok NAME locked|unlocked", the app in front and whether a person sees it open (docs/app-sessions.md:
+                // the Agent starts an app's live session only from the app in front of an open phone). The screen off, the lock,
+                // the passcode pad or a prompt count as locked.
+                if words.clone().next() == Some("session") {
+                    let front = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str());
+                    let shut = super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep;
+                    return alloc::format!("ok {front} {}\n", if shut { "locked" } else { "unlocked" });
+                }
+                // `front phone_call`: "ok yes|no", whether a cellular call is on. The phone places and takes no voice calls
+                // over its cellular radio yet (only data), so there never is one.
+                if words.clone().next() == Some("phone_call") {
+                    return String::from("ok no\n");
+                }
                 if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
                     return String::from("error unavailable\n");
                 }
@@ -3239,6 +3252,12 @@ impl Runtime {
                 let out = self.write_setting(words, true);
                 if looks && out.starts_with("ok") {
                     self.look_changed(i);
+                }
+                // The Agent carries an app's live session, or none (docs/app-sessions.md): Power exempts its wake lock from
+                // the screen-off bound meanwhile (powerctl.rs `session`). Only the Agent may set it (sysui.rs).
+                if key == "agent.session" && out.starts_with("ok") {
+                    let pid = self.apps[i].as_ref().map_or(0, |a| a.pid);
+                    super::powerctl::session(pid, value != "-");
                 }
                 out
             }

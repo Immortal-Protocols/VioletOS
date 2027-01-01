@@ -140,7 +140,9 @@ fn locks(m: &Manager, index: usize, stats: bool, now: u64) -> Message {
 }
 
 /// EXECUTE POWER POWER_LOCK|action<<4|kind with the owner in arg. Actions:
-/// 0 release, 1 take (or renew), 2 the owner is gone. The reply's value is
+/// 0 release, 1 take (or renew), 2 the owner is gone, 3 the owner carries a
+/// live session (its locks have no screen-off bound; kind unused), 4 the
+/// owner no longer does (policy.rs `WakeLocks::session`). The reply's value is
 /// the lock kinds still held by anyone; for a take, arg is the milliseconds
 /// until the lock lapses (policy `remaining`; 0: no expiry). A refusal is DENIED with the reason
 /// in arg (POWER_LOCK_FULL, POWER_LOCK_SCREEN_OFF), EMPTY for a lock not
@@ -151,6 +153,17 @@ fn lock(m: &mut Manager, board: &mut power_backend::Hardware, owner: u32, reques
         0 | 1 => m.lock(board, owner, kind, action == 1, now),
         2 => {
             m.owner_gone(board, owner, now);
+            Ok(())
+        }
+        3 => {
+            m.session(board, Some(owner), now);
+            Ok(())
+        }
+        // (only the owner that carries it is taken back: a late word about an older one changes nothing)
+        4 => {
+            if m.locks.session_owner() == owner {
+                m.session(board, None, now);
+            }
             Ok(())
         }
         _ => Err(LockError::BadKind),

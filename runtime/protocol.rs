@@ -165,7 +165,8 @@ impl Message {
 // Power sub-requests in `value` under the POWER key (services/power/process.rs).
 // GET POWER_INFO: thermal level, flags and governor state. GET POWER_LOCKS|index:
 // a held wake lock, or with arg 1 an owner's accounting. EXECUTE
-// POWER_LOCK|action<<4|kind with the app's pid in arg (0 release, 1 take, 2 app gone).
+// POWER_LOCK|action<<4|kind with the app's pid in arg (0 release, 1 take, 2 app gone,
+// 3 the lock carries a live app session, 4 it no longer does).
 pub const POWER_INFO: u32 = 0x100;
 pub const AUDIO_SPEAKERS: u32 = 0x407e;
 pub const POWER_LOCKS: u32 = 0x200;

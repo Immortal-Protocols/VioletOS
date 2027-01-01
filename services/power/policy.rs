@@ -26,6 +26,10 @@ pub const APP_LOCK_MS: u64 = 10 * 60 * 1000;
 /// in the background cannot hold the phone awake unseen for ever. Turning the
 /// screen on (the user is there) starts the allowance again.
 pub const APP_SCREEN_OFF_MS: u64 = 30 * 60 * 1000;
+// One app's locks are not bounded so: the voice Agent's while it carries an app's live session (a workout with the phone
+// in a pocket, docs/app-sessions.md). The Open Runtime says which owner that is (`WakeLocks::session`) as the Agent names
+// the session's app, and takes it back when the session ends or the Agent exits; the ten-minute lapse still holds, so an
+// Agent that hangs lets go. With no lock held the CPU would be at its slowest point for the rest of the call.
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum LockError {
@@ -100,6 +104,8 @@ pub struct WakeLocks {
     stats: [Stat; OWNERS],
     /// When the screen went off (None: it is on).
     screen_off: Option<u64>,
+    /// The owner that carries a live session, whose locks have no screen-off bound (0: none).
+    session: u32,
 }
 
 impl WakeLocks {
@@ -108,7 +114,30 @@ impl WakeLocks {
             locks: [Lock { held: false, owner: 0, kind: 0, since: 0, deadline: 0 }; LOCKS],
             stats: [Stat { used: false, owner: 0, holding: 0, acquired: 0, timeouts: 0, total_ms: 0, longest_ms: 0 }; OWNERS],
             screen_off: None,
+            session: 0,
         }
+    }
+
+    /// `owner` carries a live session now (Some), or none does (None). Only an app's owner can: a service's locks have no bound
+    /// anyway. The one that no longer does is bounded again at once: with the screen off for longer than the allowance its
+    /// locks end now, else at the allowance's end.
+    pub fn session(&mut self, owner: Option<u32>, now: u64) {
+        let owner = owner.filter(|o| *o >= APP_OWNER).unwrap_or(0);
+        let was = core::mem::replace(&mut self.session, owner);
+        if was != 0 && was != owner {
+            if let Some(off) = self.screen_off {
+                let end = off.saturating_add(APP_SCREEN_OFF_MS).max(now);
+                for l in self.locks.iter_mut().filter(|l| l.held && l.owner == was) {
+                    l.deadline = l.deadline.min(end);
+                }
+            }
+            self.expire(now);
+        }
+    }
+
+    /// The owner that carries a live session (0: none).
+    pub fn session_owner(&self) -> u32 {
+        self.session
     }
 
     /// The screen went off at `since`, or (None) is on again. Locks already
@@ -148,7 +177,7 @@ impl WakeLocks {
         self.expire(now);
         let mut deadline = if owner >= APP_OWNER { now + APP_LOCK_MS } else { 0 };
         let held = self.locks.iter().position(|l| l.held && l.owner == owner && l.kind == kind);
-        if let (true, Some(off)) = (owner >= APP_OWNER, self.screen_off) {
+        if let (true, Some(off)) = (owner >= APP_OWNER && owner != self.session, self.screen_off) {
             let end = off.saturating_add(APP_SCREEN_OFF_MS);
             if held.is_none() || now >= end {
                 return Err(LockError::ScreenOff);
@@ -194,8 +223,11 @@ impl WakeLocks {
         }
     }
 
-    /// The owner ended (an app exited, a service restarted): drop all it held.
+    /// The owner ended (an app exited, a service restarted): drop all it held, and the session it carried.
     pub fn release_owner(&mut self, owner: u32, now: u64) -> u32 {
+        if self.session == owner {
+            self.session = 0;
+        }
         self.expire(now);
         let mut n = 0;
         for i in 0..LOCKS {
@@ -1183,6 +1215,12 @@ impl Manager {
         result
     }
 
+    /// The Open Runtime says which app owner carries a live session (`WakeLocks::session`), or that none does.
+    pub fn session(&mut self, board: &mut impl Board, owner: Option<u32>, now: u64) {
+        self.locks.session(owner, now);
+        self.settle(board, now);
+    }
+
     /// An app exited or a service restarted.
     pub fn owner_gone(&mut self, board: &mut impl Board, owner: u32, now: u64) -> u32 {
         let n = self.locks.release_owner(owner, now);
@@ -2050,6 +2088,61 @@ mod tests {
         m.lock(&mut b, APP, KIND_CPU, true, 0).unwrap();
         m.sleep(&mut b, 1).unwrap();
         assert_eq!(m.lock(&mut b, APP, KIND_CPU, false, 2), Ok(()));
+    }
+
+    #[test]
+    fn a_live_session_keeps_its_lock_past_the_screen_off_bound() {
+        // The Agent carries a workout: it renews every four minutes with the screen off for an hour and a half.
+        const AGENT: u32 = APP_OWNER | 9;
+        let mut b = Fake::new(&[]);
+        let mut m = Manager::new(ZONE, 0);
+        m.lock(&mut b, AGENT, KIND_CPU, true, 0).unwrap();
+        m.session(&mut b, Some(AGENT), 0);
+        assert_eq!(m.locks.session_owner(), AGENT);
+        let off = 1000;
+        assert_eq!(m.sleep(&mut b, off), Ok(1 << KIND_CPU));
+        let mut now = off;
+        while now < off + 3 * APP_SCREEN_OFF_MS {
+            now += 4 * 60 * 1000;
+            assert_eq!(m.lock(&mut b, AGENT, KIND_CPU, true, now), Ok(()), "at {} minutes", (now - off) / 60_000);
+            // (ten minutes on each time, never cut to the screen-off bound)
+            assert_eq!(m.locks.remaining(AGENT, KIND_CPU, now), APP_LOCK_MS as u32);
+            m.tick(&mut b, now);
+            assert!(m.opp_cap(4) > 0, "the CPU is not held at its slowest point while the call goes on");
+        }
+        assert!(!b.take().iter().any(|l| l == "power 1"), "no suspend under a live call");
+        // Another app is bounded as always, and gets no new lock in the dark.
+        assert_eq!(m.lock(&mut b, APP, KIND_CPU, true, now), Err(LockError::ScreenOff));
+        // The link came back after a drop: the Agent takes its lock again, in the dark.
+        m.lock(&mut b, AGENT, KIND_CPU, false, now).unwrap();
+        assert_eq!(m.lock(&mut b, AGENT, KIND_CPU, true, now + 5), Ok(()));
+        // Only an app's owner can carry one.
+        let mut w = WakeLocks::new();
+        w.session(Some(AUDIO), 0);
+        assert_eq!(w.session_owner(), 0);
+        // It ends: the lock is bounded again at once (the screen went off long ago, so it ends now).
+        m.session(&mut b, None, now + 10);
+        assert_eq!(m.locks.remaining(AGENT, KIND_CPU, now + 10), 0);
+        assert_eq!(m.lock(&mut b, AGENT, KIND_CPU, true, now + 20), Err(LockError::ScreenOff));
+        // A session that ends within the allowance keeps the lock to the allowance's end.
+        let mut m = Manager::new(ZONE, 0);
+        m.lock(&mut b, AGENT, KIND_CPU, true, 0).unwrap();
+        m.session(&mut b, Some(AGENT), 0);
+        m.sleep(&mut b, 1).unwrap();
+        m.lock(&mut b, AGENT, KIND_CPU, true, 5 * 60 * 1000).unwrap();
+        m.session(&mut b, None, 6 * 60 * 1000);
+        assert_eq!(m.locks.remaining(AGENT, KIND_CPU, 6 * 60 * 1000), (5 * 60 * 1000 + APP_LOCK_MS - 6 * 60 * 1000) as u32);
+        assert_eq!(m.lock(&mut b, AGENT, KIND_CPU, true, 14 * 60 * 1000), Ok(()));
+        assert_eq!(m.lock(&mut b, AGENT, KIND_CPU, true, 23 * 60 * 1000), Ok(()));
+        assert_eq!(m.locks.remaining(AGENT, KIND_CPU, 23 * 60 * 1000), (1 + APP_SCREEN_OFF_MS - 23 * 60 * 1000) as u32);
+        // The Agent exits: its session goes with its locks.
+        let mut m = Manager::new(ZONE, 0);
+        m.lock(&mut b, AGENT, KIND_CPU, true, 0).unwrap();
+        m.session(&mut b, Some(AGENT), 0);
+        assert_eq!(m.owner_gone(&mut b, AGENT, 1), 1);
+        assert_eq!(m.locks.session_owner(), 0);
+        m.sleep(&mut b, 2).unwrap();
+        assert_eq!(m.lock(&mut b, AGENT, KIND_CPU, true, 3), Err(LockError::ScreenOff));
     }
 
     #[test]

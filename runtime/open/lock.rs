@@ -11,8 +11,9 @@ pub enum Press {
     Long,
 }
 
+/// `Mute`: the Agent's microphone on or off, the call goes on (an app's live session).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum KeyAction { Wake, Sleep, EndAndSleep, ToggleVoice, Hold, Nothing }
+pub enum KeyAction { Wake, Sleep, EndAndSleep, ToggleVoice, Mute, Hold, Nothing }
 #[derive(Clone, Copy)]
 pub struct KeyContext {
     pub awake: bool,
@@ -22,18 +23,25 @@ pub struct KeyContext {
     pub voice_on: bool,
     /// This physical press already woke the screen. It cannot sleep it again.
     pub waking: bool,
+    /// The Agent carries an installed app's live session (`agent.voice` = `app`, docs/app-sessions.md): a workout with the
+    /// phone in a pocket. A tap mutes or unmutes, two put the screen out and keep the call, whether or not the lock is up and
+    /// whether or not the key calls Violet; holding it is as always. Only End (the app, or the top edge) ends the call.
+    pub session: bool,
 }
 pub fn mac_controls(voice: Option<&str>, mode: Option<&str>, standalone: bool) -> bool {
     match voice {
-        Some("live" | "phone-live") => true,
+        Some("live" | "phone-live" | "app") => true,
         Some("ptt" | "text") => false,
         _ => !standalone || mode == Some("mac"),
     }
 }
 pub fn action(press: Press, c: KeyContext) -> KeyAction {
     use KeyAction::*;
+    let session = c.session && c.voice_on;
     let action = match press {
         Press::Short if !c.awake => Wake,
+        Press::Short if session => Mute,
+        Press::Double if session => Sleep,
         Press::Short if !c.covered && (c.voice_on || c.mac && c.shortcut) => ToggleVoice,
         Press::Short => Sleep,
         Press::Long if c.waking => Nothing,
@@ -42,7 +50,12 @@ pub fn action(press: Press, c: KeyContext) -> KeyAction {
         Press::Long if c.covered => Nothing,
         Press::Long => Hold,
     };
-    if action == Sleep && c.mac && c.voice_on { EndAndSleep } else { action }
+    if action == Sleep && c.mac && c.voice_on && !session { EndAndSleep } else { action }
+}
+
+/// Whether a press waits to see if a second one follows (`Taps`): only where two presses mean something else than one.
+pub fn waits_for_double(c: &KeyContext) -> bool {
+    c.awake && (c.session && c.voice_on || !c.covered && c.mac && c.shortcut)
 }
 
 /// Three single presses in one four-second window, starting from idle.
@@ -326,7 +339,44 @@ mod tests {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
-    fn mac() -> KeyContext { KeyContext {awake:true,covered:false,shortcut:true,mac:true,voice_on:false,waking:false} }
+    fn mac() -> KeyContext { KeyContext {awake:true,covered:false,shortcut:true,mac:true,voice_on:false,waking:false,session:false} }
+    fn session() -> KeyContext { KeyContext {voice_on:true,session:true,..mac()} }
+    #[test] fn an_app_session_is_a_mac_route() {
+        assert!(mac_controls(Some("app"),Some("text"),true));
+        assert!(mac_controls(Some("app"),None,false));
+    }
+    #[test] fn in_an_app_session_a_tap_mutes_and_two_keep_the_call() {
+        assert_eq!(action(Press::Short,session()),KeyAction::Mute);
+        assert_eq!(action(Press::Double,session()),KeyAction::Sleep, "the screen goes out, the call goes on");
+        assert_eq!(action(Press::Long,session()),KeyAction::Hold, "holding is as always");
+        // (in a pocket: the lock is up, the key may not call Violet)
+        for c in [KeyContext {covered:true,..session()}, KeyContext {shortcut:false,..session()}, KeyContext {covered:true,shortcut:false,..session()}] {
+            assert_eq!(action(Press::Short,c),KeyAction::Mute);
+            assert_eq!(action(Press::Double,c),KeyAction::Sleep);
+        }
+        // With the screen out a press only wakes it; nothing ends the call.
+        assert_eq!(action(Press::Short,KeyContext {awake:false,..session()}),KeyAction::Wake);
+        assert_eq!(action(Press::Long,KeyContext {awake:false,shortcut:false,..session()}),KeyAction::Wake);
+        for press in [Press::Short,Press::Double,Press::Long] {
+            for c in [session(), KeyContext {covered:true,..session()}, KeyContext {awake:false,..session()}, KeyContext {waking:true,..session()}] {
+                assert_ne!(action(press,c),KeyAction::EndAndSleep);
+                assert_ne!(action(press,c),KeyAction::ToggleVoice);
+            }
+        }
+        // Once the Agent has ended the call the key is Violet's again.
+        assert_eq!(action(Press::Double,KeyContext {voice_on:false,..session()}),KeyAction::Sleep);
+        assert_eq!(action(Press::Short,KeyContext {voice_on:false,..session()}),KeyAction::ToggleVoice);
+        // Violet's own live call still ends with the screen.
+        assert_eq!(action(Press::Double,KeyContext {voice_on:true,..mac()}),KeyAction::EndAndSleep);
+    }
+    #[test] fn a_session_waits_for_a_second_press_even_under_the_lock() {
+        assert!(waits_for_double(&session()));
+        assert!(waits_for_double(&KeyContext {covered:true,shortcut:false,mac:false,..session()}));
+        assert!(!waits_for_double(&KeyContext {awake:false,..session()}));
+        assert!(waits_for_double(&mac()));
+        assert!(!waits_for_double(&KeyContext {covered:true,..mac()}));
+        assert!(!waits_for_double(&KeyContext {shortcut:false,..mac()}));
+    }
     #[test] fn the_selected_backend_decides_the_controls_in_standalone_builds() {
         assert!(mac_controls(Some("live"),Some("mac"),true));
         assert!(mac_controls(Some("phone-live"),Some("text"),true));

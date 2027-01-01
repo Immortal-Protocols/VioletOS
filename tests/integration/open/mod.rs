@@ -78,6 +78,8 @@ shipped! {
     scorer = "../../../runtime/open/scorer.rs";
     sysui = "../../../runtime/open/sysui.rs";
     mic_policy = "../../../runtime/open/mic_policy.rs";
+    // What a press of the power key means (scenarios/app_session.rs).
+    lock = "../../../runtime/open/lock.rs";
     // The night light: how warm, when, and its way there.
     night = "../../../runtime/open/night.rs";
     snapshot = "../../../runtime/open/snapshot.rs";

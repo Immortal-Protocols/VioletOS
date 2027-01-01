@@ -19,6 +19,24 @@ pub fn lighten(px: &mut [u32], by: u32) {
     }
 }
 
+/// The session's tile as the edge reads it (violet::top::Say `read`, `What::Call`): `name` the app's folder, `title` what Home
+/// calls it, `muted` the Agent's microphone. An installed app's title is its installer's, so a title that would pass for
+/// Violet's is its folder name instead, as anywhere it stands beside her.
+pub fn session_say(name: &str, title: &str, muted: bool) -> String {
+    let title = if title.is_empty() || title.to_ascii_lowercase().contains("violet") { name } else { title };
+    let mut q = String::new();
+    for c in title.chars().filter(|c| !c.is_control()).take(40) {
+        if c == '"' || c == '\\' {
+            q.push('\\');
+        }
+        q.push(c);
+    }
+    alloc::format!(
+        "{{\"c\":\"{q}\",\"l\":\"{}\",\"mu\":{muted},\"s\":\"app:{name}\",\"open\":\"/apps/{name}\"}}",
+        if muted { "Muted" } else { "Live" }
+    )
+}
+
 const WIDTH: u32 = 720;
 const HEIGHT: u32 = 1600;
 const MOST_NEWS: usize = 48;

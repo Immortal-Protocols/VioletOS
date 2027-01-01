@@ -91,6 +91,16 @@ fn wake_locks_and_governors() {
                 manager.owner_gone(board, owner, now);
                 Ok(())
             }
+            3 => {
+                manager.session(board, Some(owner), now);
+                Ok(())
+            }
+            4 => {
+                if manager.locks.session_owner() == owner {
+                    manager.session(board, None, now);
+                }
+                Ok(())
+            }
             _ => Err(power::LockError::BadKind),
         };
         match result {
@@ -230,6 +240,48 @@ fn wake_locks_and_governors() {
         assert!(manager.wake(board));
     }
     hw.borrow_mut().power.clear();
+
+    // ---- an app's live session (docs/app-sessions.md): the Agent's lock outlasts the screen-off bound ----
+    // (device.rs calls powerctl::session as the Agent sets `agent.session`; device.rs is not built here)
+    let session_owner = || service.borrow().0.locks.session_owner();
+    assert_eq!(w.app(agent).sys("wakelock 1"), "ok");
+    crate::open::powerctl::session(agent_pid, true);
+    assert_eq!(session_owner(), power::APP_OWNER + agent_pid);
+    assert_eq!(w.logged(&format!("wakelock: pid {agent_pid} carries a live session")), 1);
+    crate::open::powerctl::session(agent_pid, true);
+    assert_eq!(w.logged(&format!("wakelock: pid {agent_pid} carries a live session")), 1, "said once");
+    let other_pid = w.app(other).pid();
+    {
+        let now = clock::now_ns() / 1_000_000;
+        let (manager, board) = &mut *service.borrow_mut();
+        assert_eq!(manager.sleep(board, now), Ok(1 << power::KIND_CPU), "the screen goes off in a pocket");
+    }
+    // A 48-minute workout: the Agent renews every four minutes (apps/open/agent `sync_wakelock`).
+    for minute in (4..=48).step_by(4) {
+        w.advance_secs(240);
+        assert_eq!(w.app(agent).sys("wakelock 1"), "ok", "minute {minute}");
+        assert!(crate::open::powerctl::holds(agent_pid, clock::now_ns()));
+    }
+    assert!(hw.borrow().power.is_empty(), "no suspend under the call");
+    assert_eq!(w.app(other).sys("wakelock 1"), "error screen-off", "any other app is bounded as always");
+    assert!(!crate::open::powerctl::holds(other_pid, clock::now_ns()));
+    // The session ends: the Agent is an app like any other again, and 48 minutes in the dark is past its allowance.
+    crate::open::powerctl::session(agent_pid, false);
+    assert_eq!(session_owner(), 0);
+    assert_eq!(w.logged(&format!("wakelock: pid {agent_pid} carries no live session")), 1);
+    assert_eq!(w.app(agent).sys("wakelock 1"), "error screen-off");
+    assert_eq!(locks(), 0);
+    {
+        let (manager, board) = &mut *service.borrow_mut();
+        assert!(manager.wake(board));
+    }
+    hw.borrow_mut().power.clear();
+    // An Agent that exits takes its session with it.
+    assert_eq!(w.app(agent).sys("wakelock 1"), "ok");
+    crate::open::powerctl::session(agent_pid, true);
+    assert_eq!(session_owner(), power::APP_OWNER + agent_pid);
+    assert_eq!(w.app(agent).syscall(248, [0; 6]), 0);
+    assert_eq!((session_owner(), locks()), (0, 0));
 
     // ---- a critical temperature powers the machine off, once ----
     hw.borrow_mut().temperature = Some(Reading::Ok(96_000));
