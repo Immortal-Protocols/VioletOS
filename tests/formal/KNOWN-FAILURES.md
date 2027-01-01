@@ -17,7 +17,7 @@ Only FAULT counts as a bug found. None is left below: the two that were there, b
 
 There was a fifth class, LINUX: differs from Linux, and the shipped file documents it as intended. No mark carries it now. Each such place has a proof that states what the shipped code does and passes: see [Differences from Linux kept on purpose](#differences-from-linux-kept-on-purpose).
 
-Counts, taken from the files: 6 Kani harnesses and 9 plain tests carry a mark. A fault that has both forms has one row. Two things below have no mark, since no proof of them fails: the GAP row for the `VGZ1` boot image, and the note under LATENT on what `Consent` alone can forget.
+Counts, taken from the files: 3 Kani harnesses and 6 plain tests carry a mark. A fault that has both forms has one row. Two things below have no mark, since no proof of them fails: the GAP row for the `VGZ1` boot image, and the note under LATENT on what `Consent` alone can forget.
 
 - **Guarantee** is G1 to G9 of the design document.
 - **Shown by** names the harness (`kani_...`, in `src/`) and the plain test (in `tests/`).

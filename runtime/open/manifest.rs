@@ -210,17 +210,24 @@ impl Runtime {
     /// errno to answer with. Asked through `see`, `change`, `see_open`,
     /// `holds_path` and `visible` below, and by nothing outside this file.
     fn path_allowed(&self, i: usize, path: &str, write: bool) -> Result<(), i32> {
+        if write {
+            self.change(i, path).map(|_| ())
+        } else {
+            self.see(i, path).map(|_| ())
+        }
+    }
+
+    /// For whom app `i` asks about `path`: its owner, and the profile the
+    /// rule is to read.
+    fn asker(&self, i: usize, path: &str) -> Result<(&str, Profile), i32> {
         let Some(app) = self.apps[i].as_ref() else { return Err(policy::EACCES) };
         // Only /data's shared files, /tmp's reserved names and the staging file depend on the manifest.
         let needs = path.starts_with("/data/") || path.starts_with("/tmp/.") || path == policy::STAGED;
-        let profile = if needs { self.profile(i) } else { Profile::minimal(Origin::Other) };
-        // The Sentinel's answer, by way of the list of channels (channels.rs).
-        super::channels::file(policy::path_rule(&app.owner, &profile, path, write)).map(|_| ())
+        Ok((&app.owner, if needs { self.profile(i) } else { Profile::minimal(Origin::Other) }))
     }
 
-    /// open(): the path by the namespace, a device node by its capability.
-    fn open_allowed(&mut self, i: usize, path: &str, write: bool) -> Result<(), i32> {
-        self.path_allowed(i, path, write)?;
+    /// open(), after the path's own answer: a device node by its capability.
+    fn device_allowed(&mut self, i: usize, path: &str) -> Result<(), i32> {
         match policy::device_cap(path) {
             Err(()) => Err(policy::ENOENT),
             Ok(Some(cap)) if !self.may(i, cap) => Err(policy::EACCES),
@@ -228,23 +235,36 @@ impl Runtime {
         }
     }
 
-    /// `path` to read, if app `i` may (`path_allowed`, asked once).
+    /// `path` to read, if app `i` may: the rule's answer (paths.rs `see`),
+    /// asked once.
     #[inline]
     pub fn see<'a>(&self, i: usize, path: &'a str) -> Result<Seen<'a>, i32> {
-        self.path_allowed(i, path, false).map(|()| Seen::checked(path))
+        let (owner, profile) = self.asker(i, path)?;
+        super::paths::see(owner, &profile, path)
     }
 
-    /// `path` to change, if app `i` may (`path_allowed`, asked once).
+    /// `path` to change, if app `i` may: the rule's answer (paths.rs
+    /// `change`), asked once.
     #[inline]
     pub fn change<'a>(&self, i: usize, path: &'a str) -> Result<Writ<'a>, i32> {
-        self.path_allowed(i, path, true).map(|()| Writ::checked(path))
+        let (owner, profile) = self.asker(i, path)?;
+        super::paths::change(owner, &profile, path)
     }
 
     /// `path` to open, if app `i` may (`open_allowed`), and to change as
     /// well when it was asked about for writing.
     #[inline]
     pub fn see_open<'a>(&mut self, i: usize, path: &'a str, write: bool) -> Result<(Seen<'a>, Option<Writ<'a>>), i32> {
-        self.open_allowed(i, path, write).map(|()| (Seen::checked(path), write.then(|| Writ::checked(path))))
+        // Asked once: about a change when it is to write, and a path an app
+        // may change it may read.
+        let (seen, writ) = if write {
+            let writ = self.change(i, path)?;
+            (writ.seen(), Some(writ))
+        } else {
+            (self.see(i, path)?, None)
+        };
+        self.device_allowed(i, path)?;
+        Ok((seen, writ))
     }
 
     /// Does the policy give app `i` the name `path`? For a /dev/violet/sys

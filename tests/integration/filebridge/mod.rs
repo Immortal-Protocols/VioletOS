@@ -16,6 +16,8 @@ pub mod fs;
 pub mod fileops;
 /// The requests datalink.rs may send: the shipped table (runtime/open/services.rs).
 pub use crate::open::services;
+/// The rule paths.rs asks, and the list of channels its answer goes by.
+pub use crate::open::{channels, policy};
 /// runtime/open/mod.rs's `data` on AArch64.
 #[path = "../../../runtime/open/datalink.rs"]
 pub mod data;

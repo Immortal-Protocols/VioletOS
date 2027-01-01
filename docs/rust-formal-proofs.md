@@ -25,13 +25,13 @@ The counts are taken from the files as they stand. A number in brackets is how m
 | `kani_bundle.rs` | `runtime/open/bundle.rs`, and `bundle_sealed.rs` in the plain tests only | 5 | `open_bundle.rs` | 19 |
 | `rules_commands.rs` | `runtime/open/sysui.rs` (`Command::parse`, `may`), `policy.rs` `sys_cap_of` | 5 | `open_commands.rs` | 17 |
 | `rules_services.rs` | `runtime/open/services.rs` | 8 | `open_services.rs` | 12 |
-| `rules_paths.rs` | `runtime/open/manifest.rs`, `paths.rs`, `policy.rs`, `fs.rs` `normalize`, the Sentinel's `decide.rs` | 2 | `open_paths.rs` | 16 (2) |
-| `rules_channels.rs` | `runtime/open/channels.rs`, `loopback.rs`, `signal.rs` | 12 (3) | `open_channels.rs` | 10 (2) |
+| `rules_paths.rs` | `runtime/open/manifest.rs`, `paths.rs`, `policy.rs`, `fs.rs` `normalize`, the Sentinel's `decide.rs` | 2 | `open_paths.rs` | 17 (2) |
+| `rules_channels.rs` | `runtime/open/channels.rs`, `loopback.rs`, `signal.rs` | 9 (1) | `open_channels.rs` | 9 |
 | `rules_states.rs` | `runtime/open/mic_policy.rs`, `sysui.rs` (`Consent`, `SystemAsk`), `lock.rs`, and `Pass`, `Ui` and `Taps` of `system/compositor/trusted.rs` | 6 | `open_states.rs` | 16 |
 | `rules_limits.rs` | `runtime/open/limits.rs`, `tmpquota.rs`, `signal.rs`, with `fs.rs` and `fileops.rs` under the quota walk | 7 | `open_limits.rs` | 22 (2) |
-| **Total** | | **151 (6)** | | **185 (9)** |
+| **Total** | | **147 (3)** | | **184 (6)** |
 
-Cargo reports 205 plain tests, not 185: `open_decode.rs` and `open_bundle.rs` include `decode.rs` and `bundle.rs` by `#[path]`, so the 16 and 4 unit tests of those two shipped files run too.
+Cargo reports 204 plain tests, not 184: `open_decode.rs` and `open_bundle.rs` include `decode.rs` and `bundle.rs` by `#[path]`, so the 16 and 4 unit tests of those two shipped files run too.
 
 What each area covers, and for which guarantee:
 
@@ -99,7 +99,7 @@ Kani is bounded. Each harness states its own bound in a comment above it, and sa
 - **Names and processes.** Owner names are up to 4 ASCII bytes in the channel harnesses, and the process table has 4 entries.
 - **Word size.** Kani and the plain tests ran with a 64-bit `usize`. The 32-bit runtime is not modelled.
 - **Walks.** The `Ui` walk stops at a depth. The `Pass` walk tells states apart by their public fields and a shadow of the last two codes typed. The `/tmp` walks are a few steps deep with small rooms.
-- **Models.** Three things are written in a proof file and are not shipped code, each stated there: the stand-in `Runtime`, `App` and `Store` of `rules_paths.rs`, the four-process world of `rules_channels.rs` with its fork and exec rule, and the order of calls of `rename` in `open_limits.rs`.
+- **Models.** Three things are written in a proof file and are not shipped code, each stated there: the stand-in `Runtime`, `App` and `Store` of `rules_paths.rs`, the exec rule of `rules_channels.rs`, and the order of calls of `rename` in `open_limits.rs`.
 
 ## The first run of the 15 earlier harnesses
 

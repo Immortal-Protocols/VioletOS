@@ -7,8 +7,15 @@
 //!   - `Resolved`: the absolute path the app's words came to, and not one
 //!     of the runtime's own files. syscall.rs `at` makes it for every call,
 //!     and execve for the interpreter a "#!" line names.
-//!   - `Seen`: a path the app may read (manifest.rs `see`, `see_open`).
-//!   - `Writ`: a path the app may change (manifest.rs `change`).
+//!   - `Seen`: a path the app may read (`see` below).
+//!   - `Writ`: a path the app may change (`change` below).
+//!
+//! `see` and `change` ask the rule (the Sentinel's, policy.rs `path_rule`)
+//! and are the only place a checked `Seen` or `Writ` is made: the types'
+//! fields are private to this file, so no other file can hand one out for
+//! a path the rule was not asked about, or for a write when it was asked
+//! about a read. manifest.rs says for whom it asks (the app's owner and
+//! the profile it runs under).
 //!
 //! The file operations made for an app (vfs.rs `stat_as`, `mkdir_as` and
 //! the rest) take `Seen` or `Writ` and nothing else. Both are a borrowed
@@ -19,6 +26,7 @@
 //! then, and not asked again by read, write, fstat and the like), and
 //! `own`, for a path the runtime itself reads or writes for nobody
 //! (`Who::RUNTIME`).
+use super::policy::{self, Profile};
 use alloc::string::String;
 use core::ops::Deref;
 
@@ -75,6 +83,21 @@ pub(super) fn resolve(base: &str, named: &str, private: impl FnOnce(&str) -> boo
 #[derive(Clone, Copy)]
 pub struct Seen<'a>(&'a str);
 
+/// `path` to read, if the rule lets `owner`, running under `profile`, read
+/// it. Err is the errno to answer with. The answer goes by way of the list
+/// of channels (channels.rs `file`).
+#[inline]
+pub fn see<'a>(owner: &str, profile: &Profile, path: &'a str) -> Result<Seen<'a>, i32> {
+    super::channels::file(policy::path_rule(owner, profile, path, false)).map(|_| Seen(path))
+}
+
+/// `path` to change, if the rule lets `owner`, running under `profile`,
+/// change it.
+#[inline]
+pub fn change<'a>(owner: &str, profile: &Profile, path: &'a str) -> Result<Writ<'a>, i32> {
+    super::channels::file(policy::path_rule(owner, profile, path, true)).map(|_| Writ(path))
+}
+
 /// A path the app may change: make, write, resize, rename or remove.
 #[derive(Clone, Copy)]
 pub struct Writ<'a>(&'a str);
@@ -83,11 +106,6 @@ impl<'a> Seen<'a> {
     #[inline]
     pub fn as_str(self) -> &'a str {
         self.0
-    }
-    /// The policy allowed it. manifest.rs alone calls this.
-    #[inline]
-    pub(super) fn checked(path: &'a str) -> Seen<'a> {
-        Seen(path)
     }
     /// The path of an open file or directory: checked when it was opened.
     #[inline]
@@ -115,11 +133,6 @@ impl<'a> Writ<'a> {
     #[inline]
     pub fn as_str(self) -> &'a str {
         self.0
-    }
-    /// The policy allowed it. manifest.rs alone calls this.
-    #[inline]
-    pub(super) fn checked(path: &'a str) -> Writ<'a> {
-        Writ(path)
     }
     /// The path of a file open for writing: checked when it was opened.
     #[inline]
@@ -157,8 +170,8 @@ mod tests {
     #[test]
     fn a_checked_path_is_the_string_it_was_made_from_and_no_larger() {
         let path = "/data/notes";
-        assert!(core::ptr::eq(Seen::checked(path).as_str(), path));
-        assert!(core::ptr::eq(Writ::checked(path).seen().as_str(), path));
+        assert!(core::ptr::eq(Seen::held(path).as_str(), path));
+        assert!(core::ptr::eq(Writ::held(path).seen().as_str(), path));
         assert!(core::ptr::eq(Writ::held(path).as_str(), path) && core::ptr::eq(Seen::own(path).as_str(), path));
         assert_eq!(core::mem::size_of::<Seen>(), core::mem::size_of::<&str>());
         assert_eq!(core::mem::size_of::<Writ>(), core::mem::size_of::<&str>());
