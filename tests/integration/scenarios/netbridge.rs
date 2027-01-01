@@ -445,3 +445,35 @@ fn vpn_endpoint_lookup_is_claim_bound_and_only_available_before_protection() {
     assert_eq!(netlink::vpn_write(A, locked, query), Err(-100));
     assert_eq!(netlink::vpn_status(), 4);
 }
+
+/// The bridge's first look at a request (services/net/process.rs `run`):
+/// the badge contract (runtime/open/services.rs `gate`). Sockets and names
+/// are every runtime's to ask for; the VPN is the system runtime's. Every
+/// other badge is answered EACCES, never left waiting.
+#[test]
+fn the_bridge_serves_runtimes_only_and_each_what_the_contract_gives_it() {
+    use crate::open::services::{gate, Service, Tier};
+    use crate::protocol::Message;
+    const EACCES: i32 = -13;
+    let src = std::fs::read_to_string("services/net/process.rs").unwrap();
+    let run = &src[src.find("pub fn run() -> ! {").unwrap()..];
+    let lp = &run[run.find("    loop {").unwrap()..];
+    let gated = lp.find("contract::gate(Service::Net, badge, &m)").expect("the loop asks the gate");
+    assert!(gated < lp.find("server.handle(&m, window())").unwrap(), "the gate comes before the request is served");
+    assert!(!lp[..gated].contains("continue;"), "nothing is dropped before the gate");
+    let system = [proto::VPN_OPEN, proto::VPN_WRITE, proto::VPN_READ, proto::VPN_POLL, proto::VPN_CLOSE, proto::VPN_STATUS, proto::VPN_STOP, proto::VPN_RELEASE, proto::PROBE_FAULT];
+    let sockets = [proto::ONLINE, proto::OPEN, proto::STATUS, proto::SEND, proto::RECV, proto::SEND_DATAGRAM, proto::RECV_DATAGRAM, proto::SHUTDOWN, proto::CLOSE, proto::TICK, proto::DNS, proto::RESOLVE, proto::HOST_OF, proto::FORGET, proto::RELEASE];
+    for op in system.iter().chain(sockets.iter()) {
+        let m = Message::new(*op, 0, 0);
+        assert!(matches!(gate(Service::Net, 9, &m), Ok(Tier::Sys)), "op {op}");
+        for (badge, tier) in [(10, Tier::App), (11, Tier::Jit)] {
+            match gate(Service::Net, badge, &m) {
+                Ok(t) => assert!(t == tier && sockets.contains(op), "badge {badge} op {op}"),
+                Err(no) => assert!(system.contains(op) && no.op as i32 == EACCES, "badge {badge} op {op}"),
+            }
+        }
+    }
+    for badge in [0, 3, 8, 12, 24, 0x100, u32::MAX] {
+        assert_eq!(gate(Service::Net, badge, &Message::new(proto::OPEN, 0, 0)).err().map(|m| m.op as i32), Some(EACCES), "badge {badge}");
+    }
+}

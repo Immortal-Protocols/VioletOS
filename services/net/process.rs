@@ -25,8 +25,11 @@ pub use crate::protocol::Message;
 /// Apps the Open Runtime can run at once (runtime/open/mod.rs QUOTA_APPS: apps, not their processes):
 /// every one keeps its floor of slots (slots.rs).
 pub const MAX_APPS: usize = 12;
-/// The Open Runtime's badge on this endpoint (supervisor.c OPEN_RUNTIME_BADGE).
-const OPEN_RUNTIME: u32 = 9;
+/// The badge contract (docs/open-runtime-split.md): which runtime holds a
+/// badge on this endpoint and what it may ask (runtime/open/services.rs).
+#[path = "../../runtime/open/contract.rs"]
+mod contract;
+use contract::{Service, Tier};
 /// Capability slot of the endpoint (supervisor.c `grant`, server side).
 const SLOT_SERVER: u32 = 1;
 /// supervisor.c NET_HEAP, NET_HEAP_BYTES, NET_WINDOW. 1 MiB: the
@@ -77,8 +80,20 @@ pub fn run() -> ! {
     let mut server = if warm { server::Server::after_fault() } else { server::Server::new() };
     loop {
         let (badge, m) = Message::receive(SLOT_SERVER);
-        if badge != OPEN_RUNTIME {
-            continue;
+        // Before anything in the request: a runtime's badge, and an operation
+        // its runtime may ask. Refusals are answered, never dropped, so no
+        // caller is left blocked. Only the system runtime has a window here
+        // yet; another is refused until the supervisor maps it one.
+        match contract::gate(Service::Net, badge, &m) {
+            Ok(Tier::Sys) => {}
+            Ok(_) => {
+                contract::services::refused(Service::Net).reply();
+                continue;
+            }
+            Err(no) => {
+                no.reply();
+                continue;
+            }
         }
         server.handle(&m, window()).reply();
     }
