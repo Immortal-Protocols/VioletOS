@@ -721,7 +721,11 @@ impl Maps {
             self.notice.advance(now);
             moving = true;
         }
-        if self.consent.allowed() && settled {
+        if !settled {
+            if let (Some(online), Some(origin)) = (&mut self.online, self.origin) {
+                online.moving(origin, cam);
+            }
+        } else if self.consent.allowed() {
             if let (Some(online), Some(origin)) = (&mut self.online, self.origin) {
                 let before = online.status;
                 if let Some(ground) = online.update(origin, cam, now) {
