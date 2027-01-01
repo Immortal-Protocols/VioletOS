@@ -227,9 +227,10 @@ pub fn crc32(data: &[u8]) -> u32 {
 }
 
 /// Decode a gzip file (a single member) into `dest`, which must hold
-/// gzip_size() bytes. Returns the decoded length. The decoded bytes must
-/// have the length and the CRC-32 the trailer records: one pass over them
-/// after decoding, at boot or at an install, never while an app runs.
+/// gzip_size() bytes. Returns the decoded length, which must be the length
+/// the trailer records. The CRC-32 of the trailer is not read: this is for
+/// bytes that were compared with something before (a stored package with
+/// its directory entry), and for the boot image. `gunzip_checked` reads it.
 pub fn gunzip(data: &[u8], dest: &mut [u8]) -> Result<usize, &'static str> {
     if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 {
         return Err("not gzip");
@@ -256,9 +257,17 @@ pub fn gunzip(data: &[u8], dest: &mut [u8]) -> Result<usize, &'static str> {
     if out.len != size {
         return Err("gzip length mismatch");
     }
+    Ok(size)
+}
+
+/// `gunzip`, and the decoded bytes must have the CRC-32 the trailer records:
+/// one more pass over them. For a file nothing else was compared with (a
+/// package handed to an install with no hash), never while an app runs.
+pub fn gunzip_checked(data: &[u8], dest: &mut [u8]) -> Result<usize, &'static str> {
+    let size = gunzip(data, dest)?;
     // The trailer is the last 8 bytes: the CRC-32, then the length.
     let crc = data.get(data.len() - 8..data.len() - 4).and_then(|t| t.try_into().ok()).map(u32::from_le_bytes);
-    if crc != Some(crc32(&out.buf[..size])) {
+    if crc != Some(crc32(&dest[..size])) {
         return Err("gzip CRC mismatch");
     }
     Ok(size)
@@ -293,13 +302,15 @@ mod tests {
             let mut out = alloc::vec![0u8; gzip_size(&gz).unwrap()];
             assert_eq!(gunzip(&gz, &mut out).unwrap(), input.len());
             assert_eq!(out, input, "gzip {}", level);
+            assert_eq!(gunzip_checked(&gz, &mut out).unwrap(), input.len());
             let mut short = alloc::vec![0u8; input.len() - 1];
             assert!(gunzip(&gz, &mut short).is_err(), "a too-small buffer is an error");
         }
         // The smallest file: an empty fixed block, then a CRC-32 and a length of zero.
-        assert_eq!(gunzip(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut []), Ok(0));
-        // Two bytes short, so the block's own bytes are read as the CRC-32.
-        assert_eq!(gunzip(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0], &mut []), Err("gzip CRC mismatch"));
+        assert_eq!(gunzip_checked(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut []), Ok(0));
+        // Two bytes short, so the block's own bytes are read as the CRC-32. `gunzip` does not read it.
+        assert_eq!(gunzip_checked(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0], &mut []), Err("gzip CRC mismatch"));
+        assert_eq!(gunzip(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0], &mut []), Ok(0));
         assert!(gunzip(b"not gzip at all, sorry", &mut []).is_err());
     }
 
@@ -309,17 +320,18 @@ mod tests {
     ];
 
     #[test]
-    fn a_file_whose_bytes_do_not_have_the_recorded_crc_is_refused() {
+    fn a_file_whose_bytes_do_not_have_the_recorded_crc_is_refused_by_gunzip_checked() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         assert_eq!(crc32(b""), 0);
         let mut out = [0u8; 6];
-        assert_eq!(gunzip(&VIOLET, &mut out), Ok(6));
+        assert_eq!(gunzip_checked(&VIOLET, &mut out), Ok(6));
         assert_eq!(&out, b"violet");
-        // A changed byte of the data, then of the recorded CRC.
+        // A changed byte of the data, then of the recorded CRC. `gunzip` reads no CRC and takes both.
         for at in [15, 21] {
             let mut bad = VIOLET;
             bad[at] ^= 1;
-            assert_eq!(gunzip(&bad, &mut out), Err("gzip CRC mismatch"), "byte {}", at);
+            assert_eq!(gunzip_checked(&bad, &mut out), Err("gzip CRC mismatch"), "byte {}", at);
+            assert_eq!(gunzip(&bad, &mut out), Ok(6), "byte {}", at);
         }
     }
 

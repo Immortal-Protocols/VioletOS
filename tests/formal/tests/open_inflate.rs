@@ -17,37 +17,57 @@
 //!    zlib does. Where a table leaves code words unused, or a block names
 //!    more symbols than RFC 1951 defines, the stream is invalid and the
 //!    shipped answer is only held to the safety properties.
-//!    The shipped decoder also checks the CRC-32 of the trailer. A stream
-//!    the strict decoder accepts is accepted when the file records the
-//!    CRC-32 of its bytes, and is otherwise refused as a CRC mismatch with
-//!    those same bytes decoded.
+//!    `gunzip_checked` also checks the CRC-32 of the trailer. A stream
+//!    the strict decoder accepts is accepted by it when the file records
+//!    the CRC-32 of its bytes, and is otherwise refused as a CRC mismatch
+//!    with those same bytes decoded.
+//!    `gunzip` reads no CRC-32. Every call here runs both (`run`): `gunzip`
+//!    accepts what `gunzip_checked` accepts and what it refuses for the
+//!    CRC-32 alone, with the same bytes, and refuses the rest as it does.
 //! 3. Enumerated: every single bit flip, byte value and truncation of two
 //!    real streams (one fixed, one dynamic, made by zlib level 9), every
 //!    length code against every distance code through an encoder written
 //!    here, and every FLAGS byte of the gzip header.
 //!
-//! Safety properties checked on every call: an accepted input returns the
-//! size of the trailer, that size fits the buffer, its bytes have the CRC-32
-//! of the trailer, and no byte past it is written.
+//! Safety properties checked on every call, of both functions: an accepted
+//! input returns the size of the trailer, that size fits the buffer, and no
+//! byte past it is written. Of `gunzip_checked` also: the accepted bytes
+//! have the CRC-32 of the trailer.
 
 use std::sync::OnceLock;
-use violetos_formal::inflate::{gunzip, gzip_size};
+use violetos_formal::inflate::{gunzip, gunzip_checked, gzip_size};
 
 const MARK: u8 = 0xa5;
 
-/// Run the shipped decoder on `file` with a buffer of `cap` bytes and check
-/// the safety properties. Returns its answer and the buffer as it left it
-/// (a refusal leaves what was decoded before it).
+/// Run the shipped decoders on `file` with a buffer of `cap` bytes and check
+/// the safety properties. Returns the answer of `gunzip_checked` and the
+/// buffer as it left it (a refusal leaves what was decoded before it).
+/// `gunzip`, which reads no CRC-32, is run beside it on a buffer of its own
+/// and held to the same answer and the same bytes, except that it accepts
+/// what `gunzip_checked` refuses for the CRC-32 alone.
 fn run(file: &[u8], cap: usize) -> (Result<usize, &'static str>, Vec<u8>) {
     // Four spare marked bytes follow the buffer handed over.
     let mut dest = vec![MARK; cap + 4];
-    let r = gunzip(file, &mut dest[..cap]);
+    let r = gunzip_checked(file, &mut dest[..cap]);
     assert!(dest[cap..].iter().all(|&b| b == MARK), "nothing is written past the buffer");
     if let Ok(n) = r {
         assert_eq!(Some(n), gzip_size(file), "accepted size is the trailer's");
         assert!(n <= cap, "accepted size fits the buffer");
         assert!(dest[n..].iter().all(|&b| b == MARK), "nothing is written past the size");
         assert_eq!(crc32(&dest[..n]), crc_field(file), "accepted bytes have the trailer's CRC-32");
+    }
+    let mut plain = vec![MARK; cap + 4];
+    let unchecked = gunzip(file, &mut plain[..cap]);
+    assert_eq!(plain, dest, "gunzip and gunzip_checked leave the same bytes, file {:02x?}", file);
+    if r == Err("gzip CRC mismatch") {
+        // The only difference: the size is the trailer's and the CRC-32 is not, and gunzip takes the file.
+        let n = unchecked.expect("gunzip reads no CRC-32");
+        assert_eq!(Some(n), gzip_size(file), "accepted size is the trailer's");
+        assert!(n <= cap, "accepted size fits the buffer");
+        assert!(plain[n..].iter().all(|&b| b == MARK), "nothing is written past the size");
+        assert_ne!(crc32(&plain[..n]), crc_field(file), "refused for the CRC-32 with the CRC-32 right");
+    } else {
+        assert_eq!(unchecked, r, "gunzip answers as gunzip_checked, file {:02x?}", file);
     }
     (r, dest)
 }
@@ -928,14 +948,16 @@ fn inflate_every_small_over_subscribed_table_is_refused() {
 }
 
 /// A gzip file records the CRC-32 of its decoded bytes (RFC 1952, 2.3.1) so a
-/// reader can tell a damaged file, and the shipped decoder compares it. The
-/// file here is one stored block of "violet" with the right CRC, then the
-/// same file with 'v' made 'w', then with each bit of the recorded CRC
-/// changed. The byte change test above shows the size of it: before the
-/// check, 16,026 of 35,700 single byte changes to a real fixed stream were
-/// accepted; now only those that decode to the same bytes are.
+/// reader can tell a damaged file. `gunzip_checked` compares it, and `gunzip`
+/// does not: it is for bytes compared with something else before, and it
+/// takes each damaged file here as it is. The file is one stored block of
+/// "violet" with the right CRC, then the same file with 'v' made 'w', then
+/// with each bit of the recorded CRC changed. The byte change test above
+/// shows the size of it: `gunzip` accepts 16,026 of 35,700 single byte
+/// changes to a real fixed stream, and `gunzip_checked` only those that
+/// decode to the same bytes.
 #[test]
-fn inflate_gzip_wrong_crc_is_refused() {
+fn inflate_gunzip_checked_refuses_a_wrong_crc_and_gunzip_reads_none() {
     let plain = b"violet";
     let mut w = Writer::default();
     w.stored(true, plain);
@@ -948,10 +970,13 @@ fn inflate_gzip_wrong_crc_is_refused() {
     let good = file.clone();
     file[15] = b'w';
     assert_eq!(shipped(&file, 6), Err("gzip CRC mismatch"), "damaged file accepted");
+    let mut out = [0u8; 6];
+    assert_eq!((gunzip(&file, &mut out), &out), (Ok(6), b"wiolet"), "gunzip reads no CRC-32");
     for bit in 0..32 {
         let mut f = good.clone();
         f[21 + bit / 8] ^= 1 << (bit % 8);
         assert_eq!(shipped(&f, 6), Err("gzip CRC mismatch"), "CRC bit {}", bit);
+        assert_eq!((gunzip(&f, &mut out), &out), (Ok(6), plain), "CRC bit {}", bit);
     }
     // The shipped CRC-32 is the standard one, on every length up to 300.
     let bytes: Vec<u8> = (0..300u32).map(|i| (i * 167 + 13) as u8).collect();
@@ -960,7 +985,8 @@ fn inflate_gzip_wrong_crc_is_refused() {
     }
 }
 
-/// What a refusal leaves behind. gunzip decodes straight into the caller's
+/// What a refusal leaves behind. gunzip (and so gunzip_checked, which calls
+/// it: `run` holds the two to the same bytes) decodes straight into the caller's
 /// buffer, so a file refused part-way (here: a good stored block of 3 bytes,
 /// then a reserved block type) leaves the bytes decoded so far in the
 /// buffer. A file refused as "not gzip" leaves it untouched (proved under
