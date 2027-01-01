@@ -129,6 +129,24 @@ pub fn session_room(phone: &[u8; 32], mac: &[u8; 32]) -> [u8; 16] {
     sha256(&[b"violet-agent room", phone, mac])[..16].try_into().unwrap()
 }
 
+/// The day's signing seed of a pair's room key (docs/agent-protocol.md#signed-rooms).
+pub fn relay_seed(key: &[u8; 32], epoch: u64) -> [u8; 32] {
+    let k = hmac::Key::new(hmac::HMAC_SHA256, key);
+    hmac::sign(&k, &[b"chariot relay seed v2" as &[u8], &epoch.to_be_bytes()].concat()).as_ref().try_into().unwrap()
+}
+
+/// The signed room a day's seed opens: the hash of its Ed25519 public key.
+pub fn signed_room(seed: &[u8; 32]) -> [u8; 16] {
+    sha256(&[b"chariot room v2", &Identity::from_seed(*seed).public()])[..16].try_into().unwrap()
+}
+
+/// The answer to a relay's challenge for a signed room: `"key":HEX,"sig":HEX` (inside a JSON object).
+pub fn join_answer(seed: &[u8; 32], nonce: &[u8; 32], room: &[u8; 16], role: &str) -> String {
+    let id = Identity::from_seed(*seed);
+    let sig = id.sign(&[b"chariot join v2" as &[u8], nonce, room, &role.as_bytes()[..1]].concat());
+    format!(r#""key":"{}","sig":"{}""#, hex(&id.public()), hex(&sig))
+}
+
 pub struct Identity {
     pair: signature::Ed25519KeyPair,
 }
@@ -418,6 +436,28 @@ mod tests {
         let last = bad.len() - 1;
         bad[last] ^= 1;
         assert!(b.open(&bad).is_none());
+    }
+
+    /// The vectors every client derives (tools/chariot-relay/test_relay.py, SignedRoomsHost.swift, signed.rs).
+    #[test]
+    fn signed_rooms_match_the_shared_vectors() {
+        let key: [u8; 32] = core::array::from_fn(|i| i as u8);
+        for (epoch, seed, public, room) in [
+            (20454, "4d058df8016a8d7699a87369d0199edfb303649553d54722b131cc0a509fa378", "912e70b8ceb24cd62e2bc121a81ab40bd09bf66f45395c31775e4ac8fd046385", "c4931f1f8f9163ca3c1e314acc015166"),
+            (20455, "21bea4dedacbc4955bc017348f6226de9dbafce4f21554d65bc18fa144ee8168", "6935922ae427c5ced1a8582f58cbf82eb5cad6365ef6b6f0ac1e9fa697b7195e", "3d5b335f27038f1136b747146de1b2b3"),
+        ] {
+            let s = relay_seed(&key, epoch);
+            assert_eq!(hex(&s), seed);
+            assert_eq!(hex(&Identity::from_seed(s).public()), public);
+            assert_eq!(hex(&signed_room(&s)), room);
+        }
+        let s = relay_seed(&key, 20454);
+        let (nonce, room) = ([9u8; 32], signed_room(&s));
+        let answer = join_answer(&s, &nonce, &room, "phone");
+        let sig = unhex(answer.rsplit('"').nth(1).unwrap()).unwrap();
+        let m = [b"chariot join v2" as &[u8], &nonce, &room, b"p"].concat();
+        signature::UnparsedPublicKey::new(&signature::ED25519, Identity::from_seed(s).public()).verify(&m, &sig).unwrap();
+        assert!(answer.contains(&hex(&Identity::from_seed(s).public())));
     }
 
     #[test]
