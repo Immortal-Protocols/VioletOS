@@ -246,10 +246,8 @@ sys time
 sys top
 
 level 2
+note ducking (AUDIO_IOC_DUCK), apps' live sessions on /dev/violet/agent (docs/app-sessions.md); wakelock and notify are public
 const AUDIO_IOC_DUCK: u32 = 0x5613
-
-level 3
-note apps' live sessions on /dev/violet/agent (docs/app-sessions.md); wakelock and notify are public
 const AGENT_SESSION_VERSION: u32 = 1
 sys notify
 sys wakelock

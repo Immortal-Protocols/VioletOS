@@ -3,7 +3,7 @@
 //! the speaker, and the Mac's engine listens, decides when the user has finished and speaks
 //! the replies. The app answers the tool calls and hears what was said. Needs `caps: llm mic`
 //! in manifest.txt, both granted, the app in front and the phone unlocked when it starts, and
-//! a system of API level 3 (`min-api: 3`, [`SESSION_API_LEVEL`]).
+//! a system of API level 2 (`min-api: 2`, [`SESSION_API_LEVEL`]).
 //!
 //! ```no_run
 //! use violet::agent::{Session, SessionConfig, Event};
@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The API level a system needs to hold sessions (runtime/open/abi.rs `AGENT_SESSION_VERSION`).
-pub const SESSION_API_LEVEL: u32 = 3;
+pub const SESSION_API_LEVEL: u32 = 2;
 /// The body of one frame, at most.
 pub const SESSION_FRAME: usize = 60 << 10;
 /// The bodies of all the start's frames together, at most.

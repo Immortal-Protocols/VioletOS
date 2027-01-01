@@ -12,7 +12,7 @@
 /// from before API levels answers that line with an error, which is level 0.
 /// tools/abi_snapshot.py keeps what each level added (abi.levels) and
 /// `make test-unit` fails when this file and that record disagree.
-pub const API_LEVEL: u32 = 3;
+pub const API_LEVEL: u32 = 2;
 
 /// The commands of /dev/violet/sys that are part of the device ABI, by their
 /// first word: the ones an app from outside may count on. Every other

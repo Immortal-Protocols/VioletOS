@@ -22,7 +22,7 @@
 //! or `clip`, then `done` or `error`). docs/agent-protocol.md, "Apps and the model".
 //!
 //! `Session` holds a live voice conversation on the same connection instead
-//! (docs/app-sessions.md; API level 3).
+//! (docs/app-sessions.md; API level 2).
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 

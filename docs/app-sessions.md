@@ -9,7 +9,7 @@ Inkling nothing leaves the Mac. There is no server of ours; the existing relay c
 
 Trainer (github.com/nskpaun/violet-trainer) is the first user.
 
-API level 3 (`AGENT_SESSION_VERSION` in [runtime/open/abi.rs](../runtime/open/abi.rs)).
+API level 2 (`AGENT_SESSION_VERSION` in [runtime/open/abi.rs](../runtime/open/abi.rs)).
 
 ## 1. App ↔ Agent (`/dev/violet/agent`)
 
