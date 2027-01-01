@@ -92,7 +92,9 @@ macro_rules! no_huffman_from_10 {
 // Covers: no panic, overflow or out of bounds access, and termination, for
 // the header, the trailer and any chain of stored and reserved blocks. An
 // accepted input returns the trailer's size, the size fits the buffer, and
-// nothing past it is written.
+// nothing past it is written. (An accepted input also has the trailer's
+// CRC-32: the covers show some of the 64 values do. The round trip harnesses
+// below state it.)
 // Does not cover: Huffman blocks (see the file comment), inputs above 24
 // bytes, payload bytes outside the 64 values (the round trip harnesses below
 // cover those).
@@ -122,12 +124,15 @@ fn kani_inflate_gunzip_stored_chain_safe() {
     assert!(dlen > 0 || dest[0] == MARK);
     assert!(dlen > 1 || dest[1] == MARK);
     assert!(dest[2] == MARK);
-    // The proof is not vacuous: stored data is accepted with and without
-    // optional header fields, with one block and with two.
+    // The proof is not vacuous: stored data is accepted, with no byte and
+    // with one. Since the CRC-32 is checked, the block and the trailer
+    // cannot share bytes, so an accepted file with an optional field, or
+    // with two blocks and a byte, is longer than 24 bytes (29 free bytes
+    // passed 4 GiB). Those are accepted in the round trip harnesses below,
+    // which fix the layout: kani_inflate_gunzip_header_fields_round_trip
+    // and kani_inflate_gunzip_stored_pair_round_trip.
     kani::cover!(matches!(r, Ok(1)));
-    kani::cover!(matches!(r, Ok(1)) && bytes[3] & 4 != 0);
-    kani::cover!(matches!(r, Ok(0)) && bytes[3] & 2 != 0);
-    kani::cover!(matches!(r, Ok(1)) && bytes[10] & 1 == 0);
+    kani::cover!(matches!(r, Ok(0)));
     // Error texts are not compared here: comparing strings is a loop of
     // their length, above the unwind bound. A refusal after a good first
     // stored block stands for the later checks.
@@ -140,7 +145,7 @@ macro_rules! zero_in_each_three {
     ($bytes:ident, $($i:literal)*) => { $( kani::assume($bytes[$i] == 0 || $bytes[$i + 1] == 0 || $bytes[$i + 2] == 0); )* };
 }
 
-// Bound: any slice of 0 to 22 bytes, an empty output buffer. All of FLAGS is
+// Bound: any slice of 0 to 24 bytes, an empty output buffer. All of FLAGS is
 // free, so FNAME and FCOMMENT (a search for a zero byte through the rest of
 // the file) are exercised with FEXTRA and FHCRC. Bytes from offset 10 on are
 // limited as in the harness above, and every three bytes in a row from
@@ -152,15 +157,20 @@ macro_rules! zero_in_each_three {
 // Covers: no panic, overflow or out of bounds access, and termination, for
 // every combination of optional header fields. An accepted input has 18
 // bytes or more and a trailer size of 0.
-// Does not cover: Huffman blocks, inputs above 22 bytes, names or comments
+// Does not cover: Huffman blocks, inputs above 24 bytes, names or comments
 // of 3 bytes or more (the plain tests have those), a non-empty output.
+// An accepted file is 23 bytes or more (the header, an empty stored block
+// and the trailer, which cannot share bytes now that the CRC-32 is
+// checked), so only an empty name or an empty comment is accepted here. The
+// other fields and their combinations are accepted in
+// kani_inflate_gunzip_header_fields_round_trip below.
 #[kani::proof]
 #[kani::unwind(4)]
 fn kani_inflate_gunzip_header_fields_safe() {
-    const N: usize = 22;
+    const N: usize = 24;
     let bytes: [u8; N] = kani::any();
-    no_huffman_from_10!(bytes, 10 11 12 13 14 15 16 17 18 19 20 21);
-    zero_in_each_three!(bytes, 10 11 12 13 14 15 16 17 18 19);
+    no_huffman_from_10!(bytes, 10 11 12 13 14 15 16 17 18 19 20 21 22 23);
+    zero_in_each_three!(bytes, 10 11 12 13 14 15 16 17 18 19 20 21);
     let len: usize = kani::any();
     kani::assume(len <= N);
     let data = &bytes[..len];
@@ -172,17 +182,31 @@ fn kani_inflate_gunzip_header_fields_safe() {
         assert!(gzip_size(data) == Some(0));
     }
     assert!(dest[0] == MARK);
-    // Not vacuous: accepted with a name, with a comment, with both, with
-    // a name beside each other field, with a name of two bytes, and refused
-    // with a name. Three fields or more at once need over 22 bytes to be
-    // accepted, so those cases are shown safe, not shown accepted.
+    // Not vacuous: accepted with no field, with a name, with a comment,
+    // and refused with a name.
+    kani::cover!(r.is_ok() && bytes[3] & 0x1e == 0);
     kani::cover!(r.is_ok() && bytes[3] & 8 != 0);
     kani::cover!(r.is_ok() && bytes[3] & 16 != 0);
-    kani::cover!(r.is_ok() && bytes[3] & 0x18 == 0x18);
-    kani::cover!(r.is_ok() && bytes[3] & 0x0c == 0x0c);
-    kani::cover!(r.is_ok() && bytes[3] & 0x0a == 0x0a);
-    kani::cover!(r.is_ok() && bytes[3] == 8 && bytes[10] != 0 && bytes[11] != 0);
     kani::cover!(r.is_err() && len == N && bytes[3] & 8 != 0);
+}
+
+/// One bit of the CRC-32 of RFC 1952.
+fn crc_bit(c: u32) -> u32 {
+    if c & 1 != 0 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 }
+}
+
+/// The CRC-32 of RFC 1952 of the first `n` bytes, a bit at a time and
+/// written out, so it adds no loop of 8 to the unwind bound. The shipped
+/// one goes four bits at a time through a table: this is the other form.
+fn crc_spec(bytes: &[u8], n: usize) -> u32 {
+    let mut c = !0u32;
+    let mut i = 0;
+    while i < n {
+        c ^= bytes[i] as u32;
+        c = crc_bit(crc_bit(crc_bit(crc_bit(crc_bit(crc_bit(crc_bit(crc_bit(c))))))));
+        i += 1;
+    }
+    !c
 }
 
 /// One stored block of `plen` payload bytes, `plen` a constant. Every index
@@ -231,7 +255,7 @@ fn stored_round_trip(plen: usize) {
     kani::assume(dlen <= P + 1);
     let r = gunzip(&file[..total], &mut dest[..dlen]);
 
-    let good = nlen == !(plen as u16) && size as usize == plen && dlen >= plen;
+    let good = nlen == !(plen as u16) && size as usize == plen && dlen >= plen && u32::from_le_bytes(crc) == crc_spec(&payload, plen);
     if good {
         assert!(matches!(r, Ok(n) if n == plen));
         let mut k = 0;
@@ -250,9 +274,10 @@ fn stored_round_trip(plen: usize) {
 // the header's free bytes, NLEN, the CRC field, the trailer's size and the
 // output buffer's length (0 to 5) are all free.
 // Covers: the round trip for stored data. The file is accepted exactly when
-// NLEN is the complement of LEN, the trailer's size is the payload's length
-// and the buffer holds it. Then the buffer starts with the payload and the
-// rest is untouched.
+// NLEN is the complement of LEN, the trailer's size is the payload's length,
+// the buffer holds it and the trailer's CRC field is the CRC-32 of the
+// payload. Then the buffer starts with the payload and the rest is untouched.
+// So the shipped CRC-32 is the standard one on every input of 0 to 4 bytes.
 // Does not cover: payloads above 4 bytes, chains of blocks, Huffman blocks.
 #[kani::proof]
 #[kani::unwind(8)]
@@ -262,6 +287,104 @@ fn kani_inflate_gunzip_stored_round_trip() {
     stored_round_trip(2);
     stored_round_trip(3);
     stored_round_trip(4);
+}
+
+/// A file whose FLAGS byte is the constant `flags`, with each optional field
+/// those bits ask for, then one stored block of one byte. The layout is
+/// constant, as above.
+fn header_fields_round_trip(flags: u8) {
+    let mut file = [0u8; 10 + 3 + 3 + 2 + 2 + 6 + 8];
+    file[0] = 0x1f;
+    file[1] = 0x8b;
+    file[2] = 8;
+    file[3] = flags;
+    let mut at = 10;
+    if flags & 4 != 0 {
+        // FEXTRA: a length of 1, then one free byte.
+        file[at] = 1;
+        file[at + 2] = kani::any();
+        at += 3;
+    }
+    if flags & 8 != 0 {
+        // FNAME: two bytes, then the zero. Constants: with free bytes the
+        // search for the zero can end anywhere, the body's place is no
+        // longer a constant, and the Huffman paths are unwound.
+        file[at] = b'n';
+        file[at + 1] = 0xff;
+        at += 3;
+    }
+    if flags & 16 != 0 {
+        // FCOMMENT: one byte, then the zero.
+        file[at] = b'c';
+        at += 2;
+    }
+    if flags & 2 != 0 {
+        // FHCRC: two free bytes, which the decoder skips.
+        file[at] = kani::any();
+        file[at + 1] = kani::any();
+        at += 2;
+    }
+    // BFINAL = 1, BTYPE = 00, LEN = 1 and its complement, one free byte.
+    let payload: [u8; 1] = kani::any();
+    file[at] = 1;
+    file[at + 1] = 1;
+    file[at + 3] = 0xfe;
+    file[at + 4] = 0xff;
+    file[at + 5] = payload[0];
+    let crc: [u8; 4] = kani::any();
+    let size: u32 = kani::any();
+    let s = size.to_le_bytes();
+    let end = at + 6;
+    file[end] = crc[0];
+    file[end + 1] = crc[1];
+    file[end + 2] = crc[2];
+    file[end + 3] = crc[3];
+    file[end + 4] = s[0];
+    file[end + 5] = s[1];
+    file[end + 6] = s[2];
+    file[end + 7] = s[3];
+    let total = end + 8;
+
+    let mut dest = [MARK; 2];
+    let dlen: usize = kani::any();
+    kani::assume(dlen <= 2);
+    let r = gunzip(&file[..total], &mut dest[..dlen]);
+
+    let good = size == 1 && dlen >= 1 && u32::from_le_bytes(crc) == crc_spec(&payload, 1);
+    if good {
+        assert!(matches!(r, Ok(1)));
+        assert!(dest[0] == payload[0] && dest[1] == MARK);
+    } else {
+        assert!(r.is_err());
+    }
+    kani::cover!(good);
+}
+
+// Bound: a gzip file with each optional header field alone, a name with a
+// comment, a name with each other field, all four fields, and a reserved
+// FLAGS bit: FEXTRA of one byte, a name of two bytes, a comment of one, the
+// two bytes of FHCRC, then one final stored block of one byte. The byte of
+// FEXTRA, the bytes of FHCRC, the payload, the CRC field, the trailer's size
+// and the output buffer's length (0 to 2) are free. The name and the comment
+// are constants.
+// Covers: the body is found after every such header. The file is accepted
+// exactly when the trailer's size is 1, the buffer holds it and the
+// trailer's CRC field is the CRC-32 of the payload. Then the buffer holds
+// the payload and the rest is untouched.
+// Does not cover: longer fields (the plain tests have those), Huffman
+// blocks.
+#[kani::proof]
+#[kani::unwind(8)]
+fn kani_inflate_gunzip_header_fields_round_trip() {
+    header_fields_round_trip(0x04);
+    header_fields_round_trip(0x08);
+    header_fields_round_trip(0x10);
+    header_fields_round_trip(0x02);
+    header_fields_round_trip(0x18);
+    header_fields_round_trip(0x0c);
+    header_fields_round_trip(0x0a);
+    header_fields_round_trip(0x1e);
+    header_fields_round_trip(0xe0);
 }
 
 /// Two stored blocks of `a` and `b` payload bytes, both constants, the first
@@ -317,7 +440,8 @@ fn stored_pair_round_trip(a: usize, b: usize) {
     kani::assume(dlen <= 2 * P + 1);
     let r = gunzip(&file[..total], &mut dest[..dlen]);
 
-    let good = size as usize == a + b && dlen >= a + b;
+    let both = [if a > 0 { pa[0] } else { pb[0] }, if a > 1 { pa[1] } else if a == 1 { pb[0] } else { pb[1] }, pb[0], pb[1]];
+    let good = size as usize == a + b && dlen >= a + b && u32::from_le_bytes(crc) == crc_spec(&both, a + b);
     if good {
         assert!(matches!(r, Ok(n) if n == a + b));
         let mut k = 0;
@@ -345,7 +469,8 @@ fn stored_pair_round_trip(a: usize, b: usize) {
 // constants.
 // Covers: the decoder carries its place in the input and in the output from
 // one block to the next. The file is accepted exactly when the trailer's
-// size is a + b and the buffer holds it. Then the buffer holds the first
+// size is a + b, the buffer holds it and the trailer's CRC field is the
+// CRC-32 of the first payload followed by the second. Then the buffer holds the first
 // payload, then the second, and the rest is untouched.
 // Does not cover: three blocks or more, payloads above 2 bytes, Huffman
 // blocks.
