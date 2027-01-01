@@ -104,12 +104,8 @@ impl Service {
         }
     }
 }
-#[cfg(target_os = "none")]
-const _: () = assert!(
-    Service::Runtime.slot() == super::sys::SLOT_RUNTIME
-        && Service::Display.slot() == super::sys::SLOT_DISPLAY
-        && Service::Gpu.slot() == super::sys::SLOT_GPU
-);
+// (mod.rs checks these against the runtime's sys.rs: the services that read
+// this file through contract.rs have no sys.rs.)
 
 /// One operation of one service. `code` is the request's `op`. `sel` is its
 /// `key` where the service tells requests apart by it (Runtime, Display and
