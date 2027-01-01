@@ -59,6 +59,18 @@ class PythonBytecode(unittest.TestCase):
         self.assertEqual(files.pop('lib/python312.zip'), (b'zip', 0o100644))
         self.assertEqual(files, old)
 
+    def test_startup_modules_keep_only_the_copy_that_runs(self):
+        names = [name.replace(".", "_") for name in build_python.FROZEN]
+        source = "".join(f'#include "frozen_modules/{name}.h"\n' for name in build_python.FROZEN)
+        rows = "".join(f'    {{"{name}", _Py_M__{name}, (int)sizeof(_Py_M__{name}), false, GET_CODE({name})}},\n'
+                       for name in names)
+        out = build_python.ready_modules_only(source + rows)
+        self.assertIn('    {"os", NULL, 0, false, GET_CODE(os)},\n', out)
+        self.assertNotIn("sizeof", out)
+        for other in (source, source.replace("frozen_modules/os.h", "") + rows, source + rows + "_Py_M__new, 3, false"):
+            with self.assertRaises(SystemExit):
+                build_python.ready_modules_only(other)
+
     def test_image_without_python_does_not_compile_archive(self):
         with mock.patch.object(pkg, 'stdlib_zip') as pack:
             build_initfs.include_python_bytecode({}, self.root)
@@ -87,6 +99,7 @@ class PythonBytecode(unittest.TestCase):
         host = self.host()
         (self.lib / 'violet.py').write_text('edited = True\n')
         (self.lib / 'turtle.py').write_text('value = 17\n')
+        (self.lib / 'stat.py').write_text('value = 18\n')
         first = pkg.stdlib_zip(self.root)
         self.assertEqual(first, pkg.stdlib_zip(self.root))
         stored = pkg.stdlib_zip(self.root, store_modules=True)
@@ -94,6 +107,7 @@ class PythonBytecode(unittest.TestCase):
             self.assertIn('sample.pyc', z.namelist())
             self.assertNotIn('violet.pyc', z.namelist())
             self.assertNotIn('turtle.pyc', z.namelist())
+            self.assertNotIn('stat.pyc', z.namelist())   # CPython has its own
             self.assertTrue(all(z.read(n)[:4] == bytes.fromhex('cb0d0d0a') for n in z.namelist()))
             self.assertNotIn(str(self.root).encode(), z.read('sample.pyc'))
             with zipfile.ZipFile(io.BytesIO(stored)) as pure:

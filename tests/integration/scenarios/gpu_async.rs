@@ -49,7 +49,7 @@ mod gpu_mesh;
 mod play_source;
 /// gpu_play.rs as gpu_mesh.rs names it: a test build keeps its key import private.
 mod gpu_play {
-    pub(super) use super::play_source::{activate, clear_code, forget, map, root, COUNT, STAGE};
+    pub(super) use super::play_source::{authenticate, activate, clear_code, forget, map, root, COUNT, STAGE};
     pub(super) use super::TEST_PUBLIC as PUBLIC;
 }
 #[path = "../../../targets/moto-g-play-2024/gpu_pool.rs"]
@@ -846,7 +846,7 @@ impl Gpu {
 
 // ---- a signed mesh: synthetic, never submitted to hardware, its key discarded ----
 
-const TEST_PUBLIC: [u8; 65] = [
+pub(super) const TEST_PUBLIC: [u8; 65] = [
     0x04, 0x60, 0xc5, 0x01, 0xb8, 0x30, 0x44, 0xab, 0x9e, 0xca, 0x0e, 0xef, 0xce, 0x63, 0x8e, 0x74, 0x3a, 0x45, 0x72, 0x27,
     0xe5, 0xcb, 0x21, 0x7b, 0x37, 0x2c, 0x19, 0x6c, 0x18, 0xdf, 0x20, 0xca, 0x3b, 0x21, 0x1b, 0xc9, 0xfa, 0x92, 0x77, 0xfd,
     0x6b, 0xa4, 0x59, 0xf7, 0x15, 0xa8, 0x0f, 0x03, 0x62, 0x6a, 0xa1, 0x6f, 0x81, 0x17, 0xff, 0xa4, 0xec, 0x0a, 0xc0, 0x8d,
@@ -1031,7 +1031,7 @@ impl Loop {
             g.mesh_chunk(client, target, 0, &mesh).unwrap();
             let mut open = b"VKM2A610".to_vec();
             open.extend_from_slice(&(mesh.len() as u64).to_le_bytes());
-            g.mesh_open(client, target, &open).unwrap();
+            g.mesh_open(client, target, &open, None).unwrap();
         }
         let cmd = if cfg!(fogona_vulkan) {
             let mut play = vec![target, 6];
@@ -1186,7 +1186,8 @@ fn the_stand_ins_match_the_shipped_glue() {
     let service = flat(&between(include_str!("../../../services/gpu/process.rs"), "pub fn run() -> !", "fn dispatch_display"));
     assert!(service.find("let (badge, req) = Message::receive(SLOT_SERVER);") < service.find("turns.turn(gpu, badge, &req)"));
     assert!(service.find("turns.turn(gpu, badge, &req)") < service.find("reply.reply();"));
-    assert_eq!(service.matches("self.lifetime.dispatch(gpu, req, dispatch_open)").count(), 1);
+    assert_eq!(service.matches("self.lifetime.dispatch(gpu, req, |gpu, req|").count(), 1);
+    assert_eq!(service.matches("dispatch_open(gpu, req, developer)").count(), 1);
     // The gate the backend answers for (`Gpu::refuses` in gpu_joined.rs).
     let gate = "fn refuses(&self, op: u32) -> bool { self.flight.is_some() && !gpu_flight::allowed(op) }";
     assert!(flat(include_str!("../../../targets/moto-g-play-2024/gpu.rs")).contains(gate));

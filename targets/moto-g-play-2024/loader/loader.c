@@ -829,23 +829,7 @@ static void fogona_quiesce_tlmm_irqs(void) {
  * 0xc6900000..2fff, camera 0xc6904000..5fff, FastRPC 0xc6906000..8fff and
  * CAL_SCRATCH 0xc6910000..). Switches SCTLR.M=1 in VBlank and verifies one live
  * scanout frame with FSR==0, rolling back to ABL bypass on any mismatch/fault. */
-#ifdef FOGONA_WLAN_LOADER
-/* Read-only verification of SM6225 UIM1 TLMM pinmux (GPIO 76..79 on SOUTH tile, func 1)
- * and SIM tray card-present line without altering TZ-owned UIM pad configuration. */
-static void fogona_check_uim1_tlmm(void) {
-    u64 state = 0;
-    for (u32 i = 0; i < 4u; i++) {
-        u64 pa = fogona_tlmm_gpio_pa(76u + i);
-        u32 cfg = mmio_r32(pa);
-        u32 io = mmio_r32(pa + 4ul);
-        u32 func = (cfg >> 2) & 0xfu;
-        state |= ((u64)((func & 0xfu) | ((io & 1u) << 4)) << (i * 8u));
-    }
-    logx("tlmm: uim1_76_79 ", state);
-}
-
-/* The IPA's streams 0x140..0x142, each behind its own Stage-1 bank
- * (ipa_smmu.h). Never bypass: on any failure no entry for them stays valid. */
+/* apps_smmu access for ipa_smmu.h and dma_smmu.h (smmu_bank.h). */
 static inline u32 fg_smmu_r32(u64 a) { return mmio_r32(a); }
 static inline void fg_smmu_w32(u64 a, u32 v) { mmio_w32(a, v); }
 static inline u64 fg_smmu_r64(u64 a) {
@@ -864,6 +848,64 @@ static inline void fg_smmu_clean(u64 pa, u64 bytes) {
         __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
 }
+#include "dma_smmu.h"
+#include "../dma_windows.h"
+
+/* UFS and USB DMA, each behind its own bank with only its windows
+ * (dma_windows.h). Called just before seL4 starts, after the loader's own
+ * UFS reads. If ABL left USB running (a `fastboot boot`), anything its
+ * controller still writes faults here until the supervisor resets it.
+ * The loader log keeps the status and the route ABL left. If a stream
+ * cannot be confined the boot stops (die): there is no fallback. */
+static void fogona_dma_confine_one(const char *name, const struct FgDmaStream *s) {
+    struct FgDmaResult r;
+    fg_dma_smmu_confine(s, &r);
+    log(name);
+    logx(" SMMU status ", r.status);
+    log(name);
+    logx(" SMMU was    ", ((u64)r.slot << 32) | r.before);
+    log(name);
+    logx(" SMMU bank   ", r.bank);
+    /* No fallback: a device that is not confined stops the boot. */
+    if (r.status != FG_DMA_SMMU_CONFINED) die("device DMA not confined");
+}
+
+static void fogona_dma_confine(void) {
+    static const struct FgDmaWindow ufs_windows[] = {
+        { FG_DMA_UFS_DESC_PA, FG_DMA_UFS_DESC_BYTES },
+        { FG_DMA_UFS_RUN_PA, FG_DMA_UFS_RUN_BYTES },
+    };
+    static const struct FgDmaStream ufs = {
+        FG_DMA_SID_UFS, FG_DMA_UFS_L1_PA, FG_DMA_UFS_L2_PA, FG_DMA_UFS_L3_PA, ufs_windows, 2u,
+    };
+    fogona_dma_confine_one("ufs:", &ufs);
+    static const struct FgDmaWindow usb_windows[] = {
+        { FG_DMA_USB_EVT_PA, FG_DMA_USB_CTRL_BYTES },
+        { FG_DMA_USB_INSTALL_PA, FG_DMA_USB_INSTALL_BYTES },
+    };
+    static const struct FgDmaStream usb = {
+        FG_DMA_SID_USB, FG_DMA_USB_L1_PA, FG_DMA_USB_L2_PA, FG_DMA_USB_L3_PA, usb_windows, 2u,
+    };
+    fogona_dma_confine_one("usb:", &usb);
+}
+
+#ifdef FOGONA_WLAN_LOADER
+/* Read-only verification of SM6225 UIM1 TLMM pinmux (GPIO 76..79 on SOUTH tile, func 1)
+ * and SIM tray card-present line without altering TZ-owned UIM pad configuration. */
+static void fogona_check_uim1_tlmm(void) {
+    u64 state = 0;
+    for (u32 i = 0; i < 4u; i++) {
+        u64 pa = fogona_tlmm_gpio_pa(76u + i);
+        u32 cfg = mmio_r32(pa);
+        u32 io = mmio_r32(pa + 4ul);
+        u32 func = (cfg >> 2) & 0xfu;
+        state |= ((u64)((func & 0xfu) | ((io & 1u) << 4)) << (i * 8u));
+    }
+    logx("tlmm: uim1_76_79 ", state);
+}
+
+/* The IPA's streams 0x140..0x142, each behind its own Stage-1 bank
+ * (ipa_smmu.h). Never bypass: on any failure no entry for them stays valid. */
 #include "ipa_smmu.h"
 
 static u32 fogona_ipa_smmu_map(void) {
@@ -1819,6 +1861,9 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     ui_entry = ROOT_ENTRY;
     logx("loader: ui_p      ", ui_p);
     logx("loader: ui_entry  ", ui_entry);
+
+    /* 5. Device DMA behind the SMMU, once the loader is done with UFS. */
+    fogona_dma_confine();
 
     drop_to_el1(el1_main, 0);
     die("drop_to_el1 returned");

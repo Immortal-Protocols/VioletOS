@@ -597,20 +597,34 @@ const TEST_BLOB: [u8; 168] = [
 ];
 
 #[test]
+fn a_signature_must_match_the_production_key_or_the_approved_key() {
+    let other = &crate::scenarios::gpu_async::TEST_PUBLIC;
+    let check = |key: &[u8; 65]| shipped::program::Program::parse(&TEST_BLOB, key);
+    assert!(shipped::authenticate(other, None, check).is_none());
+    assert!(shipped::authenticate(other, Some(other), check).is_none());
+    assert!(shipped::authenticate(other, Some(&TEST_PUBLIC), check).unwrap().1);
+    assert!(!shipped::authenticate(&TEST_PUBLIC, Some(other), check).unwrap().1);
+    let mut changed = TEST_BLOB;
+    changed[100] ^= 1;
+    assert!(shipped::authenticate(other, Some(&TEST_PUBLIC),
+        |key| shipped::program::Program::parse(&changed, key)).is_none());
+}
+
+#[test]
 fn compiler_signature_binds_header_code_and_data_before_gpu_write() {
     let mut g = Gpu::new();
     assert_eq!(g.play(11, 1, 5, &push()), Err(DENIED));
-    assert_eq!(g.load_program(22, 1, &TEST_BLOB), Err(DENIED));
-    assert_eq!(g.load_program(11, 1, &TEST_BLOB), Ok(()));
+    assert_eq!(g.load_program(22, 1, &TEST_BLOB, None), Err(DENIED));
+    assert_eq!(g.load_program(11, 1, &TEST_BLOB, None), Ok(false));
     for i in [0, 8, 12, 16, 20, 24, 28, 32, 63, 64, 68, 76, 100, 104, 167] {
         let mut altered = TEST_BLOB;
         altered[i] ^= 1;
-        assert_eq!(g.load_program(11, 1, &altered), Err(DENIED));
+        assert_eq!(g.load_program(11, 1, &altered, None), Err(DENIED));
     }
     for n in 0..TEST_BLOB.len() {
-        assert_eq!(g.load_program(11, 1, &TEST_BLOB[..n]), Err(DENIED));
+        assert_eq!(g.load_program(11, 1, &TEST_BLOB[..n], None), Err(DENIED));
     }
-    assert_eq!(g.load_program(11, 1, &vec![0; 65544]), Err(DENIED));
+    assert_eq!(g.load_program(11, 1, &vec![0; 65544], None), Err(DENIED));
     assert_eq!(with(|h| h.kicks), 0);
     assert_eq!(dram_r32(0xf3200004), 16);
     assert_eq!(dram_r32(0xf2c00004), 20);
@@ -619,7 +633,7 @@ fn compiler_signature_binds_header_code_and_data_before_gpu_write() {
     assert_eq!(g.play(22, 2, 5, &push()), Err(DENIED));
     assert!(g.play(11, 1, 5, &push()).is_ok());
     assert_eq!(dram_r32(HANDOFF_PA + 288), 0x31323334);
-    assert_eq!(g.load_program(22, 2, &TEST_BLOB), Ok(()));
+    assert_eq!(g.load_program(22, 2, &TEST_BLOB, None), Ok(false));
     assert_eq!(dram_r32(0xf3220004), 16);
     assert!(g.play(22, 2, 5, &push()).is_ok());
     assert!(g.release_play(11).is_ok());
