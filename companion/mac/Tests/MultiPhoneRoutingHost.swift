@@ -16,9 +16,9 @@ enum MultiPhoneRoutingHost {
     static func main() throws {
         let mac = Curve25519.Signing.PrivateKey()
         var rooms = [Data: Relay]()
-        let open: PhoneLink.OpenRelay = { _, room, receive in
+        let open: PhoneLink.OpenRelay = { _, places, receive in
             let relay = Relay(receive)
-            rooms[room] = relay
+            rooms[places.legacy] = relay
             return relay
         }
         var received = [String: [String]]()

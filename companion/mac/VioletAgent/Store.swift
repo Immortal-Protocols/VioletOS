@@ -19,6 +19,10 @@ struct PairedPhone: Codable, Equatable, Identifiable {
     var appModel: Bool?
     var allowPublishing: Bool?
     var addedAt: Date?
+    /// The pair's signed-room key (hex), from the phone: docs/agent-protocol.md#signed-rooms.
+    var roomKey: String?
+    /// Met the phone in a signed room: its fixed room is not tried again.
+    var roomsVerified: Bool?
     var id: String { key }
     var displayName: String { label ?? Self.normalizedName(name) }
     var discreet: Bool { discreetOnMac ?? true }
@@ -158,6 +162,9 @@ struct Saved: Codable {
         if let i = phones.firstIndex(where: { $0.key == incoming.key }) {
             phones[i].relay = incoming.relay
             phones[i].name = cleanName
+            // A new pairing starts without a room key: the phone sends a new one.
+            phones[i].roomKey = nil
+            phones[i].roomsVerified = nil
             return phones[i]
         }
         var phone = incoming

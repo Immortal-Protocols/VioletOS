@@ -458,7 +458,11 @@ def serve(sock, addr):
             answer(sock, "200 OK", new_nonce().hex().encode(), b"text/plain")
             return sock.close()
         m = ROOM.match(path)
-        key = None if POLL_ONLY else headers.get("sec-websocket-key")
+        key = headers.get("sec-websocket-key")
+        if m and POLL_ONLY:
+            # As a Chariot's proxy answers an upgrade: the clients poll instead.
+            sock.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return sock.close()
         if method != "GET" or not m or not key or "websocket" not in headers.get("upgrade", "").lower():
             sock.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return sock.close()

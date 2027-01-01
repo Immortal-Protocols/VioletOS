@@ -9,15 +9,21 @@ protocol PhoneRelay: AnyObject {
     func send(_ data: Data)
     func stop()
     func flushNow()
+    /// The pair's room key, or word that they met in a signed room.
+    func update(rooms: RelayRooms)
+    /// In a signed room now (docs/agent-protocol.md#signed-rooms).
+    var inSignedRoom: Bool { get }
 }
 extension PhoneRelay {
     func flushNow() {}
+    func update(rooms: RelayRooms) {}
+    var inSignedRoom: Bool { false }
 }
 extension RelayLink: PhoneRelay {}
 
 final class PhoneLink {
     static let emulatorRelay = "http://agent-relay.violet"
-    typealias OpenRelay = (String, Data, @escaping (RelayLink.Event) -> Void) -> PhoneRelay?
+    typealias OpenRelay = (String, RelayRooms, @escaping (RelayLink.Event) -> Void) -> PhoneRelay?
     enum Event {
         case relay(Bool)
         case paired(PairedPhone)
@@ -33,6 +39,8 @@ final class PhoneLink {
         case note(String)
         /// The direct path opened (its address) or closed (nil).
         case direct(String?)
+        /// The phone's room key arrived, or we met it in a signed room: to keep with the pairing.
+        case rooms(key: Data, verified: Bool)
     }
 
     private let identity: Curve25519.Signing.PrivateKey
@@ -40,7 +48,10 @@ final class PhoneLink {
     private let openRelay: OpenRelay
     private var relay: PhoneRelay?
     private var relayGeneration = UUID()
+    /// The fixed room: it also binds each HELLO and session key (the signed room's name changes daily).
     private var room = Data()
+    /// Where to meet on the relay: the fixed room, and the signed rooms once the phone sent its key.
+    private var rooms = RelayRooms(legacy: Data())
     private var session: Session?
     /// The key of the offer `session` came from.
     private var answered: Data?
@@ -65,7 +76,7 @@ final class PhoneLink {
     var online: Bool { session != nil }
 
     init(identity: Curve25519.Signing.PrivateKey, openRelay: @escaping OpenRelay = {
-        RelayLink(relay: $0, room: $1, role: "mac", onEvent: $2)
+        RelayLink(relay: $0, rooms: $1, role: "mac", onEvent: $2)
     }, onEvent: @escaping (Event) -> Void) {
         self.openRelay = openRelay
         self.identity = identity
@@ -81,6 +92,8 @@ final class PhoneLink {
         pairing = nil
         guard let key = Data(hex: p.key) else { return }
         room = sessionRoom(phone: key, mac: macKey)
+        rooms = RelayRooms(legacy: room, key: p.roomKey.flatMap { Data(hex: $0) }.flatMap { $0.count == 32 ? $0 : nil },
+                           verified: p.roomsVerified == true)
         open(p.relay)
     }
 
@@ -91,6 +104,7 @@ final class PhoneLink {
         inviting = nil
         pairing = inv
         room = pairingRoom(inv.secret)
+        rooms = RelayRooms(legacy: room)
         open(inv.relay)
     }
 
@@ -102,6 +116,7 @@ final class PhoneLink {
         let secret = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
         inviting = (secret, relay)
         room = pairingRoom(secret)
+        rooms = RelayRooms(legacy: room)
         open(relay)
         return Invitation.macCode(relay: relay, macKey: macKey, secret: secret, name: name)
     }
@@ -126,7 +141,7 @@ final class PhoneLink {
         }
         let generation = UUID()
         relayGeneration = generation
-        relay = openRelay(relayURL, room) { [weak self] event in
+        relay = openRelay(relayURL, rooms) { [weak self] event in
             guard let self, self.relayGeneration == generation else { return }
             self.on(event)
         }
@@ -226,6 +241,7 @@ final class PhoneLink {
             missed = m
         }
         metAgain()
+        metInSignedRoom()
         if let d = try? JSONSerialization.data(withJSONObject: ["t": "resume", "got": s.got]) {
             relay?.send(s.seal(Data([0x10]) + d))
         }
@@ -301,7 +317,32 @@ final class PhoneLink {
         answered = h.x
         bulkQueue = []
         stopDirect()
+        metInSignedRoom()
         onEvent(.online(true))
+    }
+
+    // MARK: signed rooms
+
+    /// A session in a signed room: from now on the fixed room is not tried.
+    private func metInSignedRoom() {
+        guard relay?.inSignedRoom == true, let key = rooms.key, !rooms.verified else { return }
+        rooms.verified = true
+        relay?.update(rooms: rooms)
+        onEvent(.note("relay: met the phone in a signed room"))
+        onEvent(.rooms(key: key, verified: true))
+    }
+
+    /// The phone's room key: keep it, use it from the next connection on, and say so.
+    private func onRooms(_ o: [String: Any]) {
+        guard phone != nil, let hex = o["key"] as? String, let key = Data(hex: hex), key.count == 32 else { return }
+        if rooms.key != key {
+            rooms.key = key
+            rooms.verified = false
+            relay?.update(rooms: rooms)
+            onEvent(.note("relay: the phone sent its room key"))
+            onEvent(.rooms(key: key, verified: false))
+        }
+        send(["t": "rooms", "ok": true, "key": hex])
     }
 
     // MARK: the direct path
@@ -387,6 +428,7 @@ final class PhoneLink {
                 switch o["t"] as? String {
                 case "direct": onDirect(o)
                 case "resume": if let got = o["got"] as? UInt64 { onResume(got) }
+                case "rooms": onRooms(o)
                 case "got": if let n = o["n"] as? UInt64 { session?.confirmed(n) }
                 case "hello":
                     resumes = o["resume"] as? Bool == true
@@ -447,7 +489,11 @@ final class PhoneLink {
 
     func send(_ json: [String: Any], bulk: Bool = false) {
         var json = json
-        if json["t"] as? String == "hello" { json["resume"] = true }
+        if json["t"] as? String == "hello" {
+            json["resume"] = true
+            // Signed rooms: the phone may send its room key.
+            json["rooms"] = 2
+        }
         guard let d = try? JSONSerialization.data(withJSONObject: json) else { return }
         send(kind: 0x10, d, bulk: bulk)
         if direct?.isOpen != true, let kind = json["t"] as? String, kind == "glass_resp" || kind == "glass_end" {
