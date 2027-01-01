@@ -511,7 +511,7 @@ ABL uses UFS and USB before the loader runs, so it leaves an SMMU route for both
 
 The camera's front end (TFE0, stream `0x400`) is never used by ABL. `fogona_camera_map` gives it its own bank in daily builds. The bank maps IOVA `0x20000000` to 10 MiB of Camera's 12 MiB DMA region at `0xf0400000` ([camera_dma.rs](camera_dma.rs)), in 2 MiB blocks, read/write and never executable. Ten MiB is the largest frame, the front sensor's 4080 × 2448 bytes, rounded up to whole blocks; `camera.rs` fails to build if a frame would not fit.
 
-If the map fails, the stream stays unmatched and `sCR0.USFCFG` faults it. The camera's other streams (`0x800`, `0x820`, `0x840` and `0x860`–`0x880` in the device tree) are not used and have no entry.
+If the map fails, the loader stops the boot (`loader: FATAL camera DMA not confined`), as it does for UFS and USB. The camera's other streams (`0x800`, `0x820`, `0x840` and `0x860`–`0x880` in the device tree) are not used and have no entry.
 
 - **One matching entry with mask 0:** the loader rewrites its S2CR only, one write, so the stream is never unmatched.
 - **No matching entry:** the loader adds one, writing S2CR before SMR.

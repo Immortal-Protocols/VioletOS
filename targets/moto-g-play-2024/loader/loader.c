@@ -1718,7 +1718,12 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     *(volatile u32 *)0xc5204040ul = wlan->codec_ready;
     *(volatile u32 *)0xc5204000ul = *(volatile u32 *)(FG_WLAN_HANDOFF + 512);
     extern u32 fogona_camera_map(void);
-    logx("camera: SMMU SID 0x400 map ", fogona_camera_map());
+    {
+        /* No fallback: the camera's stream confined (camera_dma.rs) or no boot. */
+        u32 camera_ok = fogona_camera_map();
+        logx("camera: SMMU SID 0x400 map ", camera_ok);
+        if (!camera_ok) die("camera DMA not confined");
+    }
     fast_zero(0xc6940000ul, 0x40000ul);
     extern u32 fogona_fastrpc_map(void);
     logx("fastrpc: SMMU SID 0x1c3..7 map ", fogona_fastrpc_map());
