@@ -1,12 +1,9 @@
 name: Runtime formally verified
 
-# Heavy Kani proofs run on pushes to `main` (touching Runtime/gate/build) and on
-# manual `workflow_dispatch`, NOT on every pull request — keeping normal PR CI
-# (`ci.yml`) within its 5-minute budget. Fast Runtime routing regression tests
-# (`runtime/verify` `cargo test` and `broker_host.rs`) and AArch64 guest builds
-# (`services/check_aarch64.py`) run in `make test-unit` on every PR.
-
+# Main and manual runs keep their existing triggers. The pull request
+# workflow calls these same jobs after checking the changed paths.
 on:
+  workflow_call:
   push:
     branches: [main]
     paths:
