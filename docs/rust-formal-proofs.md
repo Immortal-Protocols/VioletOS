@@ -62,6 +62,7 @@ cargo test --manifest-path tests/formal/Cargo.toml --test open_limits   # one fi
 # Kani proofs, checked against the marks in the sources. Needs cargo-kani.
 tests/formal/run.sh            # all
 tests/formal/run.sh parsers    # src/kani_*.rs
+tests/formal/run.sh parsers-a  # a third of them, as CI runs them (also -b and -c)
 tests/formal/run.sh rules      # src/rules_*.rs
 KANI_JOBS=3 tests/formal/run.sh rules   # three proofs at a time (default 1)
 ```
