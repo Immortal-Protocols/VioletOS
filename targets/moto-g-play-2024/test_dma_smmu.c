@@ -140,12 +140,12 @@ static unsigned leaves(u64 ttbr, u64 *iova, u64 *desc, unsigned cap)
     return n;
 }
 
-/* The supervisor's view of the fake: banks 3..47 readable, as on the phone. */
+/* The supervisor's view of the fake: banks 0..47 readable, as on the phone. */
 static unsigned view_gr0(void *ctx, unsigned off) { (void)ctx; return R(off); }
 static int view_cb(void *ctx, unsigned bank, unsigned off, unsigned *value)
 {
     (void)ctx;
-    if (bank < 3u || bank > 47u) return 0;
+    if (bank > 47u) return 0;
     *value = R(CB_OFF(bank) + off);
     return 1;
 }
@@ -202,8 +202,12 @@ static void test_takes_over_abl_bypass(void)
     fg_smmu_audit(&view, &a);
     assert(a.bypass == 1 && a.first == (FG_SMR_VALID | FG_DMA_SID_USB)); /* USB still as ABL left it */
 
+    /* FSR's FORMAT field reads 0x400 with no fault (as on the phone). */
+    R(CB_OFF(47) + 0x58) = 0x400u; R(CB_OFF(47) + 0x60) = 0x77fdffeeu;
+    fg_stream_route(&view, FG_DMA_SID_UFS, FG_DMA_UFS_L1_PA, &rr);
+    assert(rr.route == FG_ROUTE_CONFINED && rr.fsr == 0u);
     /* A fault shows with its address. */
-    R(CB_OFF(47) + 0x58) = 0x2u; R(CB_OFF(47) + 0x60) = 0xc5013000u; R(CB_OFF(47) + 0x68) = 0x11u;
+    R(CB_OFF(47) + 0x58) = 0x402u; R(CB_OFF(47) + 0x60) = 0xc5013000u; R(CB_OFF(47) + 0x68) = 0x11u;
     fg_stream_route(&view, FG_DMA_SID_UFS, FG_DMA_UFS_L1_PA, &rr);
     assert(rr.fsr == 2u && rr.far == 0xc5013000u && rr.fsynr0 == 0x11u);
 }
@@ -302,7 +306,7 @@ static void test_report_edges(void)
 {
     struct FgBypassAudit a;
     reset_smmu();
-    R(S2CR_OFF(1)) = 2u;                              /* a bank the supervisor cannot read */
+    R(S2CR_OFF(1)) = 50u;                             /* a bank the supervisor cannot read */
     assert(route_of(FG_DMA_SID_UFS, 0) == FG_ROUTE_UNREADABLE);
     fg_smmu_audit(&view, &a);
     assert(a.bypass == 1 && a.unknown == 1);

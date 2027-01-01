@@ -16,6 +16,10 @@ enum FgSmmuRoute {
     FG_ROUTE_MULTI       = 7u, /* several entries match */
 };
 
+/* FSR bits that record a fault: MULTI, SS, UUT, ASF, TLBLKF, TLBMCF, EF, PF,
+ * AFF, TF. Bits 9..10 (FORMAT) read 0x400 with no fault at all. */
+#define FG_FSR_FAULTS 0xc00001feu
+
 /* Register reads: GR0 by offset, and a context bank's register (returns 0
  * if that bank is not readable). */
 struct FgSmmuView {
@@ -28,7 +32,7 @@ struct FgStreamRoute {
     unsigned route;   /* enum FgSmmuRoute */
     unsigned shared;  /* the matching entry also matches other streams */
     unsigned slot, bank;
-    unsigned fsr, fsynr0;
+    unsigned fsr, fsynr0;   /* fsr: fault bits only (FG_FSR_FAULTS) */
     unsigned long long far;
 };
 
@@ -51,6 +55,7 @@ static inline unsigned fg_s2cr_route(const struct FgSmmuView *v, unsigned s2cr,
         return FG_ROUTE_UNREADABLE;
     if (out) {
         v->cb(v->ctx, bank, 0x58u, &out->fsr);
+        out->fsr &= FG_FSR_FAULTS;
         v->cb(v->ctx, bank, 0x68u, &out->fsynr0);
         unsigned far_lo = 0, far_hi = 0;
         v->cb(v->ctx, bank, 0x60u, &far_lo);

@@ -12,7 +12,9 @@
  *     route belongs to more than this device. Nothing is changed and the
  *     status says so (the supervisor's route report shows it too).
  * Any other failure fails closed: a matching entry is set to fault, and a
- * new one is withdrawn, so the device cannot reach memory at all.
+ * new one is withdrawn, so the device cannot reach memory at all. The
+ * loader then stops the boot on any status but CONFINED (loader.c
+ * fogona_dma_confine_one): there is no fallback.
  *
  * Call it only when the device is idle (no transfer in flight). Needs
  * smmu_bank.h and its accessors. */

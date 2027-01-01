@@ -51,7 +51,7 @@ enum {
   FG_PA_IMEM        = 0x0c125000u,
   FG_PA_MDSS_SMMU_CB3 = 0x0c643000u,
   FG_PA_SMMU_GR0    = 0x0c600000u, /* apps_smmu global registers, read-only: every stream's route */
-  FG_PA_SMMU_CB0    = 0x0c640000u, /* apps_smmu context bank 0; banks 4..47 mapped read-only */
+  FG_PA_SMMU_CB0    = 0x0c640000u, /* apps_smmu context bank 0; banks 0..2 and 4..47 mapped read-only */
   FG_PA_OSM_LITTLE  = 0x0f521000u,
   FG_PA_OSM_BIG     = 0x0f523000u,
   FG_PA_FB          = 0x5c000000u,
@@ -104,7 +104,8 @@ enum {
   FG_VA_MDSS_DMA0_RO = 0x0e07e000u,
   FG_VA_SMMU_GR0_RO  = 0x0e07f000u,
   /* apps_smmu context banks read-only, bank n at FG_VA_SMMU_CB_RO + n pages
-   * (only 4..47 mapped): the IPA streams' fault registers (fg_report_ipa_smmu). */
+   * (0..2 and 4..47; CB3 is FG_VA_MDSS_SMMU_CB3_RO): the streams' fault
+   * registers (fg_report_dma, fg_report_ipa_smmu). */
   FG_VA_SMMU_CB_RO   = 0x0e0c0000u,
   FG_VA_FB1_TOP      = 0x0e200000u,
   FG_VA_FB_TOP       = 0x0e800000u,
@@ -1070,7 +1071,8 @@ static volatile unsigned fg_smmu_cb_mapped, fg_smmu_gr0_mapped;
 
 /* Device DMA routes, read from the SMMU itself (smmu_route.h):
  *   dma_ufs / dma_usb / dma_cam
- *                 route << 60 | shared << 59 | bank << 48 | entry << 40 | FSR
+ *                 route << 60 | shared << 59 | bank << 48 | entry << 40 |
+ *                 FSR fault bits (FG_FSR_FAULTS: 0 is no fault)
  *                 route (enum FgSmmuRoute): 0 unmatched, 1 confined to our
  *                 table (dma_windows.h), 2 another table, 3 a bank that is
  *                 off, 4 bypass, 5 fault, 6 a bank not readable here, 7
@@ -1087,7 +1089,7 @@ static int fg_smmu_cb_read(void *ctx, unsigned bank, unsigned off, unsigned *val
   (void)ctx;
   unsigned long base;
   if (bank == 3u && fg_mdss_cb3_mapped) base = FG_VA_MDSS_SMMU_CB3_RO;
-  else if (bank >= 4u && bank <= 47u && fg_smmu_cb_mapped) base = FG_VA_SMMU_CB_RO + bank * PAGE;
+  else if (bank != 3u && bank <= 47u && fg_smmu_cb_mapped) base = FG_VA_SMMU_CB_RO + bank * PAGE;
   else return 0;
   *value = *(volatile unsigned *)(base + off);
   return 1;
@@ -1119,7 +1121,7 @@ static unsigned fg_report_dma(unsigned char *dst, unsigned p, unsigned cap) {
 /* The loader's IPA SMMU record and, per stream, its bank's fault registers:
  *   ipa_smmu      banks (0x140 | 0x141 << 8 | 0x142 << 16) << 32 | status
  *                 (wlan/memory.h FgIpaSmmuStatus: 1 confined, else the IPA is off)
- *   ipa_cb_14N    bank << 56 | FSR << 32 | FSYNR0
+ *   ipa_cb_14N    bank << 56 | FSR fault bits << 32 | FSYNR0
  *   ipa_far_14N   the first faulting IOVA, only while FSR shows a fault.
  * A fault in 0x141 or 0x142 is any access at all; in 0x140, one outside IMEM
  * and the DMA window (loader/ipa_smmu.h). */
@@ -1136,7 +1138,7 @@ static unsigned fg_report_ipa_smmu(unsigned char *dst, unsigned p, unsigned cap)
     unsigned bank = (banks >> (8u * i)) & 0xffu;
     if (bank < 4u || bank > 47u) continue;
     unsigned long cb = FG_VA_SMMU_CB_RO + bank * PAGE;
-    unsigned fsr = *(volatile unsigned *)(cb + 0x58u);
+    unsigned fsr = *(volatile unsigned *)(cb + 0x58u) & FG_FSR_FAULTS; /* not FORMAT (0x400) */
     unsigned fsynr0 = *(volatile unsigned *)(cb + 0x68u);
     p = fg_append_kv(dst, p, cap, cb_keys[i], ((unsigned long)bank << 56) | ((unsigned long)fsr << 32) | fsynr0);
     if (fsr) p = fg_append_kv(dst, p, cap, far_keys[i], *(volatile unsigned long *)(cb + 0x60u));
@@ -2966,6 +2968,10 @@ static void fogona_wire_devices(void) {
   mapping = &bootstrap;
   map_device_rights(FG_PA_SMMU_GR0, FG_VA_SMMU_GR0_RO, 12, seL4_CanRead);
   fg_smmu_gr0_mapped = 1;
+  /* Context banks 0..2, read-only, before CB3: ABL's own banks, so the
+   * bypass audit can read every bank an entry points at. */
+  map_device_rights(FG_PA_SMMU_CB0, FG_VA_SMMU_CB_RO, 13, seL4_CanRead);
+  map_device_rights(FG_PA_SMMU_CB0 + 0x2000u, FG_VA_SMMU_CB_RO + 0x2000u, 12, seL4_CanRead);
   map_device_rights(FG_PA_MDSS_SMMU_CB3, FG_VA_MDSS_SMMU_CB3_RO, 12, seL4_CanRead);
   fg_mdss_cb3_cap = WINDOW_FIRST;
   fg_mdss_cb3_mapped = 1;

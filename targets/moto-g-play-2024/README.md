@@ -511,8 +511,10 @@ ABL uses UFS and USB before the loader runs, so it leaves an SMMU route for both
 
 - **One matching entry with mask 0:** the loader rewrites its S2CR only, one write, so the stream is never unmatched.
 - **No matching entry:** the loader adds one, writing S2CR before SMR.
-- **An entry that also matches other streams, or several matching entries:** nothing is changed, because the route belongs to more than this device.
-- **Any other failure:** the route is set to fault. The device then cannot reach memory, and on UFS the system cannot start.
+- **An entry that also matches other streams, or several matching entries:** the loader does not change a route that belongs to more than this device, so the boot stops (below).
+- **Any other failure:** the route is set to fault, so the device cannot reach memory.
+
+There is no fallback: for any status but confined, the loader logs it and stops the boot (`loader: FATAL device DMA not confined`, then a reset). A `fastboot boot` trial then returns to the installed slot, and a counted trial falls back.
 
 The loader log reports each stream's status (`FgDmaSmmuStatus`), the entry it used, and the S2CR that ABL had left (`ufs: SMMU was`).
 

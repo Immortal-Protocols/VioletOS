@@ -853,8 +853,10 @@ static inline void fg_smmu_clean(u64 pa, u64 bytes) {
 
 /* UFS DMA behind its own bank with Storage's two windows (dma_windows.h).
  * Called just before seL4 starts, after the loader's own UFS reads, with the
- * controller idle. The loader log keeps the status and the route ABL left. */
-static u32 fogona_dma_confine_one(const char *name, const struct FgDmaStream *s) {
+ * controller idle. The loader log keeps the status and the route ABL left.
+ * If a stream cannot be confined the boot stops (die): there is no
+ * fallback. */
+static void fogona_dma_confine_one(const char *name, const struct FgDmaStream *s) {
     struct FgDmaResult r;
     fg_dma_smmu_confine(s, &r);
     log(name);
@@ -863,7 +865,8 @@ static u32 fogona_dma_confine_one(const char *name, const struct FgDmaStream *s)
     logx(" SMMU was    ", ((u64)r.slot << 32) | r.before);
     log(name);
     logx(" SMMU bank   ", r.bank);
-    return r.status;
+    /* No fallback: a device that is not confined stops the boot. */
+    if (r.status != FG_DMA_SMMU_CONFINED) die("device DMA not confined");
 }
 
 static void fogona_dma_confine(void) {
