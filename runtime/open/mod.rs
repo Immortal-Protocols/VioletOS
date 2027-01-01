@@ -107,6 +107,8 @@ pub mod policy;
 pub mod manifest;
 pub mod diary;
 pub mod shield;
+// Personal details out of the Shield records that leave the phone (Sentinel `queue`).
+pub mod shield_scrub;
 // scorer.rs and scorer_model.rs are built into the Sentinel (system/sentinel/), not here.
 pub mod guard;
 #[path = "../../services/sentinel/mod.rs"]

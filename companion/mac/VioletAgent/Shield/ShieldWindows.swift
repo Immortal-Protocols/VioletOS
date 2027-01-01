@@ -224,6 +224,47 @@ final class AppTrack {
     }
 }
 
+/// `host:port` as a scrubbing phone reports it (runtime/open/shield_scrub.rs
+/// `reported_target`): the registrable domain, IPv4 to two octets or `lan`,
+/// IPv6 to `ip6`. Applying it twice changes nothing, so the relay's flows and
+/// the phone's records are both reduced before they are compared, whether or
+/// not the phone scrubbed. The table in tools/shield-trainer/fixtures/reported_targets.tsv
+/// holds the Rust, Python and Swift copies to one answer.
+func shieldReportedTarget(_ t: String) -> String {
+    var host = Substring(t), port: Substring? = nil
+    if let colon = t.lastIndex(of: ":") {
+        let h = t[..<colon], p = t[t.index(after: colon)...]
+        if !p.isEmpty, p.allSatisfy({ $0.isASCII && $0.isNumber }),
+           !h.contains(":") || (h.hasPrefix("[") && h.hasSuffix("]")) {
+            host = h; port = p
+        }
+    }
+    let h = host.lowercased()
+    var out: String
+    if h.contains(":") {
+        out = "ip6"
+    } else {
+        let labels = h.split(separator: ".", omittingEmptySubsequences: false)
+        let quad = labels.count == 4 ? labels.compactMap { l -> Int? in
+            guard (1...3).contains(l.count), l.allSatisfy({ $0.isASCII && $0.isNumber }), let v = Int(l), v < 256 else { return nil }
+            return v
+        } : []
+        if quad.count == 4 {
+            let (a, b) = (quad[0], quad[1])
+            let lan = a == 10 || (a == 172 && (16..<32).contains(b)) || (a == 192 && b == 168) || (a == 169 && b == 254) || (a == 100 && (64..<128).contains(b))
+            out = a == 127 || h == "0.0.0.0" ? h : lan ? "lan" : "\(a).\(b).0.0"
+        } else if h.hasSuffix(".violet") {
+            out = h
+        } else {
+            let n = labels.count
+            let second: Set<String> = ["co", "com", "net", "org", "ac", "gov", "edu", "ne", "or", "go"]
+            let keep = n >= 3 && labels[n - 1].count == 2 && second.contains(String(labels[n - 2])) ? 3 : 2
+            out = labels.suffix(keep).joined(separator: ".")
+        }
+    }
+    return port.map { out + ":" + $0 } ?? out
+}
+
 /// The installer's staging file (runtime/open/shield.rs STAGED_INSTALL, the wire's STAGED).
 let stagedInstall = "/apps/.agent-install"
 

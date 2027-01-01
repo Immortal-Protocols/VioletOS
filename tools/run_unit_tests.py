@@ -1375,6 +1375,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
             'extern crate alloc;\n'
             '#[path = "../../../runtime/open/policy.rs"] mod policy;\n'
             '#[path = "../../../runtime/open/shield.rs"] mod shield;\n'
+            '#[path = "../../../runtime/open/shield_scrub.rs"] mod shield_scrub;\n'
             '#[path = "../../../runtime/open/scorer_model.rs"] mod scorer_model;\n'
             '#[path = "../../../runtime/open/scorer.rs"] mod scorer;\n'
             '#[path = "../../../runtime/open/scorer_replay.rs"] mod scorer_replay;\n'

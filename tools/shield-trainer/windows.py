@@ -64,15 +64,45 @@ def add_record(track: AppTrack, r: Record):
     del track.records[:-64]
 
 
+_SECOND_LEVEL = {"co", "com", "net", "org", "ac", "gov", "edu", "ne", "or", "go"}
+
+
+def reported_target(t: str) -> str:
+    """`host:port` as a scrubbing phone reports it (runtime/open/shield_scrub.rs
+    `reported_target`, without its secret redaction): the registrable domain,
+    IPv4 to two octets or `lan`, IPv6 to `ip6`. Applying it twice changes
+    nothing, so a companion reduces both sides of a comparison with it."""
+    h, sep, p = t.rpartition(":")
+    if not (sep and p.isdigit() and p.isascii() and (":" not in h or (h.startswith("[") and h.endswith("]")))):
+        h, p = t, None
+    h = h.lower()
+    if ":" in h:
+        out = "ip6"
+    else:
+        q = h.split(".")
+        if len(q) == 4 and all(x.isdigit() and x.isascii() and 0 < len(x) <= 3 and int(x) < 256 for x in q):
+            a, b = int(q[0]), int(q[1])
+            private = a == 10 or (a == 172 and 16 <= b < 32) or (a == 192 and b == 168) or (a == 169 and b == 254) or (a == 100 and 64 <= b < 128)
+            out = h if a == 127 or h == "0.0.0.0" else "lan" if private else f"{a}.{b}.0.0"
+        elif h.endswith(".violet"):
+            out = h
+        else:
+            keep = 3 if len(q) >= 3 and len(q[-1]) == 2 and q[-2] in _SECOND_LEVEL else 2
+            out = ".".join(q[-keep:])
+    return out if p is None else f"{out}:{p}"
+
+
 def window_for(track: AppTrack, socks_seen: set[str], unreported: list[tuple[str, int, int]]) -> TelemetryWindow:
     shown = [r for r in track.records if r.kind in WINDOW_KINDS]
+    # A scrubbing phone reports reduced hosts: compare both sides reduced.
+    socks_seen = {reported_target(s) for s in socks_seen}
     last = track.records[-1] if track.records else None
     base = shown[0].t_ms if shown else 0
     events = []
     for r in shown:
         seen = None
         if r.kind in ("SOCK_CONN", "SOCK_TX"):
-            seen = r.target in socks_seen
+            seen = reported_target(r.target) in socks_seen
         events.append(TraceEvent(max(0, r.t_ms - base), r.kind, r.detail, cross_app=bool(r.flags & FLAG_CROSS), socks5_seen=seen))
     flags = last.flags if last else 0
     return TelemetryWindow(

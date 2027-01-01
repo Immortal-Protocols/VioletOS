@@ -469,6 +469,10 @@ pub struct Sentinel {
     pub enforce: bool,
     /// The phone's own counts for the heartbeat: calls refused, quarantines, things only reported.
     pub local: [u32; 3],
+    /// Scrub records before they leave the phone (shield_scrub.rs; on unless
+    /// Settings chose raw records), with this boot's random key.
+    pub scrub: bool,
+    pub scrub_key: [u8; 16],
 }
 
 #[cfg(not(test))]
@@ -494,6 +498,8 @@ impl Sentinel {
             connected_once: false,
             enforce: false,
             local: [0; 3],
+            scrub: true,
+            scrub_key: [0; 16],
         }
     }
 
@@ -509,7 +515,10 @@ impl Sentinel {
     pub fn queue(&mut self, events: &[TelemetryEvent], idle_s: u32) {
         for ev in events {
             let info = self.apps.iter().find(|(p, _)| *p == ev.app_id).map(|(_, i)| i);
-            let line = record_line(ev, info, idle_s);
+            let mut line = record_line(ev, info, idle_s);
+            if self.scrub {
+                line = super::shield_scrub::line(&line, &self.scrub_key);
+            }
             if self.offline.len() >= OFFLINE_CAPACITY {
                 self.offline.pop_front();
                 self.dropped = self.dropped.wrapping_add(1);

@@ -433,7 +433,19 @@ impl Runtime {
     /// "shield-link [on|off]": the Shield's link to the paired Mac. Who may
     /// change it is sysui.rs `may` (Settings in front); the decision and the
     /// answer are shield.rs `link_sys`. Off closes the Sentinel's link now.
+    /// "shield-link scrub|raw" (the same callers): whether records are
+    /// scrubbed before they leave the phone (shield_scrub.rs `RAW_FILE`).
     pub fn shield_link_sys(&mut self, arg: Option<&str>) -> String {
+        if let Some(choice @ ("scrub" | "raw")) = arg {
+            let scrub = choice == "scrub";
+            self.sentinel.scrub = scrub;
+            let text: &[u8] = if scrub { b"scrub\n" } else { b"raw\n" };
+            let _ = self.fs.replace(super::shield_scrub::RAW_FILE, text, 0);
+            super::data::sync(&mut self.fs);
+            crate::log!("shield: records to the Mac {}", if scrub { "scrubbed" } else { "raw" });
+            self.shell.dirty = true;
+            return String::from(if self.fs.saved(super::shield_scrub::RAW_FILE, text) { "ok saved\n" } else { "ok unsaved\n" });
+        }
         let was = self.shield.link;
         let mut on = was;
         let fs = &mut self.fs;
@@ -513,6 +525,12 @@ impl Runtime {
             self.shield.loaded = true;
             self.load_shield_mode();
             self.shield.link = shield::link_at_boot(self.fs.with(shield::LINK_FILE, |d| d.to_vec()).as_deref());
+            self.sentinel.scrub = super::shield_scrub::scrub_at_boot(self.fs.with(super::shield_scrub::RAW_FILE, |d| d.to_vec()).as_deref());
+            // This boot's key for hiding names (never leaves the phone). Without
+            // entropy, the time since boot: names are then only obscured.
+            if !self.entropy.fill(&mut self.sentinel.scrub_key) {
+                self.sentinel.scrub_key[..8].copy_from_slice(&now.to_le_bytes());
+            }
             crate::log!("shield: link to the Mac {}", if self.shield.link { "on" } else { "off" });
         }
         for id in self.shield.expire(now) {

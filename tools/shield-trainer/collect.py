@@ -418,6 +418,17 @@ def manifest(corpus: Path):
     return [json.loads(l) for l in f.read_text().splitlines() if l.strip()] if f.exists() else []
 
 
+# What the phone's own scrubbing leaves (runtime/open/shield_scrub.rs): a hidden
+# path's "~" and eight hex digits, a command without its arguments, a tag.
+PHONE_SCRUBBED = re.compile(r"/~[0-9a-f]{8}(\.[A-Za-z0-9]{1,5})?$|^[^ ]* \[args\]$|\[(secret|email|number|ip|pairing-code)\]")
+
+
+def phone_scrubbed(r) -> bool:
+    """A record the phone scrubbed before sending. Its hosts and paths no longer
+    have the shapes the on-device scorer measured, so it cannot be trained on."""
+    return bool(PHONE_SCRUBBED.search(r[7]) or PHONE_SCRUBBED.search(r[8]))
+
+
 def ingest(corpus: Path, source: str, label: str, verdict: str, files, now=None, only=None) -> list[dict]:
     """Add the processes in `files` (of the apps in `only`, if given) to the corpus;
     returns their manifest rows. Each capture is checked whole before any of
@@ -442,6 +453,9 @@ def ingest(corpus: Path, source: str, label: str, verdict: str, files, now=None,
             if why:
                 raise SystemExit(f"{path}: {why} is not one the shipped apps use, so this is not an emulator run of "
                                  "them; a phone's trace is --source handset (scrubbed, after consent)")
+        if any(phone_scrubbed(r) for r in records):
+            raise SystemExit(f"{path}: the phone scrubbed these records (Settings › Phone Link, Hide personal details), "
+                             "which changes what the scorer sees; turn that off while collecting, and this scrubs them instead")
         scrub = Scrubber(key_for(corpus), shipped_apps()) if source == "handset" else None
         start = min(r[0] for r in records)
         pending = []

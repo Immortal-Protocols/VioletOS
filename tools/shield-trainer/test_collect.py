@@ -453,6 +453,45 @@ def test_ingest_reads_a_mac_verdict_log_one_boot_per_capture():
         assert collect.manifest(tmp / "cut") == out
 
 
+def test_reported_targets_match_the_phone():
+    # windows.py `reported_target` is runtime/open/shield_scrub.rs's, from one table.
+    import windows
+    for l in (HERE / "fixtures/reported_targets.tsv").read_text().splitlines():
+        if l.startswith("#"):
+            continue
+        raw, want = l.split("\t")
+        assert windows.reported_target(raw) == want, (raw, windows.reported_target(raw), want)
+        assert windows.reported_target(want) == want, want
+
+
+def test_a_companion_matches_a_scrubbed_connection_to_its_relay_flow():
+    # The phone reports example.com:443; the relay saw cdn.example.com:443.
+    import windows
+    line = "5\t120\tnotes\t01020304\tSOCK_CONN\t0\t0\texample.com:443\texample.com:443"
+    t = windows.AppTrack(120, "notes", "01020304")
+    windows.add_record(t, windows.Record.parse(line))
+    assert windows.window_for(t, {"cdn.example.com:443"}, []).events[0].socks5_seen is True
+    assert windows.window_for(t, {"cdn.other.org:443"}, []).events[0].socks5_seen is False
+
+
+def test_records_the_phone_scrubbed_are_not_trained_on():
+    scrubbed = [(1, 210, "notes", "deadbeef", "OPEN_R", 0, 0, "/data/notes/~1a2b3c4d.txt", ""),
+                (2, 210, "notes", "deadbeef", "SYS_CTL", 0, 0, "set [args]", "")]
+    assert all(collect.phone_scrubbed(r) for r in scrubbed)
+    assert not any(collect.phone_scrubbed(r) for r in RAW)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        corpus = tmp / "c"
+        collect.main(["consent", "--corpus", str(corpus), "--yes"])
+        write_raw(tmp / "raw.log", RAW[:3] + scrubbed[:1])
+        try:
+            collect.ingest(corpus, "handset", "benign", "", [tmp / "raw.log"])
+            raise AssertionError("a phone-scrubbed trace was written")
+        except SystemExit as e:
+            assert "Hide personal details" in str(e)
+        assert collect.manifest(corpus) == []
+
+
 def test_staging_file_matches_the_runtimes():
     # collect.py STAGED_INSTALL is shield.rs STAGED_INSTALL, which is the wire's STAGED.
     common = (HERE.parents[1] / "system/sentinel/common.rs").read_text()
