@@ -170,6 +170,23 @@ enum AgentJailHost {
         sleeper.waitUntilExit()
         expect(Date().timeIntervalSince(started) < 5, "terminating the helper stops the job")
         expect(sleeper.terminationStatus == 128 + SIGTERM, "the job ends on the forwarded SIGTERM")
+        // forceStop kills the job's children too, though they outlive a SIGKILLed helper otherwise
+        let marker = "\(Int.random(in: 100_000...999_999))"
+        let family = Process()
+        family.executableURL = URL(fileURLWithPath: "/bin/sh")
+        family.arguments = ["-c", "/bin/sleep 7\(marker) & wait"]
+        AgentJail.confine(family, policy: nil, helper: helper)
+        try family.run()
+        usleep(300_000)
+        AgentJail.forceStop(family)
+        family.waitUntilExit()
+        usleep(200_000)
+        let look = Process()
+        look.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        look.arguments = ["-f", "sleep 7\(marker)"]
+        look.standardOutput = FileHandle.nullDevice
+        try look.run(); look.waitUntilExit()
+        expect(look.terminationStatus != 0, "forceStop leaves none of the job's processes running")
         let bad = Process()
         bad.executableURL = helper
         bad.arguments = ["--", "sh", "-c", "true"]
