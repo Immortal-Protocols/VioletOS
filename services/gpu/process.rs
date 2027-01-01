@@ -103,12 +103,16 @@ pub fn run() -> ! {
 pub struct Turns {
     #[cfg(fogona_vulkan)]
     lifetime: lifetime::Service,
+    #[cfg(fogona_vulkan)]
+    pending_key: Option<(u32, u32, [u8; 65])>,
 }
 impl Turns {
     pub const fn new() -> Self {
         Self {
             #[cfg(fogona_vulkan)]
             lifetime: lifetime::Service::new(),
+            #[cfg(fogona_vulkan)]
+            pending_key: None,
         }
     }
     /// Everything between a receive and its reply. None: only the
@@ -141,11 +145,30 @@ impl Turns {
                 // The app's own commands, not a copy the system makes for it.
                 let own = matches!(req.op, proto::OP_VK_PLAY | proto::OP_3D_SUBMIT_PASS);
                 gpu.serving(if own { req.key } else { 0 });
-                let reply = self.lifetime.dispatch(gpu, req, dispatch_open);
+                // A full-sized shader fills the IPC window. Transfer the key
+                // separately, consuming it even on errors or intervening calls.
+                let pending = self.pending_key.take();
+                let reply = self.lifetime.dispatch(gpu, req, |gpu, req| {
+                    if req.op == proto::OP_VK_PAIR_KEY {
+                        if gpu.refuses(req.op) { return Message::error(BUSY); }
+                        let mut point = [0; 65];
+                        point.copy_from_slice(&window()[..65]);
+                        if point[0] != 4 || req.arg != 65 {
+                            return Message::error(INVALID);
+                        }
+                        self.pending_key = Some((req.key, req.value, point));
+                        return Message::new(OK, req.key, 0);
+                    }
+                    let developer = pending.as_ref().and_then(|(client, target, point)| {
+                        (req.op == proto::OP_VK_LOAD_PROGRAM && req.data[0] == 1
+                            && (*client, *target) == (req.key, req.value)).then_some(point)
+                    });
+                    dispatch_open(gpu, req, developer)
+                });
                 gpu.serving(0);
                 reply
             }
-            #[cfg(not(fogona_vulkan))]{dispatch_open(gpu,req)}
+            #[cfg(not(fogona_vulkan))]{dispatch_open(gpu,req,None)}
         } else if caller == DISPLAY_BADGE {
             dispatch_display(gpu, req)
         } else {
@@ -207,7 +230,7 @@ fn dispatch_display(gpu: &mut gpu_backend::Gpu, req: &Message) -> Message {
 }
 
 #[inline(never)]
-fn dispatch_open(gpu: &mut gpu_backend::Gpu, req: &Message) -> Message {
+fn dispatch_open(gpu: &mut gpu_backend::Gpu, req: &Message, _developer: Option<&[u8; 65]>) -> Message {
     #[cfg(fogona_vulkan)]
     if gpu.refuses(req.op) {
         return Message::error(BUSY);
@@ -454,14 +477,18 @@ fn dispatch_open(gpu: &mut gpu_backend::Gpu, req: &Message) -> Message {
                 || data.starts_with(b"VKM5A610")
                 || data.starts_with(b"VKM6A610")
             {
-                gpu.mesh_open(req.key, req.value, data)
+                gpu.mesh_open(req.key, req.value, data, _developer)
             } else if gpu.mesh_reserved(req.key) {
                 Err(INVALID)
             } else {
-                gpu.load_program(req.key, req.value, data)
+                gpu.load_program(req.key, req.value, data, _developer)
             };
             match result {
-                Ok(()) => Message::new(OK, req.value, len as u32),
+                Ok(local) => {
+                    let mut reply = Message::new(OK, req.value, len as u32);
+                    reply.data[0] = u8::from(local);
+                    reply
+                }
                 Err(code) => Message::error(code),
             }
         }

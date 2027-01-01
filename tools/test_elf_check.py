@@ -264,6 +264,34 @@ class ElfCheck(unittest.TestCase):
             self.assertIn("it does not seal its RELRO read-only after relocating (link tools/relro_seal.rs; needs PT_PHDR)",
                           elf_check.problems(elf_check.inspect(out.read_bytes())))
 
+    def test_an_app_with_packed_relocations_starts_in_the_code_that_applies_them(self):
+        # The apps' link (build_initfs.cargo_build_env): musl 1.2.3's start file knows nothing of DT_RELR.
+        import build_initfs
+        import struct
+        import subprocess
+        import tempfile
+        if not build_initfs.pie():
+            self.skipTest("VIOLET_OPEN_PIE=0")
+        try:
+            env = build_initfs.cargo_build_env("aarch64")[1]
+        except SystemExit:
+            self.skipTest("no Rust musl target on this host")
+        linker = env["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER"]
+        with tempfile.TemporaryDirectory(prefix="violet-relr-") as work:
+            program, out = Path(work) / "main.rs", Path(work) / "main"
+            program.write_text('fn main() { println!("{}", std::env::args().count()); }')
+            subprocess.run([env["RUSTC"], "--edition=2021", "-O", "--target", "aarch64-unknown-linux-musl", "-C", f"linker={linker}",
+                            *env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), program, "-o", out], check=True, capture_output=True, env=env)
+            data = out.read_bytes()
+        info = elf_check.inspect(data)
+        self.assertEqual(elf_check.problems(info), [])
+        self.assertGreater(len(info["relocations"]), 100)
+        # It starts in violet_start: two addresses (two instructions each), then x3 and x4 cleared.
+        entry, phoff = struct.unpack_from("<QQ", data, 24)
+        rows = [struct.unpack_from("<IIQQQQQQ", data, phoff + 56 * k) for k in range(struct.unpack_from("<H", data, 56)[0])]
+        at = next(entry - va + off for kind, _, off, va, _, size, _, _ in rows if kind == 1 and va <= entry < va + size)
+        self.assertEqual(data[at + 16:at + 24], struct.pack("<II", 0xd2800003, 0xd2800004))
+
     def test_aarch64_programs_are_checked_by_their_own_rules(self):
         R_AARCH64_RELATIVE, R_AARCH64_ABS64 = 1027, 257
         good = static_pie64([(0x20000, R_AARCH64_RELATIVE), (0x20008, R_AARCH64_RELATIVE)], relr=[0x20010, 0b111])

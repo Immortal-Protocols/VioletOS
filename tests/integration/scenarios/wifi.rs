@@ -1229,3 +1229,28 @@ fn a_join_without_a_credential_drops_the_one_radio_holds() {
     settle(&mut wifi);
     assert!(radio.borrow().store.get(SSID).is_none());
 }
+
+/// The station's address is its own for each network (targets/moto-g-pure/
+/// address.rs), under a key Storage derives from the device root key once
+/// /data is open (storage.rs `publish_wifi_address_key`): none before, not
+/// the Bluetooth service's, and the addresses it gives nothing links, to each
+/// other or to the serial number.
+#[test]
+fn each_network_sees_its_own_address_under_storages_key() {
+    use crate::radio::address;
+    use crate::storage::{crypt, mount};
+    use crate::world::{Image, World};
+    let mut m = mount::Mount::new();
+    m.set_root(mount::Root::Given(crate::storage::root_key()));
+    assert_eq!(m.derived(mount::WIFI_ADDRESS), None, "nothing before the volume opens");
+    let w = World::boot(Image::new());
+    let key = crate::storage::wifi_address_key().expect("the World's /data is open");
+    assert_eq!(key, crypt::hmac(crate::storage::root_key().expose(), &[mount::WIFI_ADDRESS]));
+    assert_ne!(Some(key), crate::storage::bluetooth_key());
+    let (home, cafe) = (address::for_network(&key, b"home"), address::for_network(&key, b"cafe"));
+    assert_ne!(home, cafe);
+    assert_eq!(home, address::for_network(&key, b"home"));
+    assert!(home[0] & 3 == 2 && cafe[0] & 3 == 2);
+    drop(w);
+}
+

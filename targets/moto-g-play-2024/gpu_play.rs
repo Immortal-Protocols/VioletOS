@@ -10,6 +10,15 @@ use super::TEST_PUBLIC as PUBLIC;
 #[cfg(not(test))]
 pub(super) use crate::shader_key::PUBLIC;
 const CB: usize = SMMU_CB0_FSR_OFF - 0x58;
+/// Return whether the grant was needed. This lets the runtime revoke
+/// developer clients without interrupting distribution-signed games.
+pub(super) fn authenticate<T>(
+    production: &[u8; 65], developer: Option<&[u8; 65]>, verify: impl Fn(&[u8; 65]) -> Option<T>,
+) -> Option<(T, bool)> {
+    verify(production).map(|v| (v, false))
+        .or_else(|| verify(developer?).map(|v| (v, true)))
+}
+
 pub(super) const COUNT: u32 = HANDOFF_PA + 256;
 pub(super) const STAGE: u32 = COUNT + 4;
 
@@ -80,7 +89,7 @@ pub(super) fn clear_code(q: usize) {
 impl Gpu {
     // OPEN_RT snapshots app bytes before synchronous IPC. No client mapping
     // of this window exists. Never retain a pointer after returning.
-    pub fn load_program(&mut self, client: u32, handle: u32, blob: &[u8]) -> Result<(), u32> {
+    pub fn load_program(&mut self, client: u32, handle: u32, blob: &[u8], developer: Option<&[u8; 65]>) -> Result<bool, u32> {
         if !self.ready {
             return Err(OFFLINE);
         }
@@ -101,7 +110,7 @@ impl Gpu {
             .iter()
             .position(|&id| id == client && client != 0)
             .ok_or(DENIED)?;
-        let Some(program) = program::Program::parse(blob, &PUBLIC) else {
+        let Some((program, local)) = authenticate(&PUBLIC, developer, |key| program::Program::parse(blob, key)) else {
             dram_w32(COUNT + 36, dram_r32(COUNT + 36).saturating_add(1));
             return Err(DENIED);
         };
@@ -123,7 +132,7 @@ impl Gpu {
         self.play_tags[q] = program.tag;
         self.play_programs[q] = map::APP;
         dram_w32(COUNT + 40, dram_r32(COUNT + 40).saturating_add(1));
-        Ok(())
+        Ok(local)
     }
 
     // Only last-close tears down a context. Frozen clients keep their slot.

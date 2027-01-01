@@ -245,6 +245,8 @@ impl World {
             life: lifecycle::Book::default(),
             slots: slots::Table::new(),
             names: names::Names::new(),
+            #[cfg(fogona_vulkan)]
+            game_trust: Default::default(),
             screen_access: open::snapshot::ScreenAccess::default(),
             pipes: open::loopback::Budget::new(),
             places: Default::default(),
