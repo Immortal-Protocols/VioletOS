@@ -1098,7 +1098,7 @@ static unsigned fg_report_dma(unsigned char *dst, unsigned p, unsigned cap) {
   static const struct { const char *key, *far; unsigned sid; unsigned long long l1; } streams[] = {
     {"dma_ufs      ", "dma_far_ufs  ", FG_DMA_SID_UFS, FG_DMA_UFS_L1_PA},
     {"dma_usb      ", "dma_far_usb  ", FG_DMA_SID_USB, 0},
-    {"dma_cam      ", "dma_far_cam  ", FG_DMA_SID_CAM, 0xc6904000ull},
+    {"dma_cam      ", "dma_far_cam  ", FG_DMA_SID_CAM, FG_DMA_CAM_L1_PA},
   };
   if (!fg_smmu_gr0_mapped) return p;
   const struct FgSmmuView view = {0, fg_smmu_gr0_read, fg_smmu_cb_read};

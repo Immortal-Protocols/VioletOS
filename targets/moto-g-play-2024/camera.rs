@@ -5,12 +5,15 @@
 //!   -> CSIPHY0 (0x05c52000, v1.2.1 4-lane D-PHY, settle_cnt=24)
 //!   -> TFE_CSID0 (0x05c6e000, RDI0, DT=0x2b, VC=0, phy_sel=1)
 //!   -> TFE0 Bus Client 7 RDI0 Write Master (0x05c70300, IOVA 0x20000000 via SMMU SID 0x400)
-//!   -> FG_PA_CAMERA_DMA (0x0b400000, 4 MiB uncached)
+//!   -> DMA_VA (0x0b400000; PA 0xf0400000, of which the SMMU maps 10 MiB: camera_dma.rs)
 //!   -> 2x2 Bayer decimation -> 1020x574 RAW8 into services/camera WINDOW (0x0b000000 + offset).
 #[path = "s5kjns_tables.rs"]
 mod tables;
 #[path = "ov08f_tables.rs"]
 mod front_tables;
+
+#[path = "camera_dma.rs"]
+mod camera_dma;
 
 use crate::process::{Format, BAYER_BGGR, BAYER_GBRG, FORMAT_RAW8, WINDOW};
 use core::ptr::{read_volatile, write_volatile};
@@ -50,7 +53,7 @@ const GPIO_SCL1: usize = 0x0901_f000; // GPIO 30 (0x00d1e000: CCI_I2C_CLK1)
 const CSIPHY2: usize = 0x0902_0000; // 0x05c56000 (2 pages, front 2-lane D-PHY)
 
 const DMA_VA: usize = 0x0b40_0000; // 12 MiB cacheable TFE0 RDI0 DMA buffer (PA 0xf0400000..0xf0ffffff)
-const DMA_IOVA: u32 = 0x2000_0000; // SMMU SID 0x400 mapping (12 MiB)
+const DMA_IOVA: u32 = camera_dma::IOVA; // SMMU stream 0x400: camera_dma::BYTES from here
 
 const RAW_W: usize = 2040;
 const RAW_H: usize = 1148;
@@ -68,6 +71,11 @@ const SENSOR_SID: u32 = 0x56; // 7-bit I2C address (0xac >> 1)
 const SENSOR_ID: u32 = 0x38ee;
 const FRONT_SID: u32 = 0x10; // OV08F10 7-bit I2C address (0x20 >> 1)
 const FRONT_ID: u32 = 0x0846;
+
+// Each frame lands inside the SMMU's window: the write master has no other.
+const _: () = assert!(RAW_STRIDE * RAW_H <= camera_dma::BYTES);
+const _: () = assert!(FRONT_RAW_STRIDE * FRONT_RAW_H <= camera_dma::BYTES);
+const _: () = assert!(camera_dma::PA == 0xf040_0000 && camera_dma::REGION_BYTES == 0xc0_0000);
 
 static mut ARMED_OFFSET: usize = 0;
 static mut STREAMING: bool = false;

@@ -1727,6 +1727,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("fogona_telemetry", "targets/moto-g-play-2024/test_telemetry.rs", "build/tests/fogona_telemetry", ["-O"], [], None, 15),
         ("bt_fogona", "targets/moto-g-play-2024/test_bt_qca.rs", "build/tests/bt_fogona", ["-O"], [], None, 15),
         ("intf_beam", "targets/moto-g-play-2024/test_intf_beam.rs", "build/tests/intf_beam", [], [], None, 15),
+        ("camera_dma", "targets/moto-g-play-2024/test_camera_dma.rs", "build/tests/camera_dma", [], [], None, 15),
         ("powerctl_host", "runtime/open/tests/powerctl_host.rs", "build/tests/powerctl_host", ["-A", "dead_code"], [], None, 15),
         ("resume_host", "runtime/open/tests/resume_host.rs", "build/tests/resume_host", ["-A", "dead_code"], [], None, 15),
         ("power_tables", "targets/moto-g-pure/test_power_tables.rs", "build/tests/power2/power_tables_test", [], [], None, 15),

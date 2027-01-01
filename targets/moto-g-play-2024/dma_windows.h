@@ -28,3 +28,7 @@
 #define FG_DMA_UFS_L1_PA 0xc6803000u
 #define FG_DMA_UFS_L2_PA 0xc6804000u
 #define FG_DMA_UFS_L3_PA 0xc6805000u
+
+/* Camera TFE0: its window is in camera_dma.rs (2 MiB blocks from IOVA
+ * 0x20000000); this is its L1 table, for the route report. */
+#define FG_DMA_CAM_L1_PA 0xc6904000u
