@@ -187,9 +187,9 @@ The prototype's two leaks on stop (152 KiB of page tables and 452 supervisor slo
 
 Each step is a PR of its own, linked to #561, with host tests in `tests/integration` or the service's own tests, the runtime's size, and checks for a spare phone. Nathan merges and flashes.
 
-1. The five changes above.
+1. The five changes above: the timekeeper (#618) and the process manager's loads, slot owners and surfaces (#619). Start order goes with step 2, the first time there is a second runtime to start.
 2. **One binary, several runtimes.** The supervisor keeps a table of runtimes, each the one package started in a process of its own, with its own badge on every endpoint and its tier in a word the runtime reads at start (`services.rs` `TIER` stops being a constant). Only OPEN_SYS is in the table on a normal build, so nothing changes until step 4.
-3. **Each service checks the badge against the contract**, one PR each: Process Manager, Files, Net, Display and the Sentinel, then Bluetooth and GPU. Each takes every runtime badge, answers a refused one instead of dropping it, and keys its state by badge. OPEN_SYS keeps every right, including JIT memory.
+3. **Each service checks the badge against the contract**, one PR each: the contract itself in the service table (#620), then Process Manager (#621, with JIT memory refused to OPEN_APP), Files (#622), Net (#623), the Sentinel (#624) and Display (#625), then Bluetooth and GPU. Each refuses every runtime but the system's until the supervisor gives that runtime its windows (step 2). Each takes every runtime badge, answers a refused one instead of dropping it, and keys its state by badge. OPEN_SYS keeps every right, including JIT memory.
 4. **Move apps:** first everything but the OPEN_SYS apps (and the Agent, until Decision 5) to OPEN_APP, then `jit` apps to OPEN_JIT. This needs the overlay surface, the ring and focus by runtime first. Then remove what the contract refuses from OPEN_SYS's own rows (JIT memory).
 5. **With B:** mint 12 and 34, the Agent's rows, the proposal ring, Theorem G.
 
