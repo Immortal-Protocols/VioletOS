@@ -114,7 +114,13 @@ impl Runtime {
                     }
                 }
             }
-            if !down { self.power.waking_press=false; }
+            if !down {
+                // (in a session, the press that woke the screen is the first of a double press that puts it out again)
+                if self.power.waking_press && self.voice_route() == Some("app") && self.agent_on() {
+                    self.power.taps.woke(asked);
+                }
+                self.power.waking_press=false;
+            }
             return;
         }
         if super::key_pending() || now.wrapping_sub(self.power.polled_ns) < if self.power.quiet { 2_000_000_000 } else { KEY_POLL_NS } {

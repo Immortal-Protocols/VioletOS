@@ -190,6 +190,10 @@ impl Runtime {
         if trusted_ui::screen_share_app_gone(pid) {
             let _ = self.fs.unlink("/tmp/.agent-screen", false);
         }
+        // (mod.rs `end_taken`: the Agent's live session for an app ends with it)
+        if self.apps[i].as_ref().is_some_and(|app| app.path == super::INSTALLER) {
+            self.session = Some(String::from("-"));
+        }
         if self.apps[i].as_ref().is_some_and(|app| !app.new_hash && app.path == super::INSTALLER) {
             trusted_ui::call(super::snapshot::process_ended(pid));
             let _ = self.fs.unlink(super::snapshot::PATH, false);

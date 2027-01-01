@@ -113,8 +113,14 @@ pub const LONG_NS: u64 = 420_000_000;
 /// Wait only when a tap could start voice. A second down inside the
 /// window reserves the gesture until its release or hold threshold.
 #[derive(Default)]
-pub struct Taps { pending: Option<u64>, second: bool }
+pub struct Taps { pending: Option<u64>, second: bool, woke: bool }
 impl Taps {
+    /// The press that woke the screen came up at `now`, during an app's live session: it was the first of the pair, so a
+    /// second inside the window is a double press (the screen goes out again, the call goes on), and none is nothing more
+    /// (the wake was all that press meant). Without this the second press of a pocket's double press muted the call.
+    pub fn woke(&mut self, now: u64) {
+        *self = Self { pending: Some(now), second: false, woke: true };
+    }
     pub fn update(&mut self, raw: Option<Press>, down: bool, now: u64, enabled: bool) -> Option<Press> {
         if !enabled || matches!(raw,Some(Press::Long | Press::Double)) {
             *self = Self::default();
@@ -122,8 +128,9 @@ impl Taps {
         }
         if let Some(start) = self.pending {
             if !self.second && now.saturating_sub(start) >= 280_000_000 {
-                self.pending = raw.map(|_| now);
-                return Some(Press::Short);
+                let tap = !self.woke;
+                *self = Self { pending: raw.map(|_| now), ..Self::default() };
+                return tap.then_some(Press::Short);
             }
             self.second |= down;
             if raw == Some(Press::Short) {
@@ -243,6 +250,50 @@ mod tests {
             tip.clear();
             assert!(!tip.visible(5000 * MS));
         }
+    }
+
+    /// In a session with the screen off: the first press wakes, a second inside the window puts it out again and keeps
+    /// the call, and a wake with no second press is only a wake. Never a mute.
+    #[test]
+    fn a_double_press_in_the_dark_during_a_session_sleeps_and_never_mutes() {
+        let session = |awake| KeyContext { awake, covered: true, shortcut: true, mac: true, voice_on: true, waking: false, session: true };
+        // power.rs `power_tick`, with only what the key, the taps and the screen do.
+        let run = |samples: &[(u64, bool)]| {
+            let (mut k, mut taps, mut awake, mut waking) = (Key::default(), Taps::default(), false, false);
+            let mut acts = std::vec::Vec::new();
+            for &(at, down) in samples {
+                let press = k.update(down, 0, at * MS, awake);
+                if press.is_some() || taps.waiting() {
+                    let c = KeyContext { waking, ..session(awake) };
+                    if let Some(p) = taps.update(press, down, at * MS, waits_for_double(&c)) {
+                        let a = action(p, c);
+                        match a {
+                            KeyAction::Wake => { waking = true; awake = true; }
+                            KeyAction::Sleep => awake = false,
+                            _ => {}
+                        }
+                        acts.push(a);
+                    }
+                }
+                if !down {
+                    if waking { taps.woke(at * MS); }
+                    waking = false;
+                }
+            }
+            (acts, awake)
+        };
+        let idle: std::vec::Vec<(u64, bool)> = (0..40).map(|n| (1000 + n * 40, false)).collect();
+        let mut double = std::vec![(0, false), (40, true), (80, true), (120, false), (160, false), (200, true), (240, false)];
+        double.extend(&idle);
+        assert_eq!(run(&double), (std::vec![KeyAction::Wake, KeyAction::Sleep], false));
+        let mut single = std::vec![(0, false), (40, true), (80, true), (120, false)];
+        single.extend(&idle);
+        assert_eq!(run(&single), (std::vec![KeyAction::Wake], true), "a wake alone is only a wake");
+        // A tap well after the wake is a tap: it mutes.
+        let mut later = single.clone();
+        later.extend([(3000, true), (3040, false)]);
+        later.extend(idle.iter().map(|&(t, d)| (t + 3000, d)));
+        assert_eq!(run(&later), (std::vec![KeyAction::Wake, KeyAction::Mute], true));
     }
 
     #[test]

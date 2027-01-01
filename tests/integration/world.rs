@@ -255,6 +255,7 @@ impl World {
             gpu_parked: Vec::new(),
             gpu_frozen: 0,
             gpu_vsync_paced: 0,
+            session: None,
         };
         let mut w = World { rt, screen: Screen, touch: Touch::default(), image, installed: kept.installed, root: kept.root, gone: None };
         // guard.rs `shield_tick`'s first turn: the saved Mac link.

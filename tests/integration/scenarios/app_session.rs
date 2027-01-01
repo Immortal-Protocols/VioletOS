@@ -1,7 +1,7 @@
 //! An installed app's live session through the Agent (docs/app-sessions.md), the phone's side: who may name it
 //! (`agent.voice` = `app`, `agent.session`), what the Agent may ask of who is in front, what the power key does
 //! during it (lock.rs), the top edge's tile (toplayer.rs `session_say`), and that the app keeps running with the
-//! screen off while it holds its sound. Power's wake-lock exemption is in scenarios/power.rs, the one scenario that
+//! screen off, holding its sound or only named by `agent.session`. Power's wake-lock exemption is in scenarios/power.rs, the one scenario that
 //! may use powerctl.rs.
 use crate::open::lock::{self, KeyAction, KeyContext, Press};
 use crate::open::sysui::{self, Caller};
@@ -72,6 +72,14 @@ fn during_an_app_session_the_power_key_mutes_and_sleeps_but_never_ends() {
     assert_eq!(taps.update(Some(Press::Short), false, 200 * MS, lock::waits_for_double(&c)), Some(Press::Double));
     assert_eq!(taps.update(Some(Press::Short), false, 1000 * MS, lock::waits_for_double(&c)), None);
     assert_eq!(taps.update(None, false, 1300 * MS, lock::waits_for_double(&c)), Some(Press::Short));
+    // In the dark the first press wakes at once (power.rs marks it `woke` as it comes up): a second inside the window is
+    // the double press that puts the screen out again, and no second press is nothing more, never a mute.
+    taps.woke(2000 * MS);
+    assert_eq!(taps.update(None, true, 2150 * MS, lock::waits_for_double(&c)), None);
+    assert_eq!(taps.update(Some(Press::Short), false, 2250 * MS, lock::waits_for_double(&c)), Some(Press::Double));
+    taps.woke(3000 * MS);
+    assert_eq!(taps.update(None, false, 3400 * MS, lock::waits_for_double(&c)), None);
+    assert!(!taps.waiting());
     // Violet's own Mac call is as it was: the screen going out ends it.
     let violet = KeyContext { session: false, mac: lock::mac_controls(Some("live"), None, false), ..session() };
     assert_eq!(lock::action(Press::Double, violet), KeyAction::EndAndSleep);
@@ -119,5 +127,49 @@ fn a_session_app_with_its_sound_open_runs_on_with_the_screen_off() {
     w.advance_secs(20 * 60);
     assert_eq!((w.state(trainer), w.state(music), w.state(agent)), (State::Visible, State::Visible, State::Visible));
     assert_eq!(w.state(notes), State::Frozen, "an app without a reason freezes as always");
+    trusted_ui::screen_on();
+}
+
+/// A coach with only `llm mic` holds no device of its own (the Agent carries the microphone): while `agent.session`
+/// names it, that is its reason to run with the screen off, as a sound open is, so it keeps its heartbeats and timers
+/// through a pocket's hour. The reason ends when the Agent says `-`, and when the Agent exits.
+#[test]
+fn a_session_app_with_only_llm_and_mic_runs_on_with_the_screen_off() {
+    use crate::open::{lifecycle, trusted_ui};
+    assert!(lifecycle::carries_session(Some("coach"), "/apps/coach"));
+    for (session, path) in [(None, "/apps/coach"), (Some("-"), "/apps/coach"), (Some("coach"), "/apps/coach2"), (Some("coach"), "/apps/agent"), (Some(""), "/apps/")] {
+        assert!(!lifecycle::carries_session(session, path), "{session:?} {path}");
+    }
+    let mut w = World::boot(Image::new().app("coach", "caps: llm mic\n").app("notes", ""));
+    let agent = w.open_app("agent");
+    assert!(w.app(agent).open("/dev/violet/mic", O_RDONLY).is_ok());
+    let coach = w.open_app("coach");
+    // (device.rs: the Agent's `set agent.session coach`)
+    w.rt.session = Some(String::from("coach"));
+    trusted_ui::screen_off();
+    w.rt.apps[coach].as_mut().unwrap().used_ns = crate::kernel::clock::now_ns();
+    for _ in 0..45 {
+        w.advance_secs(60);
+        assert_eq!(w.state(coach), State::Visible, "the session is its reason");
+    }
+    // The session ends: it is an app without a reason again, and freezes as always.
+    w.rt.session = Some(String::from("-"));
+    w.rt.apps[coach].as_mut().unwrap().used_ns = crate::kernel::clock::now_ns();
+    w.advance_secs(60);
+    assert_eq!(w.state(coach), State::Frozen);
+    trusted_ui::screen_on();
+    w.settle();
+    // A new session, then the Agent exits: the runtime says `-` for it, and the app freezes once the screen is off.
+    let coach = w.open_app("coach");
+    w.rt.session = Some(String::from("coach"));
+    trusted_ui::screen_off();
+    w.rt.apps[coach].as_mut().unwrap().used_ns = crate::kernel::clock::now_ns();
+    w.advance_secs(5 * 60);
+    assert_eq!(w.state(coach), State::Visible);
+    w.rt.end(agent, 0);
+    assert_eq!(w.rt.session.as_deref(), Some("-"));
+    w.rt.apps[coach].as_mut().unwrap().used_ns = crate::kernel::clock::now_ns();
+    w.advance_secs(60);
+    assert_eq!(w.state(coach), State::Frozen);
     trusted_ui::screen_on();
 }

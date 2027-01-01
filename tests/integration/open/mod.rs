@@ -365,6 +365,8 @@ pub struct Runtime {
     pub gpu_frozen: u32,
     /// Number of off-screen GPU presents paced on `Answer::Vsync` during shell motion.
     pub gpu_vsync_paced: u32,
+    /// device.rs's ephemeral `agent.session`: the app whose live session the Agent carries, `-` for none.
+    pub session: Option<String>,
 }
 
 impl Runtime {

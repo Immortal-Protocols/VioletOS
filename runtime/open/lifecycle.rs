@@ -172,6 +172,15 @@ pub fn in_front(foreground: bool, asleep: bool) -> bool {
     foreground && !asleep
 }
 
+/// Whether the app at `path` is the one whose live session the Agent carries (`session`: the value of `agent.session`,
+/// docs/app-sessions.md): a reason to run behind, as a sound or the microphone open is. A coach with only `llm mic`
+/// holds no device of its own (the Agent carries the microphone), so without this it froze 15 s after the screen went
+/// out in a pocket, stopped its heartbeats and the Agent ended the call `frozen`. It ends when the Agent says `-`, and
+/// the runtime says `-` for it when the Agent exits (mod.rs `end_taken`).
+pub fn carries_session(session: Option<&str>, path: &str) -> bool {
+    session.is_some_and(|name| name != "-" && !name.is_empty() && path.strip_prefix("/apps/") == Some(name))
+}
+
 pub fn next_state(f: &Facts, now: u64, p: Pressure) -> State {
     if f.front {
         return State::Foreground;
