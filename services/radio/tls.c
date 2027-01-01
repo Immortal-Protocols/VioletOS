@@ -9,7 +9,8 @@ extern int tunnel_read(void *, unsigned char *, size_t);
 extern int tunnel_write(void *, const unsigned char *, size_t);
 // One TLS session at a time: this HTTPS test's, or, on the handset, an
 // 802.1X join's (targets/moto-g-pure/eap_tls_bearssl.c), which borrows this
-// memory through radio_tls_memory. Radio runs one thing at a time and the
+// memory through radio_tls_memory, or the handsets' DNS over TLS session
+// (radio_dot_memory). Radio runs one thing at a time and the
 // test needs the link a join makes, so the two never overlap, and Radio's
 // private memory need not hold both. Every request starts its state afresh.
 static union {
@@ -25,10 +26,19 @@ static union {
 #define verifier memory.https.verifier
 #define buffer memory.https.buffer
 #define headers memory.https.headers
-void *radio_tls_memory(size_t *size) {
+// On the handsets the same memory also holds Radio's DNS over TLS session
+// between requests (targets/moto-g-pure/ip/dot_lwip.c, radio_dot_memory).
+// Taking it for a join or this test ends that session first; the next
+// question starts another once the join or test is done.
+__attribute__((weak)) void violet_dot_lost(void) {}
+void *radio_dot_memory(size_t *size) {
   memset(&memory, 0, sizeof memory);
   *size = sizeof memory;
   return &memory;
+}
+void *radio_tls_memory(size_t *size) {
+  violet_dot_lost();
+  return radio_dot_memory(size);
 }
 static int hex(unsigned char c) {
   return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
@@ -173,6 +183,7 @@ static int https_get(const char *host, const char *path, unsigned char *body,
   static const uint16_t suites[] = {BR_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
                                     BR_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256};
   unsigned char seed[32];
+  violet_dot_lost();
   if (!radio_entropy(seed))
     return 0;
   profile();

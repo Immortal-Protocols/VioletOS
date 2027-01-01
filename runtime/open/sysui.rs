@@ -642,6 +642,10 @@ pub fn may(cmd: &Command, c: &Caller) -> Result<Permit, &'static str> {
                 Err("error not allowed\n")
             };
         }
+        // Encrypted DNS (net.dns): turned off only by the person, in Settings
+        // in front and unlocked, or by the developer over USB; no app can
+        // send the phone's questions back to the network in plain text.
+        ("set", Some("net.dns")) => return if (c.settings && c.front && !c.locked && !c.covered) || c.usb { Ok(Permit(())) } else { Err("error not allowed\n") },
         ("set", Some("fp.unlock")) => return if (c.settings && c.front && !c.locked) || c.usb { Ok(Permit(())) } else { Err("error not allowed\n") },
         // Which apps somebody made themselves (`fp.mine.ID`, for My Violet): the App Store finds it out behind Home too, and
         // says nothing else from there.

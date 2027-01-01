@@ -36,6 +36,18 @@ pub const OPEN: u32 = 2;
 pub const PEER_CLOSED: u32 = 3;
 pub const FAILED: u32 = 4;
 pub const EHOSTUNREACH: i32 = -113;
+/// DNS flags for Radio's resolver (net.rs `DNS_PLAIN`, `DNS_SYNCED`).
+pub const DNS_PLAIN: u32 = 1;
+pub const DNS_SYNCED: u32 = 2;
+/// What each OPEN tells the bridge for Radio's resolver (net.rs `set_dns_hint`).
+static DNS_HINT: [core::sync::atomic::AtomicU32; 2] = [const { core::sync::atomic::AtomicU32::new(0) }; 2];
+pub fn set_dns_hint(wall_s: u32, flags: u32) {
+    DNS_HINT[0].store(wall_s, core::sync::atomic::Ordering::Relaxed);
+    DNS_HINT[1].store(flags & (DNS_PLAIN | DNS_SYNCED), core::sync::atomic::Ordering::Relaxed);
+}
+fn dns_hint() -> (u32, u32) {
+    (DNS_HINT[0].load(core::sync::atomic::Ordering::Relaxed), DNS_HINT[1].load(core::sync::atomic::Ordering::Relaxed))
+}
 
 /// How requests travel: the bridge's endpoint and the shared window on the
 /// phone, the bridge's own code in memory on a host (tests/integration).
@@ -320,7 +332,8 @@ impl Net {
         if !self.present {
             return Err(-101);
         }
-        let r = call(request(proto::OPEN, owner, cmd, apps as u32, &w));
+        let (wall, flags) = dns_hint();
+        let r = call(request(proto::OPEN, owner, cmd, apps as u32, &[w[0], w[1], w[2], wall, flags]));
         let slot = match result(&r) {
             Ok(slot) => slot as usize,
             Err(e) => {

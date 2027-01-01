@@ -7,7 +7,10 @@
 // network or cellular; 2 is no longer used), word 2 the slots served, words 3 and
 // 4 the ring sizes, word 5 how many bytes of the region the supervisor mapped
 // (the supervisor writes it; Radio serves only the slots that fit, and the 7
-// that fit the 49 pages of a supervisor that says nothing). Slot headers of
+// that fit the 49 pages of a supervisor that says nothing), words 6 and 7
+// what Radio's resolver needs from the Open Runtime (dot_lwip.c): its wall
+// clock in Unix seconds and its DNS flags (dot.h DOT_FLAG_*), which the Open
+// Runtime writes with every socket it opens (net.rs `start`). Slot headers of
 // 512 bytes follow from page 1, 16 words each: 0 command serial and
 // 1 command (Open Runtime), 2 serial done and 3 state and 4 error (Radio),
 // 15 connections waiting on a listening slot (Radio),
@@ -890,6 +893,12 @@ static void pump(int i, unsigned now) {
   }
 }
 
+// Radio's DNS over TLS (dot_lwip.c); a build without it (the host tests)
+// has this instead.
+__attribute__((weak)) void violet_dot_poll(unsigned online, unsigned wall, unsigned flags) {
+  (void)online, (void)wall, (void)flags;
+}
+
 unsigned open_sockets_active(void) {
   unsigned n = sockets_activity;
   sockets_activity = 0;
@@ -979,5 +988,6 @@ void open_sockets_poll(void *base, unsigned online) {
       pump(i, now);
     }
   }
+  violet_dot_poll(online, page[6], page[7]);
   if (online) sys_check_timeouts();
 }

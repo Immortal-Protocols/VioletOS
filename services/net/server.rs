@@ -83,6 +83,7 @@ impl Server {
             },
             OPEN => {
                 let (apps, ip, port) = (m.arg as usize, word(m, 0), word(m, 2) as u16);
+                net::set_dns_hint(word(m, 3), word(m, 4));
                 let slot = match m.value {
                     net::CMD_CONNECT => self.net.connect_for(owner, apps, ip, port),
                     net::CMD_UDP => self.net.udp_bind_for(owner, apps, port),

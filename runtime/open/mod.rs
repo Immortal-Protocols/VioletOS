@@ -582,6 +582,8 @@ impl Runtime {
             screen_access: snapshot::ScreenAccess::default(),
             app_api: app_api::Api::default(),
             agent_paired_cache: core::cell::Cell::new(None),
+            dns_plain: false,
+            dns_read_at: 0,
             ephemeral_settings: small::Small::new(),
             hotswap: hotswap::State::new(),
             overlay: overlay::State::new(base_os_digest),
@@ -2603,6 +2605,7 @@ impl Runtime {
             secrets::tick(&mut self.fs, &mut self.entropy, update::trying, t0, (timesync::wall_ns(t0) / 1_000_000_000) as u32);
         }
         self.wifi.tick(&self.fs, t0, timesync::wall_ns(t0) / 1_000_000_000);
+        self.tell_resolver(t0);
         #[cfg(fogona_board)]
         if self.wifi.meter_due(t0) {
             let utc = (timesync::wall_ns(t0) / 1_000_000_000) as i64;

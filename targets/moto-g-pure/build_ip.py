@@ -22,7 +22,8 @@ def objects(repo, out, common):
     fogona_wide = "-DVIOLET_FOGONA_WIDE_SOCKETS" in flag_strs
     fogona = fogona_wide or out.name.startswith("fogona") or "-DFOGONA_CELL_IPV6" in flag_strs or "-DVIOLET_CELL_IPV6" in flag_strs
     native_vpn = fogona_wide and "--target=aarch64-none-elf" in flag_strs
-    flags = [*common, *android_flags(common), "-I", port, "-I", root / "include", "-I", root]
+    bearssl = repo / "build/sel4/bearssl-0.6/inc"
+    flags = [*common, *android_flags(common), "-I", port, "-I", root / "include", "-I", root, "-I", bearssl]
     if fogona and "-DFOGONA_CELL_IPV6" not in flag_strs:
         flags.append("-DFOGONA_CELL_IPV6")
     if native_vpn:
@@ -37,6 +38,8 @@ def objects(repo, out, common):
         port / "cell_netif.h",
         port / "clat464.h",
         port / "vpn_netif.h",
+        port / "dot.h",
+        port / "dot_anchors.h",
     ]
     def compile(src):
         obj = dest / (src.stem + ".o")
@@ -63,4 +66,7 @@ def sources(root, port, ipv6=False, native_vpn=False):
         port / "sockets.c",
         port / "cell_netif.c",
         port / "clat464.c",
+        port / "dot.c",
+        port / "dot_policy.c",
+        port / "dot_lwip.c",
     ] + ([port / "vpn_netif.c"] if native_vpn else [])

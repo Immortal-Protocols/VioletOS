@@ -266,6 +266,9 @@ pub struct App {
     held_back: Option<Instant>,
     /// It was turned off, here or at the top edge: the phone stays away from the networks it knows.
     off: bool,
+    /// Names are looked up with the network's own resolver, in plain text, not over TLS
+    /// (the runtime's `net.dns network`; Radio's dot_lwip.c).
+    plain_dns: bool,
     /// Its pages in Studio.
     pub pages: Stack,
     /// (Studio, page.rs) What else brings the phone online: it is the menu's to know and to change, so what a touch asks for goes back to it.
@@ -277,6 +280,10 @@ pub struct App {
 /// Whether Wi-Fi was turned off ("paused=1" of the runtime's `wifi`).
 fn paused() -> bool {
     violet::fields(&violet::sys("wifi")).get("paused").is_some_and(|v| v == "1")
+}
+/// Whether encrypted DNS was turned off (`net.dns network`).
+fn plain_dns() -> bool {
+    violet::sys("get net.dns").trim() == "network"
 }
 
 impl App {
@@ -300,6 +307,7 @@ impl App {
             field: Default::default(),
             held_back: None,
             off: paused(),
+            plain_dns: plain_dns(),
             pages: Stack::new(),
             sees: Default::default(),
             wants: None,
