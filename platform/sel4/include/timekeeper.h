@@ -27,6 +27,29 @@
 // test-unit). The kernel side is system/supervisor/timekeeper_thread.h.
 #pragma once
 
+// The kick bits. A notification's badge is a word: 28 bits are used of it on
+// the AArch32 kernels, and all 64 on AArch64. The first TK_PROCESS_CLIENTS
+// are process IDs (supervisor.c); on AArch64 the clients from
+// TK_RUNTIME_CLIENTS on are the Open Runtimes after the first, which each
+// need one (docs/open-runtime-split.md), and the interrupt's bit is the top one.
+// The host test builds both (TK_BADGE_BITS=28 and 64).
+#ifndef TK_BADGE_BITS
+#if defined(__aarch64__)
+#define TK_BADGE_BITS 64
+#else
+#define TK_BADGE_BITS 28
+#endif
+#endif
+#if TK_BADGE_BITS == 64
+typedef unsigned long long tk_mask;
+#define TK_CLIENTS 59
+#define TK_IRQ_BADGE (1ull << 63)
+#else
+typedef unsigned tk_mask;
+#define TK_CLIENTS 27
+#define TK_IRQ_BADGE (1u << 27)
+#endif
+
 enum {
   TK_PAGE = 0x00201000,     // the shared page, in every process
   TK_WAIT_SLOT = 29,        // the process's own notification
@@ -35,9 +58,12 @@ enum {
   // A deadline's signal, where it is bound to a thread and arrives as a
   // receive's badge. Badges are 28 bits wide on this kernel.
   TK_BADGE = 1u << 27,
-  // One kick bit each in the timekeeper's notification, below its interrupt's.
-  TK_CLIENTS = 27,
-  TK_IRQ_BADGE = 1u << 27,
+  // Clients that are process IDs: the supervisor's TOTAL processes, less the
+  // four above 26 (GPU and Fingerprint on the G Play, which borrow 26 and
+  // 21; supervisor.c timekeeper_attach_all).
+  TK_PROCESS_CLIENTS = 27,
+  // The second Open Runtime's client, and the next ones'. AArch64 only.
+  TK_RUNTIME_CLIENTS = 32,
   TK_OP_SUSPEND = 1,        // cmd's low byte; arg: the wake mask (one bit per client)
   TK_OP_RESUME = 2,         // arg: the reason
   TK_FROZEN = 1             // state bit 0
@@ -68,21 +94,21 @@ struct timekeeper {
   struct tk_client c[TK_CLIENTS];
   unsigned power;  // the client whose commands are obeyed and who is never held; 0: none
   unsigned frozen;
-  unsigned wake_mask;
+  tk_mask wake_mask;
   unsigned reason;
   unsigned freezes;
   unsigned held;
   unsigned long long thaw;   // when the held deadlines are next released
   unsigned long long period; // ticks between releases while frozen
   unsigned hold_min;         // requests shorter than this are served on time while frozen
-  unsigned urgent_mask;      // root-owned device deadlines exempt from suspend batching
-  unsigned rest_mask;        // clients whose idle loops share one wake-up while the phone rests
+  tk_mask urgent_mask;       // root-owned device deadlines exempt from suspend batching
+  tk_mask rest_mask;         // clients whose idle loops share one wake-up while the phone rests
   unsigned rest_grid;        // ticks between those wake-ups; 0: the phone does not rest
 };
 
 // Set by the supervisor before a look: the phone rests (the screen off, no
 // wake lock), or not. A deadline already put off then comes at most one grid late.
-static inline void tk_rest(struct timekeeper *k, unsigned mask, unsigned grid) {
+static inline void tk_rest(struct timekeeper *k, tk_mask mask, unsigned grid) {
   k->rest_mask = mask;
   k->rest_grid = grid;
 }
@@ -90,9 +116,9 @@ static inline void tk_rest(struct timekeeper *k, unsigned mask, unsigned grid) {
 // Look at every page at time `now`; `kicked` has a bit for each client that
 // kicked since the last look. Returns the clients to signal, one bit each,
 // and in `next` the time to look again (0: nothing is waiting).
-static inline unsigned tk_scan(struct timekeeper *k, unsigned long long now, unsigned kicked,
-                               unsigned long long *next) {
-  unsigned fire = 0;
+static inline tk_mask tk_scan(struct timekeeper *k, unsigned long long now, tk_mask kicked,
+                              unsigned long long *next) {
+  tk_mask fire = 0;
   unsigned long long soonest = 0;
   // Power's command first, so a wake written just after a suspend still counts.
   if (k->power && k->power < TK_CLIENTS && k->c[k->power].page) {
@@ -102,6 +128,8 @@ static inline unsigned tk_scan(struct timekeeper *k, unsigned long long now, uns
       c->cmd = cmd;
       if ((cmd & 0xff) == TK_OP_SUSPEND && !k->frozen) {
         k->frozen = 1;
+        // A word: only the first 32 clients can end a freeze, which are
+        // every process that can (the Open Runtimes after the first cannot).
         k->wake_mask = c->page->arg;
         k->thaw = now + k->period;
         k->freezes++;
@@ -154,7 +182,7 @@ static inline unsigned tk_scan(struct timekeeper *k, unsigned long long now, uns
     if (!c->deadline) continue;
     int exempt = i == k->power || c->urgent;
     if (c->deadline <= now && (release || exempt)) {
-      fire |= 1u << i;
+      fire |= (tk_mask)1 << i;
       c->deadline = 0;
       continue;
     }
@@ -281,5 +309,5 @@ static inline int tk_guard_stuck(const struct tk_watch *w, unsigned *looks, unsi
 // Whether the timekeeper serves process `id` (of `total`): not one in `skip`
 // (one bit per process), and not past the clients it has pages for.
 static inline int tk_serves(unsigned id, unsigned total, unsigned skip) {
-  return id && id < total && id < TK_CLIENTS && !(skip >> id & 1);
+  return id && id < total && id < TK_PROCESS_CLIENTS && !(skip >> id & 1);
 }
