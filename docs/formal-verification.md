@@ -78,7 +78,7 @@ Formal verification uncovered **three concrete, reproducible bugs** on `origin/m
 | :--- | :--- | :--- |
 | **8-core SMP seL4 17.0.0 kernel (`fogona`)** | [seL4 proofs](../tools/cap_verify/README.md#sel4-proof-coverage) check kernel properties for specific configurations. | The patched Fogona SMP build falls outside that coverage and must enforce the modeled capability rules. |
 | **Supervisor root task (`supervisor.c`, `fogona_supervisor.h`)** | Static capability topology extracted & proved by `tools/cap_verify/` | Trusted to execute `wire()` faithfully and not leak root caps at runtime. |
-| **Hardware DMA / SMMU** | Outside CPU-MMU capability graph | Relies on bootloader/TZ SMMU confinement of Adreno GPU (`kgsl-smmu CB0`), Camera (`TFE0 RDI0`), UFSHCI, WLAN/ADSP, and DWC3 USB. |
+| **Hardware DMA / SMMU** | Outside CPU-MMU capability graph | The loader confines the IPA (`0x140..0x142`) and UFSHCI (`0x100`) to their own Stage-1 banks ([targets/moto-g-play-2024/README.md](../targets/moto-g-play-2024/README.md#device-dma-confinement)); host-tested, not proved. Adreno GPU (`kgsl-smmu CB0`), Camera (`TFE0 RDI0`), WLAN/ADSP and DWC3 USB rely on loader or bootloader SMMU programming. |
 | **Multi-hop data declassifiers** | Verified zero direct/transitive authority bypass | `STORAGE` (via `FILES`) and `SENTINEL` (via `SENTINEL_REPLY`) are trusted not to leak raw root key bytes in IPC replies; `DISPLAY` is trusted to route touches per `scene.rs` (proved in Layer 2). |
 | **Dynamic app memory & W^X** | `PROCMGR` static caps verified in Layer 1; `frames.rs` & `vma.rs` proved in Layer 2 | `procmgr.rs` glue checked by `tools/test_open_contain.py` and `runtime/open/tests/test_page_rights.py`. |
 
