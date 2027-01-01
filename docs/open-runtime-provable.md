@@ -260,18 +260,18 @@ Steps 1, 4 and the first half of 2 can start now. Step 3 is a move of code with 
 
 The proofs left places where the runtime has no rule (the GAP rows of [tests/formal/KNOWN-FAILURES.md](../tests/formal/KNOWN-FAILURES.md)). These were decided on January 1, 2027. None is built yet. Each names what to check first, because what relies on today's behaviour has not been looked at.
 
-The principle behind them: the Open Runtime keeps apps apart. Where Linux would let two apps reach each other and VioletOS has not asked the user, VioletOS refuses. A core app (Home, Settings, the Agent) that launches an app is the one party with exceptions, and each exception is explicit.
+The principle behind them: the Open Runtime keeps apps apart. Where Linux would let two apps reach each other and VioletOS has not asked the user, VioletOS refuses. A core app (Home, Settings, the Agent) that runs another app's program itself is the one party with exceptions, and each exception is explicit. Stage 0 found one such place: the Agent running its native build tool. Home, Settings and the Agent open an app by a command to the runtime, which makes the process itself with three fresh descriptors, so nothing is inherited there.
 
 | # | Gap | Decision | Check before building |
 | --- | --- | --- | --- |
 | 1 | `kill` and `wait4` ask only about descent, so a core app reaches the app its child became | A signal or an exit status stays inside one app, except from the core app that launched the process. No behaviour changes. The gates take the two owners and that fact, so the proof is about shipped code and not a model | Nothing |
-| 2 | `execve` into another app keeps every descriptor that is not marked close-on-exec | On an `execve` that changes the owner, the runtime closes everything except standard input, output and error and what the launcher marked to keep. The mark is VioletOS's own (Linux has none), set by the launcher for each descriptor, and cleared in the launched app. An `execve` inside one app is as on Linux | What Home and the Agent hand to a launched app today without a mark |
-| 3 | Any app's manifest may say `serve: apps`, so two public apps can open a socket between them with nobody asked | Only an image app may serve other apps. A public app's `serve: apps` is ignored. It may still serve its own processes and, with `serve: lan`, the network | Which shipped and store apps say `serve: apps` |
+| 2 | `execve` into another app keeps every descriptor that is not marked close-on-exec | On an `execve` that changes the owner, the runtime closes everything except standard input, output and error and what the launcher marked to keep. The mark is VioletOS's own (Linux has none), set by the launcher for each descriptor, and cleared in the launched app. An `execve` inside one app is as on Linux | Done: the Agent hands its build tool three pipes as 0, 1 and 2 and nothing else. Nothing needs the mark today |
+| 3 | Any app's manifest may say `serve: apps`, so two public apps can open a socket between them with nobody asked | Only an image app may serve other apps. A public app's `serve: apps` is ignored. It may still serve its own processes and, with `serve: lan`, the network | Done: no app in the tree says it. Store apps' manifests are in their own repositories and were not read |
 | 3 | A descriptor of any kind is passed over a socket pair | No new rule. A descriptor passes only over a socket pair, and a pair reaches another app only by decision 2's keep mark. The queue records the sender's app, for the proof and for logs | Nothing |
-| 4 | The service table does not bound what the phone sends | The table binds at build time. A request is a constant of a type only `services.rs` can make, and the entry that takes raw numbers is removed, so an unlisted request does not compile. No lookup at run time. A request whose operation is computed gets an explicit conversion over its few cases where it is made | How many requests compute their operation |
-| 5a | Any app reads any app's program files | An app reads its own program files, the system's shared parts (`/bin`, `/lib`), and the packages of a shared list. The image and the store say what is on that list; an app's manifest cannot. An app the Agent built is never on it. Listing `/apps` shows an app itself and the shared packages | How Python and other runtimes reach the phone, so the list starts complete |
-| 5b | A `/tmp` name without a leading dot is every app's | Each app has its own `/tmp`: the same name in two apps is two files, and a listing shows an app its own. The reserved dot names stay, as the one way image apps share on purpose | What hands a file from app to app by a plain `/tmp` name today: the Agent, share and open-with, the browser's downloads |
-| 6a | An app's `/tmp` files and their charge stay when it ends | They are deleted, and the charge released, when the app's last process ends. Reserved dot names are left alone | Whether a shipped app resumes from `/tmp` after the system closed it |
+| 4 | The service table does not bound what the phone sends | The table binds at build time. A request is a constant of a type only `services.rs` can make, and the entry that takes raw numbers is removed, so an unlisted request does not compile. No lookup at run time. A request whose operation is computed gets an explicit conversion over its few cases where it is made | Done: three, each a choice among two or three constants |
+| 5a | Any app reads any app's program files | An app reads its own program files, the system's shared parts (`/bin`, `/lib`), and the packages of a shared list. The image and the store say what is on that list; an app's manifest cannot. An app the Agent built is never on it. Listing `/apps` shows an app itself and the shared packages | Done: Python is in `/bin` and `/lib`. See below for what else must stay readable |
+| 5b | A `/tmp` name without a leading dot is every app's | Each app has its own `/tmp`: the same name in two apps is two files, and a listing shows an app its own. The reserved dot names stay, as the one way image apps share on purpose | Done: no shipped app. The runtime's own `/tmp/get-SHA256` install staging does |
+| 6a | An app's `/tmp` files and their charge stay when it ends | They are deleted, and the charge released, when the app's last process ends. Reserved dot names are left alone | Done: none found. One test program does |
 | 6b | Nothing adds up one app's share of the runtime heap | Not decided. The large holders are each limited for an app already (pipe bytes 1 MiB, `/tmp` 18 MiB, and fixed counts). The open choice is a count for each app kept by the allocator, with an app over its share closed, or the sum of the limits that exist | The heap's size on each phone, and what the heaviest apps hold |
 | 7 | The unpacked boot image is compared with nothing on the Moto G Play | Not the Open Runtime's to fix. See below | |
 
@@ -315,6 +315,44 @@ The end is not a proved glue. It is rules that are proved, glue that cannot skip
 | later | The runtime heap (decision 6b, not decided). The runtime split (#569), which needs stage 1's table. The Agent's own verification | |
 
 Each stage lands as the three pull requests did: refactor, then proofs with what fails kept, then fixes. A known failure whose decision is built loses its mark in that stage.
+
+### What stage 0 found
+
+Read on `main` at 9829d072 on January 1, 2027, by three surveys. Nothing was built or run for them, and the file and line claims were spot-checked, not all re-read. Store apps' own repositories were not read.
+
+**Decisions 1 and 2.** Only one `execve` in the tree changes the owner: the Agent running `/apps/native-tools/bin/native-build` (`apps/open/agent/src/standalone/native.rs`). It also ends that tool and waits for it, so it is decision 1's one real user too. A core app that runs a program outside `/apps` changes owner as well (to `~hash`), and the rule must cover it. The proof's comments and the known-failures list say Home forks and runs apps; that is wrong and stage 1 corrects it. Build close-by-default; leave the keep mark out until something needs it.
+
+**Decision 3.** The single caller is `serves()` in `sockets.rs`; the mask goes there, not where the manifest is parsed. An image app updated from the Store becomes an installed app, and so do the pinned support packages, so "image app" must be said in a way that keeps those. Open: whether an installed app's `serve: ladybird` is ignored too. Separately, ChatGPT sign-in on trial builds connects to the Agent on a loopback port and looks refused since #579 changed the Agent's manifest word. Read only, not confirmed, and not this work's to fix.
+
+**Decision 4.** 194 rows; about 270 places build a request; no operation or selector reaches a service as a number from an app. Three places choose at run time, each among two or three constants (`memory.rs` page write, `wifi.rs` radio power, `wifi.rs` poll hint). What the survey adds:
+
+- For Procmgr, GPU, Files, Net and Bluetooth the `key` word is payload, not a selector, so a constant fixes service, operation and the selector only where there is one.
+- One request has no row today: `OP_VK_PAIR_KEY` (`gpu.rs`, Vulkan builds). It works because the table does not bind on the phone. The typed table finds it at build time, as intended.
+- `Message::call`, `Service::slot` and the fields of `Op` are public, so a private `services.rs` is not enough; today a source scan is what stops a direct call.
+- Requests are stored in queues (`wifi.rs`), so the typed request must be `Copy`.
+- Inner operations that travel as payload (a file handle's read or write, power sub-commands) are not bounded by this. That is a further decision if wanted.
+
+**The other fences (stage 1).** The command, channel and service permits already have private constructors. Only the path tokens are open: 11 constructions in the glue to remove. For channels the missing half is that no function takes the permit, and two gates are asked after the act (`sockets.rs`, descriptor passing). Beside the path fence are doors it does not close: the `Files` functions that take a bare string as the runtime, and `data::open`, the main AArch64 open, which takes a string after the check and not a token.
+
+**Decision 5a.** The wording above is too narrow. Readable by every app must also be `/etc` (fonts, certificates, looks), `/proc`, `/`, and the two catalogue files `/apps/.home` and `/apps/.manifests`, which many public apps and the keyboard read. The shared list starts with `violet-sdk` (the native build tool links against it). `native-tools`, `agent-zoey` and `os-inputs` are read only by the Agent, which as a core app needs an explicit exemption; Settings needs one stat for an app's size. Nothing marks a shared package today; take the list from the image's pinned support rows by matched hash, never by name. Cost: the Sentinel is not given the real profile for `/apps` paths today (`manifest.rs` `path_allowed`), so that condition widens. Three test programs run or open `/apps/abichild` across apps and need a test-only entry or to run themselves.
+
+**Decisions 5b and 6a.** No shipped app hands a plain `/tmp` name to another app; all such exchange is by the reserved dot names. What breaks: the runtime's `/tmp/get-SHA256` install staging (read the caller's own `/tmp` instead), and the `wxprobe` test program, which keeps a counter in `/tmp` across launches (move it to `/data`). Cost: files, open descriptors, the working directory and the quota are all keyed by the path string, so a private `/tmp` needs the owner in the internal key, translated back wherever a path is shown. To settle when built: what "last process" means across hot swap and overlay, files still open through a passed descriptor, `~hash` owners, and who is charged for a reserved name after its writer ends.
+
+### The speed baseline
+
+Emulator only, `main` at 9829d072, `python3 tools/loop_bench.py --build --runs 3`, four cores, on a Mac that other sessions were also using. Kept in `build/bench/loop-main-0101.json` (not in git).
+
+| Measure | Value |
+| --- | --- |
+| Round trips a second under load | 20,000 |
+| Round trip, median and 99th percentile | 324 µs, 480 µs |
+| Probe, median and 99th percentile | 65 µs, 110 µs |
+| Events a second | 170,618 |
+| Serving one event | 3 µs, and 2 µs of other work |
+| Slowest pass | 1,594 µs |
+| `fork` under load | 33 to 36 ms (1,950 ms the first time) |
+
+No phone baseline exists. `loop_bench.py --moto` drives the Moto G Pure's tool only; the Moto G Play's host tool has no way to push and run the load app. A phone baseline needs that added, a measurement image, and a boot of a phone, which waits on its owner's word. Stages 1 and 2 add no work at run time by design (types and a mask on a path that already asks), so the emulator figures are the check for them; the phone figures matter from stage 3.
 
 ## How this fits the runtime split
 
