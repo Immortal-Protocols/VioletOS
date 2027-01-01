@@ -12,7 +12,7 @@
 //! of caller, representative words after the verb, lines of arbitrary
 //! bytes. Kani is weak on string matching (`split_whitespace`, the table
 //! rows of `may`), so the harnesses below fix the words of a command and
-//! leave the caller symbolic: all 2^26 of them, where the plain tests take
+//! leave the caller symbolic: all 2^31 of them, where the plain tests take
 //! every flag and 12 values of `own`. Their bounds are written above each.
 
 #[path = "../../../runtime/open/sysui.rs"]
@@ -40,14 +40,25 @@ mod proofs {
             own: kani::any(),
             locked: kani::any(),
             covered: kani::any(),
+            sys: kani::any(),
+            power: kani::any(),
+            bare: kani::any(),
+            vpn: kani::any(),
+            data: kani::any(),
         }
     }
 
     /// Is this caller an app that somebody installed, writing its own line?
-    /// No identity from the boot image, and not the cable.
+    /// No identity from the boot image, and not the cable. It holds no
+    /// `system` (the Sentinel gives an installed app none), and it does not
+    /// run as Home or Settings.
     fn installed(c: &Caller) -> bool {
-        !c.system && !c.opener && !c.settings && !c.home && !c.store && !c.edge && !c.usb && c.own == 0
+        !c.system && !c.opener && !c.settings && !c.home && !c.store && !c.edge && !c.usb && c.own == 0 && !c.sys && !c.power && !c.bare && !c.vpn
     }
+
+    /// `Caller::own` of Home, Settings, the Agent, the App Store and My
+    /// Violet (sysui.rs, the last two by their values there).
+    const REMOVERS: u16 = 2 | 4 | 8 | 32 | 64;
 
     /// The command of these words, as `parse` would give it.
     fn cmd<'a>(line: &'a str, verb: &'a str, arg: Option<&'a str>) -> Command<'a> {
@@ -60,7 +71,7 @@ mod proofs {
 
     // Bound: 12 fixed commands, the arms of `may` that answer by themselves
     // (they never reach the tables). The caller is fully symbolic: every
-    // flag and every `own`, 2^26 callers, where the plain tests take 12
+    // flag and every `own`, 2^31 callers, where the plain tests take 12
     // values of `own`.
     // Covers: for each of these commands the permit is given exactly under
     // the condition written here, and so never to an installed app.
@@ -138,32 +149,41 @@ mod proofs {
         }
     }
 
-    // Bound: the one command `power off`, every caller.
-    // Covers: the property G2 wants of it over `may` alone. Powering the
-    // phone off is Home's, Settings' and the top edge's (power.rs
-    // `power_command` lets nobody else through), so an installed app should
-    // get no permit for it.
-    // KNOWN FAILURE: GLUE: may() permits `power off` to an installed app in front of an unlocked phone (rule FRONT | NOT_LOCKED); only the arm in power.rs refuses it.
+    // Bound: the commands `power off` and `shield-link` with no word, every
+    // caller.
+    // Covers: the property G2 wants of them over `may` alone, exactly.
+    // Powering the phone off is for who runs as Home or Settings or is the
+    // top edge (`Caller::power`, as power.rs `power_command` asks): from the
+    // top edge as a system app on an open phone, from the others in front
+    // and unlocked. `shield-link` is for who holds `system`. An installed
+    // app gets neither.
     #[kani::proof]
     #[kani::unwind(20)]
     fn kani_commands_installed_app_no_permit_for_power_off() {
         let c = any_caller();
+        let open = !c.locked && !c.covered;
+        let off = ok("power off", "power", Some("off"), &c);
+        assert!(off == (c.power && if c.edge { c.system && open } else { c.front && !c.locked }));
+        assert!(ok("shield-link", "shield-link", None, &c) == c.sys);
         if installed(&c) {
-            assert!(!ok("power off", "power", Some("off"), &c));
+            assert!(!off);
+            assert!(!ok("shield-link", "shield-link", None, &c));
         }
     }
 
     // Bound: the one command `install-app .undo`, every caller.
-    // Covers: the property G2 wants of it over `may` alone. Taking back a
-    // removal is My Violet's and the trusted installers' (device.rs
-    // `sys_remove_app`), so an installed app should get no permit for it.
-    // KNOWN FAILURE: GLUE: may() permits `install-app .undo` to every caller on an unlocked phone, an installed app behind the others included; only the Sentinel (install-apps) and the arm in device.rs refuse it.
+    // Covers: the property G2 wants of it over `may` alone, exactly. Taking
+    // back a removal is My Violet's and the trusted installers' (device.rs
+    // `sys_remove_app`), on an unlocked phone. An installed app gets no
+    // permit for it.
     #[kani::proof]
     #[kani::unwind(20)]
     fn kani_commands_installed_app_no_permit_for_install_app_undo() {
         let c = any_caller();
+        let undo = ok("install-app .undo", "install-app", Some(".undo"), &c);
+        assert!(undo == (!c.locked && c.own & REMOVERS != 0));
         if installed(&c) {
-            assert!(!ok("install-app .undo", "install-app", Some(".undo"), &c));
+            assert!(!undo);
         }
     }
 

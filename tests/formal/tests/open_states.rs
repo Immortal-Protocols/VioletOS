@@ -11,8 +11,9 @@
 //!    every sequence of events up to a depth.
 //! 5. The small rules without state: `usb_install`, `Notes::summary`,
 //!    lock.rs `action`, mic_policy.rs.
-//! 6. What does not hold today, each marked KNOWN FAILURE and
-//!    `#[should_panic]`.
+//! 6. What did not hold before the fixes: a denial kept for the boot, and
+//!    `Ui` alone with a prompt raised in place of another or under the
+//!    sheet for a screen capture.
 //!
 //! None of the four types is `Clone`, and each has private fields, so a
 //! state is reached again by replaying the events that led to it. The Kani
@@ -1053,13 +1054,14 @@ fn ui_walk(start: Start, path: &mut Vec<UE>, depth: usize, seen: &mut UiSeen) {
 /// moving by a millisecond a touch or by QUIET_NS.
 ///
 /// `Ui` is driven as system/compositor/server.rs drives it, and three of
-/// its lines are assumed here, not proved (they are not in a file that
+/// its lines are modelled here, not proved (they are not in a file that
 /// builds alone): `settle` arms afresh whenever the overlay is another one
 /// than it last saw, and runs after every request and touch; `system_touch`
 /// hands a prompt no touch before `arm_painted_prompt` armed it; and the
 /// sheet for a screen capture (`snapshot_prompt`) is judged by server.rs
-/// itself, which returns before `Ui::touch`. The two tests at the end of
-/// this file show what `Ui` alone does without the first and the third.
+/// itself, which returns before `Ui::touch`. The tests at the end of this
+/// file show that `Ui` alone no longer needs the first or the third: a new
+/// prompt is not armed until `arm`, and no touch under the sheet answers.
 const UI_DEPTH: usize = 7;
 #[test]
 fn ui_prompt_answer_and_lock_every_sequence() {
@@ -1190,16 +1192,14 @@ fn mic_resumes_only_with_a_reader_and_no_overlay_or_a_lock_listener() {
 }
 
 // ---------------------------------------------------------------------
-// 6. What does not hold today.
+// 6. What did not hold before the fixes, and holds now.
 // ---------------------------------------------------------------------
 
-/// sysui.rs says of `Consent`: "an answer is kept for the boot, so a denied
-/// app cannot ask again and again". The list holds 32 answers and drops the
-/// oldest for the 33rd, so after 32 more answers (for any apps) the first
-/// no is gone and that app's prompt comes up again.
-// KNOWN FAILURE: FAULT: the 33rd answer this boot drops the oldest, and a denied app may then raise its prompt again.
+/// sysui.rs says of `Consent`: "a denial is kept for the boot, so a denied
+/// app cannot ask again and again". The list holds 32 answers. The 33rd
+/// takes the place of the oldest grant, never of a denial, so the first no
+/// is still there after 32 more answers for other apps.
 #[test]
-#[should_panic(expected = "the first answer was dropped")]
 fn consent_answer_is_kept_for_the_boot() {
     let mut c = Consent::default();
     assert_eq!(c.request(1, "first", Cap::MIC, true, false), Decision::Prompt);
@@ -1211,18 +1211,82 @@ fn consent_answer_is_kept_for_the_boot() {
     }
     assert_eq!(c.decided("first", Cap::MIC), Some(false), "the first answer was dropped");
     assert_eq!(c.request(1, "first", Cap::MIC, true, false), Decision::Deny);
+    // The grant that made room was the oldest one, and the newest are held.
+    assert_eq!(c.decided("app0", Cap::NET), None);
+    assert_eq!(c.decided("app1", Cap::NET), Some(true));
+    assert_eq!(c.decided("app31", Cap::NET), Some(true));
+}
+
+/// Grants and denials mixed, many more than the list holds: every denial
+/// given is still held at the end, whatever came after it, and only grants
+/// were given up, oldest first.
+#[test]
+fn consent_gives_up_grants_and_never_a_denial() {
+    let mut c = Consent::default();
+    let mut denied = Vec::new();
+    let mut granted = Vec::new();
+    for n in 0..200u32 {
+        let owner = format!("app{n}");
+        let allow = n % 7 != 0;
+        if c.request(n + 1, &owner, Cap::MIC, true, false) != Decision::Prompt {
+            // Only a list full of denials refuses to ask.
+            assert_eq!(denied.len(), 32, "app{n} was not asked");
+            continue;
+        }
+        c.answer(allow);
+        if allow { granted.push(owner) } else { denied.push(owner) }
+        for d in &denied {
+            assert_eq!(c.decided(d, Cap::MIC), Some(false), "after app{n}: the no to {d} was dropped");
+        }
+        // The grants held are the newest ones.
+        let room = 32 - denied.len();
+        for (k, g) in granted.iter().rev().enumerate() {
+            assert_eq!(c.decided(g, Cap::MIC), (k < room).then_some(true), "after app{n}: {g}");
+        }
+    }
+    assert_eq!(denied.len(), 29);
+}
+
+/// 32 denials are held. Nobody new is asked: a prompt whose answer could
+/// not be kept is not raised, so the 33rd app is refused with no prompt,
+/// in front and unlocked as it is. All 32 are still denied. Once one of
+/// them is installed anew or removed (`forget`), there is room again.
+#[test]
+fn consent_full_of_denials_asks_nobody_new() {
+    let mut c = Consent::default();
+    for n in 0..32u32 {
+        assert_eq!(c.request(n + 1, &format!("app{n}"), Cap::MIC, true, false), Decision::Prompt);
+        c.answer(false);
+    }
+    for _ in 0..3 {
+        assert_eq!(c.request(99, "late", Cap::CAMERA, true, false), Decision::Deny);
+        assert!(c.prompt.is_none(), "a prompt was raised with no room for its answer");
+        assert_eq!(c.decided("late", Cap::CAMERA), None);
+    }
+    // One of the denied apps asking for something else is refused as well.
+    assert_eq!(c.request(1, "app0", Cap::CAMERA, true, false), Decision::Deny);
+    assert!(c.prompt.is_none());
+    for n in 0..32u32 {
+        assert_eq!(c.decided(&format!("app{n}"), Cap::MIC), Some(false));
+        assert_eq!(c.request(n + 1, &format!("app{n}"), Cap::MIC, true, false), Decision::Deny);
+    }
+    c.forget("app5");
+    assert_eq!(c.request(99, "late", Cap::CAMERA, true, false), Decision::Prompt);
+    c.answer(true);
+    assert_eq!(c.decided("late", Cap::CAMERA), Some(true));
+    // Full again, with one grant: the next answer takes its place.
+    assert_eq!(c.request(98, "later", Cap::CAMERA, true, false), Decision::Prompt);
+    c.answer(false);
+    assert_eq!((c.decided("late", Cap::CAMERA), c.decided("later", Cap::CAMERA)), (None, Some(false)));
+    assert_eq!(c.request(97, "last", Cap::CAMERA, true, false), Decision::Deny);
 }
 
 /// `Ui` alone, with no `arm` between two prompts: the first is drawn and
 /// armed, the runtime withdraws it and raises another app's, and a finger
-/// that comes down at once answers the second, which was never drawn and
-/// had no quiet time of its own. `withdraw` and `ask` leave `armed` and
-/// `taps` as they were. server.rs arms afresh in `settle` after every
-/// request, so this is not reached on the phone today. The rule holds only
-/// through that caller.
-// KNOWN FAILURE: LATENT: Ui keeps the first prompt's arming for a prompt raised in its place; only server.rs's settle after each request arms it afresh.
+/// comes down at once. The second was never drawn and has no quiet time of
+/// its own, so the touch answers nothing: `ask` takes the arming away with
+/// the prompt it puts up. Armed itself, the second is answered as any is.
 #[test]
-#[should_panic(expected = "answered a prompt never armed")]
 fn ui_alone_a_prompt_raised_in_place_of_another_is_armed_afresh() {
     let mut ui = Ui::new();
     assert!(ui.ask(trusted::Ask::new(5, CAP_MIC, b"compass", true)));
@@ -1234,25 +1298,56 @@ fn ui_alone_a_prompt_raised_in_place_of_another_is_armed_afresh() {
     ui.touch(x, y, true, t);
     ui.touch(x, y, false, t + 1_000_000);
     assert_eq!(ui.answer, None, "answered a prompt never armed");
+    assert!(ui.prompt.is_some());
+    // Asking for the same prompt again is no new prompt and takes no arming away.
+    ui.arm(t + 2_000_000, false);
+    assert!(ui.ask(trusted::Ask::new(6, CAP_CAMERA, b"lens", true)));
+    let t = t + 2_000_000 + QUIET_NS;
+    ui.touch(x, y, true, t);
+    ui.touch(x, y, false, t + 1_000_000);
+    assert_eq!(ui.answer, Some((6, true)));
+}
+
+/// A prompt raised while the sheet for a screen capture is up, armed for
+/// the sheet: when the sheet goes, the sheet's arming is not the prompt's.
+#[test]
+fn ui_alone_a_prompt_raised_under_the_capture_sheet_is_not_armed_by_the_sheet() {
+    let mut ui = Ui::new();
+    ui.snapshot_prompt = true;
+    ui.arm(T0, false);
+    assert!(ui.ask(trusted::Ask::new(5, CAP_MIC, b"compass", true)));
+    ui.snapshot_prompt = false;
+    let (x, y) = point(ALLOW);
+    let t = T0 + QUIET_NS;
+    ui.touch(x, y, true, t);
+    ui.touch(x, y, false, t + 1_000_000);
+    assert_eq!(ui.answer, None);
+    assert!(ui.prompt.is_some());
 }
 
 /// `Ui::touch` under the sheet for a screen capture, with an app's prompt
-/// beneath it: the sheet's button answers the app's prompt. server.rs does
-/// not call `Ui::touch` then (system_touch returns after judging the sheet
-/// itself), so this is not reached on the phone today. The rule holds only
-/// through that caller.
-// KNOWN FAILURE: LATENT: Ui::touch answers the app prompt beneath the capture sheet; only server.rs's early return keeps it from being reached.
+/// beneath it: nothing is answered and nothing is a key, whatever the
+/// finger does and wherever. The sheet is judged by server.rs itself.
 #[test]
-#[should_panic(expected = "answered beneath the sheet")]
 fn ui_touch_under_the_capture_sheet_answers_no_app_prompt() {
     let mut ui = Ui::new();
     assert!(ui.ask(trusted::Ask::new(5, CAP_MIC, b"compass", true)));
     ui.snapshot_prompt = true;
     ui.arm(T0, false);
-    let (x, y) = point(ALLOW);
     let t = T0 + QUIET_NS;
+    for target in [ALLOW, DENY, 2] {
+        let (x, y) = point(target);
+        assert_eq!(ui.touch(x, y, true, t), 0);
+        assert_eq!(ui.touch(x, y, false, t + 1_000_000), 0);
+        assert_eq!(ui.answer, None, "answered beneath the sheet");
+        assert!(ui.prompt.is_some());
+    }
+    // The sheet gone and the prompt armed for itself, it is answered.
+    ui.snapshot_prompt = false;
+    ui.arm(t + 2_000_000, false);
+    let (x, y) = point(DENY);
+    let t = t + 2_000_000 + QUIET_NS;
     ui.touch(x, y, true, t);
     ui.touch(x, y, false, t + 1_000_000);
-    assert_eq!(ui.answer, None, "answered beneath the sheet");
-    assert!(ui.prompt.is_some());
+    assert_eq!(ui.answer, Some((5, false)));
 }

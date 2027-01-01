@@ -83,7 +83,7 @@ A proof that fails on shipped code is kept. It states what the guarantee needs, 
 - A Kani harness expected to fail has the line `// KNOWN FAILURE: CLASS: text` between the harness before it and its `#[kani::proof]`.
 - A plain test expected to fail has the same line and `#[should_panic(expected = "...")]`. The two in `open_decode.rs` have no `expected` text: each is a single assert, and `itimerval_is_the_aarch32_record_only` pins the values.
 - CLASS is FAULT, GAP, GLUE or LATENT, defined in `tests/formal/src/lib.rs`. Only FAULT is a bug an app can reach. A place where shipped code differs from Linux on purpose has no mark: its proof states what the code does and passes (`KNOWN-FAILURES.md`, "Differences from Linux kept on purpose").
-- Where a failure would hide a later change, a second test that passes pins today's answer exactly (for example `public_app_system_commands_may_alone_permits_are_exactly_these`).
+- Where a failure would hide a later change, a second test that passes pins today's answer exactly (for example `itimerval_is_the_aarch32_record_only`). The ones that pinned what `may` alone permitted are gone with their rows: `moved_conditions_answer_as_the_arms_did` now holds `may` to the answers the Sentinel's check and the arms gave.
 - When a fix lands, remove the mark and the `should_panic`. `run.sh` reports a marked harness that passes.
 
 The list, with a counterexample and a line of shipped code for each, is [tests/formal/KNOWN-FAILURES.md](../tests/formal/KNOWN-FAILURES.md).
