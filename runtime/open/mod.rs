@@ -93,6 +93,13 @@ pub mod small;
 pub mod scanout;
 pub mod sender;
 pub mod services;
+// The service table's slots are this process's (services.rs `slot`).
+#[cfg(target_os = "none")]
+const _: () = assert!(
+    services::Service::Runtime.slot() == sys::SLOT_RUNTIME
+        && services::Service::Display.slot() == sys::SLOT_DISPLAY
+        && services::Service::Gpu.slot() == sys::SLOT_GPU
+);
 pub mod sockets;
 pub mod sort;
 pub mod touch;
