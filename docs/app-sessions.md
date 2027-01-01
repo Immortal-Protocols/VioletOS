@@ -267,17 +267,22 @@ while it is behind.
 
 ### Aside: ask Violet mid-session
 
-Holding the talk-to-Violet key (the Agent's hold gesture, or the power key's long press where
-it asks Violet) during a session puts the session on hold, like call waiting:
+The power key's long press (where it asks Violet; the runtime writes `agent.cmd …:aside`) or
+holding the orb on the Agent's screen for half a second, during a session, puts the session on
+hold, like call waiting. (`talk`, from Home's microphone or the top edge's call, only brings the
+session's screen back: the Agent's for an agent-surface session, else the app.) The aside ends
+when Violet's reply has been heard, on "Back to TITLE", or after 20 s with nothing from her:
 
 - phone → Mac `{"t":"live_aside","id","on":true}`; the app gets `{"t":"aside","on":true}`
   (SDK `Event::Aside`). The coach's speech stops (what was heard is kept), the session's
   microphone path goes to Violet, the session's nudges wait, and the screen shows Violet's black
   orb inside the purple frame with "Violet" over it.
 - Violet hears and answers as in her own push-to-talk call (her voice, her chat).
-- When Violet's reply has been heard (or the user taps "Back to TITLE"), the phone sends
-  `live_aside {on:false}`; the app gets `aside {on:false}`; the coach gets the context note
-  "The user talked to Violet for N s." and the session goes on. A mute set before stays.
+- At its end the phone sends `live_aside {on:false}`; the app gets `aside {on:false}`; the Mac
+  gives the coach the context note "The user talked to Violet for N s." (the phone keeps the same
+  note only for a rejoin) and the session goes on. A mute set before stays. During the aside the
+  Mac reports the session as `muted`; the phone shows neither that nor passes it on. The call's
+  microphone keeps streaming (no `mic` records for an aside).
 - Mac: `app_session_aside {on}` to the voice server: while on, the app session's listening and
   speaking are held (its turn cut as for a barge, nudges held) and Violet's conductor takes the
   listener for one push-to-talk exchange; off gives the listener back to the session.

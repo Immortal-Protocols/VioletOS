@@ -108,7 +108,7 @@ fn during_an_app_session_the_power_key_mutes_and_sleeps_but_never_ends() {
     assert_eq!(lock::action(Press::Double, violet), KeyAction::EndAndSleep);
 }
 
-/// Holding the key during a session asks Violet aside (docs/app-sessions.md §5): it reaches the Agent as `talk`, never
+/// Holding the key during a session asks Violet aside (docs/app-sessions.md §5): it reaches the Agent as `aside` (the header keeps its `talk` bookkeeping), never
 /// swallowed as a summons of a call that is on already, never an end; where the hold does not call Violet it is as it was.
 #[test]
 fn holding_the_power_key_in_a_session_reaches_the_agent_as_talk() {
@@ -122,7 +122,7 @@ fn holding_the_power_key_in_a_session_reaches_the_agent_as_talk() {
     // A short press still mutes, a double press still blanks the screen and keeps the call.
     assert_eq!(lock::action(Press::Short, session()), KeyAction::Mute);
     assert_eq!(lock::action(Press::Double, session()), KeyAction::Sleep);
-    // What power.rs then writes (trusted_ui.rs `session_talk`): `agent.cmd TOKEN:talk`, the header's command with the talk
+    // What power.rs then writes (trusted_ui.rs `session_talk`): `agent.cmd TOKEN:aside`, the header's command with the talk
     // verb and the microphone as it was; the Agent's report, acknowledging the token, settles it. A mute set before stays.
     use super::voice_header::voice_header::VoiceUi;
     let mut v = VoiceUi::default();

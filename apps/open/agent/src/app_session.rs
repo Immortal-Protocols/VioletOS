@@ -32,6 +32,134 @@ const TICK: Duration = Duration::from_millis(500);
 const CALL_EVERY: Duration = Duration::from_secs(1);
 /// The tool that hands over to another persona: the new persona answers it, not the app.
 const HANDOFF: &str = "handoff_agent";
+/// A `show` frame, at most (docs/app-sessions.md section 5).
+pub const MAX_SHOW: usize = 4 << 10;
+/// What `show` keeps: text cut to 80 characters, key labels to 16, two keys, three cards.
+pub const SHOW_TEXT: usize = 80;
+pub const SHOW_KEY: usize = 16;
+pub const SHOW_KEYS: usize = 2;
+pub const SHOW_CARDS: usize = 3;
+
+/// Where a session is shown: the app's own screen, or this Agent's (purple) screen.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Surface {
+    #[default]
+    App,
+    Agent,
+}
+
+/// What the app put on the Agent's screen (`show`), with the limits applied.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Show {
+    pub title: String,
+    pub line: String,
+    pub timer: Option<Timer>,
+    /// (id, label)
+    pub keys: Vec<(String, String)>,
+    /// (title, line), newest first
+    pub cards: Vec<(String, String)>,
+}
+
+/// A countdown to `end_ms` (UTC ms), or standing with `paused_ms` left.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Timer {
+    pub label: String,
+    pub end_ms: i64,
+    pub paused_ms: Option<u64>,
+}
+
+impl Timer {
+    /// What is left at `now_ms` (the phone's UTC clock): at zero it stays at zero.
+    pub fn left_ms(&self, now_ms: i64) -> u64 {
+        match self.paused_ms {
+            Some(p) => p,
+            None => self.end_ms.saturating_sub(now_ms).max(0) as u64,
+        }
+    }
+}
+
+/// `text` cut to `n` characters.
+fn clip(text: &str, n: usize) -> String {
+    text.chars().take(n).collect()
+}
+
+fn ok_key_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+impl Show {
+    /// A `show` frame as the Agent keeps it; Err for fields of the wrong kind.
+    pub fn parse(v: &Value) -> Result<Show, &'static str> {
+        let text = |x: &Value, k: &str, n: usize| -> Result<String, &'static str> {
+            match &x[k] {
+                Value::Null => Ok(String::new()),
+                Value::String(t) => Ok(clip(t, n)),
+                _ => Err("A show's text must be text."),
+            }
+        };
+        let list = |k: &str| -> Result<Vec<Value>, &'static str> {
+            match &v[k] {
+                Value::Null => Ok(Vec::new()),
+                Value::Array(a) => Ok(a.clone()),
+                _ => Err("A show's keys and cards must be lists."),
+            }
+        };
+        let timer = match &v["timer"] {
+            Value::Null => None,
+            t @ Value::Object(_) => {
+                let Some(end_ms) = t["end_ms"].as_i64().or_else(|| t["end_ms"].as_f64().map(|f| f as i64)) else {
+                    return Err("A show's timer needs end_ms.");
+                };
+                Some(Timer { label: text(t, "label", SHOW_TEXT)?, end_ms, paused_ms: t["paused_ms"].as_u64() })
+            }
+            _ => return Err("A show's timer must be an object."),
+        };
+        let mut keys = Vec::new();
+        for k in list("keys")? {
+            let id = k["id"].as_str().unwrap_or("");
+            if ok_key_id(id) && keys.len() < SHOW_KEYS {
+                keys.push((id.to_string(), text(&k, "label", SHOW_KEY)?));
+            }
+        }
+        let mut cards = Vec::new();
+        for c in list("cards")?.iter().take(SHOW_CARDS) {
+            cards.push((text(c, "title", SHOW_TEXT)?, text(c, "line", SHOW_TEXT)?));
+        }
+        Ok(Show { title: text(v, "title", SHOW_TEXT)?, line: text(v, "line", SHOW_TEXT)?, timer, keys, cards })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self == &Show::default()
+    }
+}
+
+/// The session as the Agent's screen shows it (`Hub::view`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    pub app: String,
+    pub surface: Surface,
+    /// The coach's phase as the Mac said it (`listening`, `user`, `thinking`, `speaking`), or
+    /// the phone's (`connecting`, `muted`, `lost`).
+    pub phase: String,
+    pub muted: bool,
+    pub lost: bool,
+    pub aside: bool,
+    /// The user's last words (partial or final) and the coach's, as heard.
+    pub user: String,
+    pub user_final: bool,
+    pub coach: String,
+    pub show: Option<Show>,
+}
+
+/// How the session before ended, for where the Agent goes after it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ended {
+    pub app: String,
+    pub surface: Surface,
+    pub reason: String,
+    /// The app's connection closed, or the app stopped answering: it may not be there.
+    pub gone: bool,
+}
 
 /// A system command (violet::sys; a fake in the tests).
 pub type Sys = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -49,6 +177,10 @@ pub enum Control {
     Interrupt,
     /// The session is over: Violet's own state again.
     End,
+    /// The session's aside is over without the Agent asking (the link went): Violet's turn ends.
+    AsideOff,
+    /// Something on the Agent's screen for the session changed (`show`).
+    Screen,
 }
 
 /// The sessions' shared state. Clones share it.
@@ -70,6 +202,7 @@ struct State {
     to_mac: Vec<Value>,
     controls: Vec<Control>,
     wake: Option<Box<dyn Fn() + Send>>,
+    ended: Option<Ended>,
 }
 
 /// The session now.
@@ -97,6 +230,23 @@ struct Live {
     /// Tool calls the app has yet to answer, and when each went to it.
     tools: Vec<(String, Instant)>,
     missed: u32,
+    surface: Surface,
+    show: Option<Show>,
+    /// Talking to Violet (call waiting), since.
+    aside: Option<Instant>,
+    phase: String,
+    user: (String, bool),
+    coach: String,
+}
+
+impl Live {
+    fn new(conn: u64, out: Sender<Value>, app: &str, id: u32, session: Value, surface: Surface) -> Live {
+        Live {
+            conn, out, app: app.to_string(), id, session, instructions: None, notes: Vec::new(), said: Vec::new(),
+            lost: false, muted: false, call: None, held: Vec::new(), heard: Instant::now(), tools: Vec::new(), missed: 0,
+            surface, show: None, aside: None, phase: "connecting".into(), user: (String::new(), true), coach: String::new(),
+        }
+    }
 }
 
 impl Default for Hub {
@@ -136,6 +286,81 @@ impl Hub {
 
     pub fn muted(&self) -> bool {
         self.lock().live.as_ref().is_some_and(|l| l.muted)
+    }
+
+    /// Where the session now is shown.
+    pub fn surface(&self) -> Option<Surface> {
+        self.lock().live.as_ref().map(|l| l.surface)
+    }
+
+    /// The session as the Agent's screen shows it.
+    pub fn view(&self) -> Option<View> {
+        let s = self.lock();
+        let l = s.live.as_ref()?;
+        Some(View {
+            app: l.app.clone(), surface: l.surface, phase: l.phase.clone(), muted: l.muted, lost: l.lost, aside: l.aside.is_some(),
+            user: l.user.0.clone(), user_final: l.user.1, coach: l.coach.clone(), show: l.show.clone(),
+        })
+    }
+
+    /// A system command, through the same runtime the checks use (a fake in the tests).
+    pub fn sys(&self, line: &str) -> String {
+        (self.sys)(line)
+    }
+
+    /// How the last session ended (once).
+    pub fn take_ended(&self) -> Option<Ended> {
+        self.lock().ended.take()
+    }
+
+    /// A key of the app's `show` was tapped: the app hears `key` (also while it is behind).
+    pub fn key(&self, id: &str) -> bool {
+        let s = self.lock();
+        let Some(l) = s.live.as_ref() else { return false };
+        if !l.show.as_ref().is_some_and(|v| v.keys.iter().any(|(k, _)| k == id)) {
+            return false;
+        }
+        l.out.send(json!({"t": "key", "id": id})).is_ok()
+    }
+
+    /// Start (`on`) or end the aside: the session waits while the user talks to Violet. The Mac
+    /// hears `live_aside` (it gives the listener to Violet and back; the microphone keeps
+    /// streaming throughout), the app `aside`; at its end the coach gets a note of how long it
+    /// was. False when nothing changed (no session, the link lost, already so).
+    pub fn set_aside(&self, on: bool) -> bool {
+        let mut s = self.lock();
+        let Some(l) = s.live.as_mut() else { return false };
+        if on == l.aside.is_some() || (on && l.lost) {
+            return false;
+        }
+        let since = if on {
+            l.aside = Some(Instant::now());
+            None
+        } else {
+            l.aside.take()
+        };
+        let _ = l.out.send(json!({"t": "aside", "on": on}));
+        if !on {
+            // (the Mac said `muted` for the session meanwhile: the phone's own mute stands)
+            l.phase = if l.muted { "muted" } else { "listening" }.into();
+            let _ = l.out.send(json!({"t": "state", "phase": l.phase, "barge_in": false}));
+        }
+        let (id, lost) = (l.id, l.lost);
+        let note = since.map(|t| format!("The user talked to Violet for {} s.", t.elapsed().as_secs().max(1)));
+        if let Some(n) = &note {
+            l.notes.push(n.clone());
+            keep_newest(&mut l.notes);
+        }
+        // (the Mac gives the coach this note itself when the aside ends; it is kept here only for a rejoin)
+        if !lost {
+            s.to_mac.push(json!({"t": "live_aside", "id": id, "on": on}));
+        }
+        s.poke();
+        true
+    }
+
+    pub fn aside(&self) -> bool {
+        self.lock().live.as_ref().is_some_and(|l| l.aside.is_some())
     }
 
     pub fn set_paired(&self, paired: bool) {
@@ -182,7 +407,17 @@ impl Hub {
             l.lost = true;
             l.tools.clear();
             l.missed = 0;
+            l.phase = "lost".into();
+            // (an aside ends with the link: the Mac that held the session has let it go)
+            let aside = l.aside.take().is_some();
+            if aside {
+                let _ = l.out.send(json!({"t": "aside", "on": false}));
+            }
             let _ = l.out.send(json!({"t": "state", "phase": "lost", "barge_in": false}));
+            if aside {
+                s.controls.push(Control::AsideOff);
+                s.poke();
+            }
         }
     }
 
@@ -212,6 +447,9 @@ impl Hub {
         let Some(l) = s.live.as_mut() else { return };
         l.muted = on;
         l.call = None;
+        if l.aside.is_none() {
+            l.phase = if on { "muted" } else { "listening" }.into();
+        }
         let _ = l.out.send(json!({"t": "state", "phase": if on { "muted" } else { "listening" }, "barge_in": false}));
         let (id, lost) = (l.id, l.lost);
         if !lost {
@@ -251,10 +489,20 @@ impl Hub {
         }
         let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
         let out = match v["t"].as_str().unwrap_or("") {
-            "live_ready" => json!({"t": "ready", "backend": text("backend"), "voice": text("voice")}),
-            "live_state" => json!({"t": "state", "phase": text("phase"), "barge_in": v["barge_in"] == true}),
+            "live_ready" => {
+                l.phase = if l.muted { "muted" } else { "listening" }.into();
+                json!({"t": "ready", "backend": text("backend"), "voice": text("voice")})
+            }
+            // (during an aside the Mac says `muted` for the session: not the user's mute, so it
+            // is neither shown nor passed on; the aside's end says the phase again)
+            "live_state" if l.aside.is_some() && text("phase") == "muted" => return true,
+            "live_state" => {
+                l.phase = text("phase");
+                json!({"t": "state", "phase": text("phase"), "barge_in": v["barge_in"] == true})
+            }
             "live_user" => {
                 let fin = v["final"] != false;
+                l.user = (text("text"), fin);
                 if fin && !text("text").trim().is_empty() {
                     l.said.push(json!({"who": "user", "text": text("text")}));
                     keep_newest(&mut l.said);
@@ -263,6 +511,9 @@ impl Hub {
             }
             "live_coach" => {
                 let fin = v["final"] != false;
+                if !text("text").trim().is_empty() {
+                    l.coach = text("text");
+                }
                 if fin && !text("text").trim().is_empty() {
                     l.said.push(json!({"who": "coach", "text": text("text")}));
                     keep_newest(&mut l.said);
@@ -324,7 +575,12 @@ impl Hub {
     }
 
     /// A new session on connection `out`: the one before it ends (`replaced`).
-    fn begin(&self, app: &str, session: Value, out: Sender<Value>) -> u64 {
+    fn begin(&self, app: &str, mut session: Value, out: Sender<Value>) -> u64 {
+        // (where it is shown is the phone's alone: the Mac is not told)
+        let surface = match session.as_object_mut().and_then(|o| o.remove("surface")) {
+            Some(v) if v == "agent" => Surface::Agent,
+            _ => Surface::App,
+        };
         let mut s = self.lock();
         if s.live.is_some() {
             s.end_with(None, "replaced", true);
@@ -338,10 +594,8 @@ impl Hub {
         let (conn, id) = (s.next_conn, s.next_id);
         s.to_mac.push(json!({"t": "live_start", "id": id, "app": app, "session": session}));
         s.controls.push(Control::Begin(app.to_string()));
-        s.live = Some(Live {
-            conn, out, app: app.to_string(), id, session, instructions: None, notes: Vec::new(), said: Vec::new(),
-            lost: false, muted: false, call: None, held: Vec::new(), heard: Instant::now(), tools: Vec::new(), missed: 0,
-        });
+        s.ended = None;
+        s.live = Some(Live::new(conn, out, app, id, session, surface));
         s.poke();
         conn
     }
@@ -353,9 +607,24 @@ impl Hub {
         (self.begin(app, tests::start("Go")["session"].clone(), out), rx)
     }
 
+    /// The same, shown on the Agent's own (purple) screen.
+    #[cfg(test)]
+    pub(crate) fn test_open_agent(&self, app: &str) -> (u64, mpsc::Receiver<Value>) {
+        let (out, rx) = mpsc::channel();
+        let mut session = tests::start("Go")["session"].clone();
+        session["surface"] = json!("agent");
+        (self.begin(app, session, out), rx)
+    }
+
     #[cfg(test)]
     pub(crate) fn test_from_app(&self, conn: u64, v: Value) {
         self.from_app(conn, v.to_string().as_bytes());
+    }
+
+    /// For the Agent's tests: the app's connection closed.
+    #[cfg(test)]
+    pub(crate) fn test_close(&self, conn: u64) {
+        self.closed(conn);
     }
 
     /// For the Agent's tests: the runtime says a phone call is on (or over).
@@ -369,6 +638,9 @@ impl Hub {
         let mut s = self.lock();
         if s.live.as_ref().is_some_and(|l| l.conn == conn) {
             s.end_with(None, "end", true);
+            if let Some(e) = s.ended.as_mut() {
+                e.gone = true;
+            }
             s.poke();
         }
     }
@@ -382,6 +654,23 @@ impl Hub {
             let _ = l.out.send(json!({"t": "error", "code": "invalid", "message": message}));
         };
         let Ok(v) = serde_json::from_slice::<Value>(body) else { return bad(l, "A frame is not JSON.") };
+        if v["t"] == "show" {
+            // (the Agent's own screen: an app-surface session's `show` is ignored)
+            if l.surface != Surface::Agent {
+                return;
+            }
+            if body.len() > MAX_SHOW {
+                let _ = l.out.send(json!({"t": "error", "code": "too_large", "message": "A show is larger than 4 KiB."}));
+                return;
+            }
+            match Show::parse(&v) {
+                Ok(show) => l.show = Some(show).filter(|v| !v.is_empty()),
+                Err(why) => return bad(l, why),
+            }
+            s.controls.push(Control::Screen);
+            s.poke();
+            return;
+        }
         let (id, lost) = (l.id, l.lost);
         let up = |s: &mut State, m: Value| {
             if !lost {
@@ -517,9 +806,13 @@ impl State {
     /// once that is written; the Mac is told when `tell` and it knows the session.
     fn end_with(&mut self, error: Option<(&str, &str)>, reason: &str, tell: bool) {
         let Some(l) = self.live.take() else { return };
+        if l.aside.is_some() {
+            let _ = l.out.send(json!({"t": "aside", "on": false}));
+        }
         if let Some((code, message)) = error {
             let _ = l.out.send(json!({"t": "error", "code": code, "message": message}));
         }
+        self.ended = Some(Ended { app: l.app.clone(), surface: l.surface, reason: reason.to_string(), gone: reason == "frozen" });
         let _ = l.out.send(json!({"t": "ended", "reason": reason}));
         if tell && !l.lost {
             self.to_mac.push(json!({"t": "live_end", "id": l.id}));
@@ -680,7 +973,7 @@ impl Assembly {
     pub fn first(v: &Value, bytes: usize) -> Result<Assembly, (&'static str, &'static str)> {
         let Some(s) = v["session"].as_object() else { return Err(("invalid", "The session must be an object.")) };
         let mut a = Assembly { bytes, ..Assembly::default() };
-        for k in ["kickoff", "persona", "voice", "turn", "resume"] {
+        for k in ["kickoff", "persona", "voice", "turn", "resume", "surface"] {
             if let Some(x) = s.get(k) {
                 a.head.insert(k.into(), x.clone());
             }
@@ -730,6 +1023,12 @@ impl Assembly {
             "system": self.system, "context": context, "history": history, "tools": tools,
             "kickoff": kickoff, "persona": text("persona").unwrap_or(""), "resume": self.head.get("resume") == Some(&json!(true)),
         });
+        match self.head.get("surface") {
+            None | Some(Value::Null) => {}
+            Some(v) if v == "app" => {}
+            Some(v) if v == "agent" => out["surface"] = json!("agent"),
+            _ => return Err(("invalid", "The surface must be app or agent.")),
+        }
         match self.head.get("voice") {
             None | Some(Value::Null) => {}
             Some(Value::String(v)) if v.len() <= 64 => out["voice"] = json!(v),
@@ -917,6 +1216,22 @@ pub(crate) mod tests {
         Hub::with_sys(Arc::new(move |line: &str| {
             answers.lock().unwrap().iter().find(|(k, _)| k == line).map_or(String::new(), |(_, v)| v.clone())
         }))
+    }
+
+    /// A hub as `hub`, and every command it gave the runtime.
+    pub(crate) fn hub_log(answers: &[(&str, &str)]) -> (Hub, Arc<Mutex<Vec<String>>>) {
+        let answers: Vec<(String, String)> = answers.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        let h = Hub::with_sys(Arc::new(move |line: &str| {
+            seen.lock().unwrap().push(line.to_string());
+            answers.iter().find(|(k, _)| k == line).map_or(String::new(), |(_, v)| v.clone())
+        }));
+        (h, log)
+    }
+
+    pub(crate) fn current_id(h: &Hub) -> u32 {
+        h.lock().live.as_ref().unwrap().id
     }
 
     pub(crate) fn online(h: &Hub) {
@@ -1163,8 +1478,9 @@ pub(crate) mod tests {
     fn the_resumed_history_keeps_to_the_limit() {
         let (out, _rx) = mpsc::channel();
         let said: Vec<Value> = (0..400).map(|i| json!({"who": "user", "text": format!("{i} {}", "w".repeat(1000))})).collect();
-        let l = Live { conn: 1, out, app: "t".into(), id: 1, session: start("Go")["session"].clone(), instructions: None, notes: vec![],
-            said, lost: true, muted: false, call: None, held: vec![], heard: Instant::now(), tools: vec![], missed: 0 };
+        let mut l = Live::new(1, out, "t", 1, start("Go")["session"].clone(), Surface::App);
+        l.said = said;
+        l.lost = true;
         let s = resumed(&l);
         assert!(s.to_string().len() <= MAX_SESSION);
         let h = s["history"].as_array().unwrap();
@@ -1285,5 +1601,114 @@ pub(crate) mod tests {
         assert_eq!(rx.try_iter().map(|v| v["t"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["error", "ended"]);
         assert_eq!(h.take(), (vec![], vec![Control::End]));
         assert!(h.app().is_none());
+    }
+
+    #[test]
+    fn the_surface_is_read_checked_and_kept_from_the_mac() {
+        let mut first = start("Go");
+        first["session"]["surface"] = json!("agent");
+        let v = Assembly::first(&first, 10).and_then(Assembly::finish).unwrap();
+        assert_eq!(v["surface"], "agent");
+        first["session"]["surface"] = json!("app");
+        assert!(Assembly::first(&first, 10).and_then(Assembly::finish).unwrap().get("surface").is_none());
+        first["session"]["surface"] = json!("phone");
+        assert_eq!(Assembly::first(&first, 10).and_then(Assembly::finish).err().map(|e| e.0), Some("invalid"));
+
+        let h = hub(&[]);
+        online(&h);
+        let (out, _rx) = mpsc::channel();
+        h.begin("trainer", v, out);
+        let (m, _) = h.take();
+        assert!(m[0]["session"].get("surface").is_none(), "the Mac is not told where it is shown");
+        assert_eq!(h.surface(), Some(Surface::Agent));
+        h.end_by_user();
+        assert_eq!(h.take_ended().map(|e| (e.surface, e.reason, e.gone)), Some((Surface::Agent, "user".into(), false)));
+        let _ = h.test_open("trainer");
+        assert_eq!(h.surface(), Some(Surface::App), "by default the app shows its own");
+    }
+
+    #[test]
+    fn a_show_is_kept_within_its_limits_and_its_keys_come_back_to_the_app() {
+        let h = hub(&[]);
+        online(&h);
+        let (conn, rx) = h.test_open_agent("trainer");
+        h.take();
+        h.test_from_app(conn, json!({"t": "show", "title": "t".repeat(200), "line": "Set 3",
+            "timer": {"label": "Rest", "end_ms": 1_800_000_000_000i64, "paused_ms": 42_000},
+            "keys": [{"id": "bad id", "label": "No"}, {"id": "done", "label": "A label far longer than sixteen"}, {"id": "skip", "label": "Skip"}, {"id": "more", "label": "More"}],
+            "cards": (0..5).map(|i| json!({"title": format!("Set {i}"), "line": "Logged"})).collect::<Vec<_>>()}));
+        let (_, c) = h.take();
+        assert_eq!(c, [Control::Screen]);
+        let show = h.view().unwrap().show.unwrap();
+        assert_eq!(show.title.chars().count(), SHOW_TEXT);
+        assert_eq!(show.keys, [("done".to_string(), "A label far long".to_string()), ("skip".into(), "Skip".into())]);
+        assert_eq!(show.cards.len(), SHOW_CARDS);
+        assert_eq!(show.timer.as_ref().unwrap().left_ms(0), 42_000, "a paused timer stands");
+        assert_eq!(Timer { label: String::new(), end_ms: 1000, paused_ms: None }.left_ms(5000), 0, "at zero it stays at zero");
+
+        assert!(h.key("done"));
+        assert!(!h.key("more"), "a key that is not shown");
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [json!({"t": "key", "id": "done"})]);
+
+        // over 4 KiB: refused, the last one stays; bad fields: invalid; an empty one clears it
+        h.test_from_app(conn, json!({"t": "show", "line": "x".repeat(MAX_SHOW)}));
+        h.test_from_app(conn, json!({"t": "show", "keys": "done"}));
+        let codes: Vec<Value> = rx.try_iter().map(|v| v["code"].clone()).collect();
+        assert_eq!(codes, [json!("too_large"), json!("invalid")]);
+        assert!(h.view().unwrap().show.is_some());
+        h.test_from_app(conn, json!({"t": "show"}));
+        assert!(h.view().unwrap().show.is_none());
+
+        // an app-surface session's show is ignored, without an error
+        let (conn, rx) = h.test_open("notes");
+        h.take();
+        h.test_from_app(conn, json!({"t": "show", "title": "Mine", "keys": [{"id": "k", "label": "K"}]}));
+        assert!(h.view().unwrap().show.is_none() && !h.key("k"));
+        assert!(rx.try_iter().all(|v| v["t"] != "error"));
+    }
+
+    #[test]
+    fn an_aside_holds_the_session_and_ends_with_a_note_or_with_the_link() {
+        let h = hub(&[]);
+        online(&h);
+        let (conn, rx) = h.test_open("trainer");
+        let id = current_id(&h);
+        h.take();
+        h.test_from_app(conn, json!({"t": "mute", "on": true}));
+        h.take();
+        rx.try_iter().count();
+        assert!(h.set_aside(true));
+        assert!(!h.set_aside(true), "one at a time");
+        assert_eq!(h.take().0, [json!({"t": "live_aside", "id": id, "on": true})]);
+        // (the Mac says `muted` for the session meanwhile: not passed on, not the phone's mute)
+        h.test_from_app(conn, json!({"t": "mute", "on": false}));
+        h.take();
+        assert!(h.from_mac(&json!({"t": "live_state", "id": id, "phase": "muted"})));
+        let v = h.view().unwrap();
+        assert!(v.aside && !v.muted && v.phase != "muted");
+        assert!(h.set_aside(false));
+        let (m, _) = h.take();
+        assert_eq!(m, [json!({"t": "live_aside", "id": id, "on": false})], "the Mac writes the coach's note itself");
+        assert!(h.view().is_some());
+        let heard: Vec<Value> = rx.try_iter().collect();
+        assert_eq!(heard[0], json!({"t": "aside", "on": true}));
+        assert!(heard.contains(&json!({"t": "aside", "on": false})));
+        assert_eq!(heard.last().unwrap(), &json!({"t": "state", "phase": "listening", "barge_in": false}));
+
+        // the link goes during an aside: it ends here, and none starts while it is lost
+        assert!(h.set_aside(true));
+        h.take();
+        h.lost();
+        assert_eq!(h.take(), (vec![], vec![Control::AsideOff]));
+        assert!(!h.aside() && !h.set_aside(true));
+        assert!(rx.try_iter().any(|v| v == json!({"t": "aside", "on": false})));
+        // and an end during one tells the app first
+        h.hello(true);
+        h.take();
+        assert!(h.set_aside(true));
+        h.end_by_user();
+        let heard: Vec<Value> = rx.try_iter().collect();
+        let n = heard.len();
+        assert_eq!(&heard[n - 2..], [json!({"t": "aside", "on": false}), json!({"t": "ended", "reason": "user"})]);
     }
 }
