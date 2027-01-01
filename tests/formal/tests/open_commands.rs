@@ -29,7 +29,7 @@ const LISTED: &[&str] = &[
     "api", "consent", "device", "get", "get-prefix", "haptic", "log", "memory", "multitouch", "notify", "python-fault", "running", "status",
     "time", "wakelock", "app-api",
     // RULES
-    "power", "installed", "meter", "loop", "audio", "storage", "store-status", "store-target", "store-fit", "store-artifacts",
+    "power", "installed", "meter", "loop", "audio", "audio-route", "storage", "store-status", "store-target", "store-fit", "store-artifacts",
     "store-verdicts", "screen-access", "diary", "vpn", "frames", "wakelocks", "voice", "bluetooth", "relay", "cellular", "wifi",
     "auto-internet", "consents", "consent-set", "shield", "shield-agent", "shield-local", "shield-mode", "shield-release", "update",
     "overlay", "install", "uninstall", "bundle-digest", "support-package", "ui-tree", "twin-state", "twin-apps", "twin-prefs",

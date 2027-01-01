@@ -453,6 +453,21 @@ impl Vault for Block {
         }
         self.info(State::Open, 0)
     }
+    // Moves the secret in effect to a new stretch of it. Like `set`, it is
+    // refused without the secret in effect.
+    fn upgrade(&mut self, current: &[u8; 32], new: &NewSecret) -> Info {
+        self.sets += 1;
+        if self.secret.as_ref() != Some(current) {
+            self.bad_set = true;
+            return self.info(State::Wrong, 0);
+        }
+        if self.damaged || self.set_fails {
+            return self.info(State::Closed, 0);
+        }
+        self.secret = Some(new.secret);
+        self.salt = new.salt;
+        self.info(State::Open, 0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
