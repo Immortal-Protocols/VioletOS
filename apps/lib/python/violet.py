@@ -84,7 +84,7 @@ class _Face:
 
 
 _faces = None
-_atlas = b""   # the drawn letters, or where the phone draws them itself a font for each weight
+_atlas = b""   # the drawn letters, or where the phone draws them itself a font of each, by weight
 _emoji = None
 
 
@@ -169,8 +169,14 @@ def _load_faces():
         entries.append(face)
     _atlas = memoryview(data)[at:]
     if data[:4] == b"VFNP":
-        n = 4 + struct.unpack_from("<I", _atlas)[0]
-        _atlas = _atlas[4:n], _atlas[n + 4:]
+        _atlas = {}, {}
+        for fonts in _atlas:
+            (count,) = struct.unpack_from("<H", data, at)
+            at += 2
+            for _ in range(count):
+                letter, n = struct.unpack_from("<IH", data, at)
+                fonts[chr(letter)] = data[at + 6:at + 6 + n]
+                at += 6 + n
     _faces = entries
     return _faces
 
@@ -180,7 +186,7 @@ def _coverage(face, ch, off, n):
     if type(_atlas) is not tuple:
         return _atlas[off:off + n]
     from _violet_font import draw
-    return draw(face.bold, _atlas[face.bold], face.size, ord(ch), n) or bytes(n)
+    return draw(_atlas[face.bold][ch], face.size, ord(ch), n) or bytes(n)
 
 
 def _face(size, bold):

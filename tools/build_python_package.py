@@ -95,26 +95,37 @@ def font():
     return FONT.read_bytes()
 
 
-def small_font(ttf, letters):
-    """A font of only these letters, and only what fontdue reads of it, which parses all of a font at once."""
+def letter_font(ttf, letter):
+    """A font of this one letter, and only what fontdue reads of it: fontdue loads all of a font at once,
+    and on the phone the memory for a whole alphabet costs more time than a page of text."""
     import font_trim
-    ttf = font_trim.trim(ttf, [(c, c) for c in letters])
     tables = font_trim._tables(ttf)
-    glyphs = font_trim._cmap(ttf, tables)
-    keep = {tag: ttf[at:at + size] for tag, (at, size) in tables.items()
-            if tag in ("glyf", "head", "hhea", "hmtx", "loca", "maxp")}
-    groups = b"".join(struct.pack(">3I", c, c, glyphs[c]) for c in sorted(letters) if glyphs.get(c))
-    keep["cmap"] = struct.pack(">HHHHIHHIII", 0, 1, 3, 10, 12, 12, 0, 16 + len(groups), 0, len(groups) // 12) + groups
+    table = lambda tag: ttf[tables[tag][0]:sum(tables[tag])]
+    head, count = table("head"), struct.unpack_from(">H", table("maxp"), 4)[0]
+    long = struct.unpack_from(">h", head, 50)[0]
+    loca = [v if long else 2 * v for v in struct.unpack_from(f">{count + 1}{'I' if long else 'H'}", table("loca"))]
+    glyph = font_trim._cmap(ttf, tables)[letter]
+    outline = table("glyf")[loca[glyph]:loca[glyph + 1]]
+    if outline and struct.unpack_from(">h", outline)[0] < 0:
+        raise SystemExit(f"Letter {letter:#x} is made of other glyphs")
+    wide = struct.unpack_from(">H", table("hhea"), 34)[0]
+    advance = table("hmtx")[4 * min(glyph, wide - 1):][:2]
+    outline += bytes(-len(outline) % 4)
+    keep = {"cmap": struct.pack(">HHHHIHHIIIIII", 0, 1, 3, 10, 12, 12, 0, 28, 0, 1, letter, letter, 1),
+            "glyf": outline, "head": head[:50] + struct.pack(">h", 1) + head[52:],
+            "hhea": table("hhea")[:34] + struct.pack(">H", 2), "hmtx": bytes(4) + advance + bytes(2),
+            "loca": struct.pack(">3I", 0, 0, len(outline)), "maxp": struct.pack(">IH", 0x00005000, 2)}
     out, body, at = struct.pack(">IHHHH", 0x00010000, len(keep), 0, 0, 0), b"", 12 + 16 * len(keep)
-    for tag, data in sorted(keep.items()):
+    for tag, data in keep.items():
         out += struct.pack(">4sIII", tag.encode(), 0, at + len(body), len(data))
         body += data + bytes(-len(data) % 4)
     return out + body
 
 
 def phone_font(atlas):
-    """The atlas with two small fonts in place of its drawn letters, which the phone's Python draws from
-    them (apps/lib/violet/src/python_font.rs): "VFNP", the atlas's table, then each font after its length."""
+    """The atlas with a font of each letter in place of the drawn letters, which the phone's Python draws from
+    them (apps/lib/violet/src/python_font.rs): "VFNP", the atlas's table, then regular and bold: a count, and
+    each letter, the length of its font and the font."""
     if atlas[:4] != b"VFNT":
         raise SystemExit("Not a font atlas")
     out, at, letters = bytearray(b"VFNP" + atlas[4:6]), 6, set()
@@ -127,8 +138,11 @@ def phone_font(atlas):
             out += atlas[at:at + 16] + bytes(4)   # the place of its pixels in the atlas
             at += 20
     for name in ("Go-Regular.ttf", "Go-Bold.ttf"):
-        ttf = small_font((ROOT / "apps/lib/violet/fonts" / name).read_bytes(), letters)
-        out += struct.pack("<I", len(ttf)) + ttf
+        ttf = (ROOT / "apps/lib/violet/fonts" / name).read_bytes()
+        out += struct.pack("<H", len(letters))
+        for letter in sorted(letters):
+            one = letter_font(ttf, letter)
+            out += struct.pack("<IH", letter, len(one)) + one
     return bytes(out)
 
 

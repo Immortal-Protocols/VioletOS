@@ -130,12 +130,12 @@ with tempfile.TemporaryDirectory() as directory:
     def test_letters_the_phone_draws_itself_are_the_drawn_ones(self):
         old = violet._faces, violet._atlas
         drawn = []
-        def draw(bold, font, size, letter, n):
-            drawn.append((bold, font, size, chr(letter), n))
+        def draw(font, size, letter, n):
+            drawn.append((font, size, chr(letter), n))
             return bytes([255] * n)
         try:
             pixels = []
-            for atlas in (bytes([255] * 4), (b"regular", b"bold")):
+            for atlas in (bytes([255] * 4), ({}, {"A": b"bold A", "?": b"bold ?"})):
                 face = violet._Face(48, True, 44, -4)
                 face.glyphs["A"] = face.glyphs["?"] = (20, 0, 0, 2, 2, 0)
                 violet._faces, violet._atlas = [face], atlas
@@ -145,7 +145,7 @@ with tempfile.TemporaryDirectory() as directory:
                     s.text(10, 80, "AA\u4e00", size=48, bold=True)
                 pixels.append(bytes(s.fb))
             self.assertEqual(pixels[0], pixels[1])
-            self.assertEqual(drawn, [(True, b"bold", 48, "A", 4), (True, b"bold", 48, "?", 4)])
+            self.assertEqual(drawn, [(b"bold A", 48, "A", 4), (b"bold ?", 48, "?", 4)])
         finally:
             violet._faces, violet._atlas = old
 

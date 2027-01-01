@@ -60,7 +60,7 @@ class PythonBytecode(unittest.TestCase):
         self.assertEqual(files.pop('lib/python312.zip'), (b'zip', 0o100644))
         self.assertEqual(files, old)
 
-    def test_phone_font_keeps_every_size_and_a_font_of_those_letters(self):
+    def test_phone_font_keeps_every_size_and_a_font_of_each_letter(self):
         import font_trim
         face, letter = struct.pack("<BBHhhH", 1, 0, 40, 30, -8, 2), "<IfhhHHI"
         letters = (ord("A"), 20.5, 1, -2, 2, 3), (ord("b"), 18.0, 0, 0, 1, 2)
@@ -71,12 +71,14 @@ class PythonBytecode(unittest.TestCase):
         self.assertTrue(out.startswith(table))
         rest = out[len(table):]
         for name in ("Regular", "Bold"):
-            size = struct.unpack_from("<I", rest)[0]
-            small, rest = rest[4:4 + size], rest[4 + size:]
-            whole = (pkg.ROOT / f"apps/lib/violet/fonts/Go-{name}.ttf").read_bytes()
-            cmap = font_trim._cmap(whole, font_trim._tables(whole))
-            self.assertEqual(font_trim._cmap(small, font_trim._tables(small)), {c: cmap[c] for c in (65, 98)})
-            self.assertLess(size, 8000)
+            self.assertEqual(struct.unpack_from("<H", rest), (2,))
+            rest = rest[2:]
+            for letter in (65, 98):
+                got, size = struct.unpack_from("<IH", rest)
+                small, rest = rest[6:6 + size], rest[6 + size:]
+                self.assertEqual(got, letter)
+                self.assertEqual(font_trim._cmap(small, font_trim._tables(small)), {letter: 1})
+                self.assertLess(size, 800)
         self.assertEqual(rest, b"")
         with self.assertRaises(SystemExit):
             pkg.phone_font(b"nope")

@@ -1,13 +1,6 @@
-//! Letters for Python apps, drawn on the phone. `violet_font.bin` there holds their sizes and places and two
-//! small fonts of only these letters (tools/build_python_package.py `phone_font`): the drawn letters, by the
-//! same rasterizer at the same sizes, were 2.2 MB of every image and of every Python app that wrote text.
-use std::sync::OnceLock;
-
-/// The font of a weight, parsed from `file` when its first letter is drawn. None if it is no font.
-fn font(bold: bool, file: &[u8]) -> Option<&'static fontdue::Font> {
-    static FONTS: [OnceLock<Option<fontdue::Font>>; 2] = [OnceLock::new(), OnceLock::new()];
-    FONTS[bold as usize].get_or_init(|| load(file)).as_ref()
-}
+//! Letters for Python apps, drawn on the phone. `violet_font.bin` there holds their sizes and places and a
+//! font of each letter alone (tools/build_python_package.py `phone_font`): the drawn letters, by the same
+//! rasterizer at the same sizes, were 2.2 MB of every image and of every Python app that wrote text.
 
 fn load(bytes: &[u8]) -> Option<fontdue::Font> {
     fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()
@@ -24,11 +17,11 @@ fn draw(font: &fontdue::Font, letter: u32, size: u16, out: &mut [u8]) -> bool {
     true
 }
 
-// _violet_font.c holds `file` and `out`, `len` bytes of its own, until return.
+// _violet_font.c holds `file`, a font of this letter, and `out`, `len` bytes of its own, until return.
 #[no_mangle]
-pub unsafe extern "C" fn violet_font_draw(bold: bool, file: *const u8, file_len: usize, size: u16, letter: u32, out: *mut u8, len: usize) -> bool {
-    font(bold, std::slice::from_raw_parts(file, file_len))
-        .is_some_and(|font| draw(font, letter, size, std::slice::from_raw_parts_mut(out, len)))
+pub unsafe extern "C" fn violet_font_draw(file: *const u8, file_len: usize, size: u16, letter: u32, out: *mut u8, len: usize) -> bool {
+    load(std::slice::from_raw_parts(file, file_len))
+        .is_some_and(|font| draw(&font, letter, size, std::slice::from_raw_parts_mut(out, len)))
 }
 
 #[cfg(test)]
