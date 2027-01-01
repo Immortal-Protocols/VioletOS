@@ -311,12 +311,56 @@ fn indexed_version_with(
     Ok(Version { repo: repo.into(), tag: tag.into(), commit: resolve_ref_with(repo, "tags", tag, get)?, asset })
 }
 
-pub(super) fn verify_release(repo: &str, origin: Publisher, asset: &ReleaseAsset) -> Result<u64, String> {
+/// The release ID, and the developer's signature for the installer
+/// (` signed KEY SIG`, or empty when the release has none).
+pub(super) fn verify_release(repo: &str, origin: Publisher, asset: &ReleaseAsset) -> Result<(u64, String), String> {
     let tag = asset.tag.as_deref().filter(|s| safe_tag(s)).ok_or("Missing release tag")?;
     let release = github_json(&format!("https://api.github.com/repositories/{}/releases/tags/{}", origin.repo, escaped_ref(tag)))?;
     let id = check_release(&release, asset)?;
+    let signed = match signature_asset(&release, asset)? {
+        Some(sig) => {
+            let bytes = read_bounded(&sig.url, SIGNATURE_MAX)?.ok_or("Missing developer signature")?;
+            if bytes.len() as u64 != sig.size || sha256_hex(&bytes) != sig.digest {
+                return Err("Developer signature SHA-256 or size mismatch".into());
+            }
+            parse_signature(&bytes)?
+        }
+        None => String::new(),
+    };
     if publisher(repo)? != origin { return Err("Repository ownership changed".into()); }
-    Ok(id)
+    Ok((id, signed))
+}
+
+const SIGNATURE_SUFFIX: &str = ".vsig";
+const SIGNATURE_MAX: usize = 512;
+
+/// `FILE.vsig` beside the release file (tools/store_sign.py). Only the
+/// Open Runtime verifies it and decides; a present but unusable signature
+/// stops the install rather than falling back to an unsigned one.
+fn signature_asset(rel: &json::Val, asset: &ReleaseAsset) -> Result<Option<PolicyAsset>, String> {
+    let name = format!("{}{SIGNATURE_SUFFIX}", asset.name);
+    let Some(found) = rel.get("assets").and_then(json::Val::as_arr)
+        .and_then(|all| all.iter().find(|a| a.get("name").and_then(json::Val::as_str) == Some(name.as_str()))) else {
+        return Ok(None);
+    };
+    let url = found.get("browser_download_url").and_then(json::Val::as_str)
+        .filter(|url| valid_download_url(url)).ok_or("Invalid developer signature URL")?;
+    let size = found.get("size").and_then(json::Val::as_u64)
+        .filter(|n| *n > 0 && *n <= SIGNATURE_MAX as u64).ok_or("Invalid developer signature size")?;
+    let digest = asset_digest(found.get("digest"))?.ok_or("Developer signature needs a published digest")?;
+    Ok(Some(PolicyAsset { url: url.into(), digest, size }))
+}
+
+/// `VDEVSIG1 KEY SIG` to the installer's ` signed KEY SIG`: lowercase hex,
+/// a 65-byte key and a DER signature of at most 72 bytes.
+pub(super) fn parse_signature(bytes: &[u8]) -> Result<String, String> {
+    let hex = |s: &str| s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let text = core::str::from_utf8(bytes).map_err(|_| "Invalid developer signature")?;
+    match text.split_whitespace().collect::<Vec<_>>()[..] {
+        ["VDEVSIG1", key, sig] if key.len() == 130 && key.starts_with("04") && hex(key)
+            && (16..=144).contains(&sig.len()) && hex(sig) => Ok(format!(" signed {key} {sig}")),
+        _ => Err("Invalid developer signature".into()),
+    }
 }
 
 /// Resolve protected provenance from GitHub directly. The artifact, exact
@@ -724,6 +768,32 @@ pub(super) fn save_receipt(pkg: &str, receipt: &Receipt) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_developer_signature_file_becomes_the_installer_words_or_is_refused() {
+        let key = format!("04{}", "ab".repeat(64));
+        let good = format!("VDEVSIG1 {key} {}\n", "30".repeat(8));
+        assert_eq!(super::parse_signature(good.as_bytes()), Ok(format!(" signed {key} {}", "30".repeat(8))));
+        for bad in [String::new(), good.replace("VDEVSIG1", "VDEVSIG2"), good.replace("04ab", "02ab"),
+                    format!("VDEVSIG1 {key} 3"), format!("VDEVSIG1 {key} {} extra", "30".repeat(8)),
+                    good.to_uppercase(), format!("VDEVSIG1 {key} {}", "30".repeat(73))] {
+            assert!(super::parse_signature(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_the_signature_named_for_the_chosen_file_is_used() {
+        let digest = "c".repeat(64);
+        let rel = json::parse(format!(r#"{{"assets":[
+            {{"name":"app-aarch64.vbdl.vsig","browser_download_url":"https://github.com/a/b/releases/download/v1/app-aarch64.vbdl.vsig","size":220,"digest":"sha256:{digest}"}},
+            {{"name":"other.elf.vsig","browser_download_url":"https://github.com/a/b/releases/download/v1/other.elf.vsig","size":2000,"digest":null}}]}}"#).as_bytes()).unwrap();
+        let asset = |name: &str| super::ReleaseAsset { name: name.into(), url: String::new(), size: 1, kind: super::AssetKind::Vbdl,
+            tag: None, digest: None, policy: None };
+        let found = super::signature_asset(&rel, &asset("app-aarch64.vbdl")).unwrap().unwrap();
+        assert_eq!((found.size, found.digest.as_str()), (220, digest.as_str()));
+        assert_eq!(super::signature_asset(&rel, &asset("app-armv7.vbdl")), Ok(None));
+        assert!(super::signature_asset(&rel, &asset("other.elf")).is_err());
+    }
+
     use super::*;
 
     #[test]

@@ -1261,6 +1261,9 @@ fn a_signed_store_app_updates_only_under_its_developer_key_across_a_reboot() {
     let v2 = bundle::encode("bin/demo", "caps: net", &[("bin/demo", 0o755, b"two")]).unwrap();
     let v3 = bundle::encode("bin/demo", "caps: net", &[("bin/demo", 0o755, b"three")]).unwrap();
 
+    // The message tools/store_sign.py signs (its VECTOR test).
+    let vector: String = appstore::developer_message(34, &[0xab; 32]).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(vector, "1a11d53f612484b1af924af0b546e5b443224a5d2e58ac66bdf2392335699b4a");
     // A signature is checked against the repository and the exact file.
     let (public, sig) = developer_sign(7, 34, &sha256(&v1));
     assert_eq!(developer(&public, &sig, 35, &sha256(&v1)), Err("invalid developer signature"));
