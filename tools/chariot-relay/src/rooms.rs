@@ -13,6 +13,15 @@ use tokio_util::sync::CancellationToken;
 
 /// A connection nobody has refreshed for this long is gone.
 pub const TTL: u64 = 45;
+/// A challenge for a polling client lasts this long unanswered.
+const NONCE_TTL: u64 = 60;
+/// A polling client that signed in and stopped polling is forgotten after this.
+const SIGNED_TTL: u64 = 120;
+
+/// Where a polling connection's sign-in is kept (in its room's hash slot).
+fn signed_key(who: &Who) -> String {
+    format!("vr:{{{}}}:a:{}", who.room, who.conn)
+}
 /// An instance hears its own beat on its channel this often, or the channel is dead.
 const BEAT: Duration = Duration::from_secs(2);
 const DEAF: Duration = Duration::from_secs(7);
@@ -59,6 +68,11 @@ pub enum Forwarded {
 #[derive(Default)]
 pub struct Stats {
     pub connections: AtomicU64,
+    /// Joins of fixed (v1) rooms, and of signed (v2) rooms, whose names in Redis start with "2".
+    pub legacy: AtomicU64,
+    pub signed: AtomicU64,
+    /// Connections to a signed room that did not answer its challenge.
+    pub refused: AtomicU64,
     pub forwarded: AtomicU64,
     pub bytes: AtomicU64,
 }
@@ -222,11 +236,41 @@ impl Rooms {
         Some(Seat { name, events, lost, rooms: self.clone() })
     }
 
+    /// A challenge for a polling client of a signed room, good once within `NONCE_TTL` on any instance.
+    pub async fn challenge(&self) -> RedisResult<[u8; 32]> {
+        let mut nonce = [0u8; 32];
+        getrandom::fill(&mut nonce).expect("the system's random numbers");
+        let mut c = self.redis.clone();
+        let _: () = redis::cmd("SET").arg(format!("vr:n:{}", crate::signed::hex(&nonce))).arg(1).arg("EX").arg(NONCE_TTL).query_async(&mut c).await?;
+        Ok(nonce)
+    }
+
+    /// True once for a challenge this service issued: a replayed answer is refused.
+    pub async fn spend(&self, nonce: &[u8; 32]) -> RedisResult<bool> {
+        let mut c = self.redis.clone();
+        let n: i64 = redis::cmd("DEL").arg(format!("vr:n:{}", crate::signed::hex(nonce))).query_async(&mut c).await?;
+        Ok(n == 1)
+    }
+
+    /// A polling connection of a signed room answered its challenge: its id may poll there.
+    pub async fn sign_in(&self, who: &Who) -> RedisResult<()> {
+        let mut c = self.redis.clone();
+        redis::cmd("SET").arg(signed_key(who)).arg(1).arg("EX").arg(SIGNED_TTL).query_async(&mut c).await
+    }
+
+    /// Whether a polling connection signed in (and, if so, it stays signed in for another `SIGNED_TTL`).
+    pub async fn signed_in(&self, who: &Who) -> RedisResult<bool> {
+        let mut c = self.redis.clone();
+        let n: i64 = redis::cmd("EXPIRE").arg(signed_key(who)).arg(SIGNED_TTL).query_async(&mut c).await?;
+        Ok(n == 1)
+    }
+
     /// Takes the role; Ok(Some) names the connection it replaced.
     pub async fn join(&self, who: &Who) -> RedisResult<(State, Option<String>)> {
         let mut c = self.redis.clone();
         let (state, old): (i64, String) = self.scripts.join.key(&who.room).arg(who.role).arg(&who.conn).arg(TTL).invoke_async(&mut c).await?;
         self.stats.connections.fetch_add(1, Relaxed);
+        if who.room.starts_with('2') { &self.stats.signed } else { &self.stats.legacy }.fetch_add(1, Relaxed);
         Ok((State::from(state), Some(old).filter(|o| !o.is_empty())))
     }
 

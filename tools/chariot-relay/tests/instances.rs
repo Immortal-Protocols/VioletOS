@@ -111,7 +111,10 @@ async fn http(port: u16, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>
 struct Socket(WebSocketStream<MaybeTlsStream<TcpStream>>);
 impl Socket {
     async fn open(port: u16, role: &str) -> Socket {
-        let (s, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/v1/pipe/{ROOM}?role={role}")).await.unwrap();
+        Socket::open_at(port, ROOM, role).await
+    }
+    async fn open_at(port: u16, room: &str, role: &str) -> Socket {
+        let (s, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/v1/pipe/{room}?role={role}")).await.unwrap();
         Socket(s)
     }
     async fn send(&mut self, data: impl Into<Vec<u8>>) {
@@ -354,4 +357,85 @@ async fn every_bad_request_gets_an_http_answer() {
         tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut head)).await.unwrap_or_else(|_| panic!("no answer to {request:?}")).unwrap_or_else(|e| panic!("no answer to {request:?}: {e}"));
         assert_eq!(std::str::from_utf8(&head[9..]).unwrap(), want, "{request:?}");
     }
+}
+
+// ---- Signed rooms (src/signed.rs)
+
+struct Key(ed25519_dalek::SigningKey);
+impl Key {
+    fn new(seed: u8) -> Key {
+        Key(ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
+    }
+    fn room(&self) -> String {
+        use sha2::Digest;
+        let d = sha2::Sha256::new().chain_update(b"chariot room v2").chain_update(self.0.verifying_key().as_bytes()).finalize();
+        hex(&d[..16])
+    }
+    /// The answer to `nonce` for `role` in `room` (this key's own, unless given).
+    fn answer(&self, nonce: &str, room: &str, role: &str) -> String {
+        use ed25519_dalek::Signer;
+        let m = [b"chariot join v2" as &[u8], &unhex(nonce), &unhex(room), &role.as_bytes()[..1]].concat();
+        format!(r#"{{"nonce":"{nonce}","key":"{}","sig":"{}"}}"#, hex(self.0.verifying_key().as_bytes()), hex(&self.0.sign(&m).to_bytes()))
+    }
+}
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+impl Socket {
+    /// A WebSocket to a signed room that answers its challenge with `key`.
+    async fn signed(port: u16, room: &str, role: &str, key: &Key) -> Socket {
+        let (s, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/v2/pipe/{room}?role={role}")).await.unwrap();
+        let mut s = Socket(s);
+        let challenge = s.next().await.unwrap().into_text().unwrap();
+        let nonce = challenge.split('"').nth(3).unwrap().to_string();
+        s.0.send(Message::Text(key.answer(&nonce, room, role).into())).await.unwrap();
+        s
+    }
+}
+
+async fn health(port: u16) -> String {
+    String::from_utf8(http(port, "GET", "/health", b"").await.1).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_room_admits_only_its_key_on_any_instance() {
+    let Some(w) = world().await else { return };
+    let (key, thief) = (Key::new(1), Key::new(2));
+    let room = key.room();
+    let mut p = Socket::signed(w.a.1, &room, "phone", &key).await;
+    p.text(r#"{"auth":"ok"}"#).await;
+    // Knowing the name is not enough to take the phone's place, on either instance.
+    let mut t = Socket::signed(w.b.1, &room, "phone", &thief).await;
+    assert!(t.next().await.is_none(), "refused");
+    assert!(health(w.b.1).await.contains(r#""refused": 1"#));
+    // Nor is the fixed room of that name the same room.
+    let mut legacy = Socket::open_at(w.b.1, &room, "mac").await;
+    legacy.quiet().await;
+    p.quiet().await;
+    // The Mac polls on the other instance: a challenge from one, the answer to the other.
+    let nonce = String::from_utf8(http(w.a.1, "GET", "/v2/challenge", b"").await.1).unwrap();
+    let id = "0000000a";
+    assert_eq!(http(w.b.1, "POST", &format!("/v2/send/{room}?role=mac&id={id}"), b"").await.0, 401, "not before answering");
+    let proof = key.answer(&nonce, &room, "mac");
+    assert_eq!(http(w.b.1, "POST", &format!("/v2/join/{room}?role=mac&id={id}"), proof.as_bytes()).await.0, 200);
+    assert_eq!(http(w.a.1, "POST", &format!("/v2/join/{room}?role=mac&id=0000000b"), proof.as_bytes()).await.0, 401, "a challenge answers once");
+    assert_eq!(http(w.a.1, "POST", &format!("/v2/send/{room}?role=mac&id=0000000b"), &packed(&[b"x"])).await.0, 401);
+    assert_eq!(http(w.a.1, "POST", &format!("/v2/send/{room}?role=mac&id={id}"), &packed(&[b"sealed"])).await.0, 200);
+    p.text(UP).await;
+    assert_eq!(p.data().await, b"sealed");
+    p.send(*b"back").await;
+    let (status, body) = http(w.b.1, "GET", &format!("/v2/recv/{room}?role=mac&id={id}"), b"").await;
+    assert_eq!((status, unpacked(&body)), (200, vec![UP.as_bytes().to_vec(), b"back".to_vec()]));
+    legacy.quiet().await;
+    // A wrong answer for a polling client is refused too, and spends its challenge.
+    let nonce = String::from_utf8(http(w.b.1, "GET", "/v2/challenge", b"").await.1).unwrap();
+    let forged = thief.answer(&nonce, &room, "mac");
+    assert_eq!(http(w.b.1, "POST", &format!("/v2/join/{room}?role=mac&id=0000000c"), forged.as_bytes()).await.0, 401);
+    assert_eq!(http(w.b.1, "POST", &format!("/v2/join/{room}?role=mac&id=0000000c"), key.answer(&nonce, &room, "mac").as_bytes()).await.0, 401);
+    let h = health(w.a.1).await;
+    assert!(h.contains(r#""signed": "#) && h.contains(r#""legacy": "#), "{h}");
 }
