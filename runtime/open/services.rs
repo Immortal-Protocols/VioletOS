@@ -67,6 +67,7 @@ impl Op {
 }
 
 /// An operation and the tiers that may send it (`Tier` bits).
+#[derive(Clone, Copy)]
 pub struct Row {
     pub op: Op,
     pub tiers: u8,
@@ -369,6 +370,69 @@ pub const fn allows(t: Tier, op: Op) -> bool {
     matches!(t, Tier::Sys) || listed(t, op)
 }
 
+// What a service links: its own rows of TABLE, picked out when it is
+// compiled, not the whole table (about 4 KiB in each service otherwise).
+const fn count(s: Service) -> usize {
+    let (mut i, mut n) = (0, 0);
+    while i < TABLE.len() {
+        if TABLE[i].op.service as u8 == s as u8 {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+const fn rows_of<const N: usize>(s: Service) -> [Row; N] {
+    let mut out = [Row { op: Op { service: s, code: 0, sel: 0 }, tiers: 0 }; N];
+    let (mut i, mut n) = (0, 0);
+    while i < TABLE.len() {
+        if TABLE[i].op.service as u8 == s as u8 {
+            out[n] = TABLE[i];
+            n += 1;
+        }
+        i += 1;
+    }
+    out
+}
+const RUNTIME_ROWS: [Row; count(Service::Runtime)] = rows_of(Service::Runtime);
+const DISPLAY_ROWS: [Row; count(Service::Display)] = rows_of(Service::Display);
+const PROCMGR_ROWS: [Row; count(Service::Procmgr)] = rows_of(Service::Procmgr);
+const SENTINEL_ROWS: [Row; count(Service::Sentinel)] = rows_of(Service::Sentinel);
+const GPU_ROWS: [Row; count(Service::Gpu)] = rows_of(Service::Gpu);
+const FILES_ROWS: [Row; count(Service::Files)] = rows_of(Service::Files);
+const NET_ROWS: [Row; count(Service::Net)] = rows_of(Service::Net);
+const BLUETOOTH_ROWS: [Row; count(Service::Bluetooth)] = rows_of(Service::Bluetooth);
+/// Service `s`'s rows of TABLE, in table order.
+#[inline(always)]
+pub const fn rows(s: Service) -> &'static [Row] {
+    match s {
+        Service::Runtime => &RUNTIME_ROWS,
+        Service::Display => &DISPLAY_ROWS,
+        Service::Procmgr => &PROCMGR_ROWS,
+        Service::Sentinel => &SENTINEL_ROWS,
+        Service::Gpu => &GPU_ROWS,
+        Service::Files => &FILES_ROWS,
+        Service::Net => &NET_ROWS,
+        Service::Bluetooth => &BLUETOOTH_ROWS,
+    }
+}
+/// `allows`, over `op`'s service's rows alone: the same answer.
+#[inline(always)]
+const fn allows_here(t: Tier, op: Op) -> bool {
+    if matches!(t, Tier::Sys) {
+        return true;
+    }
+    let r = rows(op.service);
+    let mut i = 0;
+    while i < r.len() {
+        if r[i].op.same(op) && r[i].tiers & t as u8 != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Whether a service answers `m` from the holder of `badge` on its endpoint:
 /// a runtime's badge, and an operation its tier may send. What any other
 /// badge sends is for the service's own rules (its other clients), not this.
@@ -376,7 +440,7 @@ pub const fn allows(t: Tier, op: Op) -> bool {
 #[inline(always)]
 pub const fn admits(s: Service, badge: u32, m: &Message) -> bool {
     match Tier::of_badge(s, badge) {
-        Some(t) => allows(t, Op::of(s, m)),
+        Some(t) => allows_here(t, Op::of(s, m)),
         None => false,
     }
 }
@@ -384,7 +448,7 @@ pub const fn admits(s: Service, badge: u32, m: &Message) -> bool {
 #[inline(always)]
 pub const fn admits_question(badge: u32, frame_op: u8) -> bool {
     match Tier::of_badge(Service::Sentinel, badge) {
-        Some(t) => allows(t, Op::sentinel(frame_op)),
+        Some(t) => allows_here(t, Op::sentinel(frame_op)),
         None => false,
     }
 }
@@ -398,7 +462,7 @@ pub const fn admits_question(badge: u32, frame_op: u8) -> bool {
 #[inline(always)]
 pub fn gate(s: Service, badge: u32, m: &Message) -> Result<Tier, Message> {
     match Tier::of_badge(s, badge) {
-        Some(t) if allows(t, Op::of(s, m)) => Ok(t),
+        Some(t) if allows_here(t, Op::of(s, m)) => Ok(t),
         _ => Err(refused(s)),
     }
 }
@@ -529,6 +593,30 @@ mod tests {
         assert!(Op::of(Service::Procmgr, &Message::new(procmgr::FAULT, 3, 0)).same(Op { service: Service::Procmgr, code: procmgr::FAULT, sel: 0 }));
         assert!(listed(Tier::Sys, Op::of(Service::Sentinel, &Message::new(EXECUTE, sentinel::REQ_MAGIC, 1))));
         assert!(listed(Tier::Sys, Op::sentinel(sentinel::OP_SCORE)));
+    }
+
+    #[test]
+    fn a_services_rows_are_its_rows_of_the_table_and_answer_the_same() {
+        let all = [Service::Runtime, Service::Display, Service::Procmgr, Service::Sentinel, Service::Gpu, Service::Files, Service::Net, Service::Bluetooth];
+        let mut total = 0;
+        for s in all {
+            let mut mine = TABLE.iter().filter(|r| r.op.service == s);
+            for a in rows(s) {
+                let b = mine.next().expect("as many rows");
+                assert!(a.op.same(b.op) && a.tiers == b.tiers);
+            }
+            assert!(mine.next().is_none());
+            total += rows(s).len();
+            for r in TABLE {
+                for d in [0u32, 1] {
+                    let op = Op { service: s, code: r.op.code.wrapping_add(d), sel: r.op.sel };
+                    for t in [Tier::Sys, Tier::App, Tier::Jit] {
+                        assert_eq!(allows_here(t, op), allows(t, op));
+                    }
+                }
+            }
+        }
+        assert_eq!(total, TABLE.len());
     }
 
     #[test]
