@@ -85,12 +85,6 @@ final class EmulatorControlServer: @unchecked Sendable {
         return manifestURL?.path
     }
 
-    var isAuthRequired: Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return authRequired
-    }
-
     var currentAuthToken: String? {
         stateLock.lock()
         defer { stateLock.unlock() }

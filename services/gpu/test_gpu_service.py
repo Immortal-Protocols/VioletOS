@@ -134,9 +134,9 @@ mod gpu_backend {
         pub fn create_target(&mut self, _: u32, _: u32, _: u32, _: u32) -> R<u32> { panic!() }
         pub fn mesh_chunk(&mut self, _: u32, _: u32, _: u32, _: &[u8]) -> R<()> { panic!() }
         pub fn mesh_write(&mut self, _: u32, _: u32, _: u32, _: &[u8]) -> R<()> { panic!() }
-        pub fn mesh_open(&mut self, _: u32, _: u32, _: &[u8]) -> R<()> { panic!() }
+        pub fn mesh_open(&mut self, _: u32, _: u32, _: &[u8], _: Option<&[u8; 65]>) -> R<bool> { panic!() }
         pub fn play(&mut self, _: u32, _: u32, _: u32, _: &[u8]) -> R<(u32, u32)> { panic!() }
-        pub fn load_program(&mut self, _: u32, _: u32, _: &[u8]) -> R<()> { panic!() }
+        pub fn load_program(&mut self, _: u32, _: u32, _: &[u8], _: Option<&[u8; 65]>) -> R<bool> { panic!() }
         pub fn submit_pass(&mut self, _: u32, _: u32, _: &[u8]) -> R<(u32, u32)> { panic!() }
         pub fn present_target(&mut self, _: u32, _: u32, _: u32, _: u32, _: u32) -> R<u32> { panic!() }
         pub fn destroy_handle(&mut self, _: u32, _: u32) -> R<()> { panic!() }
@@ -493,8 +493,8 @@ mod gpu_backend {
         pub fn mesh_poll(&self, _: u32, _: u32) -> R<gpu_flight::Done> { Err(OFFLINE) }
         pub fn mesh_reserved(&self, _: u32) -> bool { false }
         pub fn play(&mut self, _: u32, _: u32, _: u32, _: &[u8]) -> R<(u32, u32)> { Err(OFFLINE) }
-        pub fn mesh_open(&mut self, _: u32, _: u32, _: &[u8]) -> R<()> { Err(OFFLINE) }
-        pub fn load_program(&mut self, _: u32, _: u32, _: &[u8]) -> R<()> { Err(OFFLINE) }
+        pub fn mesh_open(&mut self, _: u32, _: u32, _: &[u8], _: Option<&[u8; 65]>) -> R<bool> { Err(OFFLINE) }
+        pub fn load_program(&mut self, _: u32, _: u32, _: &[u8], _: Option<&[u8; 65]>) -> R<bool> { Err(OFFLINE) }
         pub fn submit_pass(&mut self, _: u32, _: u32, _: &[u8]) -> R<(u32, u32)> { Err(OFFLINE) }
         pub fn present_target(&mut self, _: u32, _: u32, _: u32, _: u32, _: u32) -> R<u32> { Err(OFFLINE) }
         pub fn destroy_handle(&mut self, _: u32, _: u32) -> R<()> { Err(OFFLINE) }

@@ -25,7 +25,7 @@ fn rig(trouble: Trouble) -> Rig {
     g.mesh_chunk(CLIENT, target, 0, &mesh).unwrap();
     let mut open = b"VKM2A610".to_vec();
     open.extend_from_slice(&(mesh.len() as u64).to_le_bytes());
-    g.mesh_open(CLIENT, target, &open).unwrap();
+    g.mesh_open(CLIENT, target, &open, None).unwrap();
     hw(|h| h.trouble = Trouble { halt_stuck: true, ..trouble });
     Rig { g, target, start: clock::now_ns(), _one }
 }

@@ -305,6 +305,8 @@ pub struct Runtime {
     pub shm: shm::Shm,
     /// Ephemeral RAM-only shared keys (e.g. `agent.*` live UI IPC) so high-frequency
     /// updates never thrash UFS flash storage.
+    #[cfg(fogona_vulkan)]
+    pub(super) game_trust: super::game_trust::Trust,
     pub(super) screen_access: snapshot::ScreenAccess,
     pub(super) app_api: app_api::Api,
     /// Last observed `/data/agent` pairing state (None: never read) so status polls during an in-flight

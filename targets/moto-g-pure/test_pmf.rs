@@ -7,6 +7,8 @@
 mod passive_scan;
 mod pmf;
 mod sae;
+mod sha256;
+mod address;
 #[path = "test_radio_bus.rs"]
 mod radio_io;
 mod station;

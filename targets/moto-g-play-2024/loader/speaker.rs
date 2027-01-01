@@ -2,6 +2,9 @@
 #![no_std]
 #[path = "../se2.rs"]
 mod se2;
+#[cfg(daily_audio)]
+#[path = "../camera_dma.rs"]
+mod camera_dma;
 mod speaker_dma;
 const BUS: se2::Bus = se2::Bus {
     sda: 0x0050_6000,
