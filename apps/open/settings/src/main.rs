@@ -143,6 +143,9 @@ fn status(mut history: battery::History) -> Status {
         fp_unlock,
         update_ready: false,
         agent_paired: st.get("paired").is_some_and(|v| v == "1"),
+        game_trust: if st.get("paired").is_some_and(|v| v == "1") {
+            violet::sys("game-trust status")
+        } else { String::new() },
         mac_name: violet::phone::mac(&violet::sys("get agent.mac")).0,
         phone_available: matches!(account.trim(), "signed" | "out"),
         phone_signed_in: account.trim() == "signed",
@@ -543,6 +546,16 @@ impl App {
                 if answer != "ok" {
                     self.menu.tell("Could not restart", "Try again in a moment");
                 }
+            }
+            Action::GameTrust(token) => {
+                let cmd = match token {
+                    Some(token) => format!("game-trust allow {token}"),
+                    None => "game-trust off".into(),
+                };
+                if violet::sys(&cmd) != "ok" {
+                    self.menu.tell("Could not save game access", "Check your Mac connection and try again.");
+                }
+                self.refresh();
             }
             Action::UnpairAgent => {
                 let answer = violet::sys("agent-unpair");

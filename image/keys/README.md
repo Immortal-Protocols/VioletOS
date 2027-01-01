@@ -11,10 +11,11 @@ Key ID 3 is neither: it marks a full-system update that the phone's owner built,
 
 ## Vulkan games
 
-A Vulkan game carries a GPU program that our compiler made, and the GPU service runs it only if one key signed it. That key is separate from the package keys above.
+Both local and release phone images with Vulkan support pin the distribution key in [vulkan-games.pub.pem](vulkan-games.pub.pem). The GPU service checks this key first. The key for GPU programs is separate from the keys for OS packages.
 
-- A developer image pins the machine's own key, `build/vulkan-app-trust/compiler.pem`, made on first use. To try a release's games on it, name their public key: `VIOLET_GAMES_PUBLIC_KEY=image/keys/vulkan-games.pub.pem`.
-- A release image pins [vulkan-games.pub.pem](vulkan-games.pub.pem).
+A phone owner can also approve one developer key in **Settings → Your Mac → Mac developer games**. The compiler creates the key on the Mac user’s first game build. [Set up local games](../../docs/vulkan/phone-games.md#approve-games-from-your-mac) explains how to check its fingerprint. Pairing alone grants no GPU access.
+
+The Mac sends the public point over the authenticated phone link. Only the built-in Agent can offer it. Only foreground Settings on an unlocked phone can approve it after a local tap. Approval binds the public point to the peer identity and the random identifier for this pairing. Open Runtime checks the saved record for each load and passes the additional public key to the GPU service for that one client and target. It never accepts a key from the game. Turning off the switch, changing keys or unpairing ends developer game sessions. Pairing again requires new approval. Production games remain available.
 
 A release's games are signed with `VIOLET_RELEASE=1` and one of two settings, like the release root's below: `VIOLET_GAMES_SIGNING_KEY`, a PEM private key, or `VIOLET_GAMES_SIGN_COMMAND`, a command that reads the bytes on standard input and writes a DER ECDSA-SHA256 signature to standard output. The signer stops with neither, with both, or if the signature does not verify under the key a release image pins. Setting either one in a developer build is an error.
 
@@ -29,7 +30,7 @@ The build writes the key it pinned into `package-keys.json` (`vulkan_games`: the
 
 The release key is the project's production games key, public fingerprint (SHA-256 of its point) `2f504731a29359d5…`. Its private half never enters a repository. If the key is lost, every game and the image must be signed again with a new one. A program's signature names no app, no version and no expiry, and one program cannot be revoked.
 
-An image pins one key, so games signed by an earlier key stop on an image that pins this one. [resign_bundle.py](../../tools/vulkan/app-trust/resign_bundle.py) signs packaged games again, and [games_handoff.py](../../tools/signing-rehearsal/games_handoff.py) also checks them.
+Changing the pinned distribution key requires signing older distribution games again. [resign_bundle.py](../../tools/vulkan/app-trust/resign_bundle.py) signs packaged games again, and [games_handoff.py](../../tools/signing-rehearsal/games_handoff.py) also checks them.
 
 The key before it was one Mac's development key (`a1015bb9…`). It stays in `DEVELOPMENT_GAMES_KEYS` ([sign.py](../packages/sign.py)) so that no later image can go back to it: the build and the publisher say so, and `--channel prod` refuses the image.
 

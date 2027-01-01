@@ -673,6 +673,15 @@ pub fn may(cmd: &Command, c: &Caller) -> Result<Permit, &'static str> {
         },
         ("incident", _) => return if incident::allowed(c) { Ok(Permit(())) } else { Err("error not allowed\n") },
         ("python-fault", _) if c.usb => return Err("error not allowed\n"),
+        ("game-trust", action) => {
+            let allowed = match action {
+                Some("offer" | "forget") => c.own & AGENT != 0,
+                Some("status") => c.settings,
+                Some("allow" | "off") => c.settings && c.front && !c.locked && !c.covered,
+                _ => false,
+            };
+            return if allowed && !c.usb { Ok(Permit(())) } else { Err("error not allowed\n") };
+        }
         ("agent-unpair", _) => return if c.settings && c.front && !c.locked && !c.covered { Ok(Permit(())) } else { Err("error not allowed\n") },
         // Home's delete confirmation is meaningful only while Home is visible.
         // Agent and Settings keep their existing capability-checked install path.

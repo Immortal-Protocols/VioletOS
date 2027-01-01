@@ -142,24 +142,11 @@ GAMES_MARK = b"VIOLETGAMESKEY1"
 
 
 def games_key(repo, environ):
-    """(point, source) of the one key whose signature lets a Vulkan game's GPU program run.
-
-    A release pins the committed public half (sign.py games_public); a developer
-    image pins this machine's own key, made on first use, or the public key that
-    VIOLET_GAMES_PUBLIC_KEY names, to try a release's games. No private key is read then."""
-    release = environ.get("VIOLET_RELEASE")
-    if release == "1" or release == "0" and environ.get("VIOLET_GAMES_PUBLIC_KEY"):
-        from sign import games_public
-        return games_public(repo, environ)
-    if release != "0":
+    """Pin the distribution key even on local builds. Rehearsals can name a fixture."""
+    if environ.get("VIOLET_RELEASE") not in ("0", "1"):
         raise SystemExit("Vulkan games need VIOLET_RELEASE to be 0 or 1")
-    signer = repo / "tools/vulkan/app-trust/sign.py"
-    public_hex = subprocess.check_output(
-        [sys.executable, signer, "--init"], cwd=repo, env=environ, text=True,
-    ).strip()
-    if not re.fullmatch(r"04[0-9a-fA-F]{128}", public_hex):
-        raise SystemExit("shader signer must return one 65-byte uncompressed public key")
-    return bytes.fromhex(public_hex), "developer"
+    from sign import games_public
+    return games_public(repo, environ)
 
 
 def shader_key(repo, dest, environ):

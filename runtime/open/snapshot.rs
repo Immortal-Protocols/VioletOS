@@ -17,7 +17,7 @@ pub fn process_ended(requester: u32) -> Message {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Pairing([u8; 96]);
+pub(super) struct Pairing(pub(super) [u8; 96]);
 
 fn off_record(pairing: Pairing) -> [u8; 100] {
     let mut out = [0u8; 100];
@@ -73,7 +73,7 @@ pub struct ScreenAccess {
 }
 
 impl super::Runtime {
-    fn screen_record(&self, path: &str, limit: u64) -> Result<Option<Vec<u8>>, ()> {
+    pub(super) fn screen_record(&self, path: &str, limit: u64) -> Result<Option<Vec<u8>>, ()> {
         #[cfg(all(target_os = "none", target_arch = "aarch64"))]
         {
             super::data::read_record(path, limit)
@@ -91,22 +91,26 @@ impl super::Runtime {
     }
 
     fn save_screen_grant(&mut self, bytes: &[u8]) -> bool {
+        self.save_pairing_record(GRANT_FILE, bytes)
+    }
+
+    pub(super) fn save_pairing_record(&mut self, path: &str, bytes: &[u8]) -> bool {
         #[cfg(target_os = "none")]
         {
-            let wrote = self.fs.replace(GRANT_FILE, bytes, 0);
+            let wrote = self.fs.replace(path, bytes, 0);
             super::data::sync(&mut self.fs);
-            wrote && self.fs.saved(GRANT_FILE, bytes)
+            wrote && self.fs.saved(path, bytes)
         }
         #[cfg(not(target_os = "none"))]
         {
-            self.fs.writable(GRANT_FILE, true, true, 0).is_some_and(|file| {
+            self.fs.writable(path, true, true, 0).is_some_and(|file| {
                 *file = bytes.to_vec();
                 true
             })
         }
     }
 
-    fn screenshot_pairing(&self) -> Option<Pairing> {
+    pub(super) fn screenshot_pairing(&self) -> Option<Pairing> {
         let p = self.screen_record("/data/agent", super::vma::FILE_MAX)
             .ok().flatten().as_deref().and_then(pairing_record);
         self.screen_access.pairing.set(Some(p));

@@ -86,6 +86,24 @@ class ReleaseSigner(unittest.TestCase):
         self.assertIn("without VIOLET_RELEASE=1", run.stderr)
         self.assertFalse(out.exists())
 
+    @unittest.skipUnless(sys.platform == "darwin", "Mac companion identity")
+    def test_mac_compiler_exports_only_the_matching_public_point(self):
+        with tempfile.TemporaryDirectory() as home:
+            def initialize():
+                return bytes.fromhex(subprocess.check_output(
+                    [sys.executable, HERE / "sign.py", "--init"], text=True, stderr=subprocess.PIPE,
+                    env={**os.environ, "HOME": home, "VIOLET_RELEASE": "0"}).strip())
+            first = initialize()
+            folder = Path(home) / "Library/Application Support/Violet Agent/GameSigning"
+            secret = folder / "compiler.pem"
+            self.assertEqual(secret.stat().st_mode & 0o077, 0)
+            self.assertEqual(first, package_sign.public_point(secret))
+            self.assertEqual((folder / "compiler.x963").read_bytes(), first)
+            self.assertEqual(initialize(), first)
+            secret.chmod(0o644)
+            with self.assertRaises(subprocess.CalledProcessError):
+                initialize()
+
     def test_a_developer_image_pins_a_named_public_key_and_makes_none(self):
         repo = self.d / "repo"
         signer = repo / "tools/vulkan/app-trust/sign.py"
@@ -101,7 +119,11 @@ class ReleaseSigner(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "need VIOLET_RELEASE"):
                 packages.games_key(repo, {**env, "VIOLET_RELEASE": flavour})
         del env["VIOLET_GAMES_PUBLIC_KEY"]
-        self.assertEqual(packages.games_key(repo, env), (bytes.fromhex("04" + "11" * 64), "developer"))
+        default = repo / package_sign.GAMES_KEY
+        default.parent.mkdir(parents=True)
+        default.write_bytes((self.d / "games.pub.pem").read_bytes())
+        for flavour in ("0", "1"):
+            self.assertEqual(packages.games_key(repo, {**env, "VIOLET_RELEASE": flavour}), (point, package_sign.GAMES_KEY))
 
     def test_the_games_key_is_not_the_release_root(self):
         self.refused("is the release root", self.old, self.environ(

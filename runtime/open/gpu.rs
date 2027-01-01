@@ -412,6 +412,11 @@ impl Runtime {
 /// Nobody asked for an app that is started ahead (mod.rs `warm_tick`): one
 /// whose draw failed, and that left a process, waits for a person.
 pub fn has_failed(account:&str)->bool{with_ownership(|r|r.has_failed(account))}
+#[cfg(fogona_vulkan)]
+pub(super) fn revoke_developer_games() {
+    with_ownership(|r| r.retire_developer_games());
+    retry_retirements();
+}
 pub fn close_owner(owner:usize){with_ownership(|r|r.close_owner(owner));retry_retirements();}
 /// Never infer successful cleanup from timeout/OFFLINE. Keep failed IDs pinned.
 pub fn retry_retirements(){
@@ -1144,11 +1149,18 @@ impl GpuClient {
         let Some(bytes) = rt.rd(i, rd_u64(&buf, 8), len) else { return EFAULT };
         let lease=with_ownership(|r|r.ticket(self.client_id)).ok_or(ENODEV);
         let Ok(lease)=lease else{return ENODEV};
+        let mut request = crate::protocol::Message::new(proto::OP_VK_LOAD_PROGRAM, self.client_id, target).with_arg(len as u32);
+        if let Some(key) = rt.developer_game_key() {
+            if !to_window(&key) { return ENODEV; }
+            let reply = ask(proto::OP_VK_PAIR_KEY, self.client_id, target, key.len() as u32);
+            if reply.op != crate::protocol::OK { return map_ipc_err(reply.op, EBUSY); }
+            request.data[0] = 1;
+        }
         if !to_window(&bytes) { return ENODEV; }
-        let rep = ask(proto::OP_VK_LOAD_PROGRAM, self.client_id, target, len as u32);
+        let rep = with_link(|l| l.call(request));
         if rep.op != crate::protocol::OK { return map_ipc_err(rep.op, EBUSY); }
         if !with_ownership(|r|r.accepts(lease)){with_ownership(|r|r.retire(self.client_id));return EAGAIN}
-        if !with_ownership(|r|r.mark_vulkan(self.client_id)){return ENODEV}
+        if !with_ownership(|r|r.mark_program(self.client_id, rep.data[0] == 1)){return ENODEV}
         0
     }
 
