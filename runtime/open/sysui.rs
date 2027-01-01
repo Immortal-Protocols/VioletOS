@@ -79,6 +79,10 @@ pub struct Ask {
     pub cap: Cap,
 }
 
+/// The prompt that is up, and a cache of the last 32 answers of this boot.
+/// The grants book is what keeps an answer (manifest.rs `record_consent`,
+/// /data/.grants), and it is asked first (manifest.rs `app_decision`): an
+/// answer that leaves this list is still held there.
 #[derive(Default)]
 pub struct Consent {
     pub prompt: Option<Ask>,
@@ -92,17 +96,16 @@ impl Consent {
     }
     /// An app asks. `front`: the caller is the app on screen; `blocked`: the
     /// phone is locked or the passcode pad is up. Only the app in front can
-    /// raise a prompt, one at a time. A denial is kept for the boot, so a
-    /// denied app cannot ask again and again. The list holds 32 answers.
-    /// Full, it gives up its oldest grant for a new answer (`answer`). Full of
-    /// denials, it has no room, and nobody new is asked until one of those
-    /// apps is installed anew or removed (`forget`) or the phone starts again:
-    /// a prompt whose answer could not be kept is not raised.
+    /// raise a prompt, one at a time. An answer is kept here while the list
+    /// of 32 has room for it, so a denied app cannot ask again and again.
+    /// Full, the list gives up its oldest grant for a new answer, and its
+    /// oldest denial if it holds denials only (`answer`): the prompt is
+    /// raised all the same, and the grants book still holds what left.
     pub fn request(&mut self, pid: u32, owner: &str, cap: Cap, front: bool, blocked: bool) -> Decision {
         if let Some(allowed) = self.decided(owner, cap) {
             return if allowed { Decision::Allow } else { Decision::Deny };
         }
-        if cap.words().is_none() || blocked || !front || (self.answers.len() >= 32 && !self.answers.iter().any(|a| a.2)) {
+        if cap.words().is_none() || blocked || !front {
             return Decision::Deny;
         }
         match &self.prompt {
@@ -116,13 +119,10 @@ impl Consent {
     }
     pub fn answer(&mut self, allow: bool) {
         if let Some(p) = self.prompt.take() {
-            // Full: the oldest grant goes, never a denial. (`request` raised no prompt
-            // while all 32 were denials, so there is one; the grants book keeps a grant besides.)
+            // Full: the oldest grant goes, or the oldest denial if all 32 are denials.
+            // The grants book keeps either.
             if self.answers.len() >= 32 {
-                match self.answers.iter().position(|a| a.2) {
-                    Some(oldest) => drop(self.answers.remove(oldest)),
-                    None => return,
-                }
+                self.answers.remove(self.answers.iter().position(|a| a.2).unwrap_or(0));
             }
             self.answers.push((p.owner, p.cap.0, allow));
         }

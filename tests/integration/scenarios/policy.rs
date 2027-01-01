@@ -610,6 +610,29 @@ fn an_installed_apps_declared_power_is_the_users_to_grant() {
     assert_eq!(w.app(again).socket(AF_INET, SOCK_STREAM), Err(EACCES));
 }
 
+/// The user's no is the grants book's to keep (manifest.rs `record_consent`), and the book is asked before sysui.rs `Consent`
+/// (`app_decision`). `Consent` holds 32 answers and can give a denial up when it holds 32 of them. A denial it no longer
+/// holds is still refused, and no prompt comes back for it.
+#[test]
+fn a_denial_consent_no_longer_holds_is_still_the_grants_books() {
+    let mut w = World::boot(Image::new());
+    let prefs = w.open_app("settings");
+    assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
+    w.install("notes", "caps: net\n");
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).socket(AF_INET, SOCK_STREAM), Err(EAGAIN));
+    w.answer_prompt(false);
+    assert_eq!(w.app(notes).socket(AF_INET, SOCK_STREAM), Err(EACCES));
+    let prompts = w.logged("trusted ui: prompt");
+    assert_eq!(crate::open::trusted_ui::user_answer("notes", Cap::Net), Some(false));
+    // `Consent` loses the answer, as it does when 32 later denials push it out. The book is not told.
+    crate::open::trusted_ui::forget_consent("notes");
+    assert_eq!(crate::open::trusted_ui::user_answer("notes", Cap::Net), None);
+    assert_eq!(w.app(notes).socket(AF_INET, SOCK_STREAM), Err(EACCES), "the book's no");
+    assert_eq!(w.mode(), crate::open::sysui::Mode::App);
+    assert_eq!(w.logged("trusted ui: prompt"), prompts, "no prompt came back");
+}
+
 /// A VBDL1 bundle is one app: its entrypoint runs as itself (/proc/self/exe,
 /// musl's $ORIGIN), and the helpers it starts from its own /apps/NAME/libexec
 /// hold the powers the user granted the bundle. Nothing outside the sealed

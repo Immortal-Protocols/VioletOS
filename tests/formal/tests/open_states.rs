@@ -1195,10 +1195,9 @@ fn mic_resumes_only_with_a_reader_and_no_overlay_or_a_lock_listener() {
 // 6. What did not hold before the fixes, and holds now.
 // ---------------------------------------------------------------------
 
-/// sysui.rs says of `Consent`: "a denial is kept for the boot, so a denied
-/// app cannot ask again and again". The list holds 32 answers. The 33rd
-/// takes the place of the oldest grant, never of a denial, so the first no
-/// is still there after 32 more answers for other apps.
+/// `Consent`'s list is a cache of 32 answers (sysui.rs). The 33rd takes the
+/// place of the oldest grant while one is held, not of a denial, so the
+/// first no is still there after 32 more answers for other apps.
 #[test]
 fn consent_answer_is_kept_for_the_boot() {
     let mut c = Consent::default();
@@ -1217,22 +1216,18 @@ fn consent_answer_is_kept_for_the_boot() {
     assert_eq!(c.decided("app31", Cap::NET), Some(true));
 }
 
-/// Grants and denials mixed, many more than the list holds: every denial
-/// given is still held at the end, whatever came after it, and only grants
-/// were given up, oldest first.
+/// Grants and denials mixed, many more than the list holds, and fewer than
+/// 32 denials: everybody is asked, every denial given is still held at the
+/// end, whatever came after it, and only grants were given up, oldest first.
 #[test]
-fn consent_gives_up_grants_and_never_a_denial() {
+fn consent_gives_up_grants_before_a_denial() {
     let mut c = Consent::default();
     let mut denied = Vec::new();
     let mut granted = Vec::new();
     for n in 0..200u32 {
         let owner = format!("app{n}");
         let allow = n % 7 != 0;
-        if c.request(n + 1, &owner, Cap::MIC, true, false) != Decision::Prompt {
-            // Only a list full of denials refuses to ask.
-            assert_eq!(denied.len(), 32, "app{n} was not asked");
-            continue;
-        }
+        assert_eq!(c.request(n + 1, &owner, Cap::MIC, true, false), Decision::Prompt, "app{n} was not asked");
         c.answer(allow);
         if allow { granted.push(owner) } else { denied.push(owner) }
         for d in &denied {
@@ -1247,38 +1242,39 @@ fn consent_gives_up_grants_and_never_a_denial() {
     assert_eq!(denied.len(), 29);
 }
 
-/// 32 denials are held. Nobody new is asked: a prompt whose answer could
-/// not be kept is not raised, so the 33rd app is refused with no prompt,
-/// in front and unlocked as it is. All 32 are still denied. Once one of
-/// them is installed anew or removed (`forget`), there is room again.
+/// 32 denials are held. The 33rd app is asked as any is, with no silent
+/// refusal, and its answer takes the place of the oldest denial. So
+/// `Consent` alone forgets that denial, and asked alone it would raise the
+/// prompt for that app again. On the phone it is not asked alone: the
+/// grants book holds the denial and is asked first (manifest.rs
+/// `app_decision` and `record_consent`), which the host test
+/// `policy::a_denial_consent_no_longer_holds_is_still_the_grants_books`
+/// states.
 #[test]
-fn consent_full_of_denials_asks_nobody_new() {
+fn consent_full_of_denials_gives_up_the_oldest_denial() {
     let mut c = Consent::default();
     for n in 0..32u32 {
         assert_eq!(c.request(n + 1, &format!("app{n}"), Cap::MIC, true, false), Decision::Prompt);
         c.answer(false);
     }
-    for _ in 0..3 {
-        assert_eq!(c.request(99, "late", Cap::CAMERA, true, false), Decision::Deny);
-        assert!(c.prompt.is_none(), "a prompt was raised with no room for its answer");
-        assert_eq!(c.decided("late", Cap::CAMERA), None);
-    }
-    // One of the denied apps asking for something else is refused as well.
-    assert_eq!(c.request(1, "app0", Cap::CAMERA, true, false), Decision::Deny);
-    assert!(c.prompt.is_none());
-    for n in 0..32u32 {
-        assert_eq!(c.decided(&format!("app{n}"), Cap::MIC), Some(false));
-        assert_eq!(c.request(n + 1, &format!("app{n}"), Cap::MIC, true, false), Decision::Deny);
-    }
-    c.forget("app5");
+    // Asked as normal, and nothing is lost before the answer.
     assert_eq!(c.request(99, "late", Cap::CAMERA, true, false), Decision::Prompt);
-    c.answer(true);
-    assert_eq!(c.decided("late", Cap::CAMERA), Some(true));
-    // Full again, with one grant: the next answer takes its place.
-    assert_eq!(c.request(98, "later", Cap::CAMERA, true, false), Decision::Prompt);
+    assert!(c.prompt.is_some());
+    assert!((0..32u32).all(|n| c.decided(&format!("app{n}"), Cap::MIC) == Some(false)));
     c.answer(false);
-    assert_eq!((c.decided("late", Cap::CAMERA), c.decided("later", Cap::CAMERA)), (None, Some(false)));
-    assert_eq!(c.request(97, "last", Cap::CAMERA, true, false), Decision::Deny);
+    assert_eq!(c.decided("late", Cap::CAMERA), Some(false));
+    // The oldest denial went, and only that one.
+    assert_eq!(c.decided("app0", Cap::MIC), None);
+    assert!((1..32u32).all(|n| c.decided(&format!("app{n}"), Cap::MIC) == Some(false)));
+    // A grant among them is the next to go, before any denial.
+    assert_eq!(c.request(98, "later", Cap::CAMERA, true, false), Decision::Prompt);
+    c.answer(true);
+    assert_eq!((c.decided("app1", Cap::MIC), c.decided("later", Cap::CAMERA)), (None, Some(true)));
+    assert_eq!(c.request(97, "last", Cap::CAMERA, true, false), Decision::Prompt);
+    c.answer(false);
+    assert_eq!((c.decided("later", Cap::CAMERA), c.decided("app2", Cap::MIC), c.decided("last", Cap::CAMERA)), (None, Some(false), Some(false)));
+    // `Consent` alone would ask app0 again: its list no longer holds that no.
+    assert_eq!(c.request(1, "app0", Cap::MIC, true, false), Decision::Prompt);
 }
 
 /// `Ui` alone, with no `arm` between two prompts: the first is drawn and

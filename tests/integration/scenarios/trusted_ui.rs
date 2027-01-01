@@ -393,12 +393,11 @@ fn night_light_preferences_survive_reboot() {
     assert_eq!(w.app(settings).sys("get fp.nightPause"), "1");
 }
 
-/// A denial is kept for the boot (sysui.rs `Consent`). The list holds 32 answers. Full, it gives up its oldest grant for a new
-/// answer and never a denial, so an app that was told no cannot have its prompt again after others were asked. Full of denials,
-/// it asks nobody new, since that answer could not be kept: the app is refused with no prompt until one of the 32 is installed
-/// anew or removed.
+/// sysui.rs `Consent` keeps a cache of 32 answers. Full, it gives up its oldest grant for a new answer, so an app that was told
+/// no is not forgotten while a grant is held. Full of denials, it asks the next app as it asks any, and gives up its oldest
+/// denial: no app is refused with no prompt. The grants book keeps that denial (`policy::a_denial_consent_no_longer_holds_is_still_the_grants_books`).
 #[test]
-fn a_denial_is_not_forgotten_when_the_list_of_answers_is_full() {
+fn a_full_list_of_answers_gives_up_a_grant_first_and_refuses_nobody_unasked() {
     use crate::open::sysui::{Cap, Consent, Decision};
     let mut c = Consent::default();
     assert_eq!(c.request(1, "first", Cap::MIC, true, false), Decision::Prompt);
@@ -417,13 +416,12 @@ fn a_denial_is_not_forgotten_when_the_list_of_answers_is_full() {
         assert_eq!(c.request(200 + n, &format!("no{n}"), Cap::MIC, true, false), Decision::Prompt, "no{n}");
         c.answer(false);
     }
-    // 32 denials. Nobody new is asked, and nothing of the 32 is lost.
-    assert_eq!(c.request(300, "late", Cap::MIC, true, false), Decision::Deny);
-    assert!(c.prompt.is_none() && c.decided("late", Cap::MIC).is_none());
-    assert_eq!(c.decided("first", Cap::MIC), Some(false));
-    assert!((0..31u32).all(|n| c.decided(&format!("no{n}"), Cap::MIC) == Some(false)));
-    c.forget("no3");
+    // 32 denials. The next app is asked all the same, and its answer takes the place of the oldest denial alone.
     assert_eq!(c.request(300, "late", Cap::MIC, true, false), Decision::Prompt);
+    assert_eq!(c.decided("first", Cap::MIC), Some(false), "nothing goes before the answer");
+    c.answer(false);
+    assert_eq!((c.decided("late", Cap::MIC), c.decided("first", Cap::MIC)), (Some(false), None));
+    assert!((0..31u32).all(|n| c.decided(&format!("no{n}"), Cap::MIC) == Some(false)));
 }
 
 /// The trusted UI's own state (system/compositor/trusted.rs `Ui`), with nothing of Display's server around it. A prompt put up
