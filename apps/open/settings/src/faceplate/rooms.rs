@@ -611,6 +611,7 @@ impl Rooms {
             }
             Act::RestoreHome(i) => st.installed.get(i).map(|a| Action::RestoreHome(a.name.clone())),
             Act::Shield(on) => Some(Action::Shield(on)),
+            Act::ShieldScrub(on) => Some(Action::ShieldScrub(on)),
             Act::Release(name) => Some(Action::Release(name)),
             Act::ScreenAccess(on) => Some(Action::ScreenAccess(on)),
             Act::Usb(on) => Some(Action::Usb(on)),

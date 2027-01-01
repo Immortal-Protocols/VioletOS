@@ -1006,18 +1006,18 @@ fn link(st: &Status) -> Vec<Part> {
         };
         let row = if caption.is_empty() { Row::new(head) } else { Row::new(head).caption(caption) };
         shield.push((row, Act::None, lamp));
-        // What leaves the phone: scrubbed unless the owner chose full records (shield_scrub.rs).
-        let scrub = !st.shield_raw;
-        let row = Row::new("Hide personal details")
-            .caption(if scrub { "File names, sites and commands are hidden from your Mac" } else { "Your Mac gets full records, for debugging" })
-            .trail(Trail::Switch(if scrub { 1.0 } else { 0.0 }));
-        shield.push((row, Act::ShieldScrub(!scrub), Lamp::None));
         // (round 26: the phone has `shield-release` and never called it) one row for each
         // application it froze
         for name in &st.frozen {
             let row = Row::new(format!("Release {name}")).caption("It runs again until your Mac says otherwise").icon("unlock");
             shield.push((row, Act::Release(name.clone()), Lamp::None));
         }
+        // What leaves the phone: scrubbed unless the owner chose full records (shield_scrub.rs).
+        let scrub = !st.shield_raw;
+        let row = Row::new("Hide personal details")
+            .caption(if scrub { "File names, sites and commands are hidden from your Mac" } else { "Your Mac gets full records, for debugging" })
+            .trail(Trail::Switch(if scrub { 1.0 } else { 0.0 }));
+        shield.push((row, Act::ShieldScrub(!scrub), Lamp::None));
     }
     // the pairing itself is the agent's own screen
     shield.push((Row::new("Pair with your Mac").icon("qr").trail(Trail::Chevron), Act::OpenAgent, Lamp::None));
@@ -4480,7 +4480,7 @@ mod tests {
         look::wear(Settings::default());
         let st = Status { shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3, shield_mode: Some(1), frozen: vec!["Maps".into(), "Chess".into()], ..Status::default() };
         let parts = page(Page::Link, &st);
-        assert_eq!(row_labels(&parts[0]), ["Violet Shield", "Froze Maps, Chess", "Release Maps", "Release Chess", "Pair with your Mac"]);
+        assert_eq!(row_labels(&parts[0]), ["Violet Shield", "Froze Maps, Chess", "Release Maps", "Release Chess", "Hide personal details", "Pair with your Mac"]);
         let Part::Rows { rows, .. } = &parts[0] else { panic!() };
         assert_eq!(rows[2].0.caption.as_deref(), Some("It runs again until your Mac says otherwise"));
         assert_eq!(rows[3].1, Act::Release("Chess".into()));
