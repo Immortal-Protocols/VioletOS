@@ -64,7 +64,7 @@ static int allowed(unsigned bm, unsigned b, unsigned value, unsigned word) {
     if (env("FAKE_OLD")) return 1;
     if (!pure()) return fg_usb_may(bm, b, value, word, 0) != FG_USB_REFUSE;
     if ((bm == 0xc0 && (b == 0x46 || b == 0x62 || b == 0x64 || b == 0x6d)) ||
-        (bm == 0x40 && (b == 0x65 || b == 0x6e || b == 0x70))) return 1;
+        (bm == 0x40 && (b == 0x65 || b == 0x6e))) return 1;
     if ((bits & 3) == 3) return b != 0x47 || (bits & FG_USB_CLEAR);
     return ((bm == 0xc0 && b == 0x48) || (bm == 0x40 && b >= 0x49 && b <= 0x4b)) && (bits & (FG_USB_SETUP | FG_USB_UNLOCKED)) == 10;
 }

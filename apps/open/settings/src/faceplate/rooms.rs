@@ -614,8 +614,6 @@ impl Rooms {
             Act::Release(name) => Some(Action::Release(name)),
             Act::ScreenAccess(on) => Some(Action::ScreenAccess(on)),
             Act::Usb(on) => Some(Action::Usb(on)),
-            Act::Relay(on) => Some(Action::Relay(on)),
-            Act::NewCode => Some(Action::NewCode),
             Act::Cellular(on) => Some(Action::Cellular(on)),
             Act::AutoInternet(on) => Some(Action::AutoInternet(on)),
             Act::Meter(on) => Some(Action::Meter(on)),
@@ -625,6 +623,8 @@ impl Rooms {
             Act::Grant(name, cap, allow) => Some(Action::Consent(name, cap, allow)),
             Act::Retest => Some(Action::NetTest),
             Act::Choose("shieldMode", i) => Some(Action::ShieldMode(i)),
+            Act::Choose("audioInput", i) => Some(Action::Audio(i, st.audio?.output)),
+            Act::Choose("audioOutput", i) => Some(Action::Audio(st.audio?.input, i)),
             Act::Choose("apnPreset", i) => Some(Action::CellularApnPreset(i)),
             Act::Choose("ipFamily", i) => Some(Action::CellularIpFamily(i)),
             // (the form before Studio's alone)

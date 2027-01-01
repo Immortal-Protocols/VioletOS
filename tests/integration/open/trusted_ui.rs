@@ -11,7 +11,6 @@
 use super::policy::{Cap, Decision};
 use super::sysui::{self, Mode};
 use super::Runtime;
-use crate::display::SLOT_DISPLAY;
 use crate::kernel::clock;
 use crate::protocol::*;
 use crate::storage::{writeback, Port};
@@ -70,7 +69,7 @@ pub fn reset() {
 
 /// trusted_ui.rs `call`: a call to Display; its state word is kept.
 pub fn call(m: Message) -> Message {
-    let r = m.call(SLOT_DISPLAY);
+    let r = super::services::call(super::services::Service::Display, m);
     with(|s| s.word = r.value);
     if m.key == SCREEN_SYNC && r.op == OK && r.arg & EV_PROMPT_GONE != 0 {
         let gone = u32::from_le_bytes(r.data[16..20].try_into().unwrap());
@@ -138,6 +137,14 @@ pub fn ask_system(by: &str, what: sysui::System) -> u32 {
 /// trusted_ui.rs `usb_access`, `ask_usb`.
 pub fn usb_access() -> bool {
     with(|s| s.word & ST_USB != 0)
+}
+/// trusted_ui.rs `word`.
+pub fn word() -> u32 {
+    with(|s| s.word)
+}
+/// trusted_ui.rs `screen_allowed`.
+pub fn screen_allowed() -> bool {
+    with(|s| s.word & ST_SCREEN_ALLOWED != 0)
 }
 fn ask_usb() -> &'static str {
     if with(|s| s.consent.prompt.is_some()) {
@@ -353,6 +360,13 @@ impl Runtime {
             own: if image { path.strip_prefix("/apps/").map_or(0, sysui::own) } else { 0 },
             locked: locked(),
             covered,
+            // What the arms asked after `may` (power.rs `power_command`, device.rs `image_store`, `vpn_service`); the top
+            // edge here is the program at its path. `ui_may` fills in `sys` and `data`.
+            sys: false,
+            power: path == super::HOME_APP || path == super::SETTINGS_APP || path == "/apps/topedge",
+            bare: image && !self.fs.from_layer(path),
+            vpn: image && path == "/apps/wireguard" && self.apps[i].as_ref().is_some_and(|a| a.owner == "wireguard"),
+            data: false,
         }
     }
     pub fn request_screen_share(&mut self, fg: usize, one_shot: bool) -> &'static str {
@@ -380,18 +394,27 @@ impl Runtime {
             "busy"
         }
     }
-    /// trusted_ui.rs `ui_may`.
-    pub fn ui_may(&self, i: usize, line: &str) -> Result<(), &'static str> {
-        let mut w = line.split_whitespace();
-        let Some(verb) = w.next() else { return Ok(()) };
-        let caller = self.caller(i);
-        sysui::may(verb, w.next(), &caller)?;
+    /// trusted_ui.rs `ui_may`. `sys`: manifest.rs `sys_refused` said the command needs `system` and the app holds it.
+    pub fn ui_may(&self, i: usize, cmd: &sysui::Command, sys: bool) -> Result<sysui::Permit, &'static str> {
+        let mut caller = self.caller(i);
+        caller.sys = sys;
+        if cmd.verb == "storage" && cmd.third.is_none() && caller.own != 0 {
+            caller.data = self.holds(i, super::policy::Cap::System) || self.holds(i, super::policy::Cap::PhoneData);
+        }
+        let permit = sysui::may(cmd, &caller)?;
         let agent = self.apps[i].as_ref().is_some_and(|a| a.path == super::INSTALLER);
-        if caller.usb && sysui::direct_usb_blocked(line, agent) {
+        if caller.usb && sysui::direct_usb_blocked(cmd, agent) {
             crate::log!("trusted ui: refused: direct USB command");
             return Err("error touch the phone\n");
         }
-        Ok(())
+        Ok(permit)
+    }
+    /// `ui_may` of a line, for the scenarios that ask without giving the command. A line with no word is refused by nobody.
+    /// (`sys` as `sys_refused` would give it to one that holds `system`, with nothing asked of a person.)
+    pub fn ui_may_line(&self, i: usize, line: &str) -> Result<(), &'static str> {
+        let Some(cmd) = sysui::Command::parse(line) else { return Ok(()) };
+        let sys = super::policy::sys_cap_of(cmd.verb, cmd.arg) == Some(super::policy::Cap::System) && self.holds(i, super::policy::Cap::System);
+        self.ui_may(i, &cmd, sys).map(|_| ())
     }
     /// trusted_ui.rs `usb_may_install`, as written there.
     pub fn usb_may_install(&self, name: &str, offset: usize, data: &[u8]) -> bool {
@@ -444,7 +467,7 @@ impl Runtime {
                 m.put_text(&salts);
                 let r = call(m);
                 if r.op == OK && what == "set" {
-                    crate::log!("trusted ui: passcode KDF {} iterations", r.arg);
+                    crate::log!("trusted ui: passcode KDF {:?}", sysui::kdf::Cost::decode(r.arg));
                 }
                 ok(r.op == OK)
             }

@@ -425,7 +425,8 @@ mod tests {
                 }
             }
             for op in [GET, EXECUTE] {
-                assert_eq!(lane_of(&mut rt, who, op, RELAY, 0) == Some(7), who == LAUNCHER || who == OPEN_APPS);
+                // 29 was Phone Internet's key: it reaches no lane now.
+                assert_eq!(lane_of(&mut rt, who, op, 29, 0), None);
                 // Storage's lane is the file bridge's while it runs (every
                 // component is, here), the Open Runtime's without one.
                 assert_eq!(lane_of(&mut rt, who, op, APPSTORE, 0), None, "op {op} by {who}");
@@ -501,7 +502,7 @@ mod tests {
     fn a_missing_service_is_offline_for_everyone() {
         for who in EVERYONE {
             let mut rt = runtime(0, who);
-            for (op, key) in [(GET, RADIO), (EXECUTE, RADIO), (GET, POWER), (EXECUTE, POWER), (GET, SAVE), (EXECUTE, FILE_WRITE), (GET, APPSTORE), (GET, VOLUME), (EXECUTE, MICROPHONE), (GET, SCAN), (EXECUTE, RELAY)] {
+            for (op, key) in [(GET, RADIO), (EXECUTE, RADIO), (GET, POWER), (EXECUTE, POWER), (GET, SAVE), (EXECUTE, FILE_WRITE), (GET, APPSTORE), (GET, VOLUME), (EXECUTE, MICROPHONE), (GET, SCAN)] {
                 let (code, went) = ask(&mut rt, who, op, key, 1);
                 assert_eq!(code, OFFLINE, "op {op} key {key} by {who}");
                 assert!(went.is_empty(), "nothing is sent to a service that is not there");
@@ -556,8 +557,8 @@ mod tests {
         // Not even the Open Runtime hands the screen away while locked.
         assert!(denied(&mut rt, OPEN_APPS, EXECUTE, OPEN, LAUNCHER));
         assert!(denied(&mut rt, OPEN_APPS, EXECUTE, QUIT, 0));
-        // The launcher, off screen, installs, removes and relays nothing.
-        for (key, value) in [(INSTALL, 0), (REMOVE, 12), (RELAY, 1)] {
+        // The launcher, off screen, installs and removes nothing.
+        for (key, value) in [(INSTALL, 0), (REMOVE, 12)] {
             assert!(denied(&mut rt, LAUNCHER, EXECUTE, key, value), "EXECUTE {key} by the launcher while locked");
         }
         // Its radio switch goes on: the boot restore of the saved choice and
@@ -694,7 +695,7 @@ mod tests {
             }
             assert_eq!((rt.asleep, rt.focus, rt.locked), (false, OPEN_APPS, true));
             assert!(!reachable(&mut rt, 11));
-            for (key, value) in [(OPEN, 11), (OPEN, LAUNCHER), (INSTALL, 0), (REMOVE, 12), (RELAY, 1)] {
+            for (key, value) in [(OPEN, 11), (OPEN, LAUNCHER), (INSTALL, 0), (REMOVE, 12)] {
                 assert!(denied(&mut rt, LAUNCHER, EXECUTE, key, value), "EXECUTE {key} while the lock is pending");
             }
             // Its first poll still says "unlocked" (chosen before it knew):

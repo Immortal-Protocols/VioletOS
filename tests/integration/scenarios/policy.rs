@@ -101,6 +101,24 @@ fn an_o_creat_open_does_not_tell_whether_a_hidden_file_exists() {
     }
 }
 
+/// manifest.rs `see` and `change`: a checked path (paths.rs) is given for
+/// exactly what the path rule allows, with the rule's own error otherwise.
+#[test]
+fn a_checked_path_is_given_only_where_the_rule_allows() {
+    let (w, probe) = phone();
+    for path in ["/data/probe", "/data/probe.state", "/tmp/scratch"] {
+        assert_eq!(w.rt.see(probe, path).map(|s| s.as_str()), Ok(path));
+        assert_eq!(w.rt.change(probe, path).map(|s| s.as_str()), Ok(path));
+    }
+    for path in ["/data/victim", "/data/victim.keys", "/data/networks", "/tmp/.ota-chunk"] {
+        assert_eq!(w.rt.see(probe, path).map(|s| s.as_str()), Err(ENOENT), "{path}");
+        assert!(HIDDEN.contains(&w.rt.change(probe, path).map(|s| s.as_str()).unwrap_err()), "{path}");
+    }
+    // The image is there to read and not to change.
+    assert_eq!(w.rt.see(probe, "/apps/probe").map(|s| s.as_str()), Ok("/apps/probe"));
+    assert!(READ_ONLY.contains(&w.rt.change(probe, "/apps/probe").map(|s| s.as_str()).unwrap_err()));
+}
+
 #[test]
 fn listing_data_shows_only_the_apps_own_names() {
     let (mut w, probe) = phone();
@@ -170,6 +188,99 @@ fn one_app_cannot_fill_tmp() {
     assert_eq!(mib(&mut p, "/tmp/hog-last"), Ok(()));
 }
 
+/// A file moved into /tmp is the mover's to pay for, like one written there.
+#[test]
+fn a_file_moved_into_tmp_is_charged_to_the_app_that_moved_it() {
+    const EDQUOT: i32 = -122;
+    let (mut w, hog) = phone();
+    let mut p = w.app(hog);
+    // 8 MiB in /data, moved into /tmp, twice: 16 MiB of its 18.
+    let moved = |p: &mut crate::world::AppHandle<'_>, to: &str| {
+        let fd = p.open("/data/probe", O_RDWR | O_CREAT).unwrap();
+        p.ftruncate(fd, 8 << 20, false).unwrap();
+        p.close(fd).unwrap();
+        p.rename("/data/probe", to)
+    };
+    assert_eq!(moved(&mut p, "/tmp/in-0"), Ok(0));
+    assert_eq!(moved(&mut p, "/tmp/in-1"), Ok(0));
+    // The third does not fit, and stays where it was.
+    assert_eq!(moved(&mut p, "/tmp/in-2"), Err(EDQUOT));
+    assert_eq!((p.stat("/data/probe"), p.stat("/tmp/in-2")), (Ok(0), Err(ENOENT)));
+    // Nor does writing 8 MiB there. (Before, the two moved files were charged to nobody.)
+    let fd = p.open("/tmp/more", O_RDWR | O_CREAT).unwrap();
+    assert_eq!(p.ftruncate(fd, 8 << 20, false), Err(EDQUOT));
+    assert_eq!(p.ftruncate(fd, 1 << 20, false), Ok(0));
+    // Moved over one of its own files, the file replaces it: nothing is counted twice.
+    assert_eq!(p.unlink("/data/probe"), Ok(0));
+    assert_eq!(p.write_file("/data/probe", b"small"), Ok(()));
+    assert_eq!(p.rename("/data/probe", "/tmp/in-0"), Ok(0));
+    assert_eq!(p.ftruncate(fd, 8 << 20, false), Ok(0));
+    // A new name within /tmp is still its to pay for.
+    assert_eq!(p.rename("/tmp/in-1", "/tmp/in-one"), Ok(0));
+    assert_eq!(moved(&mut p, "/tmp/in-3"), Err(EDQUOT));
+    // Empty files count as entries: 256, whichever way they come.
+    let (mut w, hog) = phone();
+    let mut p = w.app(hog);
+    for k in 0..256 {
+        assert_eq!(p.write_file("/data/probe", b""), Ok(()));
+        assert_eq!(p.rename("/data/probe", &format!("/tmp/e{k}")), Ok(0), "{k}");
+    }
+    assert_eq!(p.write_file("/data/probe", b""), Ok(()));
+    assert_eq!(p.rename("/data/probe", "/tmp/e256"), Err(EDQUOT));
+    assert_eq!(p.write_file("/tmp/e257", b""), Err(EDQUOT));
+}
+
+/// A file moved out of /tmp is not in /tmp: its room there is free again.
+#[test]
+fn a_file_moved_out_of_tmp_is_charged_to_nobody() {
+    const EDQUOT: i32 = -122;
+    let (mut w, hog) = phone();
+    let mut p = w.app(hog);
+    let sized = |p: &mut crate::world::AppHandle<'_>, path: &str, len: u32| {
+        let fd = p.open(path, O_RDWR | O_CREAT)?;
+        let grown = p.ftruncate(fd, len, false).map(|_| ());
+        p.close(fd).unwrap();
+        grown
+    };
+    assert_eq!(sized(&mut p, "/tmp/x", 16 << 20), Ok(()));
+    assert_eq!(sized(&mut p, "/tmp/y", 2 << 20), Ok(()));
+    assert_eq!(sized(&mut p, "/tmp/z", 1), Err(EDQUOT));
+    assert_eq!(p.unlink("/tmp/z"), Ok(0));
+    // The host's /data is the same store as /tmp, as on the 32-bit system, so the file is still there.
+    assert_eq!(p.rename("/tmp/x", "/data/probe"), Ok(0));
+    assert_eq!(w.rt.fs.stat("/data/probe").map(|s| s.size), Some(16 << 20));
+    let mut p = w.app(hog);
+    assert_eq!(sized(&mut p, "/tmp/z", 15 << 20), Ok(()));
+    // Moved back in, it is counted again.
+    assert_eq!(p.rename("/data/probe", "/tmp/x"), Err(EDQUOT));
+}
+
+/// A large file's buffer grows a step of 1 MiB at a time, and the step is what is counted.
+#[test]
+fn the_tmp_limit_counts_the_step_a_large_file_grows_by() {
+    const EDQUOT: i32 = -122;
+    let (mut w, hog) = phone();
+    let mut p = w.app(hog);
+    let fd = p.open("/tmp/big", O_RDWR | O_CREAT).unwrap();
+    assert_eq!(p.ftruncate(fd, 16 << 20, false), Ok(0));
+    let fd = p.open("/tmp/beside", O_RDWR | O_CREAT).unwrap();
+    assert_eq!(p.ftruncate(fd, (2 << 20) - (256 << 10), false), Ok(0));
+    // 256 KiB are left. A small file is counted as its length.
+    let fd = p.open("/tmp/x", O_RDWR | O_CREAT).unwrap();
+    assert_eq!(p.ftruncate(fd, 65536, false), Ok(0));
+    // One byte past 64 KiB would reserve 1 MiB more (vma.rs `grown`): refused, where it was granted before.
+    assert_eq!(p.ftruncate(fd, 65537, false), Err(EDQUOT));
+    assert_eq!(w.rt.fs.stat("/tmp/x").map(|s| s.size), Some(65536));
+    let held = |w: &World| ["/tmp/big", "/tmp/beside", "/tmp/x"].iter().map(|f| w.rt.fs.held(f)).sum::<usize>();
+    assert!(held(&w) <= crate::open::tmpquota::BYTES, "{}", held(&w));
+    // With the step's room it is granted, and what is held is still within the limit.
+    let mut p = w.app(hog);
+    assert_eq!(p.truncate("/tmp/beside", 0), Ok(0));
+    assert_eq!(p.ftruncate(fd, 65537, false), Ok(0));
+    assert_eq!(w.rt.fs.held("/tmp/x"), 65536 + (1 << 20));
+    assert!(held(&w) <= crate::open::tmpquota::BYTES);
+}
+
 #[test]
 fn tmp_holds_only_so_many_names_of_one_app() {
     let (mut w, hog) = phone();
@@ -231,7 +342,7 @@ fn the_systems_sys_commands_are_not_an_apps() {
     let (mut w, probe) = phone();
     let pid = w.app(probe).pid();
     let mut p = w.app(probe);
-    for line in ["open /apps/victim", "launch /apps/victim", "install probe Probe", "uninstall victim", "wifi join 0 00", "relay on 123456789abc",
+    for line in ["open /apps/victim", "launch /apps/victim", "install probe Probe", "uninstall victim", "wifi join 0 00",
                  "mic record", "sound chime", "shield-mode monitor", "shield-agent pull", "update info"] {
         let answer = p.sys(line);
         assert!(answer.starts_with("error not allowed (needs "), "'{line}' answered {answer:?}");
@@ -277,6 +388,78 @@ fn listing_wifi_networks_needs_the_location() {
     w.rt.record_consent("walks", Cap::Location, false);
     let walks = w.open_app("walks");
     assert!(w.app(walks).sys("wifi list").starts_with("error not allowed"));
+}
+
+/// A permit from sysui.rs `may` says this caller may run this command: what the Sentinel's check and the arms asked around it,
+/// `may` asks too, from what trusted_ui.rs `caller` and `ui_may` say of the app. Asked alone, it refuses what they refused, in
+/// their words, so what an app reads back is what it read before. (The dispatch here is the stand-in, which answers "ok" for an
+/// arm it does not carry: an answer other than that is the rules'.)
+#[test]
+fn a_permit_is_for_who_may_run_the_command() {
+    use crate::open::sysui::Command;
+    let mut w = World::boot(Image::new().app("probe", ""));
+    w.install("skin", "caps:\n");
+    let alone = |w: &World, i: usize, line: &str, sys: bool| w.rt.ui_may(i, &Command::parse(line).unwrap(), sys).map(|_| ());
+
+    // An app somebody installed, in front of an unlocked phone.
+    let skin = w.open_app("skin");
+    for line in ["open /apps/settings", "launch /apps/settings", "shield-link"] {
+        assert_eq!(w.app(skin).sys(line), "error not allowed (needs system)", "{line}");
+        // The Sentinel's check refuses it, and so does `may` with nothing before it.
+        assert!(w.rt.sys_refused(skin, &Command::parse(line).unwrap()).is_err(), "{line}");
+        assert_eq!(alone(&w, skin, line, false), Err("error not allowed (needs system)\n"), "{line}");
+    }
+    for line in ["power off", "power reboot"] {
+        assert_eq!(w.app(skin).sys(line), "error not allowed", "{line}");
+    }
+    assert_eq!(w.app(skin).sys("install-app .undo notes"), "error not allowed (needs install-apps)");
+    for line in ["install-app .undo notes", "install-app .remove notes", "install-app .clear notes", "install-app .bundle-abort notes"] {
+        assert_eq!(alone(&w, skin, line, false), Err("error not allowed\n"), "{line}");
+    }
+    let c = w.rt.caller(skin);
+    assert!(c.front && c.own == 0 && !c.power && !c.bare && !c.vpn && !c.sys && !c.data);
+
+    // A plain app of the image: the IMAGE rows name it, and it is none of the apps their arms are for.
+    let probe = w.open_app("probe");
+    for (line, answer) in [
+        ("power off", "error not allowed"),
+        ("power reboot", "error not allowed"),
+        ("vpn status", "error not allowed (needs system)"),
+        ("storage", "error not allowed (needs phone-data)"),
+        ("storage skin", "error not allowed (needs phone-data)"),
+        ("storage skin more", "error unknown command"),
+        ("store-status", "error unknown command"),
+        ("store-target", "error unknown command"),
+        ("store-fit x", "error unknown command"),
+        ("store-artifacts", "error unknown command"),
+        ("store-verdicts x", "error unknown command"),
+        ("shield-link", "error not allowed (needs system)"),
+        ("open /apps/settings", "error not allowed (needs system)"),
+    ] {
+        assert_eq!(w.app(probe).sys(line), answer, "{line}");
+    }
+    assert_eq!(alone(&w, probe, "vpn status", false), Err("error not allowed (needs system)\n"));
+    let c = w.rt.caller(probe);
+    assert!(c.own == 1 && c.bare && !c.power && !c.vpn);
+
+    // Settings holds `system`: the Sentinel says so once, and `may` goes by it.
+    let settings = w.open_app("settings");
+    for line in ["vpn status", "shield-link", "open /apps/probe"] {
+        let cmd = Command::parse(line).unwrap();
+        assert_eq!(w.rt.sys_refused(settings, &cmd), Ok(true), "{line}");
+        assert_eq!(w.rt.ui_may(settings, &cmd, true).map(|_| ()), Ok(()), "{line}");
+    }
+    assert_eq!(w.rt.sys_refused(settings, &Command::parse("storage").unwrap()), Ok(false), "no capability is asked for it there");
+    assert_eq!(alone(&w, settings, "storage", false), Ok(()), "who holds `system` is asked for `storage` by `ui_may`");
+    assert_eq!(alone(&w, settings, "storage skin more", false), Err("error unknown command\n"));
+    assert_eq!(alone(&w, settings, "power off", false), Ok(()));
+    assert_eq!(alone(&w, settings, "install-app .undo notes", false), Ok(()));
+    assert_eq!(alone(&w, settings, "store-target", false), Ok(()));
+    assert_eq!(alone(&w, settings, "store-status", false), Err("error unknown command\n"), "the App Store's alone");
+    assert!(w.rt.caller(settings).power);
+    // Behind the others it turns nothing off, and a locked phone is said first, as it was.
+    w.front(None);
+    assert_eq!(alone(&w, settings, "power off", false), Err("error not allowed\n"));
 }
 
 /// The whole way of a command (Sentinel, trusted UI, handler), for an installed app that is in front.
@@ -425,6 +608,29 @@ fn an_installed_apps_declared_power_is_the_users_to_grant() {
     assert_eq!(w.app(again).socket(AF_INET, SOCK_STREAM), Err(EAGAIN), "a new program starts with no answers");
     w.answer_prompt(false);
     assert_eq!(w.app(again).socket(AF_INET, SOCK_STREAM), Err(EACCES));
+}
+
+/// The user's no is the grants book's to keep (manifest.rs `record_consent`), and the book is asked before sysui.rs `Consent`
+/// (`app_decision`). `Consent` holds 32 answers and can give a denial up when it holds 32 of them. A denial it no longer
+/// holds is still refused, and no prompt comes back for it.
+#[test]
+fn a_denial_consent_no_longer_holds_is_still_the_grants_books() {
+    let mut w = World::boot(Image::new());
+    let prefs = w.open_app("settings");
+    assert_eq!(w.app(prefs).sys("auto-internet off"), "ok");
+    w.install("notes", "caps: net\n");
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).socket(AF_INET, SOCK_STREAM), Err(EAGAIN));
+    w.answer_prompt(false);
+    assert_eq!(w.app(notes).socket(AF_INET, SOCK_STREAM), Err(EACCES));
+    let prompts = w.logged("trusted ui: prompt");
+    assert_eq!(crate::open::trusted_ui::user_answer("notes", Cap::Net), Some(false));
+    // `Consent` loses the answer, as it does when 32 later denials push it out. The book is not told.
+    crate::open::trusted_ui::forget_consent("notes");
+    assert_eq!(crate::open::trusted_ui::user_answer("notes", Cap::Net), None);
+    assert_eq!(w.app(notes).socket(AF_INET, SOCK_STREAM), Err(EACCES), "the book's no");
+    assert_eq!(w.mode(), crate::open::sysui::Mode::App);
+    assert_eq!(w.logged("trusted ui: prompt"), prompts, "no prompt came back");
 }
 
 /// A VBDL1 bundle is one app: its entrypoint runs as itself (/proc/self/exe,

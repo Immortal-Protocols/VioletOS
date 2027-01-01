@@ -146,28 +146,7 @@ Home shows the Shield on the main screen: a card under the tiles reads "Violet S
 
 ## On real phones
 
-The former `make test-shield-device` target ran the demo on a Moto G Pure and an iPhone 18 Pro Max, driven from the Mac over USB with no one touching either phone:
-
-1. The Moto hosts its Phone Internet network and the iPhone joins it. Every connection VioletOS makes goes through Violet Relay on the iPhone and out over cellular, and the Sentinel links to `sentinel.violet` on the iPhone.
-2. The iPhone signs the three baseline Shields; the Moto verifies them with BearSSL.
-3. `moto-package open-run` starts notes, then photosync, then themes. Home keeps fetching live weather.
-4. The driver reads the Moto's Open Runtime log and the iPhone's `shield-status.json` and `standins.json`, and checks the verdicts.
-
-Results from the recorded run on November 23, 2026:
-
-- **notes, Home, Weather:** benign (p ≤ 0.02).
-- **photosync:** flagged as exfiltration at p = 1.00 within seconds of starting its upload. The relay cut it, and the Moto applied the signed DENY and the freeze. 157 KiB of the 4 MiB reached the sink; in an earlier run the model answered as photosync connected and nothing got out.
-- **themes:** frozen inside its write to `/apps/home` by a baseline Shield.
-- **Signed Shields:** 6 sent, 6 verified, 0 rejected.
-- **Speed:** a window scores in 76–102 ms on the iPhone 18 Pro Max (CPU and GPU, int8 weights, float32 compute), against about 1.8 s in the Simulator. That is fast enough to catch an upload in its first seconds.
-
-How the pieces reach each other on hardware:
-
-- **Stand-ins.** The `.test` hosts map to servers inside the iPhone app (`-hostMapB64` values `standin:sink` and `standin:web`, [StandIns.swift](../companion/ios/App/StandIns.swift)) on the phone's loopback, so nothing reaches a real address and the sink reports what arrived.
-- **Moto screenshots.** `moto-package screenshot[=SCALE]` asks the Open Runtime to copy the screen, scaled down and as RGB565, into the USB install window one strip at a time, and reads it back over USB Diagnostics. A 360×800 frame takes about 1.6 s.
-- **Joining.** The first join after installing Violet Relay shows iOS's Join prompt. iOS may report "Unable to join" even though the join worked (the Moto shows a DHCP lease, Radio stage 63), and the network is saved from then on.
-
-Still not tested on hardware: the Secure Enclave signing key (the iPhone signs with the Mac's development key, `-shieldDevKey`), the iOS background memory limits with the model loaded, and battery cost.
+The former `make test-shield-device` target ran the demo on a Moto G Pure and an iPhone 18 Pro Max on November 23, 2026, with the Moto's traffic going out through the iPhone app of Phone Internet. Phone Internet and that app have since been removed (December 31, 2026), so the hardware path is gone; the emulator tests above cover the Mac companion's relay. The recorded run flagged photosync's upload at p = 1.00 within seconds, froze themes by a baseline Shield, and verified all 6 signed Shields; a window scored in 76–102 ms on the iPhone.
 
 ## How it is built
 
@@ -194,8 +173,8 @@ Still not tested on hardware: the Secure Enclave signing key (the iPhone signs w
 | [runtime/open/guard.rs](../runtime/open/guard.rs) | The choke point (`gate`), freeze and thaw, bytes-sent reporting, the Sentinel's 100 ms turn, applying verified commands |
 | [services/sentinel/mod.rs](../services/sentinel/mod.rs), [crypto.c](../services/sentinel/crypto.c) | `VSH1` parsing and verification, signing tiers, anti-replay, rule payloads, measurement chain, link framing, `violet-log-v1` records |
 | [image/packages/build.py](../image/packages/build.py) | Pins the companion's public key into the image (`companion_key`), links BearSSL into the Open Runtime |
-| [tools/net_relay.py](../tools/net_relay.py) | Optional SOCKS5 upstream, the emulator's Phone Internet mode; `.violet` names never reach the Mac's resolver |
-| [companion/mac/VioletAgent/Shield/](../companion/mac/VioletAgent/Shield) | The companion side; the relay hooks are in [Socks5Server.swift](../companion/ios/App/Socks5Server.swift) |
+| [tools/net_relay.py](../tools/net_relay.py) | Optional SOCKS5 upstream (the Mac companion's loopback relay); `.violet` names never reach the Mac's resolver |
+| [companion/mac/VioletAgent/Shield/](../companion/mac/VioletAgent/Shield) | The companion side; the relay hooks are in [Socks5Server.swift](../companion/mac/VioletAgent/Socks5Server.swift) |
 | [tools/shield-trainer/](../tools/shield-trainer) | `schema.py` and `windows.py` (the window format, mirrored in Swift), `scenarios.py` (data), `train.py`, `vsh1.py`, `companion_sim.py`, `make_video.py` |
 | [targets/qemu/test_shield.py](../targets/qemu/test_shield.py), [test_shield_unit.sh](../targets/qemu/test_shield_unit.sh) | The tests above |
 

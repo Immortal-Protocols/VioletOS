@@ -244,8 +244,9 @@ pub fn run() -> ! {
             while half(0x16) & 1 != 0 {
                 drained = true;
                 let n = usize::from(half(0x18));
-                if bulk_at + n <= 65536 {
-                    let dst = 0x09211000 + bulk_at;
+                // (what the gate refuses is read all the same, to empty the endpoint)
+                if let Some(at) = gate::land(&mut bulk_at, n, access()) {
+                    let dst = 0x09211000 + at;
                     let words = n / 4;
                     for w in 0..words {
                         let v = unsafe { ((USB + 0x24) as *const u32).read_volatile() };
@@ -255,7 +256,6 @@ pub fn run() -> ! {
                         let b = byte(0x24);
                         unsafe { ((dst + i) as *mut u8).write_volatile(b) };
                     }
-                    bulk_at += n;
                 } else {
                     for _ in 0..n {
                         let _ = byte(0x24);
@@ -318,7 +318,9 @@ pub fn run() -> ! {
         if let Some((at,total,got))=install_out {
             // Install data (or 0x49 commit payload when at == usize::MAX) in 64-byte packets.
             let n=usize::from(half(0x18));
-            if n==0 || got+n>total {
+            // USB access may have gone off since the request
+            let key=if at==usize::MAX {0x49} else {0x4a};
+            if n==0 || got+n>total || !gate::may(0x40, key, access()) {
                 install_out=None;
                 put_half(CSR,0x60);
                 continue;
@@ -330,11 +332,6 @@ pub fn run() -> ! {
                 }
                 if got+n==total {
                     install_out=None;
-                    // USB access may have gone off since the request
-                    if !gate::may(0x40, 0x49, access()) {
-                        put_half(CSR,0x60);
-                        continue;
-                    }
                     let control = 0x09210000 as *mut u32;
                     unsafe {
                         for i in total..200 {

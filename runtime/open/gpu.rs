@@ -60,6 +60,7 @@ pub trait Link {
 
 #[cfg(target_os = "none")]
 mod wire {
+    use super::super::services::{self, Service};
     use super::super::{scanout, sys};
     use super::{proto, Link};
 
@@ -78,7 +79,7 @@ mod wire {
             }
         }
         fn call(&mut self, m: crate::protocol::Message) -> crate::protocol::Message {
-            m.call(sys::SLOT_GPU)
+            services::call(Service::Gpu, m)
         }
         fn window(&mut self) -> &mut [u8] {
             unsafe { core::slice::from_raw_parts_mut(sys::GPU_WINDOW as *mut u8, proto::WINDOW_BYTES) }

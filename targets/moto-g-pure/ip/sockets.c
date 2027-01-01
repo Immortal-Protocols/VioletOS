@@ -1,10 +1,10 @@
 // TCP and UDP sockets for open apps, served from Radio's event loop through a
 // region shared with the Open Runtime (runtime/open/net.rs has the same
 // layout, "NET2"; tools/test_net_layout.py checks the two and the emulator's
-// relay agree).
+// socket bridge agree).
 //
 // Page 0: word 0 the magic, word 1 how Radio is online (0 not, 1 on a joined
-// network, 2 through the phone's relay), word 2 the slots served, words 3 and
+// network or cellular; 2 is no longer used), word 2 the slots served, words 3 and
 // 4 the ring sizes, word 5 how many bytes of the region the supervisor mapped
 // (the supervisor writes it; Radio serves only the slots that fit, and the 7
 // that fit the 49 pages of a supervisor that says nothing). Slot headers of
@@ -31,8 +31,7 @@
 // length of the rest, the IPv4 address (u32) and port (u16), a name length
 // (u8) and the name (sending only: a name is resolved instead of the
 // address), then the payload. Word 12 is the socket's local port and 13 the
-// address this phone has on the network. Through the phone's relay (SOCKS,
-// TCP only) a UDP slot fails with ENETUNREACH. A UDP slot binds the port in
+// address this phone has on the network. A UDP slot binds the port in
 // word 6 (0: any).
 //
 // A listening slot (command 4) listens on the port in word 6, every address
@@ -43,13 +42,12 @@
 // how many wait. An accepting slot (command 5) takes the oldest waiting on the
 // listening slot in word 5, if that slot is the same owner's: OPEN (or
 // PEER_CLOSED) with the peer's port in word 12 and its address in 13, or
-// FAILED with EAGAIN when none waits. The phone's relay carries outgoing
-// connections only: there a listen fails with EOPNOTSUPP. Waiting connections
+// FAILED with EAGAIN when none waits. Waiting connections
 // rank below every slot's (lwIP gives them up to a slot's connect) and above
 // closing ones; at most PARKED wait on the phone, PARKED_EACH for one owner.
 //
 // Nothing here waits. A connect is a state machine stepped once per call of
-// open_sockets_poll (resolve, connect, then the relay's handshake), each step
+// open_sockets_poll (resolve, then connect), each step
 // with a deadline, so a name that does not resolve or a host that does not
 // answer delays no other slot, nor the rest of Radio's loop. Received bytes
 // are copied into the slot's ring as they arrive and the TCP window follows
@@ -108,7 +106,7 @@ enum {
 enum { PARKED = 8, PARKED_EACH = PARKED / 2, LISTEN_BACKLOG = 4, PARKED_PRIO = TCP_PRIO_MIN + 1, PARK_MS = 10000 };
 enum { MAX_DATAGRAM = 1472, MAX_NAME = 253 };
 // How long a step of a connect may take.
-enum { RESOLVE_MS = 5000, CONNECT_MS = 8000, RELAY_MS = 5000 };
+enum { RESOLVE_MS = 5000, CONNECT_MS = 8000 };
 // The least a sending slot may have queued in lwIP, whatever its share.
 enum { MIN_SHARE = 256 };
 // The region of a supervisor that does not say how much it mapped (49 pages).
@@ -140,7 +138,7 @@ _Static_assert(sizeof(struct slot) == HEADER, "slot header size");
 _Static_assert(RX >= TCP_WND, "receive ring smaller than the TCP window");
 
 // Where a slot's connect has got to.
-enum { P_IDLE, P_RESOLVE, P_CONNECT, P_HELLO, P_AUTH, P_REPLY, P_UP, P_LISTEN };
+enum { P_IDLE, P_RESOLVE, P_CONNECT, P_UP, P_LISTEN };
 // A name lookup: not asked, asked, answered, failed.
 enum { D_NONE, D_WAIT, D_OK, D_FAILED };
 
@@ -153,7 +151,7 @@ static struct state {
   ip_addr_t addr;
   // When the current step gives up (radio_monotonic_ms).
   unsigned deadline;
-  // Relay handshake bytes held in the receive ring, not yet the app's.
+  // Bytes that came before the connect completed, held in the receive ring.
   unsigned staged;
   // Received bytes the TCP window has not been reopened for.
   unsigned owed;
@@ -163,7 +161,7 @@ static struct state {
   unsigned owner;
   // The question this slot waits on, plus one (asks[]).
   unsigned char ask;
-  unsigned char phase, dns, sent, connected, failed, eof, relay, waiting, shut, backlog;
+  unsigned char phase, dns, connected, failed, eof, waiting, shut, backlog;
 } s[SLOTS];
 // Connections that came to a listening slot, waiting for an accept.
 static struct parked {
@@ -188,7 +186,6 @@ static unsigned share;
 // Progress seen by callbacks or poll steps (read/cleared by open_sockets_active).
 static unsigned sockets_activity;
 extern unsigned radio_monotonic_ms(void);
-extern int station_relay_info(unsigned char *password, unsigned *len);
 
 static volatile struct slot *slot(int i) { return (volatile struct slot *)((unsigned char *)page + HEADERS) + i; }
 static unsigned ring_offset(int i) { return i < FIRST ? RINGS_A + i * STRIDE : RINGS_B + (i - FIRST) * STRIDE; }
@@ -337,7 +334,7 @@ static void on_error(void *arg, err_t err) {
   sockets_activity++;
 }
 // Received bytes go straight into the slot's ring: the app's once the
-// connection is up, held back (staged) during the relay's handshake.
+// connection is up, held back (staged) until then.
 static err_t on_received(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) {
   int i = tagged(arg);
   if (i < 0) {
@@ -400,7 +397,7 @@ static int ask_place(unsigned owner) {
   if (mine >= ASKS_EACH || (owner && apps >= APP_ASKS)) return -1;
   return place;
 }
-// A name that is an address written out, in any form lwIP (and a relay's
+// A name that is an address written out, in any form lwIP (and a resolver's
 // resolver) reads as one: "10.0.0.9", "167772169", "0x0a000009", "10.9". The
 // Open Runtime never sends one (names.rs); taken as a name it would be
 // dialled as an address nobody checked.
@@ -461,103 +458,6 @@ static void start_tcp(int i, const ip_addr_t *addr, unsigned port, unsigned now)
   s[i].deadline = now + CONNECT_MS;
 }
 
-// A byte of the relay's reply, and taking n of them off the front.
-static unsigned staged_byte(int i, unsigned k) { return rx_ring(i)[(slot(i)->rx_head + k) % RX]; }
-static void consume(int i, unsigned n) {
-  unsigned char *r = rx_ring(i);
-  unsigned head = slot(i)->rx_head;
-  s[i].staged -= n;
-  for (unsigned k = 0; k < s[i].staged; k++) r[(head + k) % RX] = r[(head + k + n) % RX];
-  credit(i);
-}
-// SOCKS5 reply codes as the errno the app sees.
-static unsigned socks_error(unsigned code) {
-  static const unsigned char errors[] = {0, 5, 13, E_NETUNREACH, E_UNREACH, E_REFUSED, E_TIMEOUT, 95, 97};
-  return code < sizeof errors ? errors[code] : E_REFUSED;
-}
-// What to send the relay in this step (RFC 1928, RFC 1929); 0 if it cannot be built.
-static unsigned relay_message(int i, unsigned char *b) {
-  unsigned n = 0;
-  if (s[i].phase == P_HELLO) {
-    b[n++] = 5; b[n++] = 1; b[n++] = 2;
-  } else if (s[i].phase == P_AUTH) {
-    unsigned char password[64];
-    unsigned plen = 0;
-    if (!station_relay_info(password, &plen) || plen > sizeof password) return 0;
-    b[n++] = 1;
-    b[n++] = 6;
-    memcpy(b + n, "violet", 6);
-    n += 6;
-    b[n++] = plen;
-    memcpy(b + n, password, plen);
-    n += plen;
-  } else {
-    // CONNECT, by name when there is one so the phone resolves it.
-    volatile struct slot *q = slot(i);
-    char name[NAME];
-    slot_name(i, name);
-    unsigned ip = q->ip, port = q->port, hl = strlen(name);
-    b[n++] = 5; b[n++] = 1; b[n++] = 0;
-    if (hl) {
-      b[n++] = 3;
-      b[n++] = hl;
-      memcpy(b + n, name, hl);
-      n += hl;
-    } else {
-      b[n++] = 1;
-      b[n++] = ip >> 24; b[n++] = ip >> 16; b[n++] = ip >> 8; b[n++] = ip;
-    }
-    b[n++] = port >> 8;
-    b[n++] = port;
-  }
-  return n;
-}
-// The relay's handshake: send this step's message, then take its reply when
-// all of it has come. Bytes after the last reply are the connection's.
-static void relay_step(int i, unsigned now) {
-  volatile struct slot *q = slot(i);
-  for (;;) {
-    if (s[i].failed || !s[i].pcb) return fail(i, E_REFUSED);
-    if (!s[i].sent) {
-      unsigned char b[8 + NAME];
-      unsigned n = relay_message(i, b);
-      if (!n) return fail(i, E_NETUNREACH);
-      /* Use pcb->snd_buf directly: lwIP's tcp_sndbuf() caps at 65535 via TCPWND16. */
-      if ((unsigned)s[i].pcb->snd_buf < n || tcp_write(s[i].pcb, b, n, TCP_WRITE_FLAG_COPY) != ERR_OK) break;
-      tcp_output(s[i].pcb);
-      s[i].sent = 1;
-    }
-    unsigned need = 2;
-    if (s[i].phase == P_REPLY) {
-      need = 4;
-      if (s[i].staged >= 4) {
-        if (staged_byte(i, 0) != 5) return fail(i, E_REFUSED);
-        if (staged_byte(i, 1) != 0) return fail(i, socks_error(staged_byte(i, 1)));
-        unsigned kind = staged_byte(i, 3);
-        if (kind == 1) need = 10;
-        else if (kind == 4) need = 22;
-        else if (kind != 3) return fail(i, E_REFUSED);
-        else need = s[i].staged >= 5 ? 7 + staged_byte(i, 4) : 5;
-      }
-    }
-    if (s[i].staged < need) break;
-    if (s[i].phase == P_HELLO && (staged_byte(i, 0) != 5 || staged_byte(i, 1) != 2)) return fail(i, E_REFUSED);
-    if (s[i].phase == P_AUTH && staged_byte(i, 1) != 0) return fail(i, 13);
-    consume(i, need);
-    s[i].sent = 0;
-    s[i].deadline = now + RELAY_MS;
-    if (++s[i].phase == P_UP) {
-      unsigned rest = s[i].staged;
-      s[i].staged = 0;
-      barrier();
-      q->rx_head = q->rx_head + rest;
-      q->state = OPEN;
-      return;
-    }
-  }
-  if (s[i].eof) return fail(i, E_REFUSED);
-  if (expired(i, now)) fail(i, E_TIMEOUT);
-}
 
 // One step of a connect that is under way.
 static void advance(int i, unsigned now) {
@@ -593,21 +493,14 @@ static void advance(int i, unsigned now) {
       if (expired(i, now)) fail(i, E_TIMEOUT);
       return;
     }
-    if (!s[i].relay) {
-      // Bytes that came with the connection (a server that speaks first).
-      unsigned early = s[i].staged;
-      s[i].staged = 0;
-      s[i].phase = P_UP;
-      barrier();
-      q->rx_head = q->rx_head + early;
-      q->state = OPEN;
-      return;
-    }
-    s[i].phase = P_HELLO;
-    s[i].sent = 0;
-    s[i].deadline = now + RELAY_MS;
+    // Bytes that came with the connection (a server that speaks first).
+    unsigned early = s[i].staged;
+    s[i].staged = 0;
+    s[i].phase = P_UP;
+    barrier();
+    q->rx_head = q->rx_head + early;
+    q->state = OPEN;
   }
-  relay_step(i, now);
 }
 
 static unsigned host_order(const ip_addr_t *a) {
@@ -724,10 +617,9 @@ static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
   return ERR_OK;
 }
 // Listen on the port in word 6 with the backlog in word 5.
-static void listen_start(int i, unsigned online) {
+static void listen_start(int i) {
   volatile struct slot *q = slot(i);
   unsigned port = q->port & 0xffff, backlog = q->ip;
-  if (online == 2) return fail(i, E_OPNOTSUPP);
   if (!port) return fail(i, E_INVALID);
   if (backlog < 1) backlog = 1;
   if (backlog > LISTEN_BACKLOG) backlog = LISTEN_BACKLOG;
@@ -900,7 +792,7 @@ static void renew(int i) {
   barrier();
 }
 
-static void command(int i, unsigned online, unsigned now) {
+static void command(int i, unsigned now) {
   volatile struct slot *q = slot(i);
   unsigned cmd = q->cmd;
   renew(i);
@@ -912,29 +804,19 @@ static void command(int i, unsigned online, unsigned now) {
   q->state = CONNECTING;
   q->error = 0;
   if (cmd == CMD_UDP) {
-    unsigned e = online == 2 ? E_NETUNREACH : udp_start(i);
+    unsigned e = udp_start(i);
     if (e) return fail(i, e);
     s[i].phase = P_UP;
     q->state = OPEN;
     return;
   }
-  if (cmd == CMD_LISTEN) return listen_start(i, online);
+  if (cmd == CMD_LISTEN) return listen_start(i);
   if (cmd == CMD_ACCEPT) return accept_start(i);
   if (cmd != CMD_CONNECT) return fail(i, E_INVALID);
   if (q->name[0]) {
     char name[NAME];
     slot_name(i, name);
     if (numeric(name)) return fail(i, E_NONAME);
-  }
-  if (online == 2) {
-    // SOCKS5 CONNECT through Violet Relay on the phone.
-    unsigned char password[64];
-    unsigned plen = 0;
-    ip_addr_t phone;
-    set_ip4_host(&phone, 0xc0a84d02u);
-    if (!station_relay_info(password, &plen)) return fail(i, E_NETUNREACH);
-    s[i].relay = 1;
-    return start_tcp(i, &phone, 1081, now);
   }
   if (q->name[0]) {
     s[i].phase = P_RESOLVE;
@@ -1014,7 +896,7 @@ unsigned open_sockets_active(void) {
   return n;
 }
 
-// Called from Radio's event loop. `online` is 0, 1 (joined network) or 2 (relay).
+// Called from Radio's event loop. `online` is 0 or 1 (a network: Wi-Fi or cellular).
 void open_sockets_poll(void *base, unsigned online) {
   page = base;
   unsigned now = radio_monotonic_ms();
@@ -1074,7 +956,7 @@ void open_sockets_poll(void *base, unsigned online) {
     unsigned seq = q->cmd_seq;
     if (seq != q->done_seq) {
       sockets_activity++;
-      if (online) command(i, online, now);
+      if (online) command(i, now);
       else {
         renew(i);
         q->state = FAILED;

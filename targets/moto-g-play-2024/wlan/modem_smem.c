@@ -2965,7 +2965,10 @@ int fg_driver_start(void)
     fg_tftp_queues_reset();
     fg_cell_qmi_reset();
     fg_cell_qmi_set_logger(fg_radio_log);
-    fg_cell_ipa_init_default(FG_WLAN_HANDOFF);
+    if (fg_cell_ipa_init_default(FG_WLAN_HANDOFF) == -2)
+        fg_radio_log("cellular: IPA off, SMMU not confined; loader status ",
+                     ((const volatile struct FgIpaSmmuHandoff *)(uintptr_t)
+                      (FG_WLAN_HANDOFF + FG_IPA_SMMU_HANDOFF_OFFSET))->status);
     fg_cell_set_modem_resetting(0);
     fogona_modem_glink(fg_radio_log);
     return discovery.running;

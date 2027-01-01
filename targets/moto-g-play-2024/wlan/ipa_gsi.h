@@ -365,6 +365,9 @@ typedef void (*FgIpaTraceFn)(const char *event, unsigned long detail);
 /* Platform & QMI wiring. */
 void fg_cell_ipa_reset_state(void);
 int fg_cell_ipa_init(const struct FgIpaConfig *cfg);
+/* fg_cell_ipa_init_default's answer when the loader did not confine the IPA's
+ * SMMU streams (memory.h FgIpaSmmuHandoff): the IPA stays off. */
+#define FG_IPA_INIT_UNCONFINED (-2)
 int fg_cell_ipa_init_default(uintptr_t handoff_va);
 int fg_cell_ipa_initialized(void);
 void fg_cell_ipa_bind_qmi(FgQmiSendFn send_fn, FgQmiLookupFn lookup_fn);

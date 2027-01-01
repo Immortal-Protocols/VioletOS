@@ -11,6 +11,7 @@
 //! there) only when its app's says `serve: lan`, never while it is
 //! quarantined, and every connection taken from the network passes the
 //! Shield as a connect to its peer.
+use super::channels::{self, Party};
 use super::device::{Kind, OpenFile};
 use super::loopback::{self, Listener, Lo};
 use super::names;
@@ -129,6 +130,11 @@ impl Runtime {
     fn owner_of(&self, i: usize) -> &str {
         self.apps[i].as_ref().map_or("", |a| a.owner.as_str())
     }
+    /// App `i` as one side of a crossing between apps (channels.rs).
+    #[inline]
+    pub(super) fn party(&self, i: usize) -> Party<'_> {
+        Party { owner: self.owner_of(i), pid: self.apps[i].as_ref().map_or(0, |a| a.pid) }
+    }
     /// What app `i`'s manifest lets it serve (loopback::serve_words): the
     /// manifest it runs under (manifest.rs `profile`), none for a program
     /// that runs under none.
@@ -159,7 +165,7 @@ impl Runtime {
     /// May app `i` reach a socket that app `j` holds?
     fn reaches(&self, i: usize, j: usize) -> bool {
         let same = self.owner_of(i) == self.owner_of(j);
-        loopback::may_reach(same, if same { 0 } else { self.serves(j) })
+        channels::loopback_datagram(self.party(i), self.party(j), if same { 0 } else { self.serves(j) }).is_some()
     }
     /// May app `i` offer a socket on the wildcard to the network now?
     fn offers_lan(&mut self, i: usize) -> Result<bool, i32> {
@@ -226,12 +232,8 @@ impl Runtime {
                     if !app.space.read(&mut self.k, &mut self.pool, v[3], &mut tv[..n]) {
                         return Done(EFAULT);
                     }
-                    let (sec, usec) = if wide {
-                        (i64::from_le_bytes(tv[..8].try_into().unwrap()), i64::from_le_bytes(tv[8..16].try_into().unwrap()))
-                    } else {
-                        (i32::from_le_bytes(tv[..4].try_into().unwrap()) as i64, i32::from_le_bytes(tv[4..8].try_into().unwrap()) as i64)
-                    };
-                    f.borrow_mut().recv_timeout = (sec.max(0) as u64) * 1_000_000_000 + (usec.max(0) as u64) * 1000;
+                    let Some(timeout) = super::decode::timeval(&tv[..n], wide) else { return Done(EFAULT) };
+                    f.borrow_mut().recv_timeout = timeout;
                 }
                 Done(0)
             }
@@ -286,18 +288,9 @@ impl Runtime {
             app.space.write_u32(&mut self.k, &mut self.pool, len_ptr, n as u32);
         }
     }
-    /// A new descriptor for `file` (at most 1024, as `install` keeps).
+    /// A new descriptor for `file` (at most 1024, as `install_ref` keeps).
     fn add_fd(&mut self, i: usize, file: OpenFile) -> i32 {
-        let app = self.apps[i].as_mut().unwrap();
-        let pos = app.fds.iter().position(|f| f.is_none()).unwrap_or(app.fds.len());
-        if pos >= 1024 {
-            return EMFILE;
-        }
-        if pos == app.fds.len() {
-            app.fds.push(None);
-        }
-        app.fds[pos] = Some(alloc::rc::Rc::new(core::cell::RefCell::new(file)));
-        pos as i32
+        self.install_ref(i, alloc::rc::Rc::new(core::cell::RefCell::new(file)), 0)
     }
 
     fn socket(&mut self, i: usize, domain: u32, kind: u32) -> i32 {
@@ -525,7 +518,7 @@ impl Runtime {
 
     /// listen(2): connections from apps on the phone, and, for a socket on
     /// the wildcard while the phone is on a network, from the network through
-    /// Radio (one of the app's slots; not through the phone's relay).
+    /// Radio (one of the app's slots; not through the emulator's SOCKS relay).
     fn listen(&mut self, i: usize, fd: i32, backlog: i32) -> Outcome {
         if self.is_packet(i, fd) { return Done(EOPNOTSUPP); }
         let Some(f) = self.socket_file(i, fd) else { return Done(EBADF) };
@@ -683,7 +676,7 @@ impl Runtime {
         let Some((j, g)) = listener else { return (self.net.online() != 3).then_some(ECONNREFUSED) };
         // The private model listener accepts only agent_channel, which supplies
         // consent-checked caller identity. Other TCP listeners follow serve:.
-        if !loopback::may_reach_tcp(self.owner_of(i) == self.owner_of(j), self.serves(j), port, self.is_ladybird(i)) {
+        if channels::loopback_stream(self.party(i), self.party(j), self.serves(j), port, self.is_ladybird(i)).is_none() {
             return Some(ECONNREFUSED);
         }
         // The port it was bound to, if it was.
@@ -725,7 +718,7 @@ impl Runtime {
         });
         let Some((j, g)) = listener else { return Err(ECONNREFUSED) };
         // Only the Agent from the boot image can hold the port (bind), but say it again here.
-        if !self.apps[j].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER && !a.new_hash) {
+        if channels::agent_model(self.party(i), self.party(j), self.apps[j].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER && !a.new_hash)).is_none() {
             return Err(ECONNREFUSED);
         }
         let me = self.ephemeral(false).ok_or(EADDRNOTAVAIL)?;
@@ -834,7 +827,7 @@ impl Runtime {
     /// The result of a blocking connect, once it is known.
     /// Also of a listen or a UDP bind Radio was asked to take on the network:
     /// one it refused leaves the socket as it was before the call (a
-    /// listener through the phone's relay, which cannot listen, stays a
+    /// listener through the emulator's SOCKS relay, which cannot listen, stays a
     /// loopback listener).
     pub fn connect_result(&mut self, i: usize, fd: i32) -> Option<i32> {
         let f = self.socket_file(i, fd)?;
@@ -1189,6 +1182,8 @@ impl Runtime {
             };
             let r = self.send_call(i, fd, base, len, flags, to);
             if !rights.is_empty() {
+                // Sent to whoever holds the other end, of any app (channels.rs).
+                let _ = channels::passed_descriptor_unchecked(self.party(i));
                 if let Some(sock) = carrier {
                     match r {
                         Block(Wait::Send { fd, buf, len }, deadline) => {
@@ -1253,6 +1248,8 @@ impl Runtime {
                         (!files.is_empty()).then_some(files)
                     });
                     if let Some(files) = queued {
+                        // Taken from whoever sent them, of any app (channels.rs).
+                        let _ = channels::passed_descriptor_unchecked(self.party(i));
                         let cloexec = flags & 0x4000_0000 != 0; // MSG_CMSG_CLOEXEC
                         let mut installed = Vec::new();
                         for f in files.iter().take(room) {

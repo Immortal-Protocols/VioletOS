@@ -213,13 +213,14 @@ pub fn device_cap(path: &str) -> Result<Option<Cap>, ()> {
 /// commands named here: the public ones (abi.rs `SYS_COMMANDS`), what the
 /// app library uses, and those whose callers hold no capability for them
 /// (sysui.rs `may` then says which app may give them, or that only the cable
-/// may). Any other command, a new one or a typo, needs `system`.
+/// may). Any other command, a new one or a typo, needs `system`, and so
+/// does a line with no word in it, which names no command.
 pub fn sys_cap(line: &str) -> Option<Cap> {
     let mut w = line.split_whitespace();
-    match (w.next()?, w.next()) {
+    match (w.next().unwrap_or(""), w.next()) {
         ("open" | "launch" | "install" | "uninstall" | "shield-agent" | "shield-link" | "shield-mode" | "shield-release" | "update" | "consents" | "consent-set" | "twin-state" | "twin-apps" | "twin-prefs", _) => Some(Cap::System),
         ("radios", _) => Some(Cap::System),
-        ("wifi", Some("join" | "leave" | "resume" | "forget")) | ("relay", Some(_)) | ("cellular", Some("on" | "off" | "probe" | "apn" | "pin")) => Some(Cap::WifiAdmin),
+        ("wifi", Some("join" | "leave" | "resume" | "forget")) | ("cellular", Some("on" | "off" | "probe" | "apn" | "pin")) => Some(Cap::WifiAdmin),
         ("vpn", _) | ("app-api", Some("discover" | "call" | "result" | "cancel" | "disconnect")) => Some(Cap::System),
         ("diary", _) => Some(Cap::PhoneData),
         ("install-app", _) => Some(Cap::InstallApps),

@@ -15,7 +15,7 @@ import tempfile
 import tomllib
 import zipfile
 
-from store_index import API, ROOT, bounded, identity, require
+from store_index import API, HEX, ROOT, STORE, bounded, identity, require
 
 PLATFORM = "linux/arm64"
 MANIFEST = "violet-build.json"
@@ -34,6 +34,112 @@ def sha(data):
 
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args])
+
+
+def fingerprint(repo=ROOT):
+    """SHA-256 of this checkout's canonical Docker context."""
+    return sha(context()) if Path(repo).resolve() == ROOT.resolve() else fingerprint_checkout(repo)
+
+
+def reviewed_tip(repo=ROOT):
+    """The reviewed main tip. Workflow checkouts of main are detached at HEAD."""
+    for ref in ("refs/remotes/origin/main", "refs/heads/main"):
+        probe = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", ref],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if probe.returncode == 0:
+            return probe.stdout.decode().strip()
+    return git(repo, "rev-parse", "HEAD").decode().strip()
+
+
+def ensure_commit(commit, repo=ROOT):
+    require(COMMIT.fullmatch(commit), "Invalid builder commit")
+    probe = subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{commit}^{{commit}}"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if probe.returncode != 0:
+        # Only fetch commits already named by the maintainer allowlist.
+        subprocess.check_call(["git", "-C", repo, "fetch", "--no-tags", "origin", commit],
+                              stdout=subprocess.DEVNULL)
+
+
+def require_ancestor(commit, repo=ROOT, tip=None):
+    tip = tip or reviewed_tip(repo)
+    result = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", commit, tip],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    require(result.returncode == 0,
+            f"Builder commit {commit} is not an ancestor of reviewed main")
+
+
+def fingerprint_at(commit, repo=ROOT):
+    """Run that revision's own fingerprint code. Never use publisher tooling."""
+    ensure_commit(commit, repo)
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / "builder"
+        subprocess.check_call(["git", "-C", repo, "worktree", "add", "--detach", str(dest), commit],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            value = subprocess.check_output(
+                [sys.executable, "-c",
+                 "import sys; sys.path.insert(0, 'tools'); import store_build as b; print(b.sha(b.context()))"],
+                cwd=dest, text=True).strip()
+        finally:
+            subprocess.run(["git", "-C", repo, "worktree", "remove", "--force", str(dest)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    require(HEX.fullmatch(value), "Builder fingerprint is not a SHA-256")
+    return value
+
+
+def load_builders(directory=STORE):
+    path = Path(directory) / "builders.json"
+    require(path.is_file() and not path.is_symlink(), "Missing store/builders.json allowlist")
+    doc = json.loads(path.read_text())
+    require(set(doc) == {"schema", "builders"} and doc["schema"] == 1
+            and isinstance(doc["builders"], list) and doc["builders"],
+            "Invalid builder allowlist")
+    by_fingerprint, commits = {}, set()
+    for row in doc["builders"]:
+        require(set(row) == {"commit", "builder_sha256"}, "Invalid builder allowlist row")
+        commit, digest = row["commit"], row["builder_sha256"]
+        require(COMMIT.fullmatch(commit) and HEX.fullmatch(digest), "Invalid builder allowlist identity")
+        require(digest not in by_fingerprint, "Duplicate builder fingerprint")
+        require(commit not in commits, "Duplicate builder commit")
+        by_fingerprint[digest] = commit
+        commits.add(commit)
+    return by_fingerprint
+
+
+def resolve_builder(digest, *, directory=STORE, repo=ROOT, tip=None):
+    """Map a release fingerprint to an allowlisted main revision."""
+    require(isinstance(digest, str) and HEX.fullmatch(digest), "Invalid builder fingerprint")
+    builders = load_builders(directory)
+    commit = builders.get(digest)
+    require(commit, f"Unknown builder fingerprint {digest}; not in store/builders.json")
+    ensure_commit(commit, repo)
+    require_ancestor(commit, repo, tip)
+    actual = fingerprint_at(commit, repo)
+    require(actual == digest,
+            f"Allowlisted builder {commit} fingerprint is {actual}, not {digest}")
+    return commit
+
+
+def fingerprint_checkout(path):
+    """Fingerprint an already checked-out builder tree with that tree's code."""
+    value = subprocess.check_output(
+        [sys.executable, "-c",
+         "import sys; sys.path.insert(0, 'tools'); import store_build as b; print(b.sha(b.context()))"],
+        cwd=path, text=True).strip()
+    require(HEX.fullmatch(value), "Builder fingerprint is not a SHA-256")
+    return value
+
+
+def mismatch_reason(declared, local):
+    if not isinstance(declared, str) or not HEX.fullmatch(declared):
+        return "Release manifest does not match the tagged source, trusted builder or asset"
+    try:
+        commit = resolve_builder(declared)
+    except ValueError as exc:
+        return str(exc)
+    return (f"Release builder fingerprint {declared} belongs to VioletOS {commit}; "
+            f"this checkout is {local}. Check out that allowlisted revision to verify.")
 
 
 def context():
@@ -203,6 +309,8 @@ def verify(repo, tag):
     files = sources(bounded(f"https://codeload.github.com/{repo}/zip/{commit}", 32 << 20))
     expected = metadata(files, recipe, commit)
     published = download(expected["artifact"], 8 << 20)
+    if info.get("builder_sha256") != expected["builder_sha256"]:
+        raise ValueError(mismatch_reason(info.get("builder_sha256"), expected["builder_sha256"]))
     require(info == dict(expected, sha256=sha(published)),
             "Release manifest does not match the tagged source, trusted builder or asset")
     rebuilt = compile_app(recipe, files)
@@ -227,6 +335,13 @@ def main():
     remote.add_argument("repo", metavar="OWNER/REPO")
     remote.add_argument("tag")
     remote.set_defaults(action=verify)
+    digest = commands.add_parser("fingerprint", help="Print this checkout's builder fingerprint")
+    digest.set_defaults(action=lambda: dict(commit=git(ROOT, "rev-parse", "HEAD").decode().strip(),
+                                           builder_sha256=fingerprint()))
+    lookup = commands.add_parser("resolve", help="Map an allowlisted builder fingerprint to its main commit")
+    lookup.add_argument("digest")
+    lookup.set_defaults(action=lambda digest: dict(commit=resolve_builder(digest),
+                                                   builder_sha256=digest))
     args = vars(parser.parse_args())
     action = args.pop("action")
     try:

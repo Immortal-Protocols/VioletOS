@@ -2,7 +2,6 @@
 mod conn_firmware;
 mod passive_scan;
 mod pmf;
-mod softap;
 mod station;
 mod wlan_download;
 mod wlan_image;

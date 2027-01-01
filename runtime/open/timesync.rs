@@ -4,8 +4,7 @@
 //! as "time" in /dev/violet/sys.
 //!
 //! Until a network answers, the clock is the image's build time plus the
-//! time since boot, as before. Phone Internet has no UDP, so the clock is
-//! not set over it. A request is timed from when it is queued for Radio and
+//! time since boot, as before. A request is timed from when it is queued for Radio and
 //! its reply when the runtime next polls (at most 50 ms later); the timed
 //! request goes to an address, so no name lookup is in between.
 use super::net::{self, Net};
@@ -99,7 +98,7 @@ impl Wire for Link<'_> {
 /// random generator (None if it has none): one call for each request sent.
 pub fn tick(net: &mut Net, now_ns: u64, wifi: bool, random: &mut dyn FnMut() -> Option<u64>) {
     let s = state();
-    // 1: a joined network, 3: the emulator's host. 2 is Phone Internet (no UDP).
+    // 1: a joined network, 3: the emulator's host. (2, Phone Internet, is gone.)
     let online = matches!(net.online(), 1 | 3);
     let active = s.slot.is_some();
     let mut link = Link { net, slot: &mut s.slot, random };

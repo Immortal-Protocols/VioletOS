@@ -87,6 +87,7 @@ The Mac can keep a local emulator and one physical Violet connected. The same ph
 - A single existing pairing carries over. If an older installation remembers multiple handsets, open **Violet** and explicitly choose the one to keep connected. The other saved records stay inactive. No phone is picked by connection order.
 - **Replace phone** keeps the current pairing until a new handshake succeeds and is saved. Cancel to leave it alone.
 - **Unpair** on the Mac or **Settings → Agent → Unpair Mac** on the phone removes local trust after confirmation. When the other device is offline it may still show the old pairing. Remove it there too. Unpairing keeps apps and local files. It also revokes the handset’s screen access permission when the phone processes the unpair.
+- **Screen access** is off for a newly paired Mac. Turn it on in **Settings → Agent → Allow screen access** on the phone and confirm on the sheet that follows. Violet’s screenshots then need no further question until it is turned off, or another Mac is paired.
 
 ### Testing three phones on one Mac
 
@@ -128,7 +129,7 @@ Set up the local voice environment (Silero VAD, Smart-Turn, Nemotron/Parakeet AS
 
 ### Recovering phone voice
 
-The companion installs speech in the profile’s `voice-env` folder under Application Support. Changing the source checkout keeps that installation. Explicit `VOICE_ENV` and `ROSE_ENV` overrides take precedence. A development checkout’s previous installation remains a fallback. If setup included Voice with ChatGPT, the companion resumes missing speech dependencies on launch using the existing model cache. Paused downloads and removed models stay paused.
+The companion installs speech in the profile’s `voice-env` folder under Application Support. Changing the source checkout keeps that installation. Explicit `VOICE_ENV` and `ROSE_ENV` overrides take precedence. A development checkout’s previous installation remains a fallback. If setup included Voice with ChatGPT, the companion resumes missing speech dependencies on launch using the existing model cache. For profiles that predate the Voice choice, Violet also repairs a missing checkout environment when the profile’s setup log records a successful checkout install and all speech models are cached. Paused downloads and removed models stay paused.
 
 If speech does not start within a minute or the phone worker exits unexpectedly, the companion retries once while the phone is online. A memory failure requires manual intervention. In **Settings → Models**, **Retry** checks the installed models and starts speech again. **Repair Voice** runs the installer and verifies the dependencies before restarting voice. It may need internet access for missing packages or models. Tap the mic again to start a new call.
 

@@ -217,6 +217,7 @@ impl core::fmt::Display for Table {
 #[cfg(all(not(test), not(small_catalog)))]
 mod lane {
     use super::{encode, pattern, rank, Limiter, Report, Table};
+    use super::super::services::{self, Service};
     use super::super::sys;
     use crate::protocol::*;
 
@@ -289,7 +290,7 @@ mod lane {
         let (value, data) = encode(steps);
         let mut m = Message::new(EXECUTE, POWER, value);
         m.data = data;
-        let r = m.call(sys::SLOT_RUNTIME);
+        let r = services::call(Service::Runtime, m);
         if r.op != OK {
             return false;
         }

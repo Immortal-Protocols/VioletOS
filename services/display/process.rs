@@ -56,6 +56,9 @@ fn open_index(buf: usize) -> usize {
 }
 const RING: usize = 0x0980_7000;
 const KEY_WINDOW: usize = 0x0981_0000;
+/// Argon2id's memory for the passcode, Display's alone (supervisor.c
+/// `display_kdf_memory`): kdf::BUILD_MIB MiB.
+const KDF_MEMORY: usize = 0x1000_0000;
 /// Handset: Display's status page, which USB Diagnostics reads
 /// (`moto-package display-status`), and the display engine's registers:
 /// DISP_OVL0 (0x1400b000; writable only in a `display_overlay` build on
@@ -190,6 +193,9 @@ const DSI_INT_CTRL: usize = 0x110;
 /// since boot.
 const M4U_RECORD: usize = 0x0981_2000;
 const FP_STATE: usize = 0x0981_3000;
+/// What Display orders of the Fingerprint service, which reads it; nobody else has the page.
+/// Words: a count that goes up with each order, the order, its finger (supervisor.c FP_ORDER_VA).
+const FP_ORDER: usize = 0x0981_4000;
 /// Where scanout and the Open Runtime's surfaces are (supervisor.c): 8 MiB
 /// each, one after the other.
 const SCANOUT_PA: u32 = 0x7945_0000;
@@ -2036,6 +2042,20 @@ impl server::Board for Board {
             }
         }
     }
+    fn fp_order(&mut self, op: u32, id: u32) {
+        if !cfg!(fp_service) {
+            return;
+        }
+        use core::sync::atomic::{fence, Ordering::SeqCst};
+        let page = FP_ORDER as *mut u32;
+        unsafe {
+            page.add(1).write_volatile(op);
+            page.add(2).write_volatile(id);
+            fence(SeqCst);
+            page.write_volatile(page.read_volatile().wrapping_add(1));
+        }
+        fence(SeqCst);
+    }
     fn fp_state(&mut self) -> Option<server::FpState> {
         if !cfg!(fp_service) {
             return None;
@@ -2162,10 +2182,29 @@ impl server::Board for Board {
     fn owner_os(&mut self, m: Message) -> Message {
         m.call(SLOT_STORAGE)
     }
+    #[cfg(target_arch = "aarch64")]
+    fn kdf_iterations(&mut self) -> u32 {
+        // Never asked: this board lends Argon2id its memory. 0 is no cost a
+        // key block takes, so nothing could be set with it.
+        0
+    }
+    /// The 32-bit system: no memory for Argon2id (supervisor.c), so PBKDF2
+    /// as before, timed for a second.
+    #[cfg(not(target_arch = "aarch64"))]
     fn kdf_iterations(&mut self) -> u32 {
         let t = self.now_ns();
         let _ = trusted::kdf::pbkdf2(b"calibrate", &[0x5a; 16], trusted::kdf::PROBE);
         trusted::kdf::iterations_for(self.now_ns() - t)
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn kdf_memory(&mut self) -> Option<&'static mut [trusted::argon2::Block]> {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static LENT: AtomicBool = AtomicBool::new(false);
+        if LENT.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        // The supervisor mapped it for Display alone; it is lent once, here.
+        Some(unsafe { core::slice::from_raw_parts_mut(KDF_MEMORY as *mut trusted::argon2::Block, trusted::kdf::BUILD_MIB as usize * 1024) })
     }
 }
 

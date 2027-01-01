@@ -14,7 +14,7 @@ TESTERS = "@wonderdawg @nskpaun @Leanderlorenzo"
 # arbitrary Markdown, account mentions and instructions.
 CHECKS = (
     (("companion/mac/", "tools/agent"), "Build a small app in Mac chat, edit it and relaunch it in Preview. Check the build card and error recovery."),
-    (("companion/ios/", "services/radio/", "targets/moto"), "Reconnect Wi-Fi and Phone Internet after sleep. Load a page and check audio on the handset."),
+    (("services/radio/", "targets/moto"), "Reconnect Wi-Fi after sleep. Load a page and check audio on the handset."),
     (("store/", "apps/open/store/", "tools/store_", "system/sentinel/"), "Check the Store listing and app origin. On a test update that requests more access, cancel and confirm the installed app still works."),
     (("apps/open/", "apps/lib/", "runtime/open/"), "Open the changed apps from Home, switch between them and check that saved state survives relaunch."),
     (("system/", "kernel/", "platform/", "boot/", "image/"), "Restart a test phone, unlock it and verify that settings, installed apps and saved files survive."),
