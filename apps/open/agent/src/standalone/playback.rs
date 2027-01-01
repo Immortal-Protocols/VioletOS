@@ -480,7 +480,7 @@ fn cached(cache: &OnceLock<Result<Synth>>) -> Result<&Synth> {
     cache
         .get_or_init(|| {
             let start = Instant::now();
-            super::support::ensure("agent-zoey").map_err(|_| "Couldn’t prepare voice. Check Wi-Fi and retry.")?;
+            super::support::ensure("agent-zoey")?;
             let synth = load(Path::new(ROOT))?;
             prime(&synth)?;
             #[cfg(feature="phone-timing")]

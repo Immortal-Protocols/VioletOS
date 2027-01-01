@@ -108,8 +108,7 @@ fn models() -> Result<&'static Models> {
     let _lock = LOAD.lock().map_err(|_| FAILED)?;
     if MODELS.get().is_none() {
         let t = Instant::now();
-        super::support::ensure("agent-zoey")
-            .map_err(|_| "Couldn’t prepare voice. Check Wi-Fi and retry.")?;
+        super::support::ensure("agent-zoey")?;
         let root = if Path::new("/apps/agent-zoey/agent.turn-v3-a").exists() {
             "/apps/agent-zoey"
         } else {
