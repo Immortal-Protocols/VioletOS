@@ -1362,6 +1362,10 @@ impl Runtime {
 
     /// A touch change from Runtime or the interrupt ring, in screen pixels.
     pub fn touch(&mut self, x: i32, y: i32, down: bool) {
+        // Software gestures still work in Settings, but cannot approve
+        // a key on behalf of the Mac which offered it.
+        #[cfg(fogona_vulkan)]
+        { self.game_trust.local_touch = None; }
         self.touch_with_slot(x, y, down, None, false, sys::now_ns());
     }
 
@@ -2847,7 +2851,19 @@ impl Runtime {
                     _ => String::from("error\n"),
                 }
             }
+            #[cfg(fogona_vulkan)]
+            Some("game-trust") => {
+                if cmd.arg == Some("allow") {
+                    let pid = self.apps[i].as_ref().unwrap().pid;
+                    if !self.game_trust.take_touch(pid, sys::now_ns()) {
+                        return "error touch the phone\n".into();
+                    }
+                }
+                self.game_trust_command(words)
+            }
             Some("agent-unpair") => {
+                #[cfg(fogona_vulkan)]
+                self.forget_game_key();
                 self.app_api.cancel_current();
                 self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("settings{}:unpair", sys::now_ns()));
                 String::from("ok\n")

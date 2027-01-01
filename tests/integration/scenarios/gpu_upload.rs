@@ -8,6 +8,7 @@ const LOAD: u32 = 0xc010_568b;
 const PLAY: u32 = 0xc050_568a;
 #[derive(Default)]
 struct Capture {
+    approvals: Vec<Vec<u8>>,
     uploads: Vec<(u32, u32, Vec<u8>)>,
     draws: Vec<u32>,
     reply: Option<u32>,
@@ -56,6 +57,11 @@ impl Link for UploadLink {
         if m.op==proto::OP_3D_CREATE_TARGET{if let Some(handle)=self.capture.borrow_mut().reuse_handle.take(){self.inner.state.borrow_mut().next_handle=handle;}}
         if m.op==proto::OP_3D_DESTROY_CLIENT{let mut c=self.capture.borrow_mut();c.destroy_calls.push(m.key);if let Some(error)=c.destroy_reply{return Message::error(error)}}
         if m.op==proto::OP_3D_PRESENT_TARGET{let reply=self.inner.call(m);if let Some(owner)=self.capture.borrow_mut().pause_during_present.take(){gpu::suspend_owner(owner);}return reply;}
+        if m.op == proto::OP_VK_PAIR_KEY {
+            assert_eq!(m.arg, 65);
+            self.capture.borrow_mut().approvals.push(self.inner.window[..65].to_vec());
+            return Message::new(OK, m.key, 0);
+        }
         if m.op == proto::OP_VK_LOAD_PROGRAM {
             assert!((1..=65536).contains(&m.arg));
             assert_eq!(
@@ -153,6 +159,31 @@ fn program_upload_snapshots_exact_bytes_and_uses_trusted_identity() {
     assert_eq!(captured.uploads[0], (1, target, vec![bytes[0]]));
     assert_eq!(captured.uploads[1], (1, target, bytes));
 }
+#[test]
+fn a_grant_only_reaches_the_gpu_for_its_pairing_even_on_full_window_loads() {
+    let (mut w, app, fd, target, seen) = setup();
+    let addr = w.app(app).mmap(0, 65536, 3, 0x22, -1).unwrap();
+    let bytes = vec![0xeb; 65536];
+    w.app(app).write_mem(addr, &bytes);
+    let peer = "a".repeat(64);
+    let epoch = "b".repeat(32);
+    let point = [4; 65];
+    let mut record = format!("{peer}{epoch}").into_bytes();
+    record.extend_from_slice(&point);
+    *w.rt.fs.writable("/data/.game-key", true, true, 0).unwrap() = record;
+    let mut load = |generation: &str, expected| {
+        *w.rt.fs.writable("/data/agent", true, true, 0).unwrap() =
+            format!("peer {peer}\npairing {generation}\n").into_bytes();
+        request(&mut w, app, fd, target, 65536, addr as u64).unwrap();
+        assert_eq!(seen.borrow().approvals.len(), expected);
+        assert_eq!(seen.borrow().uploads.last().unwrap().2, bytes);
+    };
+    load(&"c".repeat(32), 0);
+    load(&epoch, 1);
+    load(&"d".repeat(32), 1);
+    assert_eq!(seen.borrow().approvals[0], point);
+}
+
 #[test]
 fn program_upload_rejects_lengths_bad_pointers_wrong_owner_and_target_shape() {
     let (mut w, app, fd, target, capture) = setup();
