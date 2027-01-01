@@ -27,10 +27,11 @@ use super::trusted::{self, Ask, Info, Mode, State, Ui, Vault, BAND_H, TITLE};
 use super::ui::{self, Pen};
 use crate::protocol::*;
 
-/// The badge contract (docs/open-runtime-split.md): which runtime holds a
-/// badge here and what it may ask (runtime/open/services.rs).
-#[path = "../../runtime/open/contract.rs"]
-mod contract;
+/// Which runtime holds a badge here (docs/open-runtime-split.md, the badge
+/// contract): the part of runtime/open/services.rs that needs no heap, as
+/// this process has none.
+#[path = "../../runtime/open/tiers.rs"]
+mod tiers;
 #[path = "../../services/storage/vfsproto.rs"]
 pub mod vfsproto;
 /// An owner's update, as its manifest says whose it is (`Display::ask_system`).
@@ -39,7 +40,7 @@ mod ota;
 
 /// The Open Runtime, as the scene and the badges know it.
 pub const OPEN: u32 = OPEN_COMPONENT;
-const _: () = assert!(OPEN == contract::services::DISPLAY_BADGE_SYS);
+const _: () = assert!(OPEN == tiers::DISPLAY_BADGE_SYS);
 /// Runtime's workers call with this badge (supervisor.c `workers`).
 pub const RUNTIME_BADGE: u32 = 3;
 /// The Bluetooth service (component 23, AArch64): it asks for the pairing
@@ -1406,17 +1407,18 @@ impl Display {
     /// One request, by who sent it (the endpoint's badge). Runtime's
     /// workers and the Bluetooth service are Display's own clients; every
     /// other badge is a runtime's or nobody's, and the badge contract says
-    /// which and what it may ask. Only the system runtime is served: what
-    /// keeps another runtime's surfaces, focus and touches apart from it
-    /// (docs/open-runtime-split.md, "Screen, sound and lock") is not here
-    /// yet, so another is answered DENIED even for its own rows until it is.
+    /// which. Only the system runtime is served, which may ask anything:
+    /// what keeps another runtime's surfaces, focus and touches apart from
+    /// it (docs/open-runtime-split.md, "Screen, sound and lock") is not here
+    /// yet, so another is answered DENIED whatever it asks until it is (and
+    /// then checked against its rows of services.rs TABLE).
     pub fn call(&mut self, hw: &mut impl Board, badge: u32, m: Message) -> Message {
         match badge {
             RUNTIME_BADGE => self.runtime(hw, m),
             BLUETOOTH if self.pair_by == BLUETOOTH => self.bluetooth(hw, m),
-            _ => match contract::gate(contract::Service::Display, badge, &m) {
-                Ok(contract::Tier::Sys) => self.open(hw, m),
-                Ok(_) | Err(_) => Message::error(DENIED),
+            _ => match tiers::Tier::of_badge(tiers::Service::Display, badge) {
+                Some(tiers::Tier::Sys) => self.open(hw, m),
+                Some(_) | None => Message::error(DENIED),
             },
         }
     }
