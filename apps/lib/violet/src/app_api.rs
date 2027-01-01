@@ -2,7 +2,8 @@
 //! The Runtime routes opaque bytes. Each app decides the meaning and effects
 //! of its operations and obtains any confirmation it needs.
 
-const MAX_PAYLOAD: usize = 1024;
+/// Maximum number of raw bytes in an `app_api` request or response payload.
+pub const MAX_PAYLOAD: usize = 1024;
 
 fn checked(answer: String) -> Result<String, String> {
     match answer.as_str() {
