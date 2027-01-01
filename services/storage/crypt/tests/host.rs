@@ -190,6 +190,20 @@ fn a_passcode_is_needed_counted_and_matches_the_reference() {
     assert_eq!(disk.image()[4096..], before[..], "setting a passcode writes only the header");
 }
 #[test]
+fn an_argon2id_passcode_is_version_2_and_matches_the_reference() {
+    let (mut disk, key) = formatted();
+    let made = crypt::kdf::argon2id(b"123456", b"SSSSSSSSSSSSSSSS", 16, 3, &mut blocks(16)).unwrap();
+    assert_eq!(hex(&made), "cbd01127a9d1188a1614bdbbc6a19ef067c2bdaa5a52965ec20785c76fce92f7", "libargon2's value");
+    let secret = PinSecret::new(&made);
+    let salt: [u8; 16] = core::array::from_fn(|i| 0xa0 + i as u8);
+    let new = NewPin { secret: &secret, salt: *b"SSSSSSSSSSSSSSSS", iterations: 0x8000_1003, alnum: false };
+    crypt::set_pin(&mut disk, &root(), None, Some(&new), &salt, &mut Throttle::new(), 0).unwrap();
+    // tools/root_key.py key_block with the same secret and cost.
+    assert_eq!(digest(&sector(&disk, 0)), "2600f79d72f19f26d448cfdff2af52899bd74bd678a481b457935e0f4097e195");
+    assert_eq!(digest(&sector(&disk, 1)), "021dcb62cac6bd8530fc2b14a0c8118b474b9380646fb56eee5db9d2ab2790a2");
+    assert_eq!(key_of(unlock(&disk, Some(&secret))), Ok(*key.expose()));
+}
+#[test]
 fn an_alphanumeric_passcode_is_flagged_and_matches_the_reference() {
     let (mut disk, key) = formatted();
     let pin_salt = *b"SSSSSSSSSSSSSSSS";
@@ -834,4 +848,210 @@ fn erasing_a_volume_never_brings_its_old_key_back_after_a_power_cut() {
         }
     });
     assert!(images > 10 && olds > 0 && news > 0 && blanks > 0, "{olds} {news} {blanks}");
+}
+
+// ---- Argon2id, and moving a passcode to it ----
+
+fn blocks(mib: usize) -> Vec<crypt::argon2::Block> {
+    vec![[0u64; crypt::argon2::BLOCK_WORDS]; mib * 1024]
+}
+
+#[test]
+fn argon2id_matches_rfc_9106_and_libargon2() {
+    use crypt::argon2::{argon2id, blake2b, Argon2, Params};
+    let mut out = [0u8; 64];
+    blake2b(&mut out, &[b"abc"]);
+    assert_eq!(hex(&out), "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923", "RFC 7693 appendix A");
+    let mut long = [0u8; 32];
+    blake2b(&mut long, &[&[7u8; 200][..100], &[7u8; 200][100..]]);
+    let mut whole = [0u8; 32];
+    blake2b(&mut whole, &[&[7u8; 200]]);
+    assert_eq!(long, whole, "pieces hash as one");
+
+    // RFC 9106 section 5.3: four lanes, a secret and associated data.
+    let mut mem = vec![[0u64; 128]; 32];
+    let tag = argon2id(&[1; 32], &[2; 16], &[3; 8], &[4; 12], Params { kib: 32, passes: 3, lanes: 4 }, &mut mem).unwrap();
+    assert_eq!(hex(&tag), "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659");
+    assert!(mem.iter().all(|b| b.iter().all(|w| *w == 0)), "its memory is zeroed at the end");
+
+    // libargon2 20190702 (argon2-cffi's hash_secret_raw, Type.ID, 32 bytes): one lane and two.
+    let salt: [u8; 16] = core::array::from_fn(|i| i as u8);
+    let mut m = blocks(16);
+    let kdf = |pw: &[u8], salt: &[u8; 16], mib: u32, t: u32, m: &mut [crypt::argon2::Block]| hex(&crypt::kdf::argon2id(pw, salt, mib, t, m).unwrap());
+    assert_eq!(kdf(b"1357", &salt, 1, 3, &mut m), "11f4c08a803419a310e94c70b77667aeacf01777e76f4f749e9a949ec1c041be");
+    assert_eq!(kdf(b"Violet-pass.2026", &[b'S'; 16], 1, 1, &mut m), "5ef02441ee7962ec343808cfe8db9364bd399403634a37202d7f738607fc237a");
+    let t = std::time::Instant::now();
+    assert_eq!(kdf(b"123456", &core::array::from_fn(|i| 0xa0 + i as u8), 16, 3, &mut m), "7b404e8a7871abf4cfe2b2f712ed866a7f84bd0eacfe2844316fbb85dd35d4f5", "the phone's memory");
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(hex(&argon2id(b"2468", &[5; 16], &[], &[], Params { kib: 64, passes: 2, lanes: 2 }, &mut m).unwrap()), "9bb4977771a46927d0e60eb25eddefea8332117d586fde4fcee8483b07b23bfc");
+    assert_eq!(hex(&argon2id(&[b'x'; 70], &[b'S'; 16], &[], &[], Params { kib: 8, passes: 1, lanes: 1 }, &mut m).unwrap()), "5858d07c354949ad4424e7f841b11f046cda2af6424b6aaf08f8d57b5e79ca48");
+
+    // In slices, as Display runs it, over memory left dirty: the same answer.
+    let mut dirty = blocks(1);
+    for b in dirty.iter_mut() {
+        b.fill(0x5a5a);
+    }
+    let mut a = Argon2::start(b"1357", &salt, &[], &[], Params { kib: 1024, passes: 3, lanes: 1 }).unwrap();
+    let mut got = None;
+    let mut calls = 0;
+    while got.is_none() {
+        got = a.step(&mut dirty, 37);
+        calls += 1;
+    }
+    assert_eq!(hex(&got.unwrap()), "11f4c08a803419a310e94c70b77667aeacf01777e76f4f749e9a949ec1c041be");
+    assert!(calls > 80 && a.left() == 0);
+    assert_eq!(a.step(&mut dirty, 1), got, "and again once done");
+    // Too little memory: nothing is done, no answer.
+    let mut small = blocks(1);
+    assert!(Argon2::start(b"1357", &salt, &[], &[], Params { kib: 2048, passes: 1, lanes: 1 }).unwrap().step(&mut small, u32::MAX).is_none());
+    assert!(Argon2::start(b"1357", &[0; 4], &[], &[], Params { kib: 1024, passes: 1, lanes: 1 }).is_none(), "a salt under 8 bytes");
+
+    // This machine's speed, for the record (docs/encryption-at-rest.md).
+    println!("kdf: Argon2id over 16 MiB, 3 passes, {ms:.0} ms on this machine ({:.2} ms a MiB-pass)", ms / 48.0);
+}
+
+#[test]
+fn the_cost_word_says_which_derivation() {
+    use crypt::kdf::{passes_for, should_upgrade, Cost, Job, Refused, ARGON2_MIB, MAX_PASSES, MIN_PASSES, PROBE_BLOCKS};
+    for c in [Cost::Pbkdf2 { iterations: 1000 }, Cost::Pbkdf2 { iterations: 10_000_000 }, Cost::Argon2id { mib: 16, passes: 3 }, Cost::Argon2id { mib: 1024, passes: 64 }] {
+        assert_eq!(Cost::decode(c.code()), c);
+        assert!(c.valid());
+    }
+    assert_eq!(Cost::Argon2id { mib: 16, passes: 3 }.code(), 0x8000_1003);
+    assert!(Cost::Pbkdf2 { iterations: 1000 }.code() < 1 << 24, "an earlier build's word is a count");
+    assert!(!Cost::Argon2id { mib: 0, passes: 3 }.valid() && !Cost::Argon2id { mib: 16, passes: 0 }.valid() && !Cost::Pbkdf2 { iterations: 999 }.valid());
+    let here = Cost::Argon2id { mib: ARGON2_MIB, passes: 5 };
+    assert!(should_upgrade(Cost::Pbkdf2 { iterations: 500_000 }, here));
+    assert!(should_upgrade(Cost::Argon2id { mib: 8, passes: 3 }, here) && !should_upgrade(Cost::Argon2id { mib: ARGON2_MIB, passes: 3 }, here));
+    assert!(!should_upgrade(Cost::Argon2id { mib: 32, passes: 3 }, here), "never to less memory");
+    assert!(!should_upgrade(Cost::Pbkdf2 { iterations: 500_000 }, Cost::Pbkdf2 { iterations: 900_000 }), "only to Argon2id");
+    // A second's worth of passes from the probe's timing.
+    let blocks_per = ARGON2_MIB as u64 * 1024;
+    assert_eq!(passes_for(1_000_000_000 / 10 * PROBE_BLOCKS as u64 / blocks_per, ARGON2_MIB), 10);
+    assert_eq!(passes_for(u64::MAX / 1024, ARGON2_MIB), MIN_PASSES);
+    assert_eq!(passes_for(0, ARGON2_MIB), MAX_PASSES);
+    // A job that needs more memory than it is lent does not start.
+    assert!(matches!(Job::start(b"1357", &[1; 16], Cost::Argon2id { mib: 16, passes: 3 }, 8 * 1024), Err(Refused::Memory)));
+    assert!(matches!(Job::start(b"1357", &[1; 16], Cost::Argon2id { mib: 0, passes: 3 }, 8 * 1024), Err(Refused::Invalid)));
+    let mut job = Job::start(b"1357", &core::array::from_fn(|i| i as u8), Cost::Argon2id { mib: 1, passes: 3 }, 1024).unwrap();
+    let mut m = blocks(1);
+    let mut got = None;
+    while got.is_none() {
+        got = job.step(&mut m, 500);
+    }
+    assert_eq!(hex(&got.unwrap()), "11f4c08a803419a310e94c70b77667aeacf01777e76f4f749e9a949ec1c041be");
+}
+
+/// A passcode set by an earlier build (PBKDF2, a version 1 block) and its secret.
+fn pbkdf2_pin(code: &[u8]) -> (TestDisk, VolumeKey, PinSecret) {
+    let (mut disk, key) = formatted();
+    let secret = PinSecret::new(&crypt::kdf::pbkdf2(code, b"SSSSSSSSSSSSSSSS", 1000));
+    crypt::set_pin(&mut disk, &root(), None, Some(&new_pin(&secret)), &[9; 16], &mut Throttle::new(), 0).unwrap();
+    assert_eq!(&sector(&disk, 0)[..8], b"VKB1\x01\0\0\0");
+    (disk, key, secret)
+}
+const A2: u32 = 0x8000_0100 | 1; // Argon2id, 1 MiB, one pass: quick for tests
+fn argon_secret(code: &[u8]) -> PinSecret {
+    PinSecret::new(&crypt::kdf::argon2id(code, b"SSSSSSSSSSSSSSSS", 1, 1, &mut blocks(1)).unwrap())
+}
+
+#[test]
+fn a_pbkdf2_passcode_moves_to_argon2id_with_the_same_passcode() {
+    let (mut disk, key, old) = pbkdf2_pin(b"1357");
+    let kek_before = sector(&disk, 0)[48..64].to_vec();
+    let before = disk.image()[4096..].to_vec();
+    let new = argon_secret(b"1357");
+    let pin = NewPin { secret: &new, salt: *b"SSSSSSSSSSSSSSSS", iterations: A2, alnum: true };
+    crypt::upgrade_pin(&mut disk, &root(), &old, &pin, &mut Throttle::new(), 0).unwrap();
+    for n in 0..2 {
+        let s = sector(&disk, n);
+        assert_eq!(&s[..8], b"VKB1\x02\0\0\0", "both copies are version 2");
+        assert_eq!(s[48..64], kek_before[..], "the wrapping salt is kept: no random bytes needed");
+    }
+    let p = crypt::params(&mut disk, &root()).unwrap();
+    assert_eq!((p.pin_set, p.alnum, p.failures, p.pin_iterations), (true, false, 0, A2), "a digit passcode stays one");
+    assert_eq!(key_of(unlock(&disk, Some(&new))), Ok(*key.expose()));
+    assert_eq!(key_of(unlock(&disk, Some(&old))), Err(Error::WrongPin { failures: 1 }), "the PBKDF2 value opens nothing now");
+    assert_eq!(disk.image()[4096..], before[..], "only the key block is written");
+    // The block's version is under its seal and its wrap tag: put back to 1, it is damaged.
+    let back = TestDisk::from_image(disk.image());
+    for n in 0..2 {
+        poke(&back, n * 512 + 4, |b| *b = 1);
+    }
+    assert_eq!(key_of(unlock(&back, Some(&new))), Err(Error::Damaged));
+    // Changing and removing an Argon2id passcode as before.
+    let other = argon_secret(b"2468");
+    let changed = NewPin { secret: &other, salt: *b"SSSSSSSSSSSSSSSS", iterations: A2, alnum: false };
+    crypt::set_pin(&mut disk, &root(), Some(&new), Some(&changed), &[8; 16], &mut Throttle::new(), 0).unwrap();
+    assert_eq!(key_of(unlock(&disk, Some(&other))), Ok(*key.expose()));
+    crypt::set_pin(&mut disk, &root(), Some(&other), None, &[7; 16], &mut Throttle::new(), 0).unwrap();
+    assert_eq!(&sector(&disk, 0)[..8], b"VKB1\x01\0\0\0", "no passcode: version 1, which earlier builds read");
+    assert_eq!(key_of(unlock(&disk, None)), Ok(*key.expose()));
+}
+
+#[test]
+fn moving_a_passcode_is_refused_unless_it_is_right_and_argon2id() {
+    let (mut disk, _key, old) = pbkdf2_pin(b"1357");
+    let image = disk.image();
+    let new = argon_secret(b"1357");
+    let mut throttle = Throttle::new();
+    let pin = |iterations| NewPin { secret: &new, salt: *b"SSSSSSSSSSSSSSSS", iterations, alnum: false };
+    assert_eq!(crypt::upgrade_pin(&mut disk, &root(), &old, &pin(500_000), &mut throttle, 0), Err(Error::Invalid), "PBKDF2 is no move");
+    assert_eq!(crypt::upgrade_pin(&mut disk, &root(), &old, &pin(0x8000_0000), &mut throttle, 0), Err(Error::Invalid), "no memory");
+    assert_eq!(disk.image(), image, "nothing written");
+    assert_eq!(crypt::upgrade_pin(&mut disk, &root(), &pin(5).secret, &pin(A2), &mut throttle, 0).err(), Some(Error::WrongPin { failures: 1 }));
+    let p = crypt::params(&mut disk, &root()).unwrap();
+    assert_eq!((p.pin_iterations, p.failures), (1000, 1), "a wrong secret counts and moves nothing");
+    // No passcode: nothing to move.
+    let (mut plain, _) = formatted();
+    assert_eq!(crypt::upgrade_pin(&mut plain, &root(), &old, &pin(A2), &mut Throttle::new(), 0), Err(Error::Invalid));
+    assert_eq!(&sector(&plain, 0)[..8], b"VKB1\x01\0\0\0");
+}
+
+#[test]
+fn a_power_cut_anywhere_in_the_move_leaves_a_passcode_that_opens() {
+    let (disk, key, old) = pbkdf2_pin(b"1357");
+    let new = argon_secret(b"1357");
+    disk.record();
+    let pin = NewPin { secret: &new, salt: *b"SSSSSSSSSSSSSSSS", iterations: A2, alnum: false };
+    crypt::upgrade_pin(&mut disk.clone(), &root(), &old, &pin, &mut Throttle::new(), 0).unwrap();
+    let s = disk.0.borrow();
+    let (mut before, mut after) = (0, 0);
+    let images = sweep(&s.base, &s.log, |cut, image| {
+        let mut d = TestDisk::from_image(image);
+        // What the lock screen does: read the cost, derive with it, open.
+        let p = crypt::params(&mut d, &root()).unwrap_or_else(|e| panic!("cut {cut}: {e:?}"));
+        let secret = match p.pin_iterations {
+            1000 => {
+                before += 1;
+                &old
+            }
+            A2 => {
+                after += 1;
+                &new
+            }
+            other => panic!("cut {cut}: cost {other:#x}"),
+        };
+        assert_eq!(key_of(unlock(&d, Some(secret))), Ok(*key.expose()), "cut {cut}");
+        // And the next unlock's move (or a repeat of it) finishes from there.
+        if p.pin_iterations == 1000 {
+            crypt::upgrade_pin(&mut d, &root(), &old, &pin, &mut Throttle::new(), 1 << 20).unwrap();
+            assert_eq!(key_of(unlock(&d, Some(&new))), Ok(*key.expose()), "cut {cut}, moved again");
+        }
+    });
+    assert!(before > 0 && after > 0 && images > 20, "{before} {after} {images}");
+    drop(s);
+
+    // A write that fails at any point: Ok, or an error with the old or new block in effect.
+    let ops = disk.log_len();
+    for n in 0..ops {
+        let (mut d, key, old) = pbkdf2_pin(b"1357");
+        d.fail_at(Some(n));
+        let r = crypt::upgrade_pin(&mut d, &root(), &old, &pin, &mut Throttle::new(), 0);
+        d.fail_at(None);
+        let p = crypt::params(&mut d, &root()).unwrap();
+        let secret = if p.pin_iterations == A2 { &new } else { &old };
+        assert!(r.is_ok() || r == Err(Error::Io), "write {n}: {r:?}");
+        assert_eq!(key_of(unlock(&d, Some(secret))), Ok(*key.expose()), "write {n}");
+    }
 }

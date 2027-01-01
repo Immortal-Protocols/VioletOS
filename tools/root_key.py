@@ -71,8 +71,11 @@ def cipher_key(volume_key, purpose):
 
 
 def key_block(root, volume_key, kek_salt, generation, failures=0, pin=None, alnum=False):
-    """One 512-byte key block sector. `pin`: None, or (secret, salt, iterations)
-    with secret = PBKDF2-HMAC-SHA-256(passcode, salt, iterations, 32).
+    """One 512-byte key block sector. `pin`: None, or (secret, salt, cost)
+    with secret = PBKDF2-HMAC-SHA-256(passcode, salt, cost, 32), or, when cost
+    has bit 31 set (crypt/kdf.rs `Cost`: memory in MiB in bits 8..31, passes
+    in bits 0..7), Argon2id(passcode, salt) with that memory and those passes,
+    one lane, 32 bytes; such a block is version 2.
     `alnum`: the passcode is not digits only (flag bit 1)."""
     assert len(root) == 32 and len(volume_key) == 32 and len(kek_salt) == 16
     flags = ((1 | (2 if alnum else 0)) if pin else 0).to_bytes(4, "little")
@@ -81,7 +84,7 @@ def key_block(root, volume_key, kek_salt, generation, failures=0, pin=None, alnu
     stream = _mac(kek, b"violet wrap enc v1")
     wrapped = bytes(a ^ b for a, b in zip(volume_key, stream))
     s = bytearray(512)
-    s[0:8] = b"VKB1" + (1).to_bytes(4, "little")
+    s[0:8] = b"VKB1" + (2 if pin and iterations & 1 << 31 else 1).to_bytes(4, "little")
     s[8:16] = generation.to_bytes(8, "little")
     s[16:20] = failures.to_bytes(4, "little")
     s[20:24] = flags

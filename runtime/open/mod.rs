@@ -2907,6 +2907,8 @@ impl Runtime {
         };
         // Not before /data is open: Home and every app see it whole.
         if focused && !self.home_tried && trusted_ui::opened() {
+            // Before the first app can record, after /data and audio commands are available.
+            self.restore_audio_route();
             // Home starts the first time the open apps come to the front, so it
             // costs nothing on a system that never shows them.
             self.home_tried = true;

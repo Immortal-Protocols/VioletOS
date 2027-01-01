@@ -2,12 +2,12 @@
 //! the viewer writes button and jack state and plays the PCM ring through SDL.
 //!
 //! Words: 0 buttons (host, bit 0 volume up, bit 1 volume down), 1 jack (host,
-//! bit 0 plugged), 2 magic, 3 output (bit 0 on, bit 1 headphones), 4 volume
+//! bit 0 plugged, bit 1 with mic), 2 magic, 3 output (bit 0 on, bit 1 headphones), 4 volume
 //! level, 5 frames written in total, 6 sample rate, 7 ring frames, 8 playback
 //! serial, 9 sound playing, 10 peak sample since output started, 11 frames
 //! written since output started. The ring holds 48 kHz interleaved stereo s16.
 //!
-//! Microphone: 12 capture on (guest, bit 0), 13 samples captured in total
+//! Microphone: 12 capture (guest, bit 0 on, bit 1 headset mic), 13 samples captured in total
 //! (host), 14 capture ring samples (guest), 15 the service's MICROPHONE arg,
 //! 16 its level. The host writes 16 kHz mono s16 into a two-page ring at guest
 //! 0x4920d000, which Audio maps at 0x09009000.
@@ -29,6 +29,7 @@ pub struct Inputs {
     pub up: bool,
     pub down: bool,
     pub headphones: bool,
+    pub headset_mic: bool,
 }
 const CONTROL: *mut u32 = 0x09000000 as *mut u32;
 const RING: *mut [i16; 2] = 0x09001000 as *mut [i16; 2];
@@ -113,7 +114,10 @@ pub fn full_range() -> bool {
 }
 pub fn inputs() -> Inputs {
     let buttons = reg(0);
-    Inputs { up: buttons & 1 != 0, down: buttons & 2 != 0, headphones: reg(1) & 1 != 0 }
+    let jack = reg(1);
+    // H still toggles headphones (bit 0). A scripted card can also supply
+    // a headset mic (bit 1), using the same 16 kHz capture ring.
+    Inputs { up: buttons & 1 != 0, down: buttons & 2 != 0, headphones: jack & 1 != 0, headset_mic: jack & 3 == 3 }
 }
 pub fn set_volume(level: u32, headphones: bool) {
     // The service scales samples. The level is published for the host.
@@ -211,9 +215,9 @@ pub fn publish(level: u32, flags: u32, serial: u32, sound: u32) {
     let _ = (level, flags);
 }
 /// Ask the host for microphone samples, starting from what it writes next.
-pub fn mic_start() -> bool {
+pub fn mic_start(headset: bool) -> bool {
     unsafe { MIC_RD = reg(13) };
-    set(12, 1);
+    set(12, 1 | (headset as u32) << 1);
     true
 }
 pub fn mic_stop() {

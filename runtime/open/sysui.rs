@@ -506,6 +506,8 @@ fn not_its_key(key: &str, c: &Caller) -> bool {
 pub mod incident;
 pub use incident::Incident;
 
+pub const AUDIO_ROUTE_FILE: &str = "/data/.audio-route";
+
 /// The existing status percentage is public. Only the visible Settings image
 /// gets the more precise voltage and current measurements.
 pub fn battery_detail_allowed(c: &Caller) -> bool {
@@ -605,6 +607,11 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         ("top", _) => SYSTEM,
         // Screen-share revocation is always allowed from the app in front or system/USB.
         ("screenshot", Some("display")) => SYSTEM,
+        ("audio-route", _) => return if c.settings && c.front && !c.locked && !c.covered && !c.usb {
+            Ok(())
+        } else {
+            Err("error not allowed\n")
+        },
         ("incident", _) => return if incident::allowed(c) { Ok(()) } else { Err("error not allowed\n") },
         ("python-fault", _) if c.usb => return Err("error not allowed\n"),
         ("agent-unpair", _) => return if c.settings && c.front && !c.locked && !c.covered { Ok(()) } else { Err("error not allowed\n") },

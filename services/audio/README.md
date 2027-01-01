@@ -4,7 +4,7 @@ The Audio process owns sound output, the shared volume, the volume buttons, the 
 
 | Key | Subscribe / Get | Execute |
 | --- | --- | --- |
-| `VOLUME` | `value` is the level, 0 to 15. `arg` flags: `AUDIO_HEADPHONES` (a plug is in the jack), `AUDIO_BLUETOOTH` (the wireless route is active), `AUDIO_SPEAKER_OUT` and `AUDIO_HEADPHONE_OUT` (that path can play), `AUDIO_BUTTONS` and `AUDIO_JACK` (the buttons or the jack are being read), `AUDIO_KEY_UP` or `AUDIO_KEY_DOWN` while that button is down. `tail[0]` counts the presses, `tail[1..3]` says for how long the one that is down has been, in milliseconds. | `value` is a level 0 to 15, `VOLUME_UP` or `VOLUME_DOWN`. |
+| `VOLUME` | `value` is the level, 0 to 15. `arg` flags: `AUDIO_HEADPHONES` (the selected local output is wired), `AUDIO_BLUETOOTH` (the wireless route is active), `AUDIO_SPEAKER_OUT` and `AUDIO_HEADPHONE_OUT` (that path can play), `AUDIO_BUTTONS` and `AUDIO_JACK` (the buttons or the jack are being read), `AUDIO_KEY_UP` or `AUDIO_KEY_DOWN` while that button is down. `tail[0]` counts the presses, `tail[1..3]` says for how long the one that is down has been, in milliseconds. | `value` is a level 0 to 15, `VOLUME_UP`, `VOLUME_DOWN` or `VOLUME_ROUTE` (below). |
 | `PLAYBACK` | `value` is the sound now playing, or 0. The low 16 bits of `arg` are the serial of the latest request; `PLAYBACK_OUTCOME` bits say whether it played, was stopped or found no output. | `value` is `SOUND_CLICK`, `SOUND_CHIME`, `SOUND_ALERT`, `SOUND_TONE`, `SOUND_RECORDING` or `SOUND_STOP`. For a tone, `arg` holds the frequency in hertz (20 to 20,000) in its low 16 bits and the duration in milliseconds (1 to 5,000) in its high 16. Use `sdk::request_with` to pass it. `SOUND_RECORDING` returns `EMPTY` if nothing has been recorded. |
 | `MICROPHONE` | `value` is the input level while the microphone is on: 0 is −60 dBFS or quieter, 100 is full scale. The low byte of `arg` is the mode, `MIC_HAS_RECORDING` says a recording exists, and the high 16 bits are its length in tens of milliseconds. `VOLUME` reports `AUDIO_MIC` when the board can record. | `value` is `MIC_OFF`, `MIC_LISTEN` (meter only) or `MIC_RECORD`. A recording replaces the previous one and stops by itself after 4 seconds. |
 
@@ -17,9 +17,34 @@ The service synthesizes the built-in sounds at 48 kHz ([synth.rs](synth.rs)) and
 
 Audio is component 22, beside USB Diagnostics (21), so existing app and service IDs keep their values. It is optional: without it, Runtime reports `OFFLINE` for both keys.
 
+## Microphone and local output
+
+In Settings, open **Sound and touch → Audio** (**Sound → Audio** in Studio).
+**Auto** uses the phone mic and switches from speaker to headphones when you plug them in.
+Choose either side independently. A missing accessory falls back to Auto until it returns.
+Changing the input does not start capture. If already listening or recording, Audio switches
+the capture source in place, keeping the clip and the 16 kHz mono stream.
+
+On `/dev/violet/sys`, any app can read `audio`. Only Settings in front can write
+`audio-route INPUT OUTPUT`. Each ID occupies one byte, input first, both in
+`VOLUME_ROUTE`'s little-endian `arg` and in the private file `/data/.audio-route`.
+Runtime restores the pair before Home starts. New devices can use new IDs.
+
+| Field | Meaning |
+| --- | --- |
+| `input`, `output` | Saved choices in `VOLUME`'s `tail[3..5]`. 0 Auto, 1 phone mic or speaker, 2 headset mic or headphones. |
+| `mic`, `speaker`, `headphone_out` | Board capabilities. |
+| `plugged`, `headset_mic` | Detected plug and wired microphone (`AUDIO_PLUGGED`, `AUDIO_HEADSET_MIC`). |
+| `mic_wired`, `headphones` | Effective wired input and local output (`AUDIO_MIC_WIRED`, `AUDIO_HEADPHONES`). |
+
+See the [Moto G Play 2024 handset check](../../targets/moto-g-play-2024/README.md#built-in-microphone-and-wired-jack)
+for recording and playing back all four combinations. Moto G Pure reports only its built-in mic.
+On QEMU, **H** toggles headphones as before. Tests can set card word 1 to 3 for a headset
+with a mic. Both sources share the same capture ring.
+
 ## Bluetooth playback
 
-On AArch64, Settings selects the local output (which follows the jack) or an encrypted A2DP stream. Music's output pill opens the same picker. An acknowledged AVDTP Start makes the headset eligible. The Audio service stops the board output before acknowledging the switch. `GET VOLUME` sets `AUDIO_BLUETOOTH` once Audio has taken the route. The Open Runtime exposes that bit as `bluetooth=1` in `audio`. The existing `headphones` field still reports the physical jack.
+On AArch64, Settings selects the local output or an encrypted A2DP stream. Music's output pill opens the same picker. An acknowledged AVDTP Start makes the headset eligible. The Audio service stops the board output before acknowledging the switch. `GET VOLUME` sets `AUDIO_BLUETOOTH` once Audio has taken the route. The Open Runtime exposes that bit as `bluetooth=1` in `audio`. The local choice takes effect when switching back from Bluetooth.
 
 [wireless.rs](wireless.rs) uses words 5–12 of the shared PCM header and four additional pages after the microphone. Audio forwards the mixed stereo PCM or a built-in sound before speaker-specific filtering. The Open Runtime clocks it at 48 kHz, limits each service tick to 960 frames, and releases only frames Bluetooth accepted. Bluetooth reads those frames in its existing IPC window. The controller gets SBC over ACL. Bluetooth has no mapping of the audio or microphone rings. The headset handles volume once AVRCP SetAbsoluteVolume succeeds. Until then Bluetooth applies Audio's gain. Mute always supplies silence.
 
@@ -33,7 +58,7 @@ For Bluetooth, use the [QEMU stereo sink](../bluetooth/README.md#qemu-stereo-sin
 
 Run `make emulator`, open **Apps → Next → Next → Open** for **Sounds**, and tap **CHIME**. Press the arrow keys to change the volume and **H** to switch to wired headphones. Tap **RECORD**, speak, then tap **FINISH** (or wait 4 seconds) and **PLAY**. Home shows the level and output in its top-right corner.
 
-`make test-audio` checks the buttons (single steps, repeats, both together), jack routing during playback, sound lengths, a 440 Hz tone's pitch and level, Stop, and the Sounds volume bar. It also feeds a 1 kHz tone into the microphone, then checks the meter, the 4-second recording, the recording's pitch and level on playback, and that leaving the app turns the microphone off. `services/audio/mic.rs` and `services/audio/keys.rs` have host unit tests (`rustc --edition=2021 --test services/audio/mic.rs`).
+`make test-audio` checks the buttons (single steps, repeats, both together), jack routing during playback, sound lengths, a 440 Hz tone's pitch and level, Stop, and the Sounds volume bar. It also feeds a 1 kHz tone into the microphone, then checks the meter, the 4-second recording, the recording's pitch and level on playback, and that leaving the app turns the microphone off. It selects **Headset mic** and **Speaker** in Settings, boots again on the same temporary disk, then checks that the microphone switches away and back during a recording and the speaker plays it with the headset still connected. [Host tests](../../tests/integration/scenarios/audio.rs) cover all four explicit combinations and who can change them. `services/audio/mic.rs` and `services/audio/keys.rs` have host unit tests (`rustc --edition=2021 --test services/audio/mic.rs`).
 
 ## Handset
 
@@ -63,7 +88,7 @@ The speaker runs without its vendor preset (`fs1603s.fsm`), which only root can 
 | `010000SS` | Play sound `SS` (1 click, 2 chime, 3 alert). |
 | `02` + 24 bits | Tone: frequency in the low 14 bits, duration in tens of milliseconds above. For example, `023e83e8` is 1 kHz for 2.5 s. |
 | `030000LL` | Set the volume level. |
-| `0400000R` | Route: 0 follows the jack, 1 forces the speaker, 2 forces headphones. |
+| `0400000R` | 0 restores the saved local output (Auto follows the jack), 1 forces the speaker, 2 forces headphones. |
 | `05000000` | Stop. |
 | `0600000M` | Microphone mode: 0 off, 1 listen, 2 record. |
 | `07000000` | Play the recording. |

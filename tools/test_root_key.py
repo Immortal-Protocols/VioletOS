@@ -59,6 +59,12 @@ def main():
     alnum_pin = (alnum, pin_salt, 1000)
     assert digest(root_key.key_block(root, volume_key, kek_salt, 3, 0, alnum_pin, alnum=True)) == "3b2a84aaf7f2921dfaf031b78fc2abecd7679866ed880df6a0b2cf85beb08e19"
     assert digest(root_key.key_block(root, volume_key, kek_salt, 4, 0, alnum_pin, alnum=True)) == "6a4c01909840b55bdf43ea53a0fc55a8174c1442430c81854903ae573eff6c3c"
+    # An Argon2id passcode (16 MiB, 3 passes: libargon2's value, crypt/tests/host.rs): version 2.
+    argon = bytes.fromhex("cbd01127a9d1188a1614bdbbc6a19ef067c2bdaa5a52965ec20785c76fce92f7")
+    argon_pin = (argon, pin_salt, 0x80001003)
+    assert root_key.key_block(root, volume_key, kek_salt, 3, 0, argon_pin)[:8] == b"VKB1\x02\0\0\0"
+    assert digest(root_key.key_block(root, volume_key, kek_salt, 3, 0, argon_pin)) == "2600f79d72f19f26d448cfdff2af52899bd74bd678a481b457935e0f4097e195"
+    assert digest(root_key.key_block(root, volume_key, kek_salt, 4, 0, argon_pin)) == "021dcb62cac6bd8530fc2b14a0c8118b474b9380646fb56eee5db9d2ab2790a2"
     assert digest(root_key.cipher_key(volume_key, root_key.DATA)) == "11da99417eeb48773122bfed484af8775aecd6f5f468d3b568f5ee10427a987d"
     assert digest(root_key.cipher_key(volume_key, root_key.APPS)) == "24a0b324be6eeb9974830feb146fed65b5cf4cd80c2d10467b3c93e9b0ed1441"
     # The volume key is not in the block, and the passcode changes the wrap.
