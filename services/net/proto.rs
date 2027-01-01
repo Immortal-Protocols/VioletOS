@@ -20,7 +20,9 @@ pub const WINDOW: usize = 0x1_0000;
 pub const ONLINE: u32 = 1;
 /// A new socket: `value` the command (net.rs CMD_CONNECT, CMD_UDP,
 /// CMD_LISTEN, CMD_ACCEPT), `arg` how many apps may run, words [address,
-/// backlog or listening slot (net.rs `start`'s word 5), port]. `value` the slot.
+/// backlog or listening slot (net.rs `start`'s word 5), port, the Open
+/// Runtime's wall clock, its DNS flags (both for Radio's resolver, net.rs
+/// `set_dns_hint`)]. `value` the slot.
 pub const OPEN: u32 = 2;
 /// Slot `value`'s state: words [state, error, room to send, bytes to read,
 /// connections waiting, local address, local port].

@@ -312,6 +312,10 @@ pub struct Runtime {
     /// Last observed `/data/agent` pairing state (None: never read) so status polls during an in-flight
     /// Storage commit do not block the serve loop on `data::settle()`.
     pub(super) agent_paired_cache: core::cell::Cell<Option<bool>>,
+    /// Settings' `net.dns network` (plain DNS to the network's resolver), and
+    /// when it was read (0: read it again; device.rs `tell_resolver`).
+    pub(super) dns_plain: bool,
+    pub(super) dns_read_at: u64,
     pub ephemeral_settings: small::Small<String>,
     pub hotswap: hotswap::State,
     pub overlay: overlay::State,

@@ -697,7 +697,7 @@ fn public_app_is_refused_the_system_cable_and_image_rows() {
     }
     for key in ["relay", "stun", "agent.prefs", "agent.offer", "agent.cmd", "agent.hold", "agent.custom_os", "agent.voice", "agent.x", "fp.lang", "fp.rev",
         "ui.settings", "ui.agent", "ui.store", "ui.update", "ui.whatsnew", "ui.x", "fp.agentAutoApps", "fp.names.x", "fp.phoneName", "fp.openSource",
-        "fp.mine.x", "fp.mineHome", "fp.missionsGithubX", "fp.iconX", "fp.mapStyle", "fp.x", "fp.nightLight", "fp.nightWarm", "fp.nightX", "fp.unlock"] {
+        "fp.mine.x", "fp.mineHome", "fp.missionsGithubX", "fp.iconX", "fp.mapStyle", "fp.x", "fp.nightLight", "fp.nightWarm", "fp.nightX", "fp.unlock", "net.dns"] {
         for (name, c) in installed_callers() {
             assert!(permit(&format!("set {key} 1"), &c).is_err(), "set {key} permitted to an installed app, {name}");
         }
@@ -958,6 +958,7 @@ set fp.phoneName: never\n\
 set fp.rev: never\n\
 set fp.unlock: never\n\
 set fp.x: never\n\
+set net.dns: never\n\
 set relay: never\n\
 set stun: never\n\
 set ui.*: never\n\
@@ -1102,6 +1103,7 @@ set fp.openSource: never\n\
 set fp.phoneName: never\n\
 set fp.unlock: never\n\
 set fp.x: never\n\
+set net.dns: never\n\
 set relay: never\n\
 set stun: never\n\
 set ui.*: never\n\

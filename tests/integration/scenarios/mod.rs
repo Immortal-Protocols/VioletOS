@@ -15,6 +15,7 @@ mod limits;
 mod memory;
 mod procmgr;
 mod net;
+mod dot;
 mod netbridge;
 mod ota;
 mod policy;

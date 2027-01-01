@@ -51,6 +51,8 @@ pub(super) enum Act {
     AskForget(Network),
     Vpn,
     AskVpnOff,
+    /// Encrypted DNS on (true) or off.
+    Dns(bool),
     Show,
     /// Of the sign-in: with a password or a certificate, a field to type in, the next certificate.
     Method(bool),
@@ -105,6 +107,15 @@ impl App {
             out.push(Piece::label("Other ways to be online"));
             out.extend(ways);
         }
+        // Names go to a resolver over TLS, not to the network (Radio's dot_lwip.c). A network
+        // that signs people in on a page of its own may need its own resolver.
+        if on {
+            let dns = !self.plain_dns;
+            out.push(Piece::Row(Row::new("Encrypted DNS").key("dns").end(End::Switch(dns)).act(Act::Dns(!dns))));
+            if !dns {
+                out.push(Piece::Note("The network sees every name the phone looks up.".into()));
+            }
+        }
         out
     }
     /// What the phone is online with, or is on its way to: what is said over it, and its row, behind which there is its page.
@@ -141,7 +152,9 @@ impl App {
         let mut out = Vec::new();
         if self.state.is_joined(net) {
             out.extend(self.dbm(net).map(|dbm| Row::new("Signal").value(signal(dbm))));
-            let facts = [("IP address", self.state.ip.clone()), ("Router", self.state.router.clone()), ("DNS", self.state.dns.clone()), ("Wi-Fi address", self.state.mac.to_uppercase())];
+            // (with encrypted DNS the network's own resolver is not asked)
+            let dns = if self.plain_dns { self.state.dns.clone() } else { "Encrypted".into() };
+            let facts = [("IP address", self.state.ip.clone()), ("Router", self.state.router.clone()), ("DNS", dns), ("Wi-Fi address", self.state.mac.to_uppercase())];
             out.extend(facts.into_iter().filter(|(_, v)| !v.is_empty()).map(|(name, v)| Row::new(name).value(v.clone()).copies(Act::Copy(v))));
             out.push(tested(if self.own.tested { &self.sees.net } else { NOT_YET }, Act::Test));
         }
@@ -381,6 +394,13 @@ impl App {
                 self.wants = Some(Action::NetTest);
             }
             Act::Vpn => self.wants = Some(Action::VpnOpen),
+            Act::Dns(on) => {
+                if violet::sys(if on { "set net.dns encrypted" } else { "set net.dns network" }).starts_with("ok") {
+                    self.plain_dns = !on;
+                } else {
+                    self.say("Could not change DNS", "");
+                }
+            }
             Act::AskVpnOff => {
                 self.pages.ask("Turn off the VPN?", "The phone goes online without it.", "Turn off");
                 self.own.asks = Some(Asks::Vpn);

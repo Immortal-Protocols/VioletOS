@@ -222,7 +222,9 @@ def main():
     cmds = rust("runtime/open/net.rs", "CMD_CONNECT", "CMD_CLOSE", "CMD_UDP", "CMD_LISTEN", "CMD_ACCEPT")
     for name, value in cmds.items():
         assert radio[name] == value == getattr(net_relay, name), f"{name} differs"
-    assert int(lwip["MEMP_NUM_TCP_PCB"]) >= count + radio["PARKED"] + 2
+    # ... and Radio has two of its own: its HTTPS test's and the encrypted
+    # resolver's (dot_lwip.c), beside room for closing connections.
+    assert int(lwip["MEMP_NUM_TCP_PCB"]) >= count + radio["PARKED"] + 3
     assert lwip["TCP_LISTEN_BACKLOG"] == "1" and lwip["SO_REUSE"] == "1"
     loop = rust("runtime/open/loopback.rs", "MAX_BACKLOG")
     assert radio["LISTEN_BACKLOG"] == net_relay.LISTEN_BACKLOG <= loop["MAX_BACKLOG"] and radio["LISTEN_BACKLOG"] <= radio["PARKED"]

@@ -5,7 +5,10 @@
 //!
 //! Page 0: word 0 the magic, word 1 how the server is online, words 2-4 the
 //! slots it serves and the ring sizes. A server with another magic or other
-//! ring sizes is treated as no network at all. Slot headers of 512 bytes
+//! ring sizes is treated as no network at all. Words 6 and 7 are this side's:
+//! the Open Runtime's wall clock (Unix seconds) and its DNS flags
+//! (`DNS_PLAIN`, `DNS_SYNCED`), written with every socket opened, which
+//! Radio's encrypted resolver needs (targets/moto-g-pure/ip/dot_lwip.c). Slot headers of 512 bytes
 //! follow from page 1 (16 words, then from byte 64 a name of up to 253 bytes
 //! and its NUL; the rest is spare). Each slot has an 8 KiB send ring and a
 //! 16 KiB receive ring: slots 0-8 from byte 0x5000, slots 9-31 from byte
@@ -170,6 +173,32 @@ pub const FAILED: u32 = 4;
 const ENETUNREACH: i32 = -101;
 /// A stand-in address whose name the resolver no longer has.
 pub const EHOSTUNREACH: i32 = -113;
+
+/// DNS flags for Radio (page 0 word 7; dot.h DOT_FLAG_*): the user chose
+/// the network's own resolver (Settings, `net.dns network`) ...
+pub const DNS_PLAIN: u32 = 1;
+/// ... and the wall clock has been set from the network (timesync.rs).
+pub const DNS_SYNCED: u32 = 2;
+
+/// What the next socket opened tells Radio's resolver: (wall clock, flags).
+/// Set each pass by the Open Runtime (`set_dns_hint`), or in the network
+/// bridge from the Open Runtime's OPEN request (services/net/server.rs).
+static DNS_HINT: [core::sync::atomic::AtomicU32; 2] = [const { core::sync::atomic::AtomicU32::new(0) }; 2];
+pub fn set_dns_hint(wall_s: u32, flags: u32) {
+    DNS_HINT[0].store(wall_s, core::sync::atomic::Ordering::Relaxed);
+    DNS_HINT[1].store(flags & (DNS_PLAIN | DNS_SYNCED), core::sync::atomic::Ordering::Relaxed);
+}
+pub fn dns_hint() -> (u32, u32) {
+    (DNS_HINT[0].load(core::sync::atomic::Ordering::Relaxed), DNS_HINT[1].load(core::sync::atomic::Ordering::Relaxed))
+}
+fn publish_dns_hint() {
+    let (wall, flags) = dns_hint();
+    let page = base() as *mut u32;
+    unsafe {
+        page.add(6).write_volatile(wall);
+        page.add(7).write_volatile(flags);
+    }
+}
 
 fn word(slot: usize, i: usize) -> *mut u32 {
     (base() + HEADERS + slot * HEADER + i * 4) as *mut u32
@@ -426,6 +455,7 @@ impl Net {
         // app in front (slots::FRONT) takes what the others do not need.
         let apps = (apps & !slots::FRONT).max(super::MAX_APPS) | (apps & slots::FRONT);
         let slot = table().alloc(owner, self.served(), apps)?;
+        publish_dns_hint();
         for (k, b) in name.iter().enumerate() {
             unsafe { (word(slot, 16) as *mut u8).add(k).write_volatile(*b) };
         }

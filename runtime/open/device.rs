@@ -784,6 +784,19 @@ impl Runtime {
         let known = self.agent_paired_cache.get().filter(|_| super::data::waiting() || super::data::wanted());
         known.unwrap_or_else(|| self.agent_paired())
     }
+    /// What Radio's resolver needs with the next socket (net.rs
+    /// `set_dns_hint`): the wall clock, whether it came from the network, and
+    /// whether Settings chose the network's own resolver over encrypted DNS.
+    pub(super) fn tell_resolver(&mut self, now: u64) {
+        // Read once, and again after Settings sets it (write_setting): a
+        // settings read can wait on a Storage commit, so not every pass.
+        if self.dns_read_at == 0 {
+            self.dns_plain = self.setting("net.dns").as_deref().map(str::trim) == Some("network");
+            self.dns_read_at = now.max(1);
+        }
+        let flags = if self.dns_plain { super::net::DNS_PLAIN } else { 0 } | if super::timesync::synced() { super::net::DNS_SYNCED } else { 0 };
+        super::net::set_dns_hint((super::timesync::wall_ns(now) / 1_000_000_000) as u32, flags);
+    }
     pub(super) fn settings_text(&self) -> String {
         self.fs.with(SETTINGS, |d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
     }
@@ -4014,6 +4027,10 @@ impl Runtime {
         text.push_str(value);
         text.push('\n');
         if text.len() <= super::twin::MAX_PREFS_BYTES && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
+            if key == "net.dns" {
+                // Radio hears of it with the next socket opened.
+                self.dns_read_at = 0;
+            }
             Self::sync_trusted_ui_setting(key, value);
             self.sync_twin_dirty();
             String::from("ok\n")

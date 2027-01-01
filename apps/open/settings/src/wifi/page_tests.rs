@@ -92,11 +92,11 @@ fn the_network_one_is_in_has_a_page_of_its_own() {
         app.sees = Sees { vpn: "off".into(), ..Sees::default() };
         app.saved.0.push((b"VIOLET HOME".to_vec(), Secret::Psk([1; 32])));
         shot(&drawn(&app), &name("wifi-full"));
-        assert_eq!(words(&app), ["Wi-Fi (on)", "[Connected]", "VIOLET LAB >", "[Networks]", "VIOLET HOME: Saved", "GUEST WIFI", "STUDIO 4", "[Other ways to be online]", "VPN: Off >"]);
+        assert_eq!(words(&app), ["Wi-Fi (on)", "[Connected]", "VIOLET LAB >", "[Networks]", "VIOLET HOME: Saved", "GUEST WIFI", "STUDIO 4", "[Other ways to be online]", "VPN: Off >", "Encrypted DNS (on)"]);
         touch(&mut app, |a| matches!(a, Act::Choose(n) if n.name() == "VIOLET LAB"));
         assert!(app.pages.over() && app.pages.take_slide() == Some(true));
         shot(&rest(&mut app), &name("wifi-network"));
-        let facts = ["Signal: Strong", "IP address: 192.168.1.24", "Router: 192.168.1.1", "DNS: 192.168.1.1", "Wi-Fi address: 02:1A:2B:3C:4D:5E"];
+        let facts = ["Signal: Strong", "IP address: 192.168.1.24", "Router: 192.168.1.1", "DNS: Encrypted", "Wi-Fi address: 02:1A:2B:3C:4D:5E"];
         let all = |test: &str| facts.into_iter().chain([test, "Forget this network"]).map(String::from).collect::<Vec<_>>();
         assert_eq!((app.sheet(false).name.as_str(), words(&app)), ("VIOLET LAB", all("Test the connection")));
         touch(&mut app, |a| matches!(a, Act::Copy(v) if v.starts_with("02")));
@@ -147,7 +147,7 @@ fn a_network_that_is_joined_goes_up_to_its_place() {
     let was = [tag(&app, "VIOLET HOME"), tag(&app, "VIOLET LAB")];
     // (there is no radio here to answer)
     app.joining = Some(Joining { net: home.clone(), key: Secret::Psk([1; 32]), typed: None, form: None });
-    assert_eq!(words(&app), ["Wi-Fi (on)", "[Connecting]", "VIOLET HOME ...", "[Networks]", "VIOLET LAB: Saved", "GUEST WIFI", "STUDIO 4"]);
+    assert_eq!(words(&app), ["Wi-Fi (on)", "[Connecting]", "VIOLET HOME ...", "[Networks]", "VIOLET LAB: Saved", "GUEST WIFI", "STUDIO 4", "Encrypted DNS (on)"]);
     assert_eq!([tag(&app, "VIOLET HOME"), tag(&app, "VIOLET LAB")], was, "they are the same rows: they go there");
     (app.joining, app.state.connected, app.state.ssid) = (None, home.id, home.ssid.clone());
     assert_eq!(words(&app)[1..3], ["[Connected]", "VIOLET HOME >"]);
@@ -260,7 +260,7 @@ fn wifi_says_what_it_is_when_there_is_nothing_or_too_much() {
         let name = |n: &str| format!("{n}{}", if dark { "-dark" } else { "" });
         let nothing = App { nets: Vec::new(), state: wifi::State::default(), off: false, ..App::new() };
         shot(&drawn(&nothing), &name("wifi-bare"));
-        assert_eq!(words(&nothing), ["Wi-Fi (on)", "[Networks]", "None near."]);
+        assert_eq!(words(&nothing), ["Wi-Fi (on)", "[Networks]", "None near.", "Encrypted DNS (on)"]);
         let mut long = lab();
         long.nets[1].ssid = "A network whose name goes on for longer than a row is wide".into();
         long.nets[0].ssid = "Another network whose name goes on for longer than a row".into();
@@ -435,5 +435,19 @@ fn the_keyboard_of_a_password_is_the_one_of_every_page() {
     app.touch(TOUCH_UP, px(130.0), px(top + 211.0), 0);
     goes(&mut app, 300);
     assert!(app.field.at(&text(&app)) < 8 && text(&app) == "blue lampq", "{}", app.field.at(&text(&app)));
+    look::wear(look::Settings::default());
+}
+
+/// Encrypted DNS has its switch under the networks; off, the page says what that means, and with Wi-Fi off it is not there.
+#[test]
+fn encrypted_dns_has_a_switch() {
+    let _held = look::hold_worn();
+    studio(false);
+    assert_eq!(words(&lab()).last().map(String::as_str), Some("Encrypted DNS (on)"));
+    let plain = App { plain_dns: true, ..lab() };
+    let w = words(&plain);
+    assert_eq!(w[w.len() - 2..], ["Encrypted DNS (off)", "The network sees every name the phone looks up."]);
+    let off = App { off: true, ..lab() };
+    assert!(!words(&off).iter().any(|w| w.contains("DNS")));
     look::wear(look::Settings::default());
 }

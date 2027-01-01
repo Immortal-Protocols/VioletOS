@@ -92,8 +92,8 @@
 #define TCP_SND_BUF (8*TCP_MSS)
 #define TCP_SND_QUEUELEN 24
 #endif
-// Open apps' sockets (32 slots, sockets.c), Radio's own HTTPS connection, and
-// room for connections that are closing; sockets.c lets lwIP take a closing
+// Open apps' sockets (32 slots, sockets.c), Radio's own HTTPS connection and
+// its encrypted resolver's (dot_lwip.c), and room for connections that are closing; sockets.c lets lwIP take a closing
 // one back when a connect finds none free, and the connections parked on
 // listening slots until accepted (sockets.c PARKED; tools/test_net_layout.py
 // checks these against the slot count).

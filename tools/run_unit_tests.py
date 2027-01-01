@@ -948,6 +948,10 @@ def bearssl_wifitls_items(src: Path) -> list[tuple[Path, list[str]]]:
     items = [(f, bear_flags) for f in files]
     items.append((REPO / "targets/moto-g-pure/eap_tls_bearssl.c", adapter_flags))
     items.append((REPO / "tests/integration/radio/eap_server.c", adapter_flags))
+    # Radio's DNS over TLS (scenarios/dot.rs).
+    items.append((REPO / "targets/moto-g-pure/ip/dot.c", adapter_flags))
+    items.append((REPO / "targets/moto-g-pure/ip/dot_policy.c", adapter_flags))
+    items.append((REPO / "tests/integration/radio/dot_anchor.c", adapter_flags))
     return items
 
 
@@ -1846,6 +1850,9 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     ]
     for name, srcs, outp, flags in c_tests:
         add_cc_test(dag, cas, cc_bin, name, [REPO / s for s in srcs], REPO / outp, flags)
+    # Radio's encrypted DNS glue (dot_lwip.c); it needs BearSSL's headers only.
+    add_cc_test(dag, cas, cc_bin, "dot_lwip", [REPO / "targets/moto-g-pure/ip/test/test_dot.c"], REPO / "build/tests/netcaps/dot_lwip",
+                [*sock_flags[:-2], "-I", "targets/moto-g-pure/ip/test/dot", "-I", "build/sel4/bearssl-0.6/inc"], deps=["prep:bearssl"])
     bearssl_dir = REPO / "build/sel4/bearssl-0.6"
     add_cc_test(
         dag, cas, cc_bin, "fogona_ufs_fw",
