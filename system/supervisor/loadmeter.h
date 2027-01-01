@@ -35,6 +35,7 @@ enum {
   LM_OFFSET = 0xf00,
   LM_KICK_MS = 100,
 };
+_Static_assert(LM_VA == TK_LOAD_METER_VA, "timekeeper_thread.h keeps its pages off this one");
 struct load_meter_page {
   volatile unsigned seq;  // odd while the counters change
   volatile unsigned runs; // windows measured

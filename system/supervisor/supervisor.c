@@ -171,6 +171,11 @@ enum { BT = COUNT + 8, OPEN_SLOT_BT = 19, BT_SLOT_DISPLAY = 2, BT_SLOT_TCB = 12,
        BT_WINDOW = 0x09300000, OPEN_BT_WINDOW = 0x091a0000, BT_WINDOW_PAGES = 16, BT_STACK_PAGES = 16,
        BT_HCI = 0x09440000, BT_HCI_END = 0x09442000, BT_SEAL_KEY = 0x09320000, STORAGE_BT_KEY = 0x0d330000,
        STORAGE_SENTINEL_KEY = 0x0d331000 };
+// Radio's per-network Wi-Fi address key (targets/moto-g-pure/address.rs):
+// Storage derives it from the device root key once /data is open and writes
+// it at STORAGE_WIFI_KEY (storage.rs publish_wifi_address_key); Radio reads it
+// at RADIO_WIFI_ADDRESS_KEY. Nobody else maps the page.
+enum { STORAGE_WIFI_KEY = 0x0d332000, RADIO_WIFI_ADDRESS_KEY = 0x0c002000 };
 // The file bridge (29, services/files/), AArch64 only: open apps' /data and
 // its write-back to Storage. It maps Storage's 64 KiB window (the installed
 // apps' extent and /data's requests: at 0x0d300000 in Storage, here at
@@ -2548,6 +2553,13 @@ static void wire(void) {
     map_shared(frame, &bootstrap, STORAGE_READY_VA, seL4_CanRead);
     storage_ready = (volatile const unsigned *)STORAGE_READY_VA;
   }
+  // Radio's Wi-Fi address key (RADIO_WIFI_ADDRESS_KEY): Storage writes, Radio
+  // only reads. Never the Open Runtime's.
+  if (procs[STORAGE].task.pd) {
+    unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(frame, &procs[STORAGE].task, STORAGE_WIFI_KEY, seL4_AllRights);
+    if (procs[RADIO].task.pd) map_shared(frame, &procs[RADIO].task, RADIO_WIFI_ADDRESS_KEY, seL4_CanRead);
+  }
 #if VM_AARCH64
   // The Bluetooth service's sealing key for its bond store, which travels
   // through the Open Runtime and the file bridge: Storage derives it from the
@@ -4358,18 +4370,6 @@ void root_main(seL4_BootInfo *bi) {
         if (ellis_random(words)) {
           for (unsigned i=0;i<4;i++) seL4_SetMR(4+i,words[i]);
           result = 16;
-          error = 0;
-        }
-      } else if (badge == RADIO && key == 0x4063 && op == GET &&
-                 seL4_MessageInfo_get_length(msg) == 14) {
-        // RADIO_STATION_ADDRESS: the serial number's hash the loader left
-        // (boot/loader/loader.c serial_handoff), for a Wi-Fi address that is
-        // the same at every boot. OFFLINE without one.
-        volatile unsigned *sn = (volatile unsigned *)0x09f00000 + 0xfff50 / 4;
-        if (sn[0] == 0x534e0001u) {
-          seL4_SetMR(4, sn[1]);
-          seL4_SetMR(5, sn[2]);
-          result = 8;
           error = 0;
         }
       } else if (badge == RADIO && key == 0x4058 && val <= 2 && seL4_MessageInfo_get_length(msg) == 14 && (op == GET || op == EXECUTE)) {

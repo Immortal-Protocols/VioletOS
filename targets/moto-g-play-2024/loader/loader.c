@@ -851,11 +851,12 @@ static inline void fg_smmu_clean(u64 pa, u64 bytes) {
 #include "dma_smmu.h"
 #include "../dma_windows.h"
 
-/* UFS DMA behind its own bank with Storage's two windows (dma_windows.h).
- * Called just before seL4 starts, after the loader's own UFS reads, with the
- * controller idle. The loader log keeps the status and the route ABL left.
- * If a stream cannot be confined the boot stops (die): there is no
- * fallback. */
+/* UFS and USB DMA, each behind its own bank with only its windows
+ * (dma_windows.h). Called just before seL4 starts, after the loader's own
+ * UFS reads. If ABL left USB running (a `fastboot boot`), anything its
+ * controller still writes faults here until the supervisor resets it.
+ * The loader log keeps the status and the route ABL left. If a stream
+ * cannot be confined the boot stops (die): there is no fallback. */
 static void fogona_dma_confine_one(const char *name, const struct FgDmaStream *s) {
     struct FgDmaResult r;
     fg_dma_smmu_confine(s, &r);
@@ -878,6 +879,14 @@ static void fogona_dma_confine(void) {
         FG_DMA_SID_UFS, FG_DMA_UFS_L1_PA, FG_DMA_UFS_L2_PA, FG_DMA_UFS_L3_PA, ufs_windows, 2u,
     };
     fogona_dma_confine_one("ufs:", &ufs);
+    static const struct FgDmaWindow usb_windows[] = {
+        { FG_DMA_USB_EVT_PA, FG_DMA_USB_CTRL_BYTES },
+        { FG_DMA_USB_INSTALL_PA, FG_DMA_USB_INSTALL_BYTES },
+    };
+    static const struct FgDmaStream usb = {
+        FG_DMA_SID_USB, FG_DMA_USB_L1_PA, FG_DMA_USB_L2_PA, FG_DMA_USB_L3_PA, usb_windows, 2u,
+    };
+    fogona_dma_confine_one("usb:", &usb);
 }
 
 #ifdef FOGONA_WLAN_LOADER

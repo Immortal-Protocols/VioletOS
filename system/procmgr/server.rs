@@ -44,9 +44,14 @@ struct Ans {
     word: u64,
 }
 
+/// The Open Runtime a request comes from: 0 is the first (OPEN_SYS), the
+/// only one today (sys.rs CLIENTS). process.rs tells it by the badge.
+pub type Client = usize;
+/// The client that may take back any other's slot.
+pub const SYSTEM: Client = 0;
+
 /// A program part way through LOAD.
 struct Load {
-    slot: usize,
     heads: [Option<(Vec<u8>, u64)>; 2],
     plan: Option<Loading>,
     args: Vec<u8>,
@@ -65,12 +70,18 @@ pub struct Server {
     pub slices: Vec<u32>,
     /// Each slot's screen surface: pool pages the Open Runtime sees too.
     pub surfaces: Vec<Vec<u32>>,
-    /// Prepared screen surfaces kept mapped in `SLOT_RT_PD` after an app exits
-    /// so the next cold launch skips 4,608 `runtime_show`/`runtime_hide` syscalls.
-    pub surface_pool: Vec<Vec<u32>>,
+    /// Prepared screen surfaces kept mapped in their runtime's VSpace after an
+    /// app exits so the next cold launch skips 4,608 `runtime_show`/`runtime_hide`
+    /// syscalls. Each is reused only by the runtime that sees it.
+    pub surface_pool: Vec<(Client, Vec<u32>)>,
     /// Maximum prepared surfaces retained in `surface_pool` (scaled by RAM).
     pub surface_pool_max: usize,
-    load: Option<Load>,
+    /// Each slot's load in progress: runtimes load into their own slots at
+    /// the same time (docs/open-runtime-instances.md).
+    loads: Vec<Option<Load>>,
+    /// The runtime each slot belongs to, from its NEW to its DROP. A request
+    /// about another runtime's slot is answered as one about an empty slot.
+    owners: Vec<Option<Client>>,
     /// Each slot's space is new (NEW) and no program was loaded into it
     /// yet: LOAD is taken only then, so a running app never gets code or a
     /// layout from it, and the trampoline region only after it.
@@ -119,7 +130,8 @@ impl Server {
             surfaces: (0..n).map(|_| Vec::new()).collect(),
             surface_pool: Vec::new(),
             surface_pool_max,
-            load: None,
+            loads: (0..n).map(|_| None).collect(),
+            owners: alloc::vec![None; n],
             loadable: alloc::vec![false; n],
             app_cap: (app_pages - app_pages / 8) as u32,
             shm: Small::new(),
@@ -135,7 +147,7 @@ impl Server {
 
     /// Total pages currently held in `surface_pool` (reclaimable on demand).
     pub fn surface_pool_pages(&self) -> usize {
-        self.surface_pool.iter().map(Vec::len).sum()
+        self.surface_pool.iter().map(|(_, v)| v.len()).sum()
     }
 
     /// Return prepared surfaces from `surface_pool` back to `self.pool` until
@@ -143,9 +155,9 @@ impl Server {
     /// drain unconditionally). Returns the number of pages returned.
     pub fn drain_surface_pool(&mut self, need_pages: usize) -> usize {
         let mut freed = 0usize;
-        while let Some(pages) = self.surface_pool.pop() {
+        while let Some((c, pages)) = self.surface_pool.pop() {
             for p in pages {
-                sys::runtime_hide(&self.pool, p);
+                sys::runtime_hide(&self.pool, c, p);
                 self.pool.give_back(p);
                 freed += 1;
             }
@@ -176,13 +188,20 @@ impl Server {
         }
     }
 
-    /// Answer one request. `window` is the shared data window.
-    pub fn handle(&mut self, m: &Message, window: &mut [u8]) -> Message {
+    /// Whether slot `j` is runtime `c`'s.
+    fn owns(&self, c: Client, j: usize) -> bool {
+        self.owners.get(j).is_some_and(|o| *o == Some(c))
+    }
+
+    /// Answer one request from runtime `c`. `window` is its data window.
+    pub fn handle(&mut self, c: Client, m: &Message, window: &mut [u8]) -> Message {
         self.served = self.served.wrapping_add(1);
         // LOAD answers with a reason for a refusal (proto.rs LOAD_ERRORS).
         if m.op == LOAD && (m.key as usize) < self.spaces.len() {
             // Its buffers (a window each) are not taken at the heap's margin.
-            let r = if sys::heap_low() && matches!(m.value, LOAD_HEAD | LOAD_ARGS) {
+            let r = if !self.owns(c, m.key as usize) {
+                Message::new(EINVAL as u32, 0, 0)
+            } else if sys::heap_low() && matches!(m.value, LOAD_HEAD | LOAD_ARGS) {
                 Message::new(ENOMEM as u32, 0, 1)
             } else {
                 self.load(m.key as usize, m.value, m.arg, words(m), window)
@@ -192,7 +211,7 @@ impl Server {
             }
             return r;
         }
-        match self.serve(m, window) {
+        match self.serve(c, m, window) {
             Ok(a) => with_words(Message::new(0, 0, a.value).with_arg(a.arg), &[a.word]),
             Err(e) => {
                 self.denied = self.denied.wrapping_add(1);
@@ -205,11 +224,26 @@ impl Server {
         self.spaces.get_mut(j).and_then(|s| s.as_mut()).ok_or(EINVAL)
     }
 
-    fn serve(&mut self, m: &Message, window: &mut [u8]) -> Result<Ans, i32> {
+    fn serve(&mut self, c: Client, m: &Message, window: &mut [u8]) -> Result<Ans, i32> {
         let j = m.key as usize;
         let w = words(m);
         if j >= self.spaces.len() {
             return Err(EINVAL);
+        }
+        // Another runtime's slot is an empty one to this runtime: nothing in
+        // it, nothing to drop. A free slot is anyone's to make (NEW); the
+        // system runtime may also drop or destroy another's.
+        let others = self.owners[j].is_some_and(|o| o != c);
+        // (Requests about no slot carry 0 in its place; SHM_MAP and FILE_MAP
+        // map into the slot named.)
+        let slotless = matches!(m.op, SURFACE_TRIM | SURFACE_PREWARM)
+            || ((SHM_NEW..=SHM_FREE).contains(&m.op) || (FILE_NEW..=FILE_MAP).contains(&m.op) || m.op == FILE_READ) && !matches!(m.op, SHM_MAP | FILE_MAP);
+        if others && !slotless && !(c == SYSTEM && matches!(m.op, DROP | DESTROY)) {
+            return match m.op {
+                DROP | DESTROY => Ok(Ans::default()),
+                NEW => Err(EBUSY),
+                _ => Err(EINVAL),
+            };
         }
         let none = Ans::default();
         let value = |v: u32| Ans { value: v, ..Ans::default() };
@@ -227,9 +261,13 @@ impl Server {
             return Ok(none);
         }
         if m.op == SURFACE_PREWARM {
-            return self.surface_prewarm(m.value as usize, w[0] as usize);
+            return self.surface_prewarm(c, m.value as usize, w[0] as usize);
         }
         if (SHM_NEW..=SHM_FREE).contains(&m.op) || (FILE_NEW..=FILE_MAP).contains(&m.op) || m.op == FILE_READ {
+            // The maker an object counts against (value: its slot + 1) is not another runtime's.
+            if matches!(m.op, SHM_NEW | FILE_NEW) && m.value != 0 && self.owners.get(m.value as usize - 1).is_some_and(|o| o.is_some_and(|o| o != c)) {
+                return Err(EINVAL);
+            }
             if !self.surface_pool.is_empty() && self.pool.available() < 64 {
                 self.drain_surface_pool(64);
             }
@@ -240,6 +278,10 @@ impl Server {
             }
             return r;
         }
+        // FORK's child and JOIN's family are slots of this runtime's too.
+        if matches!(m.op, FORK | JOIN) && !self.owns(c, m.value as usize) {
+            return Err(EINVAL);
+        }
         // Requests about an address space need one in the slot.
         let present = self.spaces[j].is_some();
         if !present && !matches!(m.op, NEW | DROP | DESTROY) {
@@ -248,7 +290,10 @@ impl Server {
         let (k, pool) = (&mut self.k, &mut self.pool);
         let s = self.spaces[j].as_mut();
         match m.op {
-            NEW => self.new_space(j).map(|()| none),
+            NEW => self.new_space(j).map(|()| {
+                self.owners[j] = Some(c);
+                none
+            }),
             DROP => {
                 self.drop_slot(j);
                 Ok(none)
@@ -259,7 +304,7 @@ impl Server {
                 }
                 Ok(none)
             }
-            THREAD => self.thread(j, m.value, m.arg, w[0] as u32, w[1] as u32).map(|()| none),
+            THREAD => self.thread(c, j, m.value, m.arg, w[0] as u32, w[1] as u32).map(|()| none),
             STUB => u32::try_from(w[0]).ok().and_then(|t| s?.stub(k, pool, m.value as usize, t)).map(word).ok_or(ENOMEM),
             FAULT => {
                 if !self.surface_pool.is_empty() && self.pool.available() < 16 {
@@ -344,7 +389,7 @@ impl Server {
                 }
                 Ok(value(self.spaces[j].as_mut().ok_or(EINVAL)?.resolve(&mut self.k, &mut self.pool, w[0]).is_some() as u32))
             }
-            SURFACE => self.surface(j, m.value as usize, window),
+            SURFACE => self.surface(c, j, m.value as usize, window),
             MAP => self.map(j, m.value, w[0]).map(|()| none),
             SURFACE_MAP => self.surface_map(j, w[0], w[1], w[2]).map(|()| none),
             REGIONS => {
@@ -388,9 +433,10 @@ impl Server {
     }
 
     fn drop_slot(&mut self, j: usize) {
-        if self.load.as_ref().is_some_and(|l| l.slot == j) {
-            self.load = None;
-        }
+        // The runtime that saw its surface: the owner, or (a slot half made
+        // before any owner) the system runtime.
+        let c = self.owners[j].take().unwrap_or(SYSTEM);
+        self.loads[j] = None;
         self.loadable[j] = false;
         match self.spaces[j].take() {
             Some(mut s) => {
@@ -412,22 +458,22 @@ impl Server {
         }
         // Screen pages only now, when no mapping holds them (frames.rs).
         // Retain up to `surface_pool_max` prepared surfaces still mapped in
-        // `SLOT_RT_PD` when every page is unowned (`owner == 0`).
+        // their runtime's VSpace when every page is unowned (`owner == 0`).
         let pages = core::mem::take(&mut self.surfaces[j]);
         if !pages.is_empty()
             && self.surface_pool.len() < self.surface_pool_max
             && pages.iter().all(|&p| procmgr::ledger().owner(p) == 0)
         {
-            self.surface_pool.push(pages);
+            self.surface_pool.push((c, pages));
         } else {
             for p in pages {
-                sys::runtime_hide(&self.pool, p);
+                sys::runtime_hide(&self.pool, c, p);
                 self.pool.give_back(p);
             }
         }
     }
 
-    fn thread(&mut self, j: usize, slot: u32, badge: u32, rt_tcb: u32, rt_sc: u32) -> Result<(), i32> {
+    fn thread(&mut self, c: Client, j: usize, slot: u32, badge: u32, rt_tcb: u32, rt_sc: u32) -> Result<(), i32> {
         // The badge names this slot and thread and no other: a fault from
         // here is never taken for another app's.
         if slot >= (1 << APP_CNODE_BITS) - 2 || badge != proto::fault_badge(j, slot as usize) {
@@ -438,12 +484,13 @@ impl Server {
         let s = self.spaces[j].as_mut().ok_or(EINVAL)?;
         let tcb = s.object(k, Object::Tcb, 0)?;
         let ep_slot = slot + 1;
-        sys::mint_fault_ep(cnode, ep_slot, APP_CNODE_BITS, badge, proto::FAULT_EP_RIGHTS)?;
+        // Its faults go to its own runtime, which holds its only copy.
+        sys::mint_fault_ep(c, cnode, ep_slot, APP_CNODE_BITS, badge, proto::FAULT_EP_RIGHTS)?;
         sys::tcb_configure(tcb, ep_slot, cnode, APP_CNODE_BITS, s.pd)?;
-        sys::give_runtime(rt_tcb, tcb)?;
+        sys::give_runtime(c, rt_tcb, tcb)?;
         if sys::mcs() && rt_sc != 0 {
             let sc = s.object(k, Object::SchedContext, sys::SCHED_CONTEXT_BITS)?;
-            sys::give_runtime(rt_sc, sc)?;
+            sys::give_runtime(c, rt_sc, sc)?;
         }
         Ok(())
     }
@@ -572,7 +619,7 @@ impl Server {
         let refused = |code: u32| Message::new(EINVAL as u32, 0, code);
         // Into a new space only (NEW, nothing loaded or added since): a
         // running app's regions and layout are never the loader's to change.
-        if !self.loadable[j] || !self.spaces[j].as_ref().is_some_and(|s| s.vmas.is_empty() || self.load.as_ref().is_some_and(|l| l.slot == j && l.plan.is_some())) {
+        if !self.loadable[j] || !self.spaces[j].as_ref().is_some_and(|s| s.vmas.is_empty() || self.loads[j].as_ref().is_some_and(|l| l.plan.is_some())) {
             return refused(0);
         }
         if step == LOAD_HEAD {
@@ -580,18 +627,15 @@ impl Server {
             if arg > 1 || n > WINDOW || n as u64 > w[0] {
                 return refused(0);
             }
-            let l = self.load.get_or_insert_with(|| Load { slot: j, heads: [None, None], plan: None, args: Vec::new() });
-            if l.slot == j && l.plan.is_some() {
+            let l = self.loads[j].get_or_insert_with(|| Load { heads: [None, None], plan: None, args: Vec::new() });
+            if l.plan.is_some() {
                 return refused(0); // its plan is made: no new headers
-            }
-            if l.slot != j {
-                *l = Load { slot: j, heads: [None, None], plan: None, args: Vec::new() };
             }
             // Copied out of the window before anything reads it.
             l.heads[arg as usize] = Some((window[..n].to_vec(), w[0]));
             return Message::new(0, 0, 0);
         }
-        let Some(mut l) = self.load.take().filter(|l| l.slot == j) else { return refused(0) };
+        let Some(mut l) = self.loads[j].take() else { return refused(0) };
         if !self.surface_pool.is_empty() && matches!(step, LOAD_DATA | LOAD_FINISH) {
             let need = (w[1] as usize / sys::PAGE + 16).max(16);
             if self.pool.available() < need {
@@ -642,7 +686,7 @@ impl Server {
         match r {
             Ok(Some(done)) => done,
             Ok(None) => {
-                self.load = Some(l);
+                self.loads[j] = Some(l);
                 Message::new(0, 0, 0)
             }
             Err(code) => refused(code),
@@ -693,14 +737,14 @@ impl Server {
     /// Returns `Ans { value: 1, .. }` when recycled from `surface_pool` (caller
     /// must zero all `n * PAGE` bytes before exposing to the app) and `0` when
     /// freshly allocated.
-    fn surface(&mut self, j: usize, n: usize, window: &mut [u8]) -> Result<Ans, i32> {
+    fn surface(&mut self, c: Client, j: usize, n: usize, window: &mut [u8]) -> Result<Ans, i32> {
         if self.spaces[j].is_none() || !self.surfaces[j].is_empty() || n == 0 || 4 * n > WINDOW {
             return Err(if self.spaces[j].is_none() || n == 0 || 4 * n > WINDOW { EINVAL } else { ENOMEM });
         }
         // Fast path: pop a prepared surface of matching page count (`n`),
         // verifying every page is unowned (`ledger().owner(p) == 0`).
-        while let Some(pos) = self.surface_pool.iter().position(|v| v.len() == n) {
-            let pages = self.surface_pool.swap_remove(pos);
+        while let Some(pos) = self.surface_pool.iter().position(|(o, v)| *o == c && v.len() == n) {
+            let (_, pages) = self.surface_pool.swap_remove(pos);
             if pages.iter().all(|&p| procmgr::ledger().owner(p) == 0) {
                 for (i, p) in pages.iter().enumerate() {
                     window[4 * i..4 * i + 4].copy_from_slice(&p.to_le_bytes());
@@ -710,7 +754,7 @@ impl Server {
             }
             // Unexpectedly owned page: drain this entry and keep looking.
             for p in pages {
-                sys::runtime_hide(&self.pool, p);
+                sys::runtime_hide(&self.pool, c, p);
                 self.pool.give_back(p);
             }
         }
@@ -723,18 +767,18 @@ impl Server {
         let mut pages = Vec::with_capacity(n);
         for _ in 0..n {
             match self.pool.take() {
-                Some(p) if super::procmgr::ledger().owner(p) == 0 && sys::runtime_show(&mut self.k, &self.pool, p) => pages.push(p),
+                Some(p) if super::procmgr::ledger().owner(p) == 0 && sys::runtime_show(&mut self.k, &self.pool, c, p) => pages.push(p),
                 Some(p) => {
                     self.pool.give_back(p);
                     for q in pages {
-                        sys::runtime_hide(&self.pool, q);
+                        sys::runtime_hide(&self.pool, c, q);
                         self.pool.give_back(q);
                     }
                     return Err(ENOMEM);
                 }
                 None => {
                     for q in pages {
-                        sys::runtime_hide(&self.pool, q);
+                        sys::runtime_hide(&self.pool, c, q);
                         self.pool.give_back(q);
                     }
                     return Err(ENOMEM);
@@ -750,11 +794,11 @@ impl Server {
 
     /// Pre-warm 1 prepared surface of `n` pages into `surface_pool` when empty
     /// and `pool.available() >= n + reserve_margin`. Non-slot-bound.
-    fn surface_prewarm(&mut self, n: usize, reserve_margin: usize) -> Result<Ans, i32> {
+    fn surface_prewarm(&mut self, c: Client, n: usize, reserve_margin: usize) -> Result<Ans, i32> {
         if n == 0 || 4 * n > WINDOW {
             return Err(EINVAL);
         }
-        if self.surface_pool_max == 0 || !self.surface_pool.is_empty() {
+        if self.surface_pool_max == 0 || self.surface_pool.iter().any(|(o, _)| *o == c) || self.surface_pool.len() >= self.surface_pool_max {
             return Ok(Ans { value: 0, ..Ans::default() });
         }
         let need = n.saturating_add(reserve_margin);
@@ -764,25 +808,25 @@ impl Server {
         let mut pages = Vec::with_capacity(n);
         for _ in 0..n {
             match self.pool.take() {
-                Some(p) if super::procmgr::ledger().owner(p) == 0 && sys::runtime_show(&mut self.k, &self.pool, p) => pages.push(p),
+                Some(p) if super::procmgr::ledger().owner(p) == 0 && sys::runtime_show(&mut self.k, &self.pool, c, p) => pages.push(p),
                 Some(p) => {
                     self.pool.give_back(p);
                     for q in pages {
-                        sys::runtime_hide(&self.pool, q);
+                        sys::runtime_hide(&self.pool, c, q);
                         self.pool.give_back(q);
                     }
                     return Ok(Ans { value: 0, ..Ans::default() });
                 }
                 None => {
                     for q in pages {
-                        sys::runtime_hide(&self.pool, q);
+                        sys::runtime_hide(&self.pool, c, q);
                         self.pool.give_back(q);
                     }
                     return Ok(Ans { value: 0, ..Ans::default() });
                 }
             }
         }
-        self.surface_pool.push(pages);
+        self.surface_pool.push((c, pages));
         Ok(Ans { value: 1, ..Ans::default() })
     }
 

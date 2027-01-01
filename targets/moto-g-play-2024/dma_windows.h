@@ -22,12 +22,28 @@
 #define FG_DMA_UFS_RUN_PA     0xc5100000u
 #define FG_DMA_UFS_RUN_BYTES  0x00010000u
 
+/* USB (the supervisor's DWC3 driver, fogona_supervisor.h): the event
+ * buffer, endpoint 0's TRBs, setup and data page, the host controller's four
+ * scratch pages (FOGONA_USB_HOST; reserved in every build), and the 16
+ * install data pages endpoint 0 fills. Fixed pages, after the catalogs
+ * (0xc5800000..0xc58fffff) and before Radio's RMTFS (0xc5c01000), that no
+ * one else maps. */
+#define FG_DMA_USB_EVT_PA      0xc5900000u
+#define FG_DMA_USB_EP0_PA      0xc5901000u
+#define FG_DMA_USB_SCRATCH_PA  0xc5902000u
+#define FG_DMA_USB_CTRL_BYTES  0x00006000u /* event, endpoint 0, 4 scratch */
+#define FG_DMA_USB_INSTALL_PA  0xc5910000u
+#define FG_DMA_USB_INSTALL_BYTES 0x00010000u
+
 /* Page-table pages the SMMU alone reads: in the reserved gap after Radio's
  * handoff page (0xc6802000) that no one maps (clear of the loader's UFS
  * staging at 0xc6600000..0xc664ffff and the IPA tables at 0xc690c000). */
 #define FG_DMA_UFS_L1_PA 0xc6803000u
 #define FG_DMA_UFS_L2_PA 0xc6804000u
 #define FG_DMA_UFS_L3_PA 0xc6805000u
+#define FG_DMA_USB_L1_PA 0xc6806000u
+#define FG_DMA_USB_L2_PA 0xc6807000u
+#define FG_DMA_USB_L3_PA 0xc6808000u
 
 /* Camera TFE0: its window is in camera_dma.rs (2 MiB blocks from IOVA
  * 0x20000000); this is its L1 table, for the route report. */

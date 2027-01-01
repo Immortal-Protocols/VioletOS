@@ -5,6 +5,7 @@ Parses the real shipped C sources directly:
   - targets/moto-g-play-2024/fogona_supervisor.h
   - targets/moto-g-play-2024/gpu_handoff.h
   - targets/moto-g-play-2024/wlan/memory.h
+  - targets/moto-g-play-2024/dma_windows.h
   - system/supervisor/supervisor.c
   - system/supervisor/timekeeper_thread.h
   - platform/sel4/include/timekeeper.h
@@ -1053,6 +1054,7 @@ class FogonaExtractor:
         self.tasks_hdr_path = self.repo_root / "platform/sel4/include/tasks.h"
         self.gpu_handoff_path = self.repo_root / "targets/moto-g-play-2024/gpu_handoff.h"
         self.wlan_mem_path = self.repo_root / "targets/moto-g-play-2024/wlan/memory.h"
+        self.dma_windows_path = self.repo_root / "targets/moto-g-play-2024/dma_windows.h"
 
         self.macros = config.macros()
         self.sources_pp: Dict[str, str] = {}
@@ -1089,6 +1091,7 @@ class FogonaExtractor:
         self.fg_modem_toc: Optional[CapHandle] = None
         self.fg_mdss_caps: Dict[int, CapHandle] = {}
         self.fg_mdss_cb3_cap: Optional[CapHandle] = None
+        self.fg_usb_install_frames: Optional[CapHandle] = None
         self.display_note: Optional[CapHandle] = None
         self.life_ep: Optional[CapHandle] = None
         self.tk_ntfn: Optional[CapHandle] = None
@@ -1125,6 +1128,7 @@ class FogonaExtractor:
             ("timekeeper.h", self.timekeeper_hdr_path),
             ("gpu_handoff.h", self.gpu_handoff_path),
             ("wlan/memory.h", self.wlan_mem_path),
+            ("dma_windows.h", self.dma_windows_path),
             ("supervisor.c", self.supervisor_path),
             ("timekeeper_thread.h", self.timekeeper_thread_path),
             ("fogona_supervisor.h", self.fogona_header_path),
@@ -1552,7 +1556,7 @@ class FogonaExtractor:
             mask = eval_c_expr(args[2], merged)
             ok = (
                 1 <= pid < total
-                and pid < merged.get("TK_CLIENTS", 27)
+                and pid < merged.get("TK_PROCESS_CLIENTS", 27)
                 and not ((mask >> pid) & 1)
                 and pid in self.present_procs
             )
@@ -1640,6 +1644,9 @@ class FogonaExtractor:
         s = expr.strip()
         # Strip "+ k" or "+ j" piece offset (we model contiguous regions as a single region object)
         base = re.sub(r"\s*\+\s*(?:k|j|off\s*/\s*PAGE)\s*$", "", s)
+        # USB's fixed install window (fogona_supervisor.h): its 16 frames, one region.
+        if "fg_usb_install_frames" in (base, re.sub(r"\s*\+\s*i\s*$", "", s)) and self.fg_usb_install_frames is not None:
+            return self.fg_usb_install_frames
         if base in locals_cap:
             return locals_cap[base]
         if base in self.root_caps:
@@ -2135,6 +2142,8 @@ class FogonaExtractor:
                 self.fg_modem_toc = self.window_first
             elif vname == "fg_mdss_cb3_cap":
                 self.fg_mdss_cb3_cap = self.window_first
+            elif vname == "fg_usb_install_frames":
+                self.fg_usb_install_frames = self.window_first
             else:
                 locals_cap[vname] = self.window_first
             return
@@ -3478,7 +3487,7 @@ class FogonaExtractor:
         total = self.env["TOTAL"]
         excluded = (1 << self.env["OPEN_RT"]) | (1 << self.env["SENTINEL"]) | (1 << self.env["PROCMGR"])
         for pid in range(1, total):
-            if pid < self.env.get("TK_CLIENTS", 27) and not ((excluded >> pid) & 1) and pid in self.present_procs:
+            if pid < self.env.get("TK_PROCESS_CLIENTS", 27) and not ((excluded >> pid) & 1) and pid in self.present_procs:
                 self._run_tk_attach(pid, None)
         if self.gpu_timer_note is not None:
             config = re.sub(r"\s+", "", self.sources_pp["timekeeper_thread.h"])
@@ -3548,6 +3557,7 @@ class FogonaExtractor:
                         ctx = (
                             "storage_sentinel_key" if "STORAGE_SENTINEL_KEY" in btxt
                             else "storage_bt_key" if "STORAGE_BT_KEY" in btxt
+                            else "storage_wifi_key" if "STORAGE_WIFI_KEY" in btxt
                             else "storage_ready"
                         )
                 self._exec_stmt(st, li, lc, lt, lr, lrow, context_tag=ctx)
@@ -3720,7 +3730,7 @@ class FogonaExtractor:
                     category="timekeeper_bound",
                     subject="SUPERVISOR",
                     summary=(
-                        f"timekeeper_thread.h enforces id < TK_CLIENTS ({self.env.get('TK_CLIENTS', 27)}); "
+                        f"timekeeper_thread.h serves process ids below TK_PROCESS_CLIENTS ({self.env.get('TK_PROCESS_CLIENTS', 27)}); "
                         "the timer slot is normally the task id. GPU uses the reserved Sentinel slot "
                         "when attached, and FINGERPRINT the USB Diagnostics slot (Fogona has no such "
                         "process). PROCMGR, NET and FILES have no timer slot."

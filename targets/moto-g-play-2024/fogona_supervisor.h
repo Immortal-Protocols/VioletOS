@@ -412,6 +412,7 @@ static volatile unsigned fg_reset_mode; /* 1 = normal reboot, 2 = bootloader */
 /* The install window (fogona_open_memory): its data pages' addresses for
  * endpoint 0's DMA, and the request a control write's data stage is for. */
 static unsigned long fg_install_pa[16];
+static seL4_CPtr fg_usb_install_frames; /* 16 frames of FG_DMA_USB_INSTALL_PA */
 static volatile unsigned fg_install_mapped;
 static unsigned fg_out_req, fg_out_len, fg_out_at;
 /* Clean and invalidate [a, end) to memory around DMA: the Open Runtime reads
@@ -1097,7 +1098,7 @@ static int fg_smmu_cb_read(void *ctx, unsigned bank, unsigned off, unsigned *val
 static unsigned fg_report_dma(unsigned char *dst, unsigned p, unsigned cap) {
   static const struct { const char *key, *far; unsigned sid; unsigned long long l1; } streams[] = {
     {"dma_ufs      ", "dma_far_ufs  ", FG_DMA_SID_UFS, FG_DMA_UFS_L1_PA},
-    {"dma_usb      ", "dma_far_usb  ", FG_DMA_SID_USB, 0},
+    {"dma_usb      ", "dma_far_usb  ", FG_DMA_SID_USB, FG_DMA_USB_L1_PA},
     {"dma_cam      ", "dma_far_cam  ", FG_DMA_SID_CAM, FG_DMA_CAM_L1_PA},
   };
   if (!fg_smmu_gr0_mapped) return p;
@@ -2517,9 +2518,9 @@ static volatile unsigned long long fg_boot_start;
 unsigned fogona_resting(void) { return fg_cpu_rest; }
 unsigned fogona_usb_wait_ms(void) { return VIOLET_FOGONA_TIMEOUT_SEC > 0 ? FG_USB_IDLE_MS : fg_usb_wait(fg_cpu_rest); }
 
-void fogona_usb_tick(unsigned badge) {
+void fogona_usb_tick(tk_mask badge) {
   fg_tk_ticks++;
-  for (unsigned bits = badge & ((1u << TK_CLIENTS) - 1u); bits; bits &= bits - 1u) fg_tk_kicks[__builtin_ctz(bits)]++;
+  for (tk_mask bits = badge & (((tk_mask)1 << TK_CLIENTS) - 1u); bits; bits &= bits - 1u) fg_tk_kicks[__builtin_ctzll(bits)]++;
   fogona_thermal_guard();
   if (fg_log_mapped && !(fg_tk_ticks & 31u)) {
     fg_trace->tk = fg_tk_ticks;
@@ -2992,34 +2993,9 @@ static void fogona_wire_devices(void) {
   fg_radio_window(FG_WLAN_DOORBELL, PAGE, seL4_AllRights);
 #endif
 
-  /* Prepare DMA here. The worker starts USB after the trace is mapped. */
-  seL4_CPtr p_evt = create(ram, seL4_ARM_SmallPageObject);
-  seL4_CPtr p_ep0 = create(ram, seL4_ARM_SmallPageObject);
+  /* USB's DMA pages are fixed (after the catalogs, below). The worker starts
+   * USB after the trace is mapped. */
   fg_reset_ipc = create(ram, seL4_ARM_SmallPageObject);
-  check(seL4_ARM_Page_Map(p_evt, bootstrap.pd, FG_VA_DMA_EVT, seL4_AllRights, seL4_ARM_ExecuteNever));
-  check(seL4_ARM_Page_Map(p_ep0, bootstrap.pd, FG_VA_DMA_EP0, seL4_AllRights, seL4_ARM_ExecuteNever));
-  check(seL4_ARM_Page_CleanInvalidate_Data(p_evt, 0, PAGE));
-  check(seL4_ARM_Page_CleanInvalidate_Data(p_ep0, 0, PAGE));
-#ifdef FOGONA_USB_HOST
-  for (unsigned i = 0; i < 4; ++i) {
-    seL4_CPtr frame = create(ram, seL4_ARM_SmallPageObject);
-    check(seL4_ARM_Page_Map(frame, bootstrap.pd, 0x0e08c000u + i * PAGE,
-                            seL4_AllRights, seL4_ARM_ExecuteNever));
-    check(seL4_ARM_Page_CleanInvalidate_Data(frame, 0, PAGE));
-    unsigned long pa = seL4_ARM_Page_GetAddress(frame).paddr;
-    if (pa >> 32) stop();
-    fg_scratch[i] = pa;
-  }
-#endif
-  fg_pa_evt = seL4_ARM_Page_GetAddress(p_evt).paddr;
-  fg_pa_ep0 = seL4_ARM_Page_GetAddress(p_ep0).paddr;
-  fg_evt_buf = (volatile unsigned *)FG_VA_DMA_EVT;
-  fg_ep0_trbs = (volatile struct fg_dwc3_trb *)FG_VA_DMA_EP0;
-  fg_setup_buf = (volatile unsigned char *)(FG_VA_DMA_EP0 + 128);
-  fg_ep0_data_buf = (volatile unsigned char *)(FG_VA_DMA_EP0 + 256);
-  memset((void *)FG_VA_DMA_EVT, 0, PAGE);
-  memset((void *)FG_VA_DMA_EP0, 0, PAGE);
-  __asm__ volatile("dsb sy" ::: "memory");
   fg_wire_stage = 2;
   fg_bar(1, 0xff38df82u);
 
@@ -3045,6 +3021,33 @@ static void fogona_wire_devices(void) {
   inbox         = device(0, 0xc5600000u, 0x09600000u, 20);
   local_catalog = device(0, 0xc5700000u, 0x09700000u, 20);
   new_catalog   = device(0, 0xc5800000u, 0x09800000u, 20);
+  /* USB's DMA pages, the only memory the loader maps for its SMMU stream
+   * (dma_windows.h): fixed, so the loader knows them before seL4 starts, and
+   * here, the next addresses up in this device untyped. The event and
+   * endpoint 0 pages and the host scratch are Device memory, as before; the
+   * install pages are carved now and mapped cacheable when installs are set
+   * up (fogona_map_devices). */
+  device(0, FG_DMA_USB_EVT_PA, FG_VA_DMA_EVT, 12);
+  device(0, FG_DMA_USB_EP0_PA, FG_VA_DMA_EP0, 12);
+#ifdef FOGONA_USB_HOST
+  for (unsigned i = 0; i < 4; ++i) {
+    device(0, FG_DMA_USB_SCRATCH_PA + i * PAGE, 0x0e08c000u + i * PAGE, 12);
+    fg_scratch[i] = FG_DMA_USB_SCRATCH_PA + i * PAGE;
+  }
+#endif
+  device(0, FG_DMA_USB_INSTALL_PA, 0x0c0f0000u, 16);
+  fg_usb_install_frames = WINDOW_FIRST;
+  for (unsigned k = 0; k < WINDOW_COUNT; k++)
+    check(seL4_ARM_Page_Unmap(fg_usb_install_frames + k));
+  fg_pa_evt = FG_DMA_USB_EVT_PA;
+  fg_pa_ep0 = FG_DMA_USB_EP0_PA;
+  fg_evt_buf = (volatile unsigned *)FG_VA_DMA_EVT;
+  fg_ep0_trbs = (volatile struct fg_dwc3_trb *)FG_VA_DMA_EP0;
+  fg_setup_buf = (volatile unsigned char *)(FG_VA_DMA_EP0 + 128);
+  fg_ep0_data_buf = (volatile unsigned char *)(FG_VA_DMA_EP0 + 256);
+  memset((void *)FG_VA_DMA_EVT, 0, PAGE);
+  memset((void *)FG_VA_DMA_EP0, 0, PAGE);
+  __asm__ volatile("dsb sy" ::: "memory");
   if (!generation || source == 3)
     source = staged->magic ? 1 : 0;
   if (source == 1 && !parse(staged, 1 << 20))
@@ -3377,11 +3380,15 @@ static void fogona_open_memory(struct task *t) {
    * at 0x09500000 (runtime/open/mod.rs `usb_installs`), as USB Diagnostics
    * fills them on the G Pure. The socket pages also listed at 0x09500000 go
    * to the network bridge (net_task), not the Open Runtime. */
-  for (unsigned i = 0; i < 17u; i++) {
-    seL4_CPtr frame = create(ram, seL4_ARM_SmallPageObject);
-    map_shared(frame, &bootstrap, FG_VA_INSTALL + i * PAGE, seL4_AllRights);
-    map_shared(frame, t, 0x09500000u + i * PAGE, seL4_AllRights);
-    if (i) fg_install_pa[i - 1] = seL4_ARM_Page_GetAddress(frame).paddr;
+  /* The control page is RAM; endpoint 0 fills the 16 data pages, USB's
+   * fixed install window (FG_DMA_USB_INSTALL_PA, carved above). */
+  seL4_CPtr install_control = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(install_control, &bootstrap, FG_VA_INSTALL, seL4_AllRights);
+  map_shared(install_control, t, 0x09500000u, seL4_AllRights);
+  for (unsigned i = 0; i < 16u; i++) {
+    map_shared(fg_usb_install_frames + i, &bootstrap, FG_VA_INSTALL + (i + 1u) * PAGE, seL4_AllRights);
+    map_shared(fg_usb_install_frames + i, t, 0x09501000u + i * PAGE, seL4_AllRights);
+    fg_install_pa[i] = FG_DMA_USB_INSTALL_PA + i * PAGE;
   }
   memset((void *)FG_VA_INSTALL, 0, 17u * PAGE);
   fg_dcache_flush(FG_VA_INSTALL, FG_VA_INSTALL + 17u * PAGE);

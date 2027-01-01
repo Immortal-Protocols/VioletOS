@@ -6,6 +6,7 @@
 //! `--cfg hostap` and runs the exchange against hostap's own SAE.
 #![allow(dead_code)]
 mod sae;
+mod sha256;
 
 use sae::{Akm, Sae, State, Step, BODY_MAX};
 
