@@ -694,7 +694,7 @@ fn the_networks_in_reach_are_for_the_app_a_person_looks_at() {
 #[test]
 fn the_public_commands_stay_open_to_every_app() {
     let front = Caller { front: true, ..Default::default() };
-    assert_eq!(abi::SYS_COMMANDS.len(), 14);
+    assert_eq!(abi::SYS_COMMANDS.len(), 16);
     for verb in abi::SYS_COMMANDS {
         let arg = match *verb { "top" => Some("playing"), "set" => Some("time.city"), "get" => Some("fp.theme"), _ => None };
         assert!(may(verb, arg, &front).is_ok(), "{verb}");
