@@ -79,8 +79,11 @@ macro_rules! log {
     }};
 }
 
-/// The Open Runtime's badge on this endpoint (supervisor.c OPEN_RUNTIME_BADGE).
-const OPEN_RUNTIME: u32 = 9;
+/// The badge contract (docs/open-runtime-split.md): which runtime holds a
+/// badge on this endpoint and what it may ask (runtime/open/services.rs).
+#[path = "../../runtime/open/contract.rs"]
+mod contract;
+use contract::{Service, Tier};
 /// Capability slot of the endpoint (supervisor.c `grant`, server side).
 const SLOT_SERVER: u32 = 1;
 /// supervisor.c FILES_WINDOW.
@@ -133,8 +136,20 @@ pub fn run() -> ! {
     }
     loop {
         let (badge, m) = Message::receive(SLOT_SERVER);
-        if badge != OPEN_RUNTIME {
-            continue;
+        // Before anything in the request: a runtime's badge, and an operation
+        // its runtime may ask. Refusals are answered, never dropped, so no
+        // caller is left blocked. Only the system runtime has a window here
+        // yet; another is refused until the supervisor maps it one.
+        match contract::gate(Service::Files, badge, &m) {
+            Ok(Tier::Sys) => {}
+            Ok(_) => {
+                contract::services::refused(Service::Files).reply();
+                continue;
+            }
+            Err(no) => {
+                no.reply();
+                continue;
+            }
         }
         if !HEAP_READY.swap(true, Relaxed) {
             heap();
