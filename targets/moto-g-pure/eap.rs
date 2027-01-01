@@ -3,7 +3,7 @@
 //!
 //! This is the protocol core only. It takes whole EAP packets (the body of an
 //! EAPOL-EAP frame) and writes the responses; TLS itself is behind the `Tls`
-//! trait (eap_tls_bearssl.c is the BearSSL one). Radio runs it for 802.1X
+//! trait (eap_tls_mbedtls.c is Radio's, on Mbed TLS). Radio runs it for 802.1X
 //! joins through join.rs (targets/moto-g-pure/README.md, "WPA3-Personal
 //! (SAE) and 802.1X").
 //!
@@ -23,7 +23,7 @@
 //!   inner method other than MSCHAPv2 gets a Nak.
 //!
 //! Not here: session resumption, PEAPv1, EAP-TTLS, password change, TLS 1.3
-//! key labels (BearSSL speaks TLS 1.0-1.2).
+//! key labels (Radio speaks TLS 1.2).
 //!
 //! Pure `core` code. Host tests: test_eap.rs (`make test-unit`), and against
 //! hostap's EAP server with `targets/moto-g-pure/test_eap.sh hostap`.

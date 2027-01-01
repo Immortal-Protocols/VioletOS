@@ -1,6 +1,7 @@
 #include "memory.h"
 #ifndef FG_HOST_TEST
-#include <bearssl.h>
+#include "psa/crypto.h"
+extern int radio_tls_init(void);
 #endif
 
 typedef uint32_t u32;
@@ -11,7 +12,26 @@ extern void fg_firmware_servers(const struct FgWlanHandoff *);
 
 #ifndef FG_HOST_TEST
 static struct FgWlanHandoff *const handoff = (void *)(uintptr_t)FG_WLAN_HANDOFF;
-static br_hmac_drbg_context rng;
+/* The loader's seed, while the TLS library's generator (PSA's HMAC-DRBG,
+ * services/radio/mbedtls) takes it: once, at fg_platform_init. This phone has
+ * no entropy source after it, so the generator is built never to reseed
+ * (build_mbedtls.py reseed=False), as BearSSL's was. */
+static uint8_t seed_copy[sizeof(((struct FgWlanHandoff *)0)->seed)];
+static size_t seed_used = sizeof(seed_copy);
+static int rng_ready;
+
+/* The entropy hook of services/radio/mbedtls/platform.c: the seed's bytes,
+ * each at most once. */
+int violet_tls_entropy(unsigned char *out, size_t length)
+{
+    if (length > sizeof(seed_copy) - seed_used) return -1;
+    for (size_t i = 0; i < length; ++i) {
+        out[i] = seed_copy[seed_used + i];
+        seed_copy[seed_used + i] = 0;
+    }
+    seed_used += length;
+    return 0;
+}
 #else
 static union {
     struct FgWlanHandoff wlan;
@@ -182,9 +202,14 @@ int fg_platform_init(void)
         unsigned maximum = i == 2 ? FG_WLAN_FSC_BYTES : FG_WLAN_FS_BYTES;
         if (!handoff->efs_bytes[i] || handoff->efs_bytes[i] > maximum) return 0;
     }
-    br_hmac_drbg_init(&rng, &br_sha256_vtable, handoff->seed, sizeof(handoff->seed));
     volatile uint8_t *seed = handoff->seed;
+    for (unsigned i = 0; i < sizeof(seed_copy); ++i) seed_copy[i] = seed[i];
+    seed_used = 0;
     for (unsigned i = 0; i < sizeof(handoff->seed); ++i) seed[i] = 0;
+    rng_ready = radio_tls_init();
+    volatile uint8_t *left = seed_copy;
+    for (unsigned i = 0; i < sizeof(seed_copy); ++i) left[i] = 0;
+    seed_used = sizeof(seed_copy);
     *fg_wifi_totals(handoff) = (struct FgWifiTotals){0};
     handoff->wifi_head = handoff->wifi_rekeys = handoff->wifi_reason = handoff->wifi_stop_failures = 0;
     handoff->poll_enter = handoff->poll_exit = 0;
@@ -195,8 +220,7 @@ int fg_platform_init(void)
 
 int radio_random(uint8_t *out, size_t length)
 {
-    if (!rng.vtable) return -1;
-    br_hmac_drbg_generate(&rng, out, length);
-    return 0;
+    if (!rng_ready) return -1;
+    return psa_generate_random(out, length) == PSA_SUCCESS ? 0 : -1;
 }
 #endif

@@ -203,7 +203,7 @@ def build(out):
                                      ". = ALIGN(4096); writable_start = .; *(.data*) *(.got*) *(.bss*) *(COMMON) image_end = .; } "
                                      "/DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) } }")
         run([ld, "--gc-sections", "-z", "max-page-size=4096", "-T", "root.ld", "supervisor-entry.o", "supervisor.o", "strings.o",
-             "volume.a", "catalog.o", "package-verify.o", "verify-crypto.o", bearssl_objs[1], "-o", "root.elf"])
+             "volume.a", "catalog.o", "package-verify.o", "verify-crypto.o", bearssl_objs[0], "-o", "root.elf"])
         run([objcopy, "-O", "binary", "root.elf", "root.bin"])
         root = (out / "root.bin").read_bytes()
         print(f"root.bin: {len(root)} bytes, {ROOT_BYTES - len(root)} left for the root stack (at least 8192 required)")
@@ -230,7 +230,7 @@ def build(out):
     def verify(kernel_image, root_window):
         signed = boot_manifest(signer, boot_version, kernel_image, root_window, apps)
         check_boot_manifest(signed, signer.keys, "qemu", kernel_image, root_window, apps, require_apps=signer.release)
-        return signed, ["loader-verified.a", "verify-crypto.o", bearssl_objs[1], "strings.o"]
+        return signed, ["loader-verified.a", "verify-crypto.o", bearssl_objs[0], "strings.o"]
 
     entry = image.symbols(image._llvm_sibling(cc, "llvm-nm"), out / "root.elf")["_start"]
     kernel_bytes = image.boot_image(out, board, kernel, root.ljust(ROOT_BYTES, b"\0"), entry, image.c_flags(cc, board) + symbols.c_flags(), run, verify)

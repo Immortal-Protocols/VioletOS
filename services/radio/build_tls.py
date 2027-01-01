@@ -1,4 +1,7 @@
-"""Build the pinned TLS library with the guest compiler; no host TLS linkage."""
+"""Build pinned BearSSL with the guest compiler, for what still verifies with it:
+the supervisor's and the package manager's signatures, the Bluetooth service's
+crypto and the Sentinel. Radio's TLS is Mbed TLS (build_mbedtls.py).
+`build` returns [libbearssl.a]."""
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -49,24 +52,21 @@ def build(repo, out, flags):
     cc_ver = cas.tool_version(cc, "--version")
     norm = _canonical_flags(repo, flags)
     key = hashlib.sha256(
-        "\0".join([*norm, cc_ver, src_hash.hexdigest(), cas.sha256_file(local / "tls.c"), cas.sha256_file(__file__)]).encode()
+        "\0".join([*norm, cc_ver, src_hash.hexdigest(), cas.sha256_file(__file__)]).encode()
     ).hexdigest()[:16]
 
     obj = out / ("bearssl-" + key[:12])
     obj.mkdir(parents=True, exist_ok=True)
     archive = obj / "libbearssl.a"
-    shim = obj / "client.o"
 
     cas_entry = cas.cas_dir(repo, "bearssl", key)
     cas_archive = cas_entry / "libbearssl.a"
-    cas_shim = cas_entry / "client.o"
     cas_manifest = cas_entry / "sha256.txt"
 
     def _cas_valid():
-        if not (cas_archive.is_file() and cas_shim.is_file() and cas_manifest.is_file()):
+        if not (cas_archive.is_file() and cas_manifest.is_file()):
             return False
-        lines = cas_manifest.read_text().splitlines()
-        return lines == [cas.sha256_file(cas_archive), cas.sha256_file(cas_shim)]
+        return cas_manifest.read_text().splitlines() == [cas.sha256_file(cas_archive)]
 
     if not _cas_valid():
         with cas.cas_lock(cas_entry / ".lock"):
@@ -81,18 +81,12 @@ def build(repo, out, flags):
                 tmp_a = obj / f"new.{os.getpid()}.a"
                 subprocess.run([cc.with_name("llvm-ar"), "rcsD", tmp_a, *objects], check=True)
                 os.replace(tmp_a, archive)
-                tmp_o = obj / f"client.{os.getpid()}.o"
-                subprocess.run([*args, "-c", local / "tls.c", "-o", tmp_o], check=True)
-                os.replace(tmp_o, shim)
                 cas.apfs_clone_file(archive, cas_archive)
-                cas.apfs_clone_file(shim, cas_shim)
-                cas_manifest.write_text(f"{cas.sha256_file(cas_archive)}\n{cas.sha256_file(cas_shim)}\n")
-                return [shim, archive]
+                cas_manifest.write_text(f"{cas.sha256_file(cas_archive)}\n")
+                return [archive]
 
     # Populate `out/bearssl-*` cleanly via APFS CoW clones only if missing/mismatched
-    expected_a, expected_s = cas_manifest.read_text().splitlines()[:2]
+    expected_a = cas_manifest.read_text().splitlines()[0]
     if not archive.is_file() or cas.sha256_file(archive) != expected_a:
         cas.apfs_clone_file(cas_archive, archive)
-    if not shim.is_file() or cas.sha256_file(shim) != expected_s:
-        cas.apfs_clone_file(cas_shim, shim)
-    return [shim, archive]
+    return [archive]

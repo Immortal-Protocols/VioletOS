@@ -309,7 +309,7 @@ def build(out, stock_path, probe_stage=None):
                                  ". = ALIGN(4096); writable_start = .; *(.data*) *(.got*) *(.bss*) *(COMMON) image_end = .; } "
                                  "/DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) } }")
     run([ld, "--gc-sections", "-z", "max-page-size=4096", "-T", "root.ld", "supervisor-entry.o", "supervisor.o", "strings.o",
-         "board-map.o", "catalog.o", "root-history.a", "package-verify.o", "m4u.o", "verify-crypto.o", build_crypto(REPO, out, common)[1],
+         "board-map.o", "catalog.o", "root-history.a", "package-verify.o", "m4u.o", "verify-crypto.o", build_crypto(REPO, out, common)[0],
          "-o", "root.elf"])
     run([objcopy, "-O", "binary", "root.elf", "root.bin"])
     root = (out / "root.bin").read_bytes()
@@ -319,7 +319,7 @@ def build(out, stock_path, probe_stage=None):
     print(sign_summary(signer))
     # The loader's verified-boot check (link_loader): verified_entry.rs, in
     # loader-history.a, over the same BearSSL objects as the supervisor's.
-    verified = [str(out / "verify-crypto.o"), str(build_crypto(REPO, out, common)[1])]
+    verified = [str(out / "verify-crypto.o"), str(build_crypto(REPO, out, common)[0])]
     (out / "loader.json").write_text(json.dumps({"defines": defines, "cc": str(cc), "verified": verified}) + "\n")
 
     # The open apps for aarch64 Linux (the handset's set), VLZ1 in the ramdisk.

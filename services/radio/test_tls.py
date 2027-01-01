@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Radio's TLS client (tls.c) against a TLS server on this Mac's loopback.
 
-tls.c links only the algorithms of its two cipher suites, so nothing else
-shows whether a handshake still completes. This builds tls.c for the host with
-BearSSL's source (build/sel4/bearssl-0.6, there after an image build) and a
+tls.c links only what its two cipher suites need (services/radio/mbedtls), so
+nothing else shows whether a handshake still completes, or that what it leaves
+out is refused. This builds tls.c for the host with Mbed TLS under Radio's
+configuration (build/sel4/mbedtls-4.1.2, there after an image build) and a
 trust anchor made here in place of ISRG Root X1, then fetches the UUID page
-from a local server. Local only (`make test-radio-tls`), not in CI.
+from a local server on Python's ssl (OpenSSL). Local only (`make
+test-radio-tls`), not in CI.
 """
 import shutil
 import socket
@@ -17,7 +19,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-BEARSSL = ROOT / "build/sel4/bearssl-0.6"
+sys.path.insert(0, str(ROOT / "services/radio"))
+import build_mbedtls  # noqa: E402
+MBEDTLS = build_mbedtls.source_dir(ROOT)
 OUT = ROOT / "build/tests/radio-tls"
 HOST = "www.uuidgenerator.net"
 UUID = "3f2b8c1e-9a4d-4c7b-8e21-0d5f6a7b8c9d"
@@ -54,41 +58,11 @@ def sh(*args, **kw):
     return subprocess.run([str(a) for a in args], check=True, capture_output=True, **kw)
 
 
-def tlv(data, at):
-    """(tag, start of the value, end) of the DER item at `at`."""
-    length, pos = data[at + 1], at + 2
-    if length & 0x80:
-        count = length & 0x7F
-        length, pos = int.from_bytes(data[pos:pos + count], "big"), pos + count
-    return data[at], pos, pos + length
-
-
 def anchor(cert_pem, directory):
-    """A header like isrg_x1.h for a self-signed RSA root made here."""
+    """A header like isrg_x1.h (the DER of the one root) for a root made here."""
     der = sh("openssl", "x509", "-in", cert_pem, "-outform", "DER").stdout
-    _, tbs, _ = tlv(der, tlv(der, 0)[1])
-    items, at = [], tbs
-    if der[tbs] != 0xA0:  # a version 1 certificate has no version field
-        items.append(None)
-    while len(items) < 7:
-        tag, start, end = tlv(der, at)
-        items.append((at, start, end))
-        at = end
-    subject = der[items[5][0]:items[5][2]]          # version, serial, algorithm, issuer, validity, subject, key
-    _, bits, _ = tlv(der, tlv(der, items[6][1])[2])  # the BIT STRING after the algorithm
-    _, key, _ = tlv(der, bits + 1)
-    _, n0, n1 = tlv(der, key)
-    _, e0, e1 = tlv(der, n1)
-    n, e = der[n0:n1].lstrip(b"\0"), der[e0:e1]
-
-    def array(name, value):
-        return f"static const unsigned char {name}[] = {{{','.join(map(str, value))}}};\n"
-
     (directory / "isrg_x1.h").write_text(
-        "#pragma once\n#include <bearssl.h>\n" + array("TA0_DN", subject) + array("TA0_RSA_N", n) + array("TA0_RSA_E", e)
-        + "static const br_x509_trust_anchor TAs[1] = {{{(unsigned char *)TA0_DN, sizeof TA0_DN}, BR_X509_TA_CA,"
-        " {BR_KEYTYPE_RSA, {.rsa = {(unsigned char *)TA0_RSA_N, sizeof TA0_RSA_N, (unsigned char *)TA0_RSA_E, sizeof TA0_RSA_E}}}}};\n"
-        "#define TAs_NUM 1\n")
+        "#pragma once\nstatic const unsigned char ISRG_X1[] = {" + ",".join(map(str, der)) + "};\n")
 
 
 def certificates(d):
@@ -120,30 +94,34 @@ def certificates(d):
     key("ec", "prime256v1"); signed("ec", "between", leaf_ext, "-sha384")
     key("rsa"); signed("rsa", "root", leaf_ext)
     key("wrongname"); signed("wrongname", "root", other_ext)
+    key("sha1"); signed("sha1", "root", leaf_ext, "-sha1")
     key("unknown"); signed("unknown", "stranger", leaf_ext)
     (d / "ec-chain.pem").write_text((d / "ec.pem").read_text() + (d / "between.pem").read_text())
 
 
 def client(d):
-    """tls.c as it is in the tree, beside the test's trust anchor."""
+    """tls.c as it is in the tree, beside the test's trust anchor, on Mbed TLS
+    built as Radio builds it (its configuration; the host's C library)."""
     shutil.copy(ROOT / "services/radio/tls.c", d / "tls.c")
     (d / "harness.c").write_text(HARNESS)
-    objects = d / "bearssl"
+    objects = d / "mbedtls"
     objects.mkdir(exist_ok=True)
-    flags = ["cc", "-O1", "-w", "-I", BEARSSL / "inc", "-I", BEARSSL / "src", "-I", ROOT / "services/radio"]
+    public = ["-DNDEBUG", *build_mbedtls.include_flags(ROOT, freestanding=False)]
+    library = ["cc", "-O1", "-w", *public, *build_mbedtls._private_flags(ROOT)]
 
     def compile(source):
-        target = objects / (source.stem + ".o")
+        target = objects / (str(source.relative_to(MBEDTLS)).replace("/", "_")[:-2] + ".o")
         if not target.exists():
-            sh(*flags, "-c", source, "-o", target)
+            sh(*library, "-c", source, "-o", target)
         return target
 
     with ThreadPoolExecutor(8) as pool:
-        built = list(pool.map(compile, sorted((BEARSSL / "src").rglob("*.c"))))
-    archive = d / "libbearssl.a"
+        built = list(pool.map(compile, build_mbedtls.sources(ROOT)))
+    archive = d / "libmbedtls.a"
     if not archive.exists():
         sh("ar", "rcs", archive, *built)
-    sh(*flags, d / "tls.c", d / "harness.c", archive, "-o", d / "client")
+    sh("cc", "-O1", "-w", *public, "-I", d, "-I", ROOT / "services/radio", d / "tls.c",
+       ROOT / "services/radio/mbedtls/platform.c", d / "harness.c", archive, "-o", d / "client")
     return d / "client"
 
 
@@ -151,7 +129,12 @@ def fetch(program, d, certificate, key, ciphers, body=UUID):
     """Serve one connection with `ciphers` and return the client's (exit code, output)."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.options |= getattr(ssl, "OP_NO_TLSv1_3", 0)
-    context.set_ciphers(ciphers)
+    # Security level 0: the server offers and signs whatever it is given, so
+    # what is refused is refused by the client under test.
+    try:
+        context.set_ciphers(ciphers + ":@SECLEVEL=0")
+    except ssl.SSLError:  # a Python whose TLS library has no security levels
+        context.set_ciphers(ciphers)
     context.load_cert_chain(d / certificate, d / key)
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -184,8 +167,8 @@ def fetch(program, d, certificate, key, ciphers, body=UUID):
 
 
 def main():
-    if not (BEARSSL / "src").is_dir():
-        sys.exit("BearSSL's source is missing: run make qemu-image (or make setup) first")
+    if not (MBEDTLS / "library").is_dir():
+        sys.exit("Mbed TLS's source is missing: run make qemu-image (or make setup) first")
     OUT.mkdir(parents=True, exist_ok=True)
     certificates(OUT)
     anchor(OUT / "root.pem", OUT)
@@ -202,6 +185,7 @@ def main():
         ("a server with only RSA key exchange", "rsa.pem", "rsa.key", "AES128-GCM-SHA256", False),
         ("a certificate for another name", "wrongname.pem", "wrongname.key", "ECDHE-RSA-AES128-GCM-SHA256", False),
         ("a certificate from an unknown root", "unknown.pem", "unknown.key", "ECDHE-RSA-AES128-GCM-SHA256", False),
+        ("a certificate signed with SHA-1", "sha1.pem", "sha1.key", "ECDHE-RSA-AES128-GCM-SHA256", False),
     ]
     failed = False
     for name, certificate, key, ciphers, good in cases:
@@ -215,7 +199,8 @@ def main():
         print(f"FAIL refused: a page that is not a UUID (got {got})")
     if failed:
         sys.exit("Radio's TLS client: FAILED")
-    print("Radio's TLS client: both suites fetch the page; other suites, names and roots are refused")
+    print("Radio's TLS client: both suites fetch the page; other suites (CBC among them), names, roots and "
+          "SHA-1 signatures are refused")
 
 
 if __name__ == "__main__":

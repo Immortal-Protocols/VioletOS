@@ -21,6 +21,11 @@ DTC = ("dtc-1.7.2", "https://codeload.github.com/dgibson/dtc/tar.gz/refs/tags/v1
        "8f1486962f093f28a2f79f01c1fd82f144ef640ceabe555536d43362212ceb7c")
 BEARSSL = ("bearssl-0.6", "https://bearssl.org/bearssl-0.6.tar.gz",
            "6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14")
+# Radio's TLS (services/radio/build_mbedtls.py): Mbed TLS 4.1 LTS, supported
+# until March 2029, with TF-PSA-Crypto. The release archive is bzip2 (tar
+# reads either); it is kept under the .tar.gz name ensure_archive uses.
+MBEDTLS = ("mbedtls-4.1.2", "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-4.1.2/mbedtls-4.1.2.tar.bz2",
+           "392215e5e4846df04e2f4c4516079303bd73edde837d8f3e68fb4d4d7ddf0126")
 
 def ensure_archive(package):
     name, url, digest = package
@@ -56,6 +61,7 @@ def source(package, destination):
 
 def fetch_moto_radio():
     """Both Moto G Pure architectures compile these into Radio."""
+    source(MBEDTLS, BUILD/MBEDTLS[0])
     supplicant = ("wpa_supplicant-2.11", "https://w1.fi/releases/wpa_supplicant-2.11.tar.gz",
                   "912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a")
     source(supplicant, BUILD/supplicant[0])
@@ -71,6 +77,7 @@ def fetch_shared():
         fcntl.flock(lf, fcntl.LOCK_EX)
         source(DTC, BUILD / DTC[0])
         source(BEARSSL, BUILD / BEARSSL[0])
+        source(MBEDTLS, BUILD / MBEDTLS[0])
 
 def update(path, data):
     if not path.exists() or path.read_bytes()!=data:
@@ -125,6 +132,7 @@ def build_target(target,out):
     source(DTC,BUILD/DTC[0])
     bear=BEARSSL
     source(bear,BUILD/bear[0])
+    source(MBEDTLS,BUILD/MBEDTLS[0])
     if target == "moto":
         fetch_moto_radio()
     board=PORT/"board"

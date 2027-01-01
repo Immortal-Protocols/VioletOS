@@ -619,20 +619,26 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         sys.path.insert(0, str(REPO / "targets/moto-g-pure"))
         from build_supplicant import objects as supplicant_objects
         from build_ip import objects as ip_objects
+        sys.path.insert(0, str(REPO / "services/radio"))
+        from build_mbedtls import build as radio_tls, include_flags as tls_includes, source_dir as tls_source
+        sys.path.insert(0, str(REPO / "kernel/sel4"))
+        import build as sel4_sources
+        sel4_sources.source(sel4_sources.MBEDTLS, tls_source(REPO))
+        # radio_platform.c's random generator is the TLS library's (PSA), seeded
+        # once: this phone has one seed and no entropy source after it.
+        tls_flags = [*tls_includes(REPO, reseed=False), "-ffreestanding"]
         for source in ["modem_smem.c", "firmware_services.c", "radio_platform.c", "qmi_cellular.c", "qmap.c", "ipa_gsi.c"] + (["audio_transport.c", "../ssc_wire.c", "../fastrpc_vfs.c"] if daily_audio else []):
             src_path = HERE / source[3:] if source.startswith("../") else wlan / source
             obj = out / (src_path.name + ".o")
             run(service + (["-DFOGONA_GPU_GOVERNOR"] if governor else []) + (["-DFG_GPU_VOTE_RELEASE=1"] if vote_release else []) + (["-DFOGONA_METER"] if meter_enabled else [])
-                + (["-DFOGONA_DAILY_AUDIO"] if daily_audio else []) + ["-DFOGONA_RADIO", "-DFOGONA_JOIN", "-DFOGONA_WPA",
-                          "-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding",
+                + (["-DFOGONA_DAILY_AUDIO"] if daily_audio else []) + (tls_flags if source == "radio_platform.c" else []) + ["-DFOGONA_RADIO", "-DFOGONA_JOIN", "-DFOGONA_WPA",
+                          "-I", REPO / "services/radio/freestanding",
                           "-I", wlan, "-I", HERE, "-c", src_path, "-o", obj])
             radio_objects.append(obj)
         radio_objects.extend(supplicant_objects(REPO, out, service))
         # Wide socket rings (runtime/open/net.rs `fogona_wide_sockets`, fogona_supervisor.h).
         radio_objects.extend(ip_objects(REPO, out, [*service, "-DVIOLET_WIDE_SOCKETS", "-DVIOLET_FOGONA_WIDE_SOCKETS"]))
-        sys.path.insert(0, str(REPO / "services/radio"))
-        from build_tls import build as radio_tls
-        radio_objects.extend(radio_tls(REPO, out, service))
+        radio_objects.extend(radio_tls(REPO, out, service, reseed=False))
 
     shims = []
     for source in [
@@ -699,7 +705,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     run([
         ld, "--gc-sections", "-z", "max-page-size=4096", "-T", "root.ld",
         "supervisor-entry.o", "supervisor.o", "strings.o", *(["usb_host.o"] if usb_host else []), "volume.a",
-        "catalog.o", "package-verify.o", "verify-crypto.o", build_crypto(REPO, out, common)[1],
+        "catalog.o", "package-verify.o", "verify-crypto.o", build_crypto(REPO, out, common)[0],
         "-o", "root.elf",
     ])
     run([objcopy, "-O", "binary", "root.elf", "root.bin"])

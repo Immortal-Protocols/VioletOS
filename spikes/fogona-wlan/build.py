@@ -74,7 +74,7 @@ def build(repo, firmware, out, station=False, wpa2=False):
         sys.path.insert(0, str(repo / "targets/moto-g-pure"))
         import build_supplicant
         flags.append("-DFOGONA_WPA")
-        objects.extend(build_supplicant.objects(repo, out, [cc, *flags], own_crypto=True))
+        objects.extend(build_supplicant.objects(repo, out, [cc, *flags]))
     wlan = repo / "targets/moto-g-play-2024/wlan"
     flags.extend(["-I", wlan, "-I", HERE])
     sources = [HERE / "head.S", HERE / "probe_usb.c",

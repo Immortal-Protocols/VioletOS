@@ -92,6 +92,19 @@ impl Env for TestEnv {
         true
     }
     fn tls_memory(&mut self) -> (*mut u8, usize) {
+        // Radio's TLS library keeps one allocator and one PSA core for the
+        // process (services/radio/mbedtls/platform.c), as Radio runs one join
+        // at a time: a test takes its turn at its first session and keeps it
+        // until its thread ends, however many environments it makes.
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        thread_local! {
+            static HELD: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> = const { std::cell::RefCell::new(None) };
+        }
+        HELD.with(|h| {
+            if h.borrow().is_none() {
+                *h.borrow_mut() = Some(TURN.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+        });
         (self.tls.as_mut_ptr() as *mut u8, self.tls.len() * 8)
     }
     fn unix_time(&mut self) -> u64 {
@@ -530,6 +543,29 @@ fn peap_refuses_a_server_it_cannot_check() {
         assert!(server.server.as_ref().unwrap().inner.is_empty(), "nothing inside a tunnel");
         assert!(env.handed.is_none());
     }
+}
+
+/// What Radio's TLS leaves out (services/radio/mbedtls) a RADIUS server cannot
+/// bring back: a certificate signed with SHA-1, or only CBC suites (with SHA-1
+/// or SHA-256 MACs, and RSA key exchange), and the tunnel never comes up.
+#[test]
+fn peap_refuses_a_server_that_signs_with_sha1_or_offers_only_cbc() {
+    for (sha1, cbc) in [(true, false), (false, true)] {
+        let mut server = radius_server(eap::TYPE_PEAP, 1000);
+        if sha1 {
+            server.cert = pki("server-sha1.der");
+        }
+        server.cbc_only = cbc;
+        let air = Ap::new(BSSID, STATION, ap::Sae::Silent, Some(server));
+        let mut env = TestEnv::new();
+        assert_eq!(enterprise_join(&air, &Enterprise::peap(), &mut env).err(), Some(JOIN_SERVER_REFUSED), "sha1 {sha1} cbc {cbc}");
+        let server = air.borrow();
+        assert!(server.server.as_ref().unwrap().inner.is_empty(), "nothing inside a tunnel");
+        assert!(env.handed.is_none());
+    }
+    // The same server, signing with SHA-256 and offering AES-GCM, is joined.
+    let air = radius(eap::TYPE_PEAP, 1000);
+    enterprise_join(&air, &Enterprise::peap(), &mut TestEnv::new()).expect("joined");
 }
 
 #[test]

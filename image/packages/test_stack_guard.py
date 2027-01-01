@@ -78,7 +78,7 @@ class StackGuard(unittest.TestCase):
             for flags in compiled:
                 self.assertRegex(flags, r"^(service|violet_arch\.service_c\(common\)) \+", path)
         play = (REPO / "targets/moto-g-play-2024/build.py").read_text()
-        for call in ("supplicant_objects(REPO, out, service)", "ip_objects(REPO, out, [*service,", "radio_tls(REPO, out, service)"):
+        for call in ("supplicant_objects(REPO, out, service)", "ip_objects(REPO, out, [*service,", "radio_tls(REPO, out, service, reseed=False)"):
             self.assertIn(call, play)
 
     def test_radio_uses_the_service_guard_with_ndk_headers(self):

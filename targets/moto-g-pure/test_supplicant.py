@@ -11,8 +11,8 @@ protected-frame vectors that pmf.rs's host tests embed, with hostap's
 AES-CMAC and AES-CCM, and runs test_pmf.rs on the handset's cipher instead of
 the test-only one.
 
-The hashes and AES under all of it are the handset's: BearSSL's through
-crypto.c, also checked here against hashlib and openssl. (build/sel4/bearssl-0.6, from `make setup`.)
+The hashes and AES under all of it are the handset's: hostap's own
+(build_supplicant.py OWN_CRYPTO), also checked here against hashlib and openssl.
 
 Needs hostap's sources: build/sel4/wpa_supplicant-2.11 (fetched by `make moto`
 or `make test-wpa`), or VIOLET_HOSTAP_SRC pointing at its src directory.
@@ -27,11 +27,10 @@ import struct
 import subprocess
 import tempfile
 
-from build_supplicant import FILES
+from build_supplicant import FILES, OWN_CRYPTO
 
 HERE = Path(__file__).resolve().parent
 SRC = Path(os.environ.get("VIOLET_HOSTAP_SRC", HERE.parents[1] / "build/sel4/wpa_supplicant-2.11/src"))
-BEARSSL = HERE.parents[1] / "build/sel4/bearssl-0.6"
 MAC = bytes.fromhex("020000000001")
 AP = bytes.fromhex("020000000002")
 NONCE = bytes(range(32))
@@ -305,7 +304,7 @@ SA_QUERY = "c9d7367a93b7955b0c12e982"
 
 
 def hashes(lib):
-    """crypto.c against hashlib: lengths around a block, in one piece and in three."""
+    """hostap's hashes against hashlib: lengths around a block, in one piece and in three."""
     message = bytes(i * 7 & 255 for i in range(300))
     for name, make, size in [("md5", hashlib.md5, 16), ("sha1", hashlib.sha1, 20), ("sha256", hashlib.sha256, 32)]:
         for n in [0, 1, 55, 56, 63, 64, 65, 119, 128, 300]:
@@ -322,7 +321,7 @@ def hashes(lib):
 
 
 def blocks(lib):
-    """crypto.c's AES against openssl: every key length, both ways, in place and not."""
+    """hostap's AES against openssl: every key length, both ways, in place and not."""
     for way in "encrypt", "decrypt":
         getattr(lib, f"aes_{way}_init").restype = c.c_void_p
     for size in 16, 24, 32:
@@ -374,26 +373,22 @@ def test(lib):
     protected_frame_vectors(lib)
 
 
-def bearssl():
-    """What crypto.c needs of BearSSL."""
-    return [*(BEARSSL / "src/hash" / (n + ".c") for n in ("md5", "sha1", "sha2small")),
-            *(BEARSSL / "src/codec" / (n + ".c") for n in ("dec32be", "dec32le", "enc32be", "enc32le")),
-            *(BEARSSL / "src/symcipher" / f"aes_{n}.c" for n in (
-                "ct64", "ct64_enc", "ct64_dec", "ct64_cbcenc", "ct64_cbcdec"))]
+def own_crypto():
+    """The handset's hashes and AES: hostap's own (build_supplicant.py)."""
+    return [SRC / (name + ".c") for name in OWN_CRYPTO]
 
 
 def pmf_on_hostap_aes(tmp):
     """Run test_pmf.rs (pmf.rs's vectors and Radio's driver against the register
-    model) on the cipher the handset uses: hostap's AES-CMAC on crypto.c's AES
+    model) on the cipher the handset uses: hostap's AES-CMAC on its own AES
     through the same functions, instead of the test-only ones that `make test-unit` uses."""
     rustc = os.environ.get("HOST_RUSTC") or shutil.which("rustc")
     if not rustc:
         raise SystemExit("no rustc for the protected-frame tests on the handset's AES: set HOST_RUSTC")
     objects = []
-    for source in [HERE / "crypto.c", SRC / "crypto/aes-omac1.c", SRC / "utils/common.c", SRC / "utils/os_unix.c", *bearssl()]:
+    for source in [SRC / "crypto/aes-omac1.c", SRC / "utils/common.c", SRC / "utils/os_unix.c", *own_crypto()]:
         objects.append(tmp / (source.stem + ".o"))
         subprocess.run([os.environ.get("CC", "cc"), "-O1", "-I", SRC, "-I", SRC / "utils",
-                        "-I", BEARSSL / "inc", "-I", BEARSSL / "src",
                         "-DCONFIG_CRYPTO_INTERNAL", "-DCONFIG_INTERNAL_AES", "-DCONFIG_NO_STDOUT_DEBUG",
                         "-c", source, "-o", objects[-1]], check=True)
     subprocess.run(["ar", "rcs", tmp / "libhostap_aes.a", *objects], check=True)
@@ -405,15 +400,13 @@ def pmf_on_hostap_aes(tmp):
 if __name__ == "__main__":
     if not (SRC / "rsn_supp/wpa.c").is_file():
         raise SystemExit(f"hostap sources not found at {SRC}: run `make test-wpa` or set VIOLET_HOSTAP_SRC")
-    if not BEARSSL.is_dir():
-        raise SystemExit(f"BearSSL not found at {BEARSSL}: run `make setup`")
     with tempfile.TemporaryDirectory() as tmp:
         so = Path(tmp) / "station.so"
         # aes-ccm is only the reference for the protected-frame vectors; Radio does not link it.
         sources = [SRC / (name + ".c") for name in FILES + ["crypto/aes-ccm", "utils/os_unix", "utils/eloop", "utils/wpa_debug"]]
-        sources += [HERE / "crypto.c", *bearssl()]
+        sources += own_crypto()
         subprocess.run([os.environ.get("CC", "cc"), "-shared", "-fPIC", "-O1", "-I", SRC,
-                        "-I", SRC / "utils", "-I", BEARSSL / "inc", "-I", BEARSSL / "src",
+                        "-I", SRC / "utils",
                         "-DCONFIG_NO_STDOUT_DEBUG", "-DCONFIG_NO_RANDOM_POOL",
                         "-DCONFIG_CRYPTO_INTERNAL", "-DCONFIG_NO_RC4", "-DCONFIG_INTERNAL_AES", "-DCONFIG_INTERNAL_SHA1", "-DCONFIG_INTERNAL_SHA256",
                         "-DCONFIG_INTERNAL_MD5", "-DCONFIG_NO_WPA_MSG", "-DCONFIG_NO_WPA_TRACE", "-DCONFIG_SAE",

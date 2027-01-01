@@ -329,25 +329,27 @@ def compile_c(cas, common, incs, out, with_open):
     if has_bearssl:
         sys.path.insert(0, str(REPO / "services/radio"))
         from build_tls import build as build_tls
+        from build_mbedtls import build as build_radio_tls, source_dir as radio_tls_source
         try:
             OUT.mkdir(parents=True, exist_ok=True)
             with (OUT / ".build_tls.lock").open("a+") as lk:
                 fcntl.flock(lk, fcntl.LOCK_EX)
-                tls = build_tls(REPO, OUT, list(common))
+                bear = build_tls(REPO, OUT, list(common))
+                radio_tls = build_radio_tls(REPO, OUT, list(common)) if radio_tls_source(REPO).is_dir() else []
         except subprocess.CalledProcessError as error:
-            failures.append(f"BearSSL / services/radio/tls.c: {error}")
-            tls = []
+            failures.append(f"BearSSL or Mbed TLS / services/radio/tls.c: {error}")
+            bear, radio_tls = [], []
         platform_obj = objs[6]
         crypto_obj = objs[7]
         procmgr_obj = objs[9]
         bt_obj = objs[10]
         extras = {
-            "radio": [*tls, platform_obj],
+            "radio": [*radio_tls, platform_obj],
             "procmgr": [procmgr_obj],
-            "bluetooth": [bt_obj, *tls[1:]],
+            "bluetooth": [bt_obj, *bear],
         }
         if with_open:
-            extras["open"] = [objs[11], crypto_obj, *tls[1:]]
+            extras["open"] = [objs[11], crypto_obj, *bear]
     else:
         print("C: BearSSL sources absent (build/sel4/bearssl-0.6): radio, the Sentinel's crypto and the verifier not compiled")
     return objs[:6], extras, failures

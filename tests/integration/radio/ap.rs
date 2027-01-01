@@ -52,6 +52,7 @@ extern "C" {
     fn eap_srv_export(mem: *mut u8, out: *mut u8, len: usize) -> i32;
     fn eap_srv_write(mem: *mut u8, data: *const u8, len: usize) -> i32;
     fn eap_srv_read(mem: *mut u8, out: *mut u8, max: usize) -> usize;
+    fn eap_srv_cbc_only(on: i32);
 }
 
 fn hmac256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
@@ -100,6 +101,8 @@ pub struct Server {
     challenge: [u8; 16],
     pub msk: Option<[u8; 64]>,
     pub refused: bool,
+    /// Offer only CBC suites (eap_server.c `eap_srv_cbc_only`).
+    pub cbc_only: bool,
 }
 
 impl Server {
@@ -125,6 +128,7 @@ impl Server {
             challenge: [0x5c; 16],
             msk: None,
             refused: false,
+            cbc_only: false,
         }
     }
     fn mem(&mut self) -> *mut u8 {
@@ -330,6 +334,7 @@ impl Server {
             // The server keeps a pointer to its certificate: the Server's own copy.
             let (cert, key, ca) = (&self.cert, &self.key, &self.client_ca);
             let mem = self.tls.as_mut_ptr() as *mut u8;
+            unsafe { eap_srv_cbc_only(self.cbc_only as i32) };
             let rc = unsafe {
                 eap_srv_open(
                     mem,

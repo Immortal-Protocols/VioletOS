@@ -829,7 +829,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                     tls_objects.append(pixels)
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build as build_crypto
-                bearssl = build_crypto(repo, out, library)[1]
+                bearssl = build_crypto(repo, out, library)[0]
                 crypto = dest / "sentinel-crypto.o"
                 crypto_d = dest / "sentinel-crypto.d"
                 run([*library, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
@@ -844,7 +844,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             if play and name == "gpu":
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build as build_crypto
-                bearssl = build_crypto(repo, out, library)[1]
+                bearssl = build_crypto(repo, out, library)[0]
                 crypto = dest / "shader-verify-crypto.o"
                 crypto_d = dest / "shader-verify-crypto.d"
                 run([*library, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
@@ -854,7 +854,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             if name == "bluetooth":
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build as build_crypto
-                bearssl = build_crypto(repo, out, library)[1]
+                bearssl = build_crypto(repo, out, library)[0]
                 bt_crypto = dest / "bluetooth-service-crypto.o"
                 bt_d = dest / "bluetooth-service-crypto.d"
                 run([*library, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
@@ -869,7 +869,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 tls_objects.append(shim)
             if name == "radio" and target == "qemu" and radio_backend is None:
                 sys.path.insert(0, str(repo / "services/radio"))
-                from build_tls import build
+                from build_mbedtls import build
                 tls_objects = build(repo, out, library)
                 platform_tls = dest / "tls-platform.o"
                 pt_d = dest / "tls-platform.d"
@@ -882,13 +882,14 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 from build_supplicant import objects as supplicant_objects
                 from build_ip import objects as ip_objects
                 sys.path.insert(0, str(repo / "services/radio"))
-                from build_tls import build
+                from build_mbedtls import build, include_flags
                 tls_objects.extend(supplicant_objects(repo, out, library))
                 tls_objects.extend(ip_objects(repo, out, [*library, "-DVIOLET_WIDE_SOCKETS"] if arch == "aarch64" else library))
                 tls_objects.extend(build(repo, out, library))
                 eap_tls = dest / "eap-tls.o"
-                run([*library, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
-                     "-c", board / "eap_tls_bearssl.c", "-o", eap_tls], env=env_snapshot)
+                resource = subprocess.run([cc, "-print-resource-dir"], capture_output=True, text=True, check=True).stdout.strip()
+                run([*library, "-ffreestanding", "-nostdinc", "-isystem", Path(resource) / "include", *include_flags(repo),
+                     "-c", board / "eap_tls_mbedtls.c", "-o", eap_tls], env=env_snapshot)
                 tls_objects.append(eap_tls)
             if name == "radio":
                 tls_objects.extend(radio_objects)

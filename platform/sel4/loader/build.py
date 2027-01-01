@@ -82,7 +82,7 @@ run(common + crypto_incs + ["-c", repo/"system/package-manager/verify_crypto.c",
 # An object, not a second staticlib: core comes from the root's one Rust archive.
 run([rustc,*symbols.rust_flags(), "--edition=2021", "--target=armv7a-none-eabi", "--crate-type=lib", "--emit=obj", "-Cpanic=abort",
      "-Copt-level=s", "-Ccodegen-units=1", repo/"system/package-manager/verify.rs", "-o", "package-verify.o"])
-signing_objects = ["package-verify.o", "verify-crypto.o", build_crypto(repo, out, common)[1]]
+signing_objects = ["package-verify.o", "verify-crypto.o", build_crypto(repo, out, common)[0]]
 if variant == "moto" and DEVELOPER_KEY_ID in package_signer.keys:
     # Developer images also accept a detached signature by the developer key to
     # activate a Radio or USB Diagnostics package over USB without a tap. A

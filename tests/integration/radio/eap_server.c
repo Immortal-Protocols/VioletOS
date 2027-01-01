@@ -80,6 +80,14 @@ static void drain(struct eap_srv *t)
 	}
 }
 
+/* The next session offers only CBC suites (a RADIUS server older clients
+ * still meet), when `on`: the phone's client must refuse it. */
+static int cbc_only;
+void eap_srv_cbc_only(int on)
+{
+	cbc_only = on;
+}
+
 int eap_srv_open(void *mem, const unsigned char *cert, size_t cert_len, const unsigned char *key, size_t key_len,
 		 const unsigned char *ca, size_t ca_len, const unsigned char *entropy, size_t entropy_len)
 {
@@ -102,6 +110,14 @@ int eap_srv_open(void *mem, const unsigned char *cert, size_t cert_len, const un
 	else
 		return -1;
 	br_ssl_engine_set_versions(&t->sc.eng, BR_TLS12, BR_TLS12);
+	if (cbc_only) {
+		static const uint16_t cbc[] = {
+			BR_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, BR_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
+			BR_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, BR_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+			BR_TLS_RSA_WITH_AES_128_CBC_SHA,
+		};
+		br_ssl_engine_set_suites(&t->sc.eng, cbc, sizeof cbc / sizeof cbc[0]);
+	}
 	if (ca) {
 		br_x509_decoder_context dc;
 		br_x509_pkey *pk;

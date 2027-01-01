@@ -901,6 +901,20 @@ def ensure_bearssl() -> Path:
     return dest
 
 
+def ensure_mbedtls() -> Path:
+    """Ensure Radio's Mbed TLS (build/sel4/mbedtls-4.1.2) is unpacked under lock."""
+    sel4_build_dir = REPO / "kernel/sel4"
+    if str(sel4_build_dir) not in sys.path:
+        sys.path.insert(0, str(sel4_build_dir))
+    import build as sel4_build  # noqa: E402
+    dest = REPO / "build/sel4" / sel4_build.MBEDTLS[0]
+    if not (dest / "library").is_dir():
+        sel4_build.source(sel4_build.MBEDTLS, dest)
+    if not (dest / "library").is_dir():
+        raise RuntimeError(f"Mbed TLS sources missing at {dest}")
+    return dest
+
+
 def bearssl_pkg_items(src: Path) -> list[tuple[Path, list[str]]]:
     """Source/flag list matching system/package-manager/verify_crypto.c."""
     flags = ["-O2", "-I", str(src / "inc"), "-I", str(src / "src")]
@@ -939,15 +953,26 @@ def bearssl_pairing_items(src: Path) -> list[tuple[Path, list[str]]]:
     return [(f, flags) for f in files]
 
 
-def bearssl_wifitls_items(src: Path) -> list[tuple[Path, list[str]]]:
-    """Source/flag list matching tests/integration/run.sh libwifitls.a."""
+def wifitls_items(src: Path) -> list[tuple[Path, list[str]]]:
+    """Source/flag list matching tests/integration/run.sh libwifitls.a: the
+    phone's 802.1X TLS client (eap_tls_mbedtls.c on Mbed TLS, as Radio builds
+    it: services/radio/build_mbedtls.py) and the test access point's server
+    (eap_server.c), on BearSSL, so the two share no TLS code."""
+    sys.path.insert(0, str(REPO / "services/radio"))
+    import build_mbedtls  # noqa: E402
+    ensure_mbedtls()
     bear_flags = ["-O2", "-I", str(src / "inc"), "-I", str(src / "src")]
-    adapter_flags = ["-O2", "-Wall", "-Wextra", "-I", str(src / "inc")]
     files = [f for f in sorted((src / "src").glob("*/*.c")) if f.is_file()]
     files += [f for f in sorted((src / "src").glob("*.c")) if f.is_file()]
     items = [(f, bear_flags) for f in files]
-    items.append((REPO / "targets/moto-g-pure/eap_tls_bearssl.c", adapter_flags))
-    items.append((REPO / "tests/integration/radio/eap_server.c", adapter_flags))
+    items.append((REPO / "tests/integration/radio/eap_server.c", ["-O2", "-Wall", "-Wextra", "-I", str(src / "inc")]))
+    # Mbed TLS with Radio's configuration; the host's C library in place of
+    # services/radio/mbedtls/freestanding.
+    public = ["-DNDEBUG", *map(str, build_mbedtls.include_flags(REPO, freestanding=False))]
+    library = ["-O2", *public, *[str(f) for f in build_mbedtls._private_flags(REPO)]]
+    items += [(f, library) for f in build_mbedtls.sources(REPO)]
+    items.append((REPO / "services/radio/mbedtls/platform.c", ["-O2", *public]))
+    items.append((REPO / "targets/moto-g-pure/eap_tls_mbedtls.c", ["-O2", "-Wall", "-Wextra", *public]))
     return items
 
 
@@ -955,7 +980,7 @@ def ensure_wifi_pki(pki: Path) -> None:
     """Create 30-day test PKI once per week for Wi-Fi integration tests."""
     done = pki / "done"
     if done.exists() and (time.time() - done.stat().st_mtime) < 7 * 86400:
-        required = ("ca.der", "other-ca.der", "server.der", "server.key.der",
+        required = ("ca.der", "other-ca.der", "server.der", "server.key.der", "server-sha1.der",
                     "client.der", "client.key.der", "stranger.der", "stranger.key.der")
         if all((pki / f).is_file() and (pki / f).stat().st_size > 0 for f in required):
             return
@@ -976,10 +1001,11 @@ def ensure_wifi_pki(pki: Path) -> None:
                  "-config", str(tmp / "ca.cnf"), "-extensions", "ca", "-out", str(tmp / f"{ca}.pem"))
             ossl("x509", "-in", str(tmp / f"{ca}.pem"), "-outform", "DER", "-out", str(tmp / f"{ca}.der"))
 
-        def leaf(name: str, ca: str, ext: str) -> None:
-            ossl("req", "-new", "-key", str(tmp / f"{name}.key"), "-subj", f"/CN={name}", "-out", str(tmp / f"{name}.csr"))
+        def leaf(name: str, ca: str, ext: str, digest: str = "-sha256", key: str = "") -> None:
+            key = key or name
+            ossl("req", "-new", "-key", str(tmp / f"{key}.key"), "-subj", f"/CN={name}", "-out", str(tmp / f"{name}.csr"))
             (tmp / f"{name}.ext").write_text(ext + "\n")
-            ossl("x509", "-req", "-sha256", "-in", str(tmp / f"{name}.csr"),
+            ossl("x509", "-req", digest, "-in", str(tmp / f"{name}.csr"),
                  "-CA", str(tmp / f"{ca}.pem"), "-CAkey", str(tmp / f"{ca}.key"),
                  "-CAcreateserial", "-days", "30", "-extfile", str(tmp / f"{name}.ext"),
                  "-out", str(tmp / f"{name}.pem"))
@@ -988,6 +1014,8 @@ def ensure_wifi_pki(pki: Path) -> None:
         ossl("genrsa", "-out", str(tmp / "server.key"), "2048")
         ossl("rsa", "-in", str(tmp / "server.key"), "-outform", "DER", "-out", str(tmp / "server.key.der"))
         leaf("server", "ca", "subjectAltName=DNS:radius.violet.test\nextendedKeyUsage=serverAuth")
+        # The same server, its certificate signed with SHA-1: refused (services/radio/mbedtls).
+        leaf("server-sha1", "ca", "subjectAltName=DNS:radius.violet.test\nextendedKeyUsage=serverAuth", "-sha1", "server")
         for c in ("client", "stranger"):
             ossl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(tmp / f"{c}.key"))
             ossl("ec", "-in", str(tmp / f"{c}.key"), "-outform", "DER", "-out", str(tmp / f"{c}.key.der"))
@@ -1007,7 +1035,7 @@ def integration_prep(out: Path, cas: CompileCAS, cc_bin: str, jobs: int) -> None
     src = ensure_bearssl()
     tasks = {
         "libpackagecrypto.a": bearssl_pkg_items(src),
-        "libwifitls.a": bearssl_wifitls_items(src),
+        "libwifitls.a": wifitls_items(src),
         "libbtcrypto.a": [(REPO / "services/bluetooth/crypto.c", ["-O2", "-Wall", "-Wextra", "-I", str(src / "inc")])],
         "libwatchdoggate.a": [(REPO / "tests/integration/kernel/watchdog_gate.c", ["-O2", "-Wall", "-Wextra", "-I", str(REPO / "platform/sel4/include")])],
         "libfogonausb.a": [(REPO / "tests/integration/kernel/fogona_usb.c", ["-O2", "-Wall", "-Wextra", "-I", str(REPO / "targets/moto-g-play-2024")])],
@@ -1414,7 +1442,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     )
     dag.add(
         "prep:libwifitls",
-        lambda: cas.archive_c(cc_bin, bearssl_wifitls_items(ensure_bearssl()), int_out / "libwifitls.a", max_workers=max(4, jobs // 2))[:2],
+        lambda: cas.archive_c(cc_bin, wifitls_items(ensure_bearssl()), int_out / "libwifitls.a", max_workers=max(4, jobs // 2))[:2],
         deps=["prep:bearssl"], priority=1,
     )
     dag.add(

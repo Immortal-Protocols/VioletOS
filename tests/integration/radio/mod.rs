@@ -45,3 +45,16 @@ pub mod wlan_download {
         Err(Error::Image)
     }
 }
+
+/// What Radio's TLS library asks of the board (services/radio/mbedtls/
+/// platform.c): entropy from the host's generator, and no clock of Radio's
+/// own (an 802.1X join passes its time to eap_tls_open).
+#[no_mangle]
+extern "C" fn radio_entropy(seed: *mut u8) -> i32 {
+    let out = unsafe { core::slice::from_raw_parts_mut(seed, 32) };
+    std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, out)).is_ok() as i32
+}
+#[no_mangle]
+extern "C" fn radio_unix_time() -> u32 {
+    0
+}

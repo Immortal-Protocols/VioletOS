@@ -10,7 +10,7 @@
 //!   authentication inside the channel grant, then association with AKM 8
 //!   and frame protection, then the handshake with the SAE PMK and PMKID.
 //! - 802.1X: Open System authentication and association (AKM 1 or 5), then
-//!   EAP over EAPOL (eap.rs, its TLS on BearSSL: eap_tls_bearssl.c) until the
+//!   EAP over EAPOL (eap.rs, its TLS on Mbed TLS: eap_tls_mbedtls.c) until the
 //!   server's EAP-Success, then the handshake with the MSK's first half as
 //!   the PMK. The server is always checked against the credential's authority
 //!   and server name.
@@ -315,8 +315,8 @@ pub const EAP_START_MS: u32 = 3000;
 /// The whole exchange, which waits on the network's RADIUS server.
 pub const EAP_LIMIT_MS: u32 = 30_000;
 
-/// BearSSL's TLS session (eap_tls_bearssl.c) as eap.rs's `Tls`.
-pub struct BearTls {
+/// The TLS session (eap_tls_mbedtls.c, on Mbed TLS) as eap.rs's `Tls`.
+pub struct EapTls {
     mem: *mut u8,
 }
 
@@ -343,21 +343,22 @@ extern "C" {
     fn eap_tls_write(mem: *mut u8, data: *const u8, len: usize) -> i32;
     fn eap_tls_read(mem: *mut u8, out: *mut u8, max: usize) -> usize;
     fn eap_tls_error(mem: *mut u8) -> i32;
+    fn eap_tls_close(mem: *mut u8);
 }
 
-impl BearTls {
+impl EapTls {
     /// A session in `mem` (`size` bytes) that trusts only `credential`'s
     /// authority and server name, at `unix` seconds. None: the memory is too
     /// small, the authority is not a CA certificate, the client key cannot be
     /// read, or there is no time at all.
-    pub fn open(mem: *mut u8, size: usize, credential: &Credential, entropy: &[u8; 32], unix: u64) -> Option<BearTls> {
+    pub fn open(mem: *mut u8, size: usize, credential: &Credential, entropy: &[u8; 32], unix: u64) -> Option<EapTls> {
         let mut name = [0u8; 65];
         let server = credential.server;
         if mem.is_null() || unsafe { eap_tls_size() } > size || server.len() >= name.len() || server.contains(&0) || unix == 0 {
             return None;
         }
         name[..server.len()].copy_from_slice(server);
-        // BearSSL counts days from 1 January of year 0.
+        // Days from 1 January of year 0, as eap_tls_open takes them.
         let (days, seconds) = (719_528 + unix / 86_400, unix % 86_400);
         let tls = credential.method == METHOD_TLS;
         let (cert, key) = if tls { (credential.cert, credential.key) } else { (&[][..], &[][..]) };
@@ -377,23 +378,25 @@ impl BearTls {
                 seconds as u32,
             )
         };
-        (rc == 0).then_some(BearTls { mem })
+        (rc == 0).then_some(EapTls { mem })
     }
-    /// BearSSL's last error (BR_ERR_*).
+    /// What ended the session (eap_tls_error).
     pub fn error(&self) -> i32 {
         unsafe { eap_tls_error(self.mem) }
     }
 }
 
-impl Drop for BearTls {
-    /// The session's keys and the client's key go with it.
+impl Drop for EapTls {
+    /// The session's keys and the client's key go with it, and the
+    /// library's key slots are free again.
     fn drop(&mut self) {
+        unsafe { eap_tls_close(self.mem) };
         let n = unsafe { eap_tls_size() };
         wipe(unsafe { core::slice::from_raw_parts_mut(self.mem, n) });
     }
 }
 
-impl eap::Tls for BearTls {
+impl eap::Tls for EapTls {
     fn input(&mut self, data: &[u8]) -> bool {
         unsafe { eap_tls_input(self.mem, data.as_ptr(), data.len()) == 1 }
     }
@@ -424,7 +427,7 @@ pub fn eap_authenticate(axi: &mut Axi, c: &Credential, env: &mut dyn Env) -> Res
     }
     let unix = env.unix_time();
     let (mem, size) = env.tls_memory();
-    let tls = BearTls::open(mem, size, c, &entropy, unix);
+    let tls = EapTls::open(mem, size, c, &entropy, unix);
     wipe(&mut entropy);
     // An authority that is not a CA, a client key that cannot be read, or no
     // clock: nothing a server could fix.
@@ -442,20 +445,19 @@ pub fn eap_authenticate(axi: &mut Axi, c: &Credential, env: &mut dyn Env) -> Res
     result
 }
 
-/// BearSSL's error for a fatal alert the server sent (BR_ERR_RECV_FATAL_ALERT
-/// plus the alert).
+/// eap_tls_error for a fatal alert the server sent: this plus the alert.
 const RECEIVED_ALERT: i32 = 256;
 
 /// Whether a TLS error is the server refusing the client's certificate: a
 /// fatal bad_certificate, unsupported_certificate, certificate_revoked,
 /// certificate_expired, certificate_unknown, unknown_ca or access_denied
 /// alert from it (RFC 5246 7.2.2). Radio's own refusal of the server's
-/// certificate is a BR_ERR_X509_* error, never a received alert.
+/// certificate is one of Mbed TLS's errors, never a received alert.
 pub fn client_certificate_refused(error: i32) -> bool {
     matches!(error - RECEIVED_ALERT, 42..=46 | 48 | 49)
 }
 
-fn exchange(axi: &mut Axi, state: &mut eap::Eap, tls: &mut BearTls, client_certificate: bool) -> Result<[u8; 32], u32> {
+fn exchange(axi: &mut Axi, state: &mut eap::Eap, tls: &mut EapTls, client_certificate: bool) -> Result<[u8; 32], u32> {
     let mut frame = [0u8; 1536];
     let mut out = [0u8; 4 + eap::PACKET_MAX];
     let start_frame = eap::eapol_header(true, 0);
