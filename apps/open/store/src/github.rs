@@ -3,12 +3,13 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub mod versions;
 pub mod index;
 mod single_app;
 mod queue;
+mod network;
 
 pub const SEARCH_URL: &str =
     "https://api.github.com/search/repositories?q=topic:violetos&sort=stars&order=desc&per_page=100";
@@ -1210,15 +1211,16 @@ pub fn save_cache(repos: &[RemoteRepo]) {
 
 // ---------------------------------------------------------------- HTTPS requests & install
 
-fn http_get_follow(url: &str, initial_headers: &[(&str, &str)]) -> Result<violet::http::Response, String> {
+fn http_get_follow(url: &str, initial_headers: &'static [(&'static str, &'static str)]) -> Result<violet::http::Response, String> {
+    let start = Instant::now();
     let mut cur = url.to_string();
     for hop in 0..MAX_REDIRECTS {
-        let headers: &[(&str, &str)] = if hop > 0 && cur.contains("release-assets.githubusercontent.com") {
+        let headers: &'static [(&'static str, &'static str)] = if hop > 0 && cur.contains("release-assets.githubusercontent.com") {
             &[("User-Agent", "VioletOS")]
         } else {
             initial_headers
         };
-        let resp = violet::http::get(&cur, headers).map_err(|e| format!("Network error: {e}"))?;
+        let resp = network::get(&cur, headers, network::REQUEST.saturating_sub(start.elapsed())).map_err(network::error)?;
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp.header("location") {
                 if loc.starts_with("https://") {
@@ -1235,13 +1237,8 @@ fn http_get_follow(url: &str, initial_headers: &[(&str, &str)]) -> Result<violet
 
 /// A release's file, telling how much of it is here as it comes.
 fn download(url: &str, most: usize, progress: &impl Fn(InstallStage)) -> Result<Vec<u8>, String> {
-    let (status, length, mut stream) = violet::http::get_stream_follow(
-        url,
-        &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")],
-        &[("User-Agent", "VioletOS")],
-        MAX_REDIRECTS,
-    )
-    .map_err(|e| format!("Network error: {e}"))?;
+    let (status, length, mut stream) = network::stream(url, &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")])
+        .map_err(network::error)?;
     if status != 200 {
         return Err(format!("Download returned HTTP {status}"));
     }
@@ -1252,6 +1249,7 @@ fn download(url: &str, most: usize, progress: &impl Fn(InstallStage)) -> Result<
             Ok(0) => break,
             Ok(n) => body.extend_from_slice(&part[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(network::TIMEOUT.into()),
             Err(e) => return Err(format!("Download interrupted: {e}")),
         }
         if body.len() > most {
@@ -1305,7 +1303,8 @@ fn ensure_install_consent() -> Result<(), String> {
     if cfg!(not(target_env = "musl")) {
         return Ok(());
     }
-    for _ in 0..300 {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
         let reply = violet::sys("consent install-apps");
         match reply.as_str() {
             "allow" | "" => return Ok(()),
@@ -1336,18 +1335,18 @@ pub fn format_install_error(raw: &str) -> String {
     }
 }
 
-fn resolve_default_branch(repo: &str, known_branch: Option<&str>) -> String {
+fn resolve_default_branch(repo: &str, known_branch: Option<&str>) -> Result<String, String> {
     if let Some(branch) = known_branch.map(str::trim).filter(|b| !b.is_empty()) {
-        return branch.to_string();
+        return Ok(branch.to_string());
     }
     let url = format!("https://api.github.com/repos/{repo}");
-    if let Ok(resp) = http_get_follow(
+    if let Some(resp) = network::optional(http_get_follow(
         &url,
         &[
             ("User-Agent", "VioletOS"),
             ("Accept", "application/vnd.github+json"),
         ],
-    ) {
+    ))? {
         if resp.status == 200 {
             if let Ok(val) = json::parse(&resp.body) {
                 if let Some(branch) = val
@@ -1356,31 +1355,30 @@ fn resolve_default_branch(repo: &str, known_branch: Option<&str>) -> String {
                     .map(str::trim)
                     .filter(|b| !b.is_empty())
                 {
-                    return branch.to_string();
+                    return Ok(branch.to_string());
                 }
             }
         }
     }
-    "main".to_string()
+    Ok("main".to_string())
 }
 
-fn fetch_raw_text(repo: &str, branch: &str, file: &str) -> Option<String> {
+fn fetch_raw_text(repo: &str, branch: &str, file: &str) -> Result<Option<String>, String> {
     let url = format!("https://raw.githubusercontent.com/{repo}/{branch}/{file}");
-    let resp = http_get_follow(&url, &[("User-Agent", "VioletOS")]).ok()?;
+    let Some(resp) = network::optional(http_get_follow(&url, &[("User-Agent", "VioletOS")]))? else { return Ok(None) };
     if resp.status != 200 {
-        return None;
+        return Ok(None);
     }
-    let text = String::from_utf8(resp.body).ok()?;
+    let Ok(text) = String::from_utf8(resp.body) else { return Ok(None) };
     if text.trim_start().starts_with('<') {
-        return None;
+        return Ok(None);
     }
-    Some(text)
+    Ok(Some(text))
 }
 
 enum PreparedPayload {
     Ready { bytes: Vec<u8>, title: String, commit: Option<String> },
     NoRelease,
-    Error(String),
 }
 
 fn try_python_fallback(
@@ -1388,29 +1386,30 @@ fn try_python_fallback(
     known_branch: Option<&str>,
     initial_title: &str,
     progress: &impl Fn(InstallStage),
-) -> PreparedPayload {
-    let branch = resolve_default_branch(repo, known_branch);
-    let commit = versions::resolve_ref(repo, "heads", &branch).ok();
-    let Some(source) = commit.as_deref() else { return PreparedPayload::NoRelease; };
+) -> Result<PreparedPayload, String> {
+    let branch = resolve_default_branch(repo, known_branch)?;
+    let commit = network::optional(versions::resolve_ref(repo, "heads", &branch))?;
+    let Some(source) = commit.as_deref() else { return Ok(PreparedPayload::NoRelease); };
     let main_url = format!("https://raw.githubusercontent.com/{repo}/{source}/main.py");
     progress(InstallStage::Downloading(0));
     let py_resp = match http_get_follow(&main_url, &[("User-Agent", "VioletOS")]) {
         Ok(r) => r,
-        Err(_) => return PreparedPayload::NoRelease,
+        Err(e) if e == network::TIMEOUT => return Err(e),
+        Err(_) => return Ok(PreparedPayload::NoRelease),
     };
     if py_resp.status != 200 || prepare_python_program(&py_resp.body, None).is_none() {
-        return PreparedPayload::NoRelease;
+        return Ok(PreparedPayload::NoRelease);
     }
     let mut title = initial_title.to_string();
-    if let Some(app_txt) = fetch_raw_text(repo, source, "app.txt") {
+    if let Some(app_txt) = fetch_raw_text(repo, source, "app.txt")? {
         if let Some(line) = app_txt.lines().map(str::trim).find(|l| !l.is_empty()) {
             title = clean_title(line, &title);
         }
     }
-    let manifest_txt = fetch_raw_text(repo, source, "manifest.txt");
+    let manifest_txt = fetch_raw_text(repo, source, "manifest.txt")?;
     match prepare_python_program(&py_resp.body, manifest_txt.as_deref()) {
-        Some(bytes) => PreparedPayload::Ready { bytes, title, commit },
-        None => PreparedPayload::Error("Python app exceeds 8 MiB limit".into()),
+        Some(bytes) => Ok(PreparedPayload::Ready { bytes, title, commit }),
+        None => Err("Python app exceeds 8 MiB limit".into()),
     }
 }
 
@@ -1423,6 +1422,7 @@ fn read_chunk_exact_or_eof<R: Read>(reader: &mut R, buf: &mut Vec<u8>, cap: usiz
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(network::TIMEOUT.into()),
             Err(e) => return Err(format!("Download interrupted: {e}")),
         }
     }
@@ -1548,15 +1548,20 @@ fn stream_vbdl_with_ops<R: Read>(
             origin.owner, origin.repo, original.unwrap_or(&sha256)),
     };
     let mut reply = sys_cmd(&command);
+    let mut waiting = false;
     if reply.trim() == "error install approval pending" {
-        for _ in 0..475 {
+        waiting = true;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(118_750) {
             std::thread::sleep(Duration::from_millis(250));
             reply = sys_cmd(&command);
             if !matches!(reply.trim(), "error busy" | "error not allowed" | "error install approval pending") { break; }
         }
     }
     if protected.is_some() && reply.trim() == "error credential migration pending" {
-        for _ in 0..480 {
+        waiting = true;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(120) {
             std::thread::sleep(std::time::Duration::from_millis(250));
             reply = sys_cmd(&format!("install-app .protected-confirm {pkg_id}"));
             // Display may still own the screen. A denial/cancellation is final.
@@ -1568,7 +1573,12 @@ fn stream_vbdl_with_ops<R: Read>(
         Ok((sha256, u64::from(offset)))
     } else {
         let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
-        let error = format_install_error(&reply);
+        let error = if waiting && matches!(reply.trim(),
+            "error busy" | "error not allowed" | "error install approval pending" |
+            "error credential migration pending" | "error protected release needs the trusted Store in front")
+        {
+            "Approval timed out. Check My Apps and try again.".into()
+        } else { format_install_error(&reply) };
         // Runtime can return these verdicts only before committing this attempt.
         // Keep the receipt pending after an ambiguous failure or a lost reply.
         if matches!(reply.trim(),
@@ -1672,7 +1682,10 @@ fn install_or_update_from_github(
             .filter(|r| r.repo == repo && !matches!(r.version.as_str(), "Source" | "Release"))
             .map(|r| r.version.as_str());
         match select_release_asset(&resp.body, &pkg_id, TargetArch::current(), existing || replace, installed_tag, |asset| {
-            let commit = asset.tag.as_deref().and_then(|tag| versions::resolve_ref(&repo, "tags", tag).ok());
+            let commit = match asset.tag.as_deref() {
+                Some(tag) => network::optional(versions::resolve_ref(&repo, "tags", tag))?,
+                None => None,
+            };
             let policy = release_policy(asset, commit.as_deref())?;
             Ok((commit, policy))
         }) {
@@ -1730,13 +1743,9 @@ fn install_or_update_from_github(
                 if let Err(e) = versions::persist_update_guard(&pkg_id) { return failed(e); }
             }
             progress(InstallStage::Downloading(0));
-            let (status, content_len, mut stream) = match violet::http::get_stream_follow(
-                &asset.url,
-                &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")],
-                &[("User-Agent", "VioletOS")], MAX_REDIRECTS,
-            ) {
+            let (status, content_len, mut stream) = match network::stream(&asset.url, &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")]) {
                 Ok(r) => r,
-                Err(e) => return failed(format!("Network error: {e}")),
+                Err(e) => return failed(network::error(e)),
             };
             if status != 200 { return failed(format!("Download returned HTTP {status}")); }
             install_stream(&mut job, &mut stream, content_len, Some(asset), origin, None, protected.as_deref(), &pkg_id, &title, replace, &progress, &before_commit)
@@ -1754,15 +1763,15 @@ fn install_or_update_from_github(
                     body
                 }
                 None => match try_python_fallback(&repo, preferred_branch, &title, &progress) {
-                    PreparedPayload::Ready { bytes, title: name, commit: source } => {
+                    Ok(PreparedPayload::Ready { bytes, title: name, commit: source }) => {
                         title = name;
                         commit = source;
                         bytes
                     }
-                    PreparedPayload::NoRelease => return InstallOutcome::NoRelease {
+                    Ok(PreparedPayload::NoRelease) => return InstallOutcome::NoRelease {
                         key: key.to_string(), repo, reason: "No release binary yet".into(),
                     },
-                    PreparedPayload::Error(message) => return failed(message),
+                    Err(message) => return failed(message),
                 },
             };
             progress(InstallStage::Installing);
@@ -2314,7 +2323,7 @@ mod tests {
                 },
                 &mut |_| panic!("no receipt before transfer completes"), &|_| {},
             );
-            assert!(result.unwrap_err().contains("Download interrupted"));
+            assert_eq!(result.unwrap_err(), network::TIMEOUT);
             assert!(aborted);
         }
         next.begin_write(Duration::ZERO).unwrap();

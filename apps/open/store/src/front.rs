@@ -2118,7 +2118,9 @@ fn word_of(el: &El) -> Option<&'static str> {
 pub fn in_short(why: &str) -> &'static str {
     let why = why.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| why.contains(w));
-    if has(&["permission"]) {
+    if has(&["install timed out", "approval timed out", "approval expired", "install permission timed out"]) {
+        "Timed out, retry"
+    } else if has(&["permission"]) {
         "Not allowed"
     } else if has(&["another install is still in progress"]) {
         "Install busy, try again"

@@ -461,13 +461,8 @@ pub(super) fn verify_asset(asset: &ReleaseAsset, length: u64, digest: &str) -> R
 
 /// Bounded download for the published install policy.
 fn read_bounded(url: &str, limit: usize) -> Result<Option<Vec<u8>>, String> {
-    let (status, length, stream) = violet::http::get_stream_follow(
-        url,
-        &[("User-Agent", "VioletOS")],
-        &[("User-Agent", "VioletOS")],
-        MAX_REDIRECTS,
-    )
-    .map_err(|e| format!("Network error: {e}"))?;
+    let (status, length, stream) = network::stream(url, &[("User-Agent", "VioletOS")])
+        .map_err(network::error)?;
     if status == 404 {
         return Ok(None);
     }
@@ -481,7 +476,7 @@ fn read_bounded(url: &str, limit: usize) -> Result<Option<Vec<u8>>, String> {
     stream
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("Download interrupted: {e}"))?;
+        .map_err(network::error)?;
     if bytes.len() > limit || length.is_some_and(|n| n != bytes.len() as u64) {
         return Err("Invalid download length".into());
     }
