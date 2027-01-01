@@ -4,6 +4,8 @@
 #include "usb_schedule.h"
 #include "cpu_rest.h"
 #include "usb_access.h"
+#include "dma_windows.h"
+#include "smmu_route.h"
 #ifdef FOGONA_WLAN_LOADER
 #include "wlan/memory.h"
 #ifdef FOGONA_WLAN_LOADER
@@ -48,7 +50,8 @@ enum {
   FG_PA_QSCRATCH    = 0x04ef8000u,
   FG_PA_IMEM        = 0x0c125000u,
   FG_PA_MDSS_SMMU_CB3 = 0x0c643000u,
-  FG_PA_SMMU_CB0    = 0x0c640000u, /* apps_smmu context bank 0; banks 4..47 mapped read-only */
+  FG_PA_SMMU_GR0    = 0x0c600000u, /* apps_smmu global registers, read-only: every stream's route */
+  FG_PA_SMMU_CB0    = 0x0c640000u, /* apps_smmu context bank 0; banks 0..2 and 4..47 mapped read-only */
   FG_PA_OSM_LITTLE  = 0x0f521000u,
   FG_PA_OSM_BIG     = 0x0f523000u,
   FG_PA_FB          = 0x5c000000u,
@@ -99,8 +102,10 @@ enum {
   FG_VA_TOUCH_RING   = 0x0e07c000u,
   FG_VA_TLMM_GPIO80  = 0x0e07d000u,
   FG_VA_MDSS_DMA0_RO = 0x0e07e000u,
+  FG_VA_SMMU_GR0_RO  = 0x0e07f000u,
   /* apps_smmu context banks read-only, bank n at FG_VA_SMMU_CB_RO + n pages
-   * (only 4..47 mapped): the IPA streams' fault registers (fg_report_ipa_smmu). */
+   * (0..2 and 4..47; CB3 is FG_VA_MDSS_SMMU_CB3_RO): the streams' fault
+   * registers (fg_report_dma, fg_report_ipa_smmu). */
   FG_VA_SMMU_CB_RO   = 0x0e0c0000u,
   FG_VA_FB1_TOP      = 0x0e200000u,
   FG_VA_FB_TOP       = 0x0e800000u,
@@ -407,6 +412,7 @@ static volatile unsigned fg_reset_mode; /* 1 = normal reboot, 2 = bootloader */
 /* The install window (fogona_open_memory): its data pages' addresses for
  * endpoint 0's DMA, and the request a control write's data stage is for. */
 static unsigned long fg_install_pa[16];
+static seL4_CPtr fg_usb_install_frames; /* 16 frames of FG_DMA_USB_INSTALL_PA */
 static volatile unsigned fg_install_mapped;
 static unsigned fg_out_req, fg_out_len, fg_out_at;
 /* Clean and invalidate [a, end) to memory around DMA: the Open Runtime reads
@@ -1062,12 +1068,61 @@ static bool fg_gpu_rate_snapshot(const volatile uint32_t *src, uint32_t out[12])
 /* Who asks the timekeeper to wake: each client's kicks (its bit in the badge). */
 static unsigned fg_tk_kicks[TK_CLIENTS];
 
+static volatile unsigned fg_smmu_cb_mapped, fg_smmu_gr0_mapped;
+
+/* Device DMA routes, read from the SMMU itself (smmu_route.h):
+ *   dma_ufs / dma_usb / dma_cam
+ *                 route << 60 | shared << 59 | bank << 48 | entry << 40 |
+ *                 FSR fault bits (FG_FSR_FAULTS: 0 is no fault)
+ *                 route (enum FgSmmuRoute): 0 unmatched, 1 confined to our
+ *                 table (dma_windows.h), 2 another table, 3 a bank that is
+ *                 off, 4 bypass, 5 fault, 6 a bank not readable here, 7
+ *                 several entries; shared: the entry also matches others
+ *   dma_far_ufs.. the first faulting address, only while FSR shows a fault
+ *   smmu_bypass   entries routed untranslated << 48 | unreadable << 32 |
+ *                 the first of those entries' SMR: 0 means no stream can
+ *                 reach memory without translation. */
+static unsigned fg_smmu_gr0_read(void *ctx, unsigned off) {
+  (void)ctx;
+  return *(volatile unsigned *)((unsigned long)FG_VA_SMMU_GR0_RO + off);
+}
+static int fg_smmu_cb_read(void *ctx, unsigned bank, unsigned off, unsigned *value) {
+  (void)ctx;
+  unsigned long base;
+  if (bank == 3u && fg_mdss_cb3_mapped) base = FG_VA_MDSS_SMMU_CB3_RO;
+  else if (bank != 3u && bank <= 47u && fg_smmu_cb_mapped) base = FG_VA_SMMU_CB_RO + bank * PAGE;
+  else return 0;
+  *value = *(volatile unsigned *)(base + off);
+  return 1;
+}
+static unsigned fg_report_dma(unsigned char *dst, unsigned p, unsigned cap) {
+  static const struct { const char *key, *far; unsigned sid; unsigned long long l1; } streams[] = {
+    {"dma_ufs      ", "dma_far_ufs  ", FG_DMA_SID_UFS, FG_DMA_UFS_L1_PA},
+    {"dma_usb      ", "dma_far_usb  ", FG_DMA_SID_USB, FG_DMA_USB_L1_PA},
+    {"dma_cam      ", "dma_far_cam  ", FG_DMA_SID_CAM, 0xc6904000ull},
+  };
+  if (!fg_smmu_gr0_mapped) return p;
+  const struct FgSmmuView view = {0, fg_smmu_gr0_read, fg_smmu_cb_read};
+  for (unsigned i = 0; i < sizeof(streams) / sizeof(*streams); i++) {
+    struct FgStreamRoute r;
+    fg_stream_route(&view, streams[i].sid, streams[i].l1, &r);
+    p = fg_append_kv(dst, p, cap, streams[i].key,
+                     ((unsigned long)r.route << 60) | ((unsigned long)r.shared << 59) |
+                     ((unsigned long)(r.bank & 0xffu) << 48) | ((unsigned long)(r.slot & 0xffu) << 40) | r.fsr);
+    if (r.fsr) p = fg_append_kv(dst, p, cap, streams[i].far, r.far);
+  }
+  struct FgBypassAudit a;
+  fg_smmu_audit(&view, &a);
+  p = fg_append_kv(dst, p, cap, "smmu_bypass  ",
+                   ((unsigned long)a.bypass << 48) | ((unsigned long)a.unknown << 32) | a.first);
+  return p;
+}
+
 #ifdef FOGONA_WLAN_LOADER
-static volatile unsigned fg_smmu_cb_mapped;
 /* The loader's IPA SMMU record and, per stream, its bank's fault registers:
  *   ipa_smmu      banks (0x140 | 0x141 << 8 | 0x142 << 16) << 32 | status
  *                 (wlan/memory.h FgIpaSmmuStatus: 1 confined, else the IPA is off)
- *   ipa_cb_14N    bank << 56 | FSR << 32 | FSYNR0
+ *   ipa_cb_14N    bank << 56 | FSR fault bits << 32 | FSYNR0
  *   ipa_far_14N   the first faulting IOVA, only while FSR shows a fault.
  * A fault in 0x141 or 0x142 is any access at all; in 0x140, one outside IMEM
  * and the DMA window (loader/ipa_smmu.h). */
@@ -1084,7 +1139,7 @@ static unsigned fg_report_ipa_smmu(unsigned char *dst, unsigned p, unsigned cap)
     unsigned bank = (banks >> (8u * i)) & 0xffu;
     if (bank < 4u || bank > 47u) continue;
     unsigned long cb = FG_VA_SMMU_CB_RO + bank * PAGE;
-    unsigned fsr = *(volatile unsigned *)(cb + 0x58u);
+    unsigned fsr = *(volatile unsigned *)(cb + 0x58u) & FG_FSR_FAULTS; /* not FORMAT (0x400) */
     unsigned fsynr0 = *(volatile unsigned *)(cb + 0x68u);
     p = fg_append_kv(dst, p, cap, cb_keys[i], ((unsigned long)bank << 56) | ((unsigned long)fsr << 32) | fsynr0);
     if (fsr) p = fg_append_kv(dst, p, cap, far_keys[i], *(volatile unsigned long *)(cb + 0x60u));
@@ -1743,6 +1798,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     unsigned fsr = *(volatile unsigned *)(FG_VA_MDSS_SMMU_CB3_RO + 0x58u);
     p = fg_append_kv(dst, p, cap, "mdss_cb3     ", ((unsigned long)sctlr << 32) | fsr);
   }
+  p = fg_report_dma(dst, p, cap);
   if (glass && fg_disp_status_mapped && fg_disp_status) {
     p = fg_append_kv(dst, p, cap, "disp_flips   ", fg_disp_status[13]);
     p = fg_append_kv(dst, p, cap, "disp_irqs    ", fg_disp_status[14]);
@@ -2767,9 +2823,8 @@ static void fogona_wire_devices(void) {
   fg_mdss_root_mapped = 0;
   fg_mdss_ro_mapped = 0;
   fg_mdss_cb3_mapped = 0;
-#ifdef FOGONA_WLAN_LOADER
   fg_smmu_cb_mapped = 0;
-#endif
+  fg_smmu_gr0_mapped = 0;
   fg_open_surf_mapped = 0;
   fg_disp_status_mapped = 0;
   fg_disp_status = 0;
@@ -2908,22 +2963,27 @@ static void fogona_wire_devices(void) {
   fg_radio_window(0x0a7c5000u, PAGE, seL4_CanRead);
 #endif
   device(0, FG_PA_IMEM,      FG_VA_IMEM,      12);
-  /* Read-only apps-smmu CB3 (0x0c643000): strictly ascending between IMEM
-   * (0x0c125000) and WLAN CE (0x0ca40000), for EL0 confinement verification. */
+  /* Read-only apps-smmu GR0 (0x0c600000) and CB3 (0x0c643000): strictly
+   * ascending between IMEM (0x0c125000) and WLAN CE (0x0ca40000), for EL0
+   * confinement verification and the DMA route report (fg_report_dma). */
   mapping = &bootstrap;
+  map_device_rights(FG_PA_SMMU_GR0, FG_VA_SMMU_GR0_RO, 12, seL4_CanRead);
+  fg_smmu_gr0_mapped = 1;
+  /* Context banks 0..2, read-only, before CB3: ABL's own banks, so the
+   * bypass audit can read every bank an entry points at. */
+  map_device_rights(FG_PA_SMMU_CB0, FG_VA_SMMU_CB_RO, 13, seL4_CanRead);
+  map_device_rights(FG_PA_SMMU_CB0 + 0x2000u, FG_VA_SMMU_CB_RO + 0x2000u, 12, seL4_CanRead);
   map_device_rights(FG_PA_MDSS_SMMU_CB3, FG_VA_MDSS_SMMU_CB3_RO, 12, seL4_CanRead);
   fg_mdss_cb3_cap = WINDOW_FIRST;
   fg_mdss_cb3_mapped = 1;
-#ifdef FOGONA_WLAN_LOADER
   /* Read-only context banks 4..47 (0x0c644000..0x0c66ffff), in ascending
-   * order right after CB3: wherever the loader put the IPA's banks, their
-   * fault status, address and syndrome are in the USB status. */
+   * order right after CB3: wherever the loader put the IPA's and devices'
+   * banks, their fault status, address and syndrome are in the USB status. */
   map_device_rights(FG_PA_SMMU_CB0 + 0x4000u, FG_VA_SMMU_CB_RO + 0x4000u, 14, seL4_CanRead);
   map_device_rights(FG_PA_SMMU_CB0 + 0x8000u, FG_VA_SMMU_CB_RO + 0x8000u, 15, seL4_CanRead);
   map_device_rights(FG_PA_SMMU_CB0 + 0x10000u, FG_VA_SMMU_CB_RO + 0x10000u, 16, seL4_CanRead);
   map_device_rights(FG_PA_SMMU_CB0 + 0x20000u, FG_VA_SMMU_CB_RO + 0x20000u, 16, seL4_CanRead);
   fg_smmu_cb_mapped = 1;
-#endif
 #ifdef FOGONA_WLAN_LOADER
   fg_radio_window(FG_WLAN_CE, 0xd000u, seL4_AllRights);
 #endif
@@ -2933,34 +2993,9 @@ static void fogona_wire_devices(void) {
   fg_radio_window(FG_WLAN_DOORBELL, PAGE, seL4_AllRights);
 #endif
 
-  /* Prepare DMA here. The worker starts USB after the trace is mapped. */
-  seL4_CPtr p_evt = create(ram, seL4_ARM_SmallPageObject);
-  seL4_CPtr p_ep0 = create(ram, seL4_ARM_SmallPageObject);
+  /* USB's DMA pages are fixed (after the catalogs, below). The worker starts
+   * USB after the trace is mapped. */
   fg_reset_ipc = create(ram, seL4_ARM_SmallPageObject);
-  check(seL4_ARM_Page_Map(p_evt, bootstrap.pd, FG_VA_DMA_EVT, seL4_AllRights, seL4_ARM_ExecuteNever));
-  check(seL4_ARM_Page_Map(p_ep0, bootstrap.pd, FG_VA_DMA_EP0, seL4_AllRights, seL4_ARM_ExecuteNever));
-  check(seL4_ARM_Page_CleanInvalidate_Data(p_evt, 0, PAGE));
-  check(seL4_ARM_Page_CleanInvalidate_Data(p_ep0, 0, PAGE));
-#ifdef FOGONA_USB_HOST
-  for (unsigned i = 0; i < 4; ++i) {
-    seL4_CPtr frame = create(ram, seL4_ARM_SmallPageObject);
-    check(seL4_ARM_Page_Map(frame, bootstrap.pd, 0x0e08c000u + i * PAGE,
-                            seL4_AllRights, seL4_ARM_ExecuteNever));
-    check(seL4_ARM_Page_CleanInvalidate_Data(frame, 0, PAGE));
-    unsigned long pa = seL4_ARM_Page_GetAddress(frame).paddr;
-    if (pa >> 32) stop();
-    fg_scratch[i] = pa;
-  }
-#endif
-  fg_pa_evt = seL4_ARM_Page_GetAddress(p_evt).paddr;
-  fg_pa_ep0 = seL4_ARM_Page_GetAddress(p_ep0).paddr;
-  fg_evt_buf = (volatile unsigned *)FG_VA_DMA_EVT;
-  fg_ep0_trbs = (volatile struct fg_dwc3_trb *)FG_VA_DMA_EP0;
-  fg_setup_buf = (volatile unsigned char *)(FG_VA_DMA_EP0 + 128);
-  fg_ep0_data_buf = (volatile unsigned char *)(FG_VA_DMA_EP0 + 256);
-  memset((void *)FG_VA_DMA_EVT, 0, PAGE);
-  memset((void *)FG_VA_DMA_EP0, 0, PAGE);
-  __asm__ volatile("dsb sy" ::: "memory");
   fg_wire_stage = 2;
   fg_bar(1, 0xff38df82u);
 
@@ -2986,6 +3021,33 @@ static void fogona_wire_devices(void) {
   inbox         = device(0, 0xc5600000u, 0x09600000u, 20);
   local_catalog = device(0, 0xc5700000u, 0x09700000u, 20);
   new_catalog   = device(0, 0xc5800000u, 0x09800000u, 20);
+  /* USB's DMA pages, the only memory the loader maps for its SMMU stream
+   * (dma_windows.h): fixed, so the loader knows them before seL4 starts, and
+   * here, the next addresses up in this device untyped. The event and
+   * endpoint 0 pages and the host scratch are Device memory, as before; the
+   * install pages are carved now and mapped cacheable when installs are set
+   * up (fogona_map_devices). */
+  device(0, FG_DMA_USB_EVT_PA, FG_VA_DMA_EVT, 12);
+  device(0, FG_DMA_USB_EP0_PA, FG_VA_DMA_EP0, 12);
+#ifdef FOGONA_USB_HOST
+  for (unsigned i = 0; i < 4; ++i) {
+    device(0, FG_DMA_USB_SCRATCH_PA + i * PAGE, 0x0e08c000u + i * PAGE, 12);
+    fg_scratch[i] = FG_DMA_USB_SCRATCH_PA + i * PAGE;
+  }
+#endif
+  device(0, FG_DMA_USB_INSTALL_PA, 0x0c0f0000u, 16);
+  fg_usb_install_frames = WINDOW_FIRST;
+  for (unsigned k = 0; k < WINDOW_COUNT; k++)
+    check(seL4_ARM_Page_Unmap(fg_usb_install_frames + k));
+  fg_pa_evt = FG_DMA_USB_EVT_PA;
+  fg_pa_ep0 = FG_DMA_USB_EP0_PA;
+  fg_evt_buf = (volatile unsigned *)FG_VA_DMA_EVT;
+  fg_ep0_trbs = (volatile struct fg_dwc3_trb *)FG_VA_DMA_EP0;
+  fg_setup_buf = (volatile unsigned char *)(FG_VA_DMA_EP0 + 128);
+  fg_ep0_data_buf = (volatile unsigned char *)(FG_VA_DMA_EP0 + 256);
+  memset((void *)FG_VA_DMA_EVT, 0, PAGE);
+  memset((void *)FG_VA_DMA_EP0, 0, PAGE);
+  __asm__ volatile("dsb sy" ::: "memory");
   if (!generation || source == 3)
     source = staged->magic ? 1 : 0;
   if (source == 1 && !parse(staged, 1 << 20))
@@ -3318,11 +3380,15 @@ static void fogona_open_memory(struct task *t) {
    * at 0x09500000 (runtime/open/mod.rs `usb_installs`), as USB Diagnostics
    * fills them on the G Pure. The socket pages also listed at 0x09500000 go
    * to the network bridge (net_task), not the Open Runtime. */
-  for (unsigned i = 0; i < 17u; i++) {
-    seL4_CPtr frame = create(ram, seL4_ARM_SmallPageObject);
-    map_shared(frame, &bootstrap, FG_VA_INSTALL + i * PAGE, seL4_AllRights);
-    map_shared(frame, t, 0x09500000u + i * PAGE, seL4_AllRights);
-    if (i) fg_install_pa[i - 1] = seL4_ARM_Page_GetAddress(frame).paddr;
+  /* The control page is RAM; endpoint 0 fills the 16 data pages, USB's
+   * fixed install window (FG_DMA_USB_INSTALL_PA, carved above). */
+  seL4_CPtr install_control = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(install_control, &bootstrap, FG_VA_INSTALL, seL4_AllRights);
+  map_shared(install_control, t, 0x09500000u, seL4_AllRights);
+  for (unsigned i = 0; i < 16u; i++) {
+    map_shared(fg_usb_install_frames + i, &bootstrap, FG_VA_INSTALL + (i + 1u) * PAGE, seL4_AllRights);
+    map_shared(fg_usb_install_frames + i, t, 0x09501000u + i * PAGE, seL4_AllRights);
+    fg_install_pa[i] = FG_DMA_USB_INSTALL_PA + i * PAGE;
   }
   memset((void *)FG_VA_INSTALL, 0, 17u * PAGE);
   fg_dcache_flush(FG_VA_INSTALL, FG_VA_INSTALL + 17u * PAGE);

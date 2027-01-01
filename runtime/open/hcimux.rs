@@ -203,8 +203,10 @@ pub struct Mux {
     /// classic buffers, otherwise the two credit counts are independent.
     separate: bool,
     br_free: Option<u16>,
-    /// Outgoing BR/EDR ACL request accepted by the controller.
+    /// Outgoing BR/EDR ACL request (queued or at the controller).
     paging: Option<(u8, [u8; 6])>,
+    /// The BR/EDR create is (or may be) at the controller.
+    paging_live: bool,
     /// The legacy advertiser; `adv_held` once the controller took one of its commands.
     adv_owner: Option<u8>,
     adv_held: bool,
@@ -256,6 +258,7 @@ impl Mux {
             separate: false,
             br_free: None,
             paging: None,
+            paging_live: false,
             adv_owner: None,
             adv_held: false,
             adv_on: false,
@@ -428,6 +431,11 @@ impl Mux {
                 }
                 match op {
                     BR_CREATE if params.len() != 13 || self.paging.is_some() => return refuse(self, DISALLOWED),
+                    BR_CREATE => {
+                        let addr: [u8; 6] = params[..6].try_into().unwrap();
+                        self.paging = Some((c, addr));
+                        self.paging_live = false;
+                    }
                     BR_CANCEL if !self.paging.is_some_and(|(o, addr)| o == c && params == addr) => return refuse(self, UNKNOWN_CONNECTION),
                     AUTHENTICATE | ENCRYPT if !self.links.iter().any(|l| l.owner == c && l.peer.is_some() && l.handle == le16(params, 0)) =>
                         return refuse(self, UNKNOWN_CONNECTION),
@@ -603,6 +611,11 @@ impl Mux {
             .flight
             .as_ref()
             .map_or(false, |f| f.0 == c && matches!(le16(&f.1, 1), CREATE_CONNECTION | EXT_CREATE_CONNECTION));
+        let br_creating = CLASSIC
+            && self
+                .flight
+                .as_ref()
+                .map_or(false, |f| f.0 == c && le16(&f.1, 1) == BR_CREATE);
         self.commands.retain(|q| q.0 != c);
         self.acl.retain(|q| q.0 != c);
         if let Some(f) = self.flight.as_mut().filter(|f| f.0 == c) {
@@ -637,7 +650,10 @@ impl Mux {
         if CLASSIC {
             if let Some((_, addr)) = self.paging.filter(|p| p.0 == c) {
                 self.paging = None;
-                self.internal(BR_CANCEL, &addr, now);
+                if self.paging_live || br_creating {
+                    self.paging_live = false;
+                    self.internal(BR_CANCEL, &addr, now);
+                }
             }
         }
         if self.initiator == Some(c) {
@@ -686,6 +702,7 @@ impl Mux {
         self.waiting.clear();
         self.free = None;
         self.paging = None;
+        self.paging_live = false;
         self.br_free = None;
         self.separate = false;
         self.adv_owner = None;
@@ -750,8 +767,13 @@ impl Mux {
                 // It may still be trying: only a cancel or a Connection Complete ends it.
                 self.init_live = true;
             }
-            if CLASSIC && op == BR_CANCEL {
+            if CLASSIC && op == BR_CREATE && self.paging.is_some_and(|p| p.0 == c) {
+                self.paging = None;
+                self.paging_live = false;
+            }
+            if CLASSIC && op == BR_CANCEL && self.paging_live {
                 self.paging = None; // orphan any late completion
+                self.paging_live = false;
             }
             if matches!(op, LE_READ_BUFFER_SIZE | READ_BUFFER_SIZE) && self.free.is_none() {
                 // Without the controller's count, one buffer at a time is always safe.
@@ -855,7 +877,8 @@ impl Mux {
                 let h = le16(e, 1);
                 if e[0] == 0 && (h > 0x0eff || self.owner(h).is_some()) { return; }
                 let addr: [u8; 6] = e[3..9].try_into().unwrap();
-                let owner = if self.paging.is_some_and(|(_, a)| a == addr) && (e[0] != 0 || e[9] == 1) {
+                let owner = if self.paging_live && self.paging.is_some_and(|(_, a)| a == addr) && (e[0] != 0 || e[9] == 1) {
+                    self.paging_live = false;
                     self.paging.take().unwrap().0
                 } else {
                     NOBODY
@@ -994,15 +1017,21 @@ impl Mux {
         let params = &cmd[4..];
         let ok = status == 0;
         match op {
-            BR_CREATE if CLASSIC && ok && params.len() == 13 => {
+            BR_CREATE if CLASSIC && params.len() == 13 => {
                 let addr: [u8; 6] = params[..6].try_into().unwrap();
-                if c == NOBODY {
-                    self.internal(BR_CANCEL, &addr, now);
-                } else {
-                    self.paging = Some((c, addr));
+                if ok {
+                    if self.paging == Some((c, addr)) {
+                        self.paging_live = true;
+                    }
+                } else if self.paging == Some((c, addr)) {
+                    self.paging = None;
+                    self.paging_live = false;
                 }
             }
-            BR_CANCEL if CLASSIC => self.paging = None,
+            BR_CANCEL if CLASSIC && self.paging_live => {
+                self.paging = None;
+                self.paging_live = false;
+            }
             CREATE_CONNECTION | EXT_CREATE_CONNECTION if self.initiator == Some(c) => {
                 if ok {
                     self.init_live = true;

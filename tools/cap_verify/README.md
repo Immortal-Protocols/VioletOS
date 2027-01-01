@@ -90,5 +90,5 @@ The [Fogona build](../../targets/moto-g-play-2024/build.py) runs seL4 17.0.0 on 
 ## Remaining Trust Assumptions
 
 1. **Supervisor root task (`bootstrap`):** Trusted to execute `wire()` accurately, hold initial untypeds/SMC/IRQControl, and not leak root capabilities at runtime.
-2. **Hardware DMA / SMMU confinement:** seL4 capabilities confine CPU MMU accesses. DMA isolation for Adreno 610 (`kgsl-smmu CB0`), Camera (`TFE0 RDI0`), UFSHCI, WLAN/ADSP, and DWC3 USB relies on bootloader/TZ SMMU programming.
+2. **Hardware DMA / SMMU confinement:** seL4 capabilities confine CPU MMU accesses. Device DMA is outside this graph. The loader confines the IPA, UFSHCI and DWC3 USB to their own SMMU banks (host-tested in `test_ipa_smmu.c` and `test_dma_smmu.c`, not proved). DMA isolation for Adreno 610 (`kgsl-smmu CB0`), Camera (`TFE0 RDI0`) and WLAN/ADSP relies on loader or bootloader SMMU programming.
 3. **Trusted service logic & declassifiers:** Multi-hop data flow from the root keys to `OPEN_RT` is mediated by trusted services `STORAGE` (via `FILES`) and `SENTINEL` (via `SENTINEL_REPLY`); trusted UI touch/band enforcement and `PROCMGR` frame/W^X invariants are verified separately in `tests/formal/`.

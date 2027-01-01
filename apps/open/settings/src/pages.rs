@@ -394,6 +394,7 @@ pub struct Status {
     pub phone_selected: bool,
     /// Saved Mac pairing, independent of which voice service is ready.
     pub agent_paired: bool,
+    pub game_trust: String,
     pub screen_access: bool,
     /// This phone has a cable to keep (the emulator has none), and USB access is on.
     pub usb_here: bool,

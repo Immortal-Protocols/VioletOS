@@ -230,7 +230,7 @@ mod tests {
             "GEM_NEW", "GEM_CLOSE", "BO_WRITE", "BO_READ", "SUBMIT", "WAIT_FENCE", "BLIT_2D", "STAGE_SURFACE",
             "MOTION_COMPOSIT", "3D_CREATE_BUF", "3D_UPLOAD_BUF", "3D_CREATE_TEX", "3D_UPLOAD_TEX", "3D_CREATE_TARGET",
             "3D_SUBMIT_PASS", "3D_PRESENT_TARGET", "3D_DESTROY_HANDLE", "3D_DESTROY_CLIENT", "VK_PLAY",
-            "VK_LOAD_PROGRAM", "VK_MESH_DATA", "VK_RECALL",
+            "VK_LOAD_PROGRAM", "VK_PAIR_KEY", "VK_MESH_DATA", "VK_RECALL",
         ];
         let served = ["GET_PARAM", "3D_GET_CAPS", "3D_GET_STATS", "VK_POLL", "VK_SHOWN"];
         assert_eq!(ops.len(), refused.len() + served.len());

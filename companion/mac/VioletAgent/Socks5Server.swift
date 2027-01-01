@@ -74,7 +74,7 @@ final class RelayServer {
     private var listener: NWListener?
     private var stopped = false
     private var sessions: [ObjectIdentifier: Socks5Session] = [:]
-    private var credentials: (user: String, pass: String)
+    private let credentials: (user: String, pass: String)
     let localInvitation: ((@escaping (String?) -> Void) -> Void)?
     var onReady: ((UInt16) -> Void)?
 
@@ -226,17 +226,6 @@ final class RelayServer {
 
     func checkCredentials(user: String, pass: String) -> Bool {
         user == credentials.user && pass == credentials.pass
-    }
-
-    /// New credentials start a fresh observation history. Existing data streams can finish.
-    func setPassword(_ password: String) {
-        queue.async {
-            guard self.credentials.pass != password else { return }
-            for session in Array(self.sessions.values) { session.pairingChanged() }
-            self.observed.removeAll()
-            self.incompleteUntil = 0
-            self.credentials.pass = password
-        }
     }
 }
 
@@ -496,12 +485,6 @@ final class Socks5Session {
             self.onFinish = nil
             done?()
         }
-    }
-
-    fileprivate func pairingChanged() {
-        currentPairing = false
-        observationID = nil
-        if phase == "evidence" { finish(nil) }
     }
 
     func abort(_ why: String) {

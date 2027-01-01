@@ -82,10 +82,12 @@ struct Controller {
     rand: u8,
     pending: VecDeque<Vec<u8>>,
     resets: u32,
+    /// The random address it was last given.
+    address: Option<[u8; 6]>,
 }
 impl Controller {
     fn new(buffers: u16) -> Controller {
-        Controller { le_mask: 0x1f, family: 0, refuse: vec![], commands: vec![], acl: vec![], buffers, in_buffers: 0, scan: None, adv: false, silent: false, rand: 0, pending: VecDeque::new(), resets: 0 }
+        Controller { le_mask: 0x1f, family: 0, refuse: vec![], commands: vec![], acl: vec![], buffers, in_buffers: 0, scan: None, adv: false, silent: false, rand: 0, pending: VecDeque::new(), resets: 0, address: None }
     }
     fn take(&mut self, p: Vec<u8>) {
         if p[0] == 2 {
@@ -131,6 +133,15 @@ impl Controller {
             0x2018 => {
                 self.rand += 1;
                 complete(&[self.rand; 8])
+            }
+            // LE Encrypt: a stand-in for AES (the first bytes of the key XOR the plaintext).
+            0x2017 => {
+                let out: Vec<u8> = (0..16).map(|i| params[i] ^ params[16 + i]).collect();
+                complete(&out)
+            }
+            0x2005 => {
+                self.address = Some(params[..6].try_into().unwrap());
+                complete(&[])
             }
             0x200a => {
                 self.adv = params[0] == 1;
@@ -623,11 +634,14 @@ fn bitchat_works_through_the_multiplexer_beside_a_scanner() {
     assert_eq!(b.ctl.resets, 0, "bitchat's reset stayed virtual");
     let rand: Vec<_> = h.results.iter().filter(|r| r.0 == 0x2018 && r.1 == 0).collect();
     assert_eq!(rand.len(), 2, "LE Rand answered twice");
-    h.advertise([1, 2, 3, 4, 5, 6]);
+    h.advertise([1; 16]);
     serve(&mut b, chat, &mut h);
     assert!(h.ready && h.advertising, "advertising: {:?}", h.failure);
     assert!(h.failure.is_none(), "{:?}", h.failure);
     assert!(b.ctl.adv && b.ctl.scan == Some(true));
+    // A resolvable private address (top bits 01), made with LE Encrypt through the multiplexer.
+    assert_eq!(b.ctl.address, Some(h.address));
+    assert_eq!(h.address[5] >> 6, 0b01);
     // Another app scans too; both hear an advertisement.
     b.write(other, &cmd(0x200c, &[1, 0])).unwrap();
     b.read(other);
@@ -658,12 +672,21 @@ fn bitchat_works_through_the_multiplexer_beside_a_scanner() {
     assert_eq!(&reply[5..], &[3, 0, 4, 0, 0x03, 0x05, 0x02]);
     // The other app may not touch it.
     assert_eq!(b.write(other, &acl(0x40, &[0, 0, 4, 0])), Err(Refusal::Denied));
+    // Fifteen minutes on, a new address: through the multiplexer too, with the link kept and
+    // advertising and scanning on again after the change.
+    let first = h.address;
+    h.tick(h.rotated_at.unwrap() + ble::ROTATE_EVERY);
+    serve(&mut b, chat, &mut h);
+    assert!(h.failure.is_none(), "{:?}", h.failure);
+    assert_ne!(h.address, first);
+    assert_eq!(b.ctl.address, Some(h.address));
+    assert!(b.ctl.adv && h.links() == 1, "advertising {} links {}", b.ctl.adv, h.links());
     // A second bitchat cannot advertise while the first does, and says so.
     let second = b.mux.open(12, b"bitchat2", false).unwrap();
     let mut h2 = ble::Host::new();
     h2.start();
     serve(&mut b, second, &mut h2);
-    h2.advertise([9, 9, 9, 9, 9, 9]);
+    h2.advertise([9; 16]);
     serve(&mut b, second, &mut h2);
     assert_eq!(h2.failure.as_deref(), Some("command 2005 failed with 0c"));
     assert!(!h2.ready);
@@ -972,4 +995,115 @@ fn a_classic_link_has_an_owner_and_its_own_credits() {
     assert!(b.read(app).is_empty());
     b.from_controller(&ev(0x05, &[0, 11, 0, 8]));
     assert_eq!(b.write(host, &acl(11, &[5])), Err(Refusal::Denied));
+}
+
+#[test]
+fn early_classic_cancel_before_command_status_is_accepted() {
+    let mut b = Bench::new(8);
+    let host = open(&mut b, 0, true);
+    let addr = [1, 2, 3, 4, 5, 6];
+    let create = cmd(0x0405, &[1, 2, 3, 4, 5, 6, 0x18, 0xcc, 1, 0, 0, 0, 1]);
+    let cancel = cmd(0x0408, &addr);
+
+    b.ctl.silent = true;
+    b.write(host, &create).unwrap();
+    b.write(host, &cancel).unwrap();
+    assert!(b.read(host).is_empty(), "early BR_CANCEL must be queued, not refused");
+    assert_eq!(b.ctl.commands.last().map(|p| op_of(p)), Some(0x0405));
+
+    // Controller acknowledges BR_CREATE: queued BR_CANCEL is sent next.
+    b.from_controller(&ev(0x0f, &[0, 1, 0x05, 0x04]));
+    assert_eq!(b.ctl.commands.last().map(|p| op_of(p)), Some(0x0408));
+    b.from_controller(&ev(0x0e, &[1, 0x08, 0x04, 0, 1, 2, 3, 4, 5, 6]));
+    assert_eq!(answers(&mut b, host), [(0x0405, 0), (0x0408, 0)]);
+
+    // Paging state is clear, so a new BR_CREATE is accepted.
+    b.ctl.silent = false;
+    b.write(host, &create).unwrap();
+    assert_eq!(answers(&mut b, host), [(0x0405, 0)]);
+}
+
+#[test]
+fn timed_out_classic_create_clears_paging_for_retry() {
+    let mut b = Bench::new(8);
+    let host = open(&mut b, 0, true);
+    let create = cmd(0x0405, &[1, 2, 3, 4, 5, 6, 0x18, 0xcc, 1, 0, 0, 0, 1]);
+
+    // Controller never answers the first BR_CREATE: poll times it out with 0x1f.
+    b.ctl.silent = true;
+    b.write(host, &create).unwrap();
+    b.now += 10_000;
+    b.run();
+    assert_eq!(answers(&mut b, host), [(0x0405, 0x1f)]);
+
+    // Ordinary retry without BR_CANCEL must be accepted and complete once stale clears.
+    b.ctl.silent = false;
+    b.write(host, &create).unwrap();
+    b.now += 30_000;
+    b.run();
+    assert_eq!(answers(&mut b, host), [(0x0405, 0)]);
+}
+
+#[test]
+fn reconnect_during_prior_classic_cancel_completion_succeeds() {
+    let mut b = Bench::new(8);
+    let host = open(&mut b, 0, true);
+    let addr = [1, 2, 3, 4, 5, 6];
+    let create = cmd(0x0405, &[1, 2, 3, 4, 5, 6, 0x18, 0xcc, 1, 0, 0, 0, 1]);
+    let cancel = cmd(0x0408, &addr);
+
+    // First attempt is live at the controller.
+    b.write(host, &create).unwrap();
+    assert_eq!(answers(&mut b, host), [(0x0405, 0)]);
+
+    // Cancel is sent and still in flight when the first attempt ends with Page Timeout.
+    b.ctl.silent = true;
+    b.write(host, &cancel).unwrap();
+    assert_eq!(b.ctl.commands.last().map(|p| op_of(p)), Some(0x0408));
+    b.from_controller(&ev(0x03, &[0x04, 0, 0, 1, 2, 3, 4, 5, 6, 1, 0]));
+    let _ = b.read(host);
+
+    // Reconnect is queued while the earlier BR_CANCEL is still completing.
+    b.write(host, &create).unwrap();
+    b.ctl.silent = false;
+    // Prior BR_CANCEL completes: must not clear the queued reconnect's paging state.
+    b.from_controller(&ev(0x0e, &[1, 0x08, 0x04, 0, 1, 2, 3, 4, 5, 6]));
+    assert_eq!(answers(&mut b, host), [(0x0408, 0), (0x0405, 0)]);
+
+    // Controller reports Connection Complete for the retry: must belong to host and stay up.
+    b.from_controller(&ev(0x03, &[0, 11, 0, 1, 2, 3, 4, 5, 6, 1, 0]));
+    let evs = b.read(host);
+    assert!(evs.iter().any(|p| p[1] == 0x03 && p[3] == 0), "retry completion must reach host");
+    assert_ne!(b.ctl.commands.last().map(|p| op_of(p)), Some(0x0406), "retry link must not be disconnected");
+}
+
+#[test]
+fn stale_classic_completion_does_not_claim_queued_reconnect() {
+    let mut b = Bench::new(8);
+    let host = open(&mut b, 0, true);
+    let addr = [1, 2, 3, 4, 5, 6];
+    let create = cmd(0x0405, &[1, 2, 3, 4, 5, 6, 0x18, 0xcc, 1, 0, 0, 0, 1]);
+    let cancel = cmd(0x0408, &addr);
+
+    // First attempt is live and cancelled; Command Complete for BR_CANCEL clears paging.
+    b.write(host, &create).unwrap();
+    b.write(host, &cancel).unwrap();
+    assert_eq!(answers(&mut b, host), [(0x0405, 0), (0x0408, 0)]);
+
+    // Rapid reconnect is queued (in flight before Command Status, so paging_live is false).
+    b.ctl.silent = true;
+    b.write(host, &create).unwrap();
+
+    // Old attempt's late Connection Complete (error 0x02) arrives before retry's Command Status.
+    b.from_controller(&ev(0x03, &[0x02, 0, 0, 1, 2, 3, 4, 5, 6, 1, 0]));
+    assert!(b.read(host).is_empty(), "stale completion must not claim queued retry");
+
+    // Controller acknowledges retry BR_CREATE, then completes it.
+    b.ctl.silent = false;
+    b.from_controller(&ev(0x0f, &[0, 1, 0x05, 0x04]));
+    assert_eq!(answers(&mut b, host), [(0x0405, 0)]);
+    b.from_controller(&ev(0x03, &[0, 12, 0, 1, 2, 3, 4, 5, 6, 1, 0]));
+    let evs = b.read(host);
+    assert!(evs.iter().any(|p| p[1] == 0x03 && p[3] == 0), "retry completion must reach host");
+    assert_ne!(b.ctl.commands.last().map(|p| op_of(p)), Some(0x0406), "retry link must not be disconnected");
 }
