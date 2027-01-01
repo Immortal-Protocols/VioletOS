@@ -1792,6 +1792,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("fogona_scan_timing", ["targets/moto-g-play-2024/wlan/test_scan_timing.c"], "build/tests/fogona-scan-timing", wlan_c_flags),
         ("fogona_scan_request", ["targets/moto-g-play-2024/wlan/test_scan_request.c"], "build/tests/fogona-scan-request", wlan_c_flags),
         ("fogona_bt_address", ["targets/moto-g-play-2024/wlan/test_bt_address.c"], "build/tests/fogona-bt-address", wlan_c_flags),
+        ("fogona_station_address", ["targets/moto-g-play-2024/wlan/test_station_address.c"], "build/tests/fogona-station-address", wlan_c_flags),
         ("fogona_htt_tx", ["targets/moto-g-play-2024/wlan/test_htt_tx.c"], "build/tests/fogona-htt-tx", wlan_c_flags),
         ("fogona_htt_rx", ["targets/moto-g-play-2024/wlan/test_htt_rx.c"], "build/tests/fogona-htt-rx", wlan_c_flags),
         ("fogona_gtk_witness", ["targets/moto-g-play-2024/wlan/test_gtk_witness.c"], "build/tests/fogona-gtk-witness", wlan_c_flags),

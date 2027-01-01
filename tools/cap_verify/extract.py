@@ -3548,6 +3548,7 @@ class FogonaExtractor:
                         ctx = (
                             "storage_sentinel_key" if "STORAGE_SENTINEL_KEY" in btxt
                             else "storage_bt_key" if "STORAGE_BT_KEY" in btxt
+                            else "storage_wifi_key" if "STORAGE_WIFI_KEY" in btxt
                             else "storage_ready"
                         )
                 self._exec_stmt(st, li, lc, lt, lr, lrow, context_tag=ctx)

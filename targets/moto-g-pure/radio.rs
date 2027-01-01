@@ -26,6 +26,8 @@ mod credential;
 mod eap;
 mod join;
 mod sae;
+mod sha256;
+mod address;
 /// The network credential the Open Runtime uploaded (WIFI_SECRET), kept so
 /// that a link failure can join again, and wiped by the next upload or by
 /// the Open Runtime's drop (before any join without one, and on a leave).
@@ -426,8 +428,11 @@ pub fn run() -> ! {
                     scan.preferred_ssid = usb_job.data;
                     scan.preferred_len = usb_job.value as usize;
                 }
+                // The network about to be joined names the station's address
+                // (address.rs): its own, the same at every join.
+                let (name, name_len) = (scan.preferred_ssid, scan.preferred_len.min(32));
                 let result = wmt_enable(files[2], profile, stage)
-                    .and_then(|()| axi.scan(files[3], scan, stage))
+                    .and_then(|()| axi.scan(files[3], &name[..name_len], scan, stage))
                     .and_then(|()| {
                         if usb_job.arg != 0 {
                             join_target = scan.aps[..scan.ap_count]

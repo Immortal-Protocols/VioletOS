@@ -213,6 +213,9 @@ pub fn commit_root(d: &mut Disk, key: &RootKey, settled: bool) -> Result<(), &'s
 /// The label of the Bluetooth service's sealing key (services/bluetooth/
 /// server.rs: its bond store, which travels through the Open Runtime).
 pub const BLUETOOTH_SEAL: &[u8] = b"violet bluetooth seal v1";
+/// The label of the key Radio makes each network's Wi-Fi address with
+/// (targets/moto-g-pure/address.rs; storage.rs `publish_wifi_address_key`).
+pub const WIFI_ADDRESS: &[u8] = b"violet wifi address key v1";
 /// The label of the root key Storage hands the Sentinel on the Moto G Play
 /// (storage.rs), which seals the apps' permission answers and the Shield's
 /// mode with it (system/sentinel/seal.rs `master`).
