@@ -6,8 +6,8 @@
  *   platform/sel4/include/timekeeper.h: 533d0b4877aaac63
  *   system/supervisor/supervisor.c: b97ec90fd99ab259
  *   system/supervisor/timekeeper_thread.h: 7d38ef0a191d31f4
- *   targets/moto-g-play-2024/dma_windows.h: c72d7a08f4c6d1d2
- *   targets/moto-g-play-2024/fogona_supervisor.h: cc0e0826615db773
+ *   targets/moto-g-play-2024/dma_windows.h: dea96f462e4c9c4f
+ *   targets/moto-g-play-2024/fogona_supervisor.h: 466d315b645a9c98
  *   targets/moto-g-play-2024/gpu_handoff.h: 9b0e1ae82f28d33d
  *   targets/moto-g-play-2024/wlan/memory.h: bd64ee5a7b3c1f0a
  * Active Fogona features: FOGONA_DAILY_AUDIO, FOGONA_FP_SERVICE, FOGONA_GPU, FOGONA_WLAN_LOADER

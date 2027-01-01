@@ -256,32 +256,31 @@ unsafe fn smmu_program_cb(bank: usize, l1: usize) -> bool {
     true
 }
 
-/// Map 4 MiB camera DMA buffer (0xf0400000..0xf07fffff) at IOVA 0x20000000 for TFE0 (SMMU SID 0x400).
+/// Camera TFE0 (SMMU stream 0x400): IOVA 0x2000_0000 -> 10 MiB of Camera's
+/// DMA region, the largest frame's worth (camera_dma.rs).
 #[cfg(daily_audio)]
 #[no_mangle]
 pub extern "C" fn fogona_camera_map() -> u32 {
+    use crate::camera_dma as cam;
     let mut slots = [0usize; 1];
     let Some(bank) = smmu_find_cb_and_slots(&[0x400], &mut slots) else {
         return 0;
     };
     let slot = slots[0];
     let cb = SMMU + 0x40000 + bank * 4096;
-    let tables = [0xc690_4000usize, 0xc690_5000];
+    let tables = [cam::L1, cam::L2];
     unsafe {
         for base in tables {
             for i in 0..512 {
                 (base as *mut u64).add(i).write_volatile(0);
             }
         }
-        // L1[0] -> L2 table; L2[0x100..0x105] = 6 x 2 MiB blocks (12 MiB) at IOVA 0x2000_0000 -> PA 0xf040_0000..0xf0ff_ffff (RW, XN, uncached).
+        // L1[0] -> L2; L2[256..261] = five 2 MiB blocks at IOVA 0x2000_0000.
         (tables[0] as *mut u64).write_volatile(tables[1] as u64 | 3);
-        let iova_l2 = (0x2000_0000usize >> 21) & 511; // 256
-        for b in 0..6usize {
-            let pa = 0xf040_0000u64 + (b as u64) * 0x0020_0000;
-            // Level-2 2 MiB block descriptor (bits [1:0] = 0b01), AF=1, SH=3, AP=01 (RW), XN=3, AttrIdx=0 (MAIR 0x44 non-cacheable).
+        for b in 0..cam::BLOCKS {
             (tables[1] as *mut u64)
-                .add(iova_l2 + b)
-                .write_volatile(pa | (3u64 << 53) | 0x741);
+                .add(cam::l2_index() + b)
+                .write_volatile(cam::block(b));
         }
         if !smmu_program_cb(bank, tables[0]) {
             return 0;
