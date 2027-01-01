@@ -20,6 +20,8 @@ mod files_tests;
 mod writeback;
 mod writeback_tests;
 mod testdisk;
+#[cfg(host_aes)]
+mod host_crc;
 mod violetfs_tests;
 #[path = "../extent.rs"]
 mod extent;

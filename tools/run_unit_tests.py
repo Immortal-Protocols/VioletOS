@@ -1040,30 +1040,45 @@ def run_cmd(cmd: list[str], cwd: Path = REPO, env: dict[str, str] | None = None)
     return run.returncode == 0, run.stdout
 
 
-def split_run(exe: str, groups: int, threads: int, cwd: Path = REPO, env: dict[str, str] | None = None, turns=None) -> tuple[bool, str]:
+# App tests that hold real drawing to a few milliseconds or less. Beside others on
+# busy cores they fail for the machine's sake, so each runs by itself at the end.
+TIMED = {
+    "home": ("phone::the_loop_never_stands_as_a_tile_is_taken", "phone::the_first_search_opens_as_the_second_does"),
+    "topedge": ("tests::every_way_her_light_goes_stays_in_the_button",),
+}
+
+
+def run_cases(exe: str, cases: list[str], threads: int, cwd: Path = REPO, env: dict[str, str] | None = None) -> tuple[bool, str]:
+    """Run these cases of a libtest binary (none named: all of them) in one process, which must say it ran every one."""
+    ok, out = run_cmd([exe, *(["--exact", *cases] if cases else [])], cwd=cwd, env={**(env or {}), "RUST_TEST_THREADS": str(threads)})
+    ran = re.search(r"^running (\d+) tests?$", out, re.M)
+    if ok and cases and (not ran or int(ran[1]) != len(cases)):
+        return False, f"{len(cases)} tests were asked for: {ran[0] if ran else 'none ran'}\n{out}"
+    return ok, out
+
+
+def split_run(exe: str, groups: int, threads: int, cwd: Path = REPO, env: dict[str, str] | None = None, turns=None, later: tuple[str, ...] = ()) -> tuple[bool, str]:
     """Run a libtest binary's cases in `groups` processes at once, or as `turns` (a semaphore) lets them.
 
     Tests that hold a process-wide lock, or that share the process's clock, take turns within one
     process however many cores there are. Every case runs exactly once: each process must say it ran
-    all it was given, and a listing that does not add up runs the whole binary instead.
+    all it was given, and a listing that does not add up runs the whole binary instead. Cases in
+    `later` are left out: the caller runs those with `run_cases`.
     """
     def one(cases: list[str]) -> tuple[bool, str]:
         with turns or contextlib.nullcontext():
-            ok, out = run_cmd([exe, *(["--exact", *cases] if cases else [])], cwd=cwd, env={**(env or {}), "RUST_TEST_THREADS": str(threads)})
-        ran = re.search(r"^running (\d+) tests?$", out, re.M)
-        if ok and cases and (not ran or int(ran[1]) != len(cases)):
-            return False, f"{len(cases)} tests were asked for: {ran[0] if ran else 'none ran'}\n{out}"
-        return ok, out
+            return run_cases(exe, cases, threads, cwd, env)
 
     ok, listing = run_cmd([exe, "--list"], cwd=cwd, env=env)
     cases = [line.removesuffix(": test") for line in listing.splitlines() if line.endswith(": test")]
     if not ok or len(set(cases)) != len(cases) or f"{len(cases)} tests, 0 benchmarks" not in listing.splitlines():
         cases = []
-    groups = min(groups, len(cases))
-    if groups < 2:
+    mine = [case for case in cases if case not in later]
+    groups = min(groups, len(mine))
+    if groups < 2 and mine == cases:
         return one([])
     with ThreadPoolExecutor(groups) as pool:
-        outcomes = list(pool.map(one, [cases[i::groups] for i in range(groups)]))
+        outcomes = list(pool.map(one, [mine[i::groups] for i in range(groups)]))
     return all(ok for ok, _ in outcomes), "\n".join(out for ok, out in outcomes if not ok)
 
 
@@ -1558,15 +1573,17 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
 
     apps_exes: list[tuple[str, str]] = []
     violet_nofeat_exes: list[tuple[str, str]] = []
-    deferred_agent_exes: list[tuple[str, str]] = []
+    # (what to call it, its binary, the cases: none for all)
+    timed_runs: list[tuple[str, str, list[str]]] = []
 
     def cargo_apps_build() -> tuple[bool, str]:
         ok, exes, err = cargo_build_tests(["--lib", "--bins", "-p", "violet", "-p", "home", "-p", "settings", "-p", "bitchat", "-p", "agent", "-p", "missions", "-p", "topedge", "-p", "atlas"])
         for name, exe in exes:
             if name == "agent":
-                deferred_agent_exes.append((name, exe))
+                timed_runs.append((name, exe, []))
             else:
                 apps_exes.append((name, exe))
+                timed_runs.extend((f"{name}:{case.rpartition('::')[2]}", exe, [case]) for case in TIMED.get(name, ()))
         return bool(apps_exes) and ok, err
 
     # `violet` is single-threaded so tests using process-global frame::time() never race.
@@ -1582,7 +1599,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
             "home": (4, 4, None), "settings": (8, 4, None),
             "topedge": (2 * cores, 1, drawing), "violet": (2 * cores, 1, drawing),
         }.get(name, (1, 4, None))
-        return name, *split_run(exe, groups, threads, cwd=REPO / "apps", turns=turns)
+        return name, *split_run(exe, groups, threads, cwd=REPO / "apps", turns=turns, later=TIMED.get(name, ()))
 
     def cargo_apps_run_all() -> tuple[bool, str]:
         if not dag.results["cargo:apps:build"][0]:
@@ -1607,7 +1624,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ),
         deps=["cargo:apps:violet_nofeat_build"], priority=2,
     )
-    dag.deferred_agent_exes = deferred_agent_exes
+    dag.timed_runs = timed_runs
 
     # Other Cargo packages (`runtime/verify` and `tests/formal`).
     # Use abspath (not resolve) so a rustup proxy symlink named `rustc` keeps its basename.
@@ -2094,12 +2111,12 @@ def main() -> None:
     if presubmit:
         select_presubmit(dag, options.swift_only)
     ok, timings = dag.run()
-    # Run microbenchmark-sensitive `agent` test binary sequentially after the parallel DAG
-    # so `faceplate` frame timing checks aren't perturbed by concurrent compilers/tests.
-    for name, exe in getattr(dag, "deferred_agent_exes", []):
+    # What measures real time (all of `agent`, and TIMED) runs one after another once the DAG is
+    # done, so its frame timing checks aren't perturbed by concurrent compilers/tests.
+    for name, exe, cases in getattr(dag, "timed_runs", []):
         node_name = f"cargo:apps:run:{name}"
         t_a = time.monotonic()
-        a_ok, a_out = run_cmd([exe], cwd=REPO / "apps")
+        a_ok, a_out = run_cases(exe, cases, options.jobs, cwd=REPO / "apps")
         a_dur = time.monotonic() - t_a
         dag.results[node_name] = (a_ok, a_dur, a_out)
         timings.append((node_name, a_dur, a_out))
