@@ -170,7 +170,7 @@ impl Runtime {
         }
         if seen && self.audio && now >= self.shell.top.volume_ns {
             self.shell.top.volume_ns = now + VOLUME_EVERY_NS;
-            let v = request(super::services::rt::GET_VOLUME, 0);
+            let v = request(super::super::services::rt::GET_VOLUME, 0);
             if v.op == OK {
                 // (each press counts, at either end too; and a key that is down says for how long it has been)
                 let way = [(AUDIO_KEY_UP, 1), (AUDIO_KEY_DOWN, -1)].into_iter().find(|k| v.arg & k.0 != 0).map(|k| k.1);

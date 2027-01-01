@@ -2,7 +2,7 @@
 //! the Open Runtime sends, and the rule over it. P5 of
 //! docs/open-runtime-provable.md.
 //!
-//! The shipped file is included as it is. It names five neighbours through
+//! The shipped file is included as it is. It names four neighbours through
 //! `super::`, so `open` below stands where `runtime/open/mod.rs` stands on
 //! the phone. Each neighbour is the shipped file too, or a module that holds
 //! only the shipped file the rule reads:
@@ -15,10 +15,16 @@
 //!   It reads `super::{Layout, Message, Vma}` and `super::vma`, which
 //!   memory.rs re-exports from the same two shipped files named here.
 //!
-//! What this build does not see: `#[cfg(fogona_vulkan)]` rows (five GPU
+//! What this build does not see: `#[cfg(fogona_vulkan)]` rows (six GPU
 //! operations of the G Play image) and the `#[cfg(target_os = "none")]`
-//! slot assert. On a host `may` also asserts that the operation is listed,
-//! which the phone's build does not.
+//! slot assert.
+//!
+//! What no harness here shows, because the compiler does: that `call` is
+//! given only a `Call`, a `Call` is made only from a `Req`, and a `Req` only
+//! by services.rs (private fields, private makers). The harnesses show what
+//! follows from there: whatever payload a `Req` is given, what is sent is
+//! its row. They reach a `Req` through `named`, the host-only door that
+//! gives a listed message its name.
 
 // A `#[path]` on an inline module sets the folder its children are read
 // from. Each one below is runtime/open, so the paths inside read as they do
@@ -52,7 +58,7 @@ pub mod open {
     pub mod services;
 }
 
-pub use open::services::{admits, admits_question, allows, may, Op, Row, Service, Tier, TABLE, TIER};
+pub use open::services::{admits, admits_question, allows, named, Call, Op, Req, Row, Service, Tier, TABLE, TIER};
 
 /// The eight services, in the order of the enum.
 pub const SERVICES: [Service; 8] =
@@ -103,20 +109,9 @@ mod proofs {
     // Bound: none on the inputs. Any tier, any of the eight services, any
     // u32 code and any u32 key, against every row of the host table (the
     // fogona_vulkan rows are not in it).
-    // Covers: the rule as the file states it. The system tier may send
-    // anything. Any other tier may send exactly what a plain scan finds.
-    #[kani::proof]
-    #[kani::unwind(260)]
-    fn kani_services_allows_is_sys_or_scan() {
-        let (t, op) = (any_tier(), any_op());
-        let want = matches!(t, Tier::Sys) || scan(t, op);
-        assert_eq!(allows(t, op), want);
-    }
-
-    // Bound: none on the inputs, as above.
     // Covers: P5 as the design words it, "a runtime sends only what the
-    // table allows its tier": allows() equal to the scan for every tier.
-    // KNOWN FAILURE: GAP: allows(Tier::Sys, op) is true for an operation with no row, so the table does not bound the system tier.
+    // table allows its tier": allows() equal to a plain scan for every
+    // tier, the system tier included.
     #[kani::proof]
     #[kani::unwind(260)]
     fn kani_services_allows_agrees_with_scan() {
@@ -133,7 +128,6 @@ mod proofs {
         let op = any_op();
         assert!(!allows(Tier::Jit, op) || allows(Tier::App, op));
         assert!(!allows(Tier::App, op) || allows(Tier::Sys, op));
-        assert!(allows(Tier::Sys, op));
     }
 
     // Bound: none on the inputs. Covers: Runtime's endpoint and the
@@ -149,8 +143,9 @@ mod proofs {
     }
 
     // Bound: any badge, op and key, for each of the eight services. Covers: a
-    // service admits a request only from a runtime's badge, and then exactly
-    // what that runtime's tier may send; each badge is one tier.
+    // service admits a request only from a runtime's badge; from the system
+    // runtime's anything, and from another's exactly what its tier may send;
+    // each badge is one tier.
     // One service after another, and not a symbolic one: a service scans its
     // own rows, and a symbolic choice among eight row tables took the solver
     // over six minutes.
@@ -163,7 +158,7 @@ mod proofs {
             match Tier::of_badge(s, badge) {
                 None => assert!(!admits(s, badge, &m)),
                 Some(t) => {
-                    assert_eq!(admits(s, badge, &m), allows(t, Op::of(s, &m)));
+                    assert_eq!(admits(s, badge, &m), matches!(t, Tier::Sys) || allows(t, Op::of(s, &m)));
                     match s {
                         Service::Runtime => assert!(badge == 9 && matches!(t, Tier::Sys)),
                         Service::Display => assert!(badge == 24 || badge == 32 || badge == 33),
@@ -174,16 +169,50 @@ mod proofs {
         }
     }
 
-    // Bound: none on the inputs. This is the host build of may(), which
-    // asserts that the operation is listed. The harness calls it only for a
-    // listed operation, so it shows a listed one gets a Permit. That an
-    // unlisted one gets none (the assert fires) is in tests/open_services.rs.
+    // Bound: any service, any request words for the name, and any payload
+    // words (op and key included) laid over it.
+    // Covers: a named request is a row, and stays that row whatever is laid
+    // over it: the message `call` sends has the row's op, and the row's key
+    // where the service reads the key. The caller's own key is kept only
+    // where the service does not tell requests apart by it.
     #[kani::proof]
     #[kani::unwind(260)]
-    fn kani_services_may_grants_every_listed_operation() {
-        let op = any_op();
-        if scan(TIER, op) {
-            assert!(may(op).is_some());
+    fn kani_services_a_call_is_always_its_row() {
+        let s = any_service();
+        let asked = Message::new(kani::any(), kani::any(), kani::any());
+        let Some(r) = named(s, &asked) else { return };
+        assert!(scan(TIER, r.op()));
+        let payload = Message::new(kani::any(), kani::any(), kani::any()).with_arg(kani::any());
+        let sent = r.over(payload).m();
+        let op = Op::of(s, &sent);
+        assert!(op.service as u8 == r.op().service as u8 && op.code == r.op().code && op.sel == r.op().sel);
+        assert!(sent.value == payload.value && sent.arg == payload.arg);
+        let with = r.with(payload.key, payload.value).m();
+        let of = r.of(payload.value).m();
+        assert!(with.op == sent.op && with.key == sent.key && of.op == sent.op);
+        let reads_key = match s {
+            Service::Runtime => sent.op != POLL,
+            Service::Display | Service::Sentinel => true,
+            _ => false,
+        };
+        if !reads_key {
+            assert_eq!(sent.key, payload.key);
+        }
+    }
+
+    // Bound: any service and any request words.
+    // Covers: the host-only door names nothing the table does not list,
+    // and never a Sentinel question's frame byte as if it were a message.
+    #[kani::proof]
+    #[kani::unwind(260)]
+    fn kani_services_only_a_listed_message_has_a_name() {
+        let s = any_service();
+        let m = Message::new(kani::any(), kani::any(), kani::any());
+        if !scan(TIER, Op::of(s, &m)) {
+            assert!(named(s, &m).is_none());
+        }
+        if matches!(s, Service::Sentinel) && named(s, &m).is_some() {
+            assert!(m.op == crate::protocol::EXECUTE);
         }
     }
 

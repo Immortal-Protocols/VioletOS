@@ -617,7 +617,7 @@ pub mod mic {
         // Not under system UI (a prompt, the passcode pad, the lock screen):
         // it resumes when that goes (trusted_ui.rs ui_switch).
         if !super::super::trusted_ui::covers() {
-            request_with(super::services::rt::EXECUTE_MICROPHONE, MIC_LISTEN, mic_policy::mic_listen_arg(keep_asleep));
+            request_with(super::super::services::rt::EXECUTE_MICROPHONE, MIC_LISTEN, mic_policy::mic_listen_arg(keep_asleep));
         }
         written()
     }
@@ -635,7 +635,7 @@ pub mod mic {
     pub fn resume(keep_asleep: bool) {
         let mode = super::super::trusted_ui::word() & SCREEN_MODE;
         if mic_policy::may_resume_mic(READERS.load(Ordering::Relaxed), mode, keep_asleep) {
-            request_with(super::services::rt::EXECUTE_MICROPHONE, MIC_LISTEN, mic_policy::mic_listen_arg(keep_asleep));
+            request_with(super::super::services::rt::EXECUTE_MICROPHONE, MIC_LISTEN, mic_policy::mic_listen_arg(keep_asleep));
         }
     }
     /// Re-sync Runtime's `MIC_KEEP_ASLEEP` flag after a reader closes/exits/revokes
@@ -645,15 +645,15 @@ pub mod mic {
             return;
         }
         if !keep_asleep && stop_if_unprivileged {
-            request(super::services::rt::EXECUTE_MICROPHONE, MIC_OFF);
+            request(super::super::services::rt::EXECUTE_MICROPHONE, MIC_OFF);
         } else if !super::super::trusted_ui::covers() {
-            request_with(super::services::rt::EXECUTE_MICROPHONE, MIC_LISTEN, mic_policy::mic_listen_arg(keep_asleep));
+            request_with(super::super::services::rt::EXECUTE_MICROPHONE, MIC_LISTEN, mic_policy::mic_listen_arg(keep_asleep));
         }
     }
     pub fn close() {
         if READERS.fetch_sub(1, Ordering::Relaxed) == 1 {
             unsafe { HEADER.add(16).write_volatile(0) };
-            request(super::services::rt::EXECUTE_MICROPHONE, MIC_OFF);
+            request(super::super::services::rt::EXECUTE_MICROPHONE, MIC_OFF);
         }
     }
     /// Samples after `seen`, up to `max`; an overrun skips to the oldest retained frame.

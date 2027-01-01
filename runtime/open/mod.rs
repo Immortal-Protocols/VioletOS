@@ -271,7 +271,7 @@ pub fn request_with(r: services::Req, value: u32, arg: u32) -> Message {
     if matches!(r.op().sel, POWER | POWER_KEY) {
         key_settle();
     }
-    let r = services::call(r.of(value).arg(arg));
+    let r = services::call(r.of(value).with_arg(arg));
     if r.op != OK {
         return Message::error(r.op);
     }

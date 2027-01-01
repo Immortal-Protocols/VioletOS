@@ -189,8 +189,18 @@ fn power(op: u32, key: u32, value: u32, arg: u32) -> Message {
     })
 }
 
+/// The two requests powerctl.rs sends, by the names runtime/open/services.rs
+/// gives them: here only the two words each fixes.
+pub mod services {
+    pub mod rt {
+        use crate::protocol::*;
+        pub const GET_POWER: (u32, u32) = (GET, POWER);
+        pub const EXECUTE_POWER: (u32, u32) = (EXECUTE, POWER);
+    }
+}
+
 /// runtime/open/mod.rs `request_with` over Runtime's tickets (see the top).
-pub fn request_with(op: u32, key: u32, value: u32, arg: u32) -> Message {
+pub fn request_with((op, key): (u32, u32), value: u32, arg: u32) -> Message {
     if FAIL.with(|n| *n.borrow()) {
         return Message::error(INVALID);
     }

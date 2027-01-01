@@ -245,7 +245,7 @@ mod lane {
 
     /// Once a boot: does Power play patterns, and is there a motor? Logged.
     fn ask() -> Motor {
-        let r = super::super::request_with(super::services::rt::EXECUTE_POWER, POWER_HAPTIC, 0);
+        let r = super::super::request_with(super::super::services::rt::EXECUTE_POWER, POWER_HAPTIC, 0);
         if r.op == BUSY {
             // The lane was taken for a moment: asked again with the next signal.
             return Motor::Unasked;
@@ -260,7 +260,7 @@ mod lane {
             return Motor::Absent;
         }
         // The arbiter's table as the gate read it: which pin each APID reaches.
-        let t = super::super::request_with(super::services::rt::GET_POWER, POWER_HAPTIC | 1, 0);
+        let t = super::super::request_with(super::super::services::rt::GET_POWER, POWER_HAPTIC | 1, 0);
         if t.op == OK {
             let mut words = [0u8; 40];
             words[..32].copy_from_slice(&t.data);

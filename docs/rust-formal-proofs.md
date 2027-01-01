@@ -24,7 +24,7 @@ The counts are taken from the files as they stand. A number in brackets is how m
 | `kani_inflate.rs` | `runtime/open/inflate.rs` | 12 | `open_inflate.rs` | 16 |
 | `kani_bundle.rs` | `runtime/open/bundle.rs`, and `bundle_sealed.rs` in the plain tests only | 5 | `open_bundle.rs` | 19 |
 | `rules_commands.rs` | `runtime/open/sysui.rs` (`Command::parse`, `may`), `policy.rs` `sys_cap_of` | 5 | `open_commands.rs` | 17 |
-| `rules_services.rs` | `runtime/open/services.rs` | 9 (1) | `open_services.rs` | 13 (1) |
+| `rules_services.rs` | `runtime/open/services.rs` | 8 | `open_services.rs` | 12 |
 | `rules_paths.rs` | `runtime/open/manifest.rs`, `paths.rs`, `policy.rs`, `fs.rs` `normalize`, the Sentinel's `decide.rs` | 2 | `open_paths.rs` | 16 (2) |
 | `rules_channels.rs` | `runtime/open/channels.rs`, `loopback.rs`, `signal.rs` | 12 (3) | `open_channels.rs` | 10 (2) |
 | `rules_states.rs` | `runtime/open/mic_policy.rs`, `sysui.rs` (`Consent`, `SystemAsk`), `lock.rs`, and `Pass`, `Ui` and `Taps` of `system/compositor/trusted.rs` | 6 | `open_states.rs` | 16 |
@@ -44,7 +44,7 @@ What each area covers, and for which guarantee:
   - `inflate`: gzip files of up to 24 bytes with stored blocks, and that a file of stored blocks is accepted by `gunzip` exactly when its trailer records the length of its bytes, and by `gunzip_checked` exactly when it records the length and the CRC-32. (`gunzip_checked` is called for a package handed to an install with no verified hash. A stored package at boot and the boot image go through `gunzip`.) Huffman blocks are in the plain tests only: every body of 0 to 3 bytes (50.6 million runs) against a second decoder written from RFC 1951, which also says where a table is over-subscribed and must be refused.
   - `bundle`: the header, `chunk_of` and the guard of `check_chunk`. The index walk and all of `bundle_sealed.rs` are in the plain tests only.
 - **Commands (G2).** `may` for every listed verb against every installed caller and the plain image app, and that an unlisted verb is refused. Kani takes fixed command words with a free caller.
-- **Service calls (G2).** The table of `services.rs` against a plain scan of it, the slot numbers against `supervisor.c`, and that a refusal is an error.
+- **Service calls (G2).** The table of `services.rs` against a plain scan of it, for every tier; that a named request sends its own row whatever payload it is given; and the slot numbers against `supervisor.c`. That only a named request can be sent is the compiler's: the type has private fields and only `services.rs` makes one.
 - **Paths (G1, G8).** No owner gets a token over another owner's `/data` name, no path leaves its root by `..`, a repeated slash or a trailing dot, and no app changes a program file. `Runtime`, `App` and `Store` are stand-ins written in `rules_paths.rs`: the rule files are shipped, the values handed to them are the test's.
 - **Channels (G1).** What each gate of `channels.rs` asks. The two loopback gates allow a crossing only with the receiver's manifest entry. `kill` and `wait4` are judged on a model of four processes written in the proof file.
 - **State machines (G5, G6, G7).** Every state and event of `Consent` and `SystemAsk`, the lock and passcode machine `Pass` against a model of Storage's key block, every sequence of `Ui` events up to a depth, and the single-step rules of the microphone, the power key and the tap timer.

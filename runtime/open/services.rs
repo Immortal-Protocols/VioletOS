@@ -593,7 +593,9 @@ pub fn refused(s: Service) -> Message {
 pub fn named(s: Service, m: &Message) -> Option<Req> {
     let op = Op::of(s, m);
     let keyed = matches!(s, Service::Runtime | Service::Display | Service::Sentinel) && !(matches!(s, Service::Runtime) && m.op == POLL);
-    allows(TIER, op).then_some(Req { op, keyed })
+    // A question to the Sentinel is a row too, but a frame byte, not a message.
+    let frame = matches!(s, Service::Sentinel) && m.key != sentinel::REQ_MAGIC;
+    (allows(TIER, op) && !frame).then_some(Req { op, keyed })
 }
 
 /// The call itself.

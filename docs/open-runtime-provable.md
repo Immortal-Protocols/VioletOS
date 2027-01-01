@@ -329,6 +329,7 @@ Read on `main` at 9829d072 on January 1, 2027, by three surveys. Nothing was bui
 - For Procmgr, GPU, Files, Net and Bluetooth the `key` word is payload, not a selector, so a constant fixes service, operation and the selector only where there is one.
 - One request has no row today: `OP_VK_PAIR_KEY` (`gpu.rs`, Vulkan builds). It works because the table does not bind on the phone. The typed table finds it at build time, as intended.
 - `Message::call`, `Service::slot` and the fields of `Op` are public, so a private `services.rs` is not enough; today a source scan is what stops a direct call.
+- Built in stage 1: `call` takes only a `Call`, made only from a named `Req`. `Message::call` stays public (every process of the system uses it), so the source scan stays for that.
 - Requests are stored in queues (`wifi.rs`), so the typed request must be `Copy`.
 - Inner operations that travel as payload (a file handle's read or write, power sub-commands) are not bounded by this. That is a further decision if wanted.
 

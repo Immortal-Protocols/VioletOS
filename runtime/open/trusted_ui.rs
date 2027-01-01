@@ -220,7 +220,7 @@ pub(super) fn call(m: super::services::Call) -> Message {
         super::device::moving::of_display(&r.data[SYNC_MOVED..]);
     }
     // Every SYNC consumes Display events, including the immediate screen-off call.
-    if m.key == SCREEN_SYNC && r.op == OK && r.arg & EV_PROMPT_GONE != 0 {
+    if m.req() == super::services::display::EXECUTE_SCREEN_SYNC && r.op == OK && r.arg & EV_PROMPT_GONE != 0 {
         let gone = u32::from_le_bytes(r.data[16..20].try_into().unwrap());
         if gone != 0 {
             // A withdrawn question has no answer to save in /data/.grants.
