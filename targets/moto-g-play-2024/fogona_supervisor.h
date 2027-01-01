@@ -2518,9 +2518,9 @@ static volatile unsigned long long fg_boot_start;
 unsigned fogona_resting(void) { return fg_cpu_rest; }
 unsigned fogona_usb_wait_ms(void) { return VIOLET_FOGONA_TIMEOUT_SEC > 0 ? FG_USB_IDLE_MS : fg_usb_wait(fg_cpu_rest); }
 
-void fogona_usb_tick(unsigned badge) {
+void fogona_usb_tick(tk_mask badge) {
   fg_tk_ticks++;
-  for (unsigned bits = badge & ((1u << TK_CLIENTS) - 1u); bits; bits &= bits - 1u) fg_tk_kicks[__builtin_ctz(bits)]++;
+  for (tk_mask bits = badge & (((tk_mask)1 << TK_CLIENTS) - 1u); bits; bits &= bits - 1u) fg_tk_kicks[__builtin_ctzll(bits)]++;
   fogona_thermal_guard();
   if (fg_log_mapped && !(fg_tk_ticks & 31u)) {
     fg_trace->tk = fg_tk_ticks;

@@ -3,11 +3,11 @@
  * Generated directly from C sources by tools/cap_verify/capdl.py.
  * Source SHA-256 provenance:
  *   platform/sel4/include/tasks.h: 6c7ce9960e3d69f2
- *   platform/sel4/include/timekeeper.h: 80b78ed7e9974712
+ *   platform/sel4/include/timekeeper.h: 533d0b4877aaac63
  *   system/supervisor/supervisor.c: e3a1ecdcc39162f4
- *   system/supervisor/timekeeper_thread.h: e95ac6804b3ac245
+ *   system/supervisor/timekeeper_thread.h: 7d38ef0a191d31f4
  *   targets/moto-g-play-2024/dma_windows.h: c72d7a08f4c6d1d2
- *   targets/moto-g-play-2024/fogona_supervisor.h: 74fdcf3e0283ae39
+ *   targets/moto-g-play-2024/fogona_supervisor.h: cc0e0826615db773
  *   targets/moto-g-play-2024/gpu_handoff.h: 9b0e1ae82f28d33d
  *   targets/moto-g-play-2024/wlan/memory.h: bd64ee5a7b3c1f0a
  * Active Fogona features: FOGONA_DAILY_AUDIO, FOGONA_FP_SERVICE, FOGONA_GPU, FOGONA_WLAN_LOADER
@@ -1169,8 +1169,8 @@ caps {
     0x7: tcb_open_rt (R, W, G, GReply) /* system/supervisor/supervisor.c:1857 */
     0x8: ep_fault_ep (R, W, GReply) /* system/supervisor/supervisor.c:1716 */
     0x9: ep_sentinel (W, GReply, badge: 0x9) /* system/supervisor/supervisor.c:2476 */
-    0xa: ntfn_tk (W, badge: 0x1000000) /* system/supervisor/timekeeper_thread.h:338 */
-    0xb: ntfn_wake_33 (R, W, G, GReply) /* system/supervisor/timekeeper_thread.h:339 */
+    0xa: ntfn_tk (W, badge: 0x1000000) /* system/supervisor/timekeeper_thread.h:350 */
+    0xb: ntfn_wake_33 (R, W, G, GReply) /* system/supervisor/timekeeper_thread.h:351 */
     0xe: ep_display (W, GReply, badge: 0x18) /* system/supervisor/supervisor.c:2180 */
     0xf: ep_life (W, GReply, badge: 0x28) /* system/supervisor/supervisor.c:2464 */
     0x11: ep_net (W, GReply, badge: 0x9) /* system/supervisor/supervisor.c:2495 */
@@ -1178,7 +1178,7 @@ caps {
     0x13: ep_bt (W, GReply, badge: 0x9) /* system/supervisor/supervisor.c:2531 */
     0x1b: ep_files (W, GReply, badge: 0x9) /* system/supervisor/supervisor.c:2590 */
     0x1c: ep_gpu (W, GReply, badge: 0x9) /* system/supervisor/supervisor.c:2637 */
-    0x1d: ntfn_wake_33 (R, W, G, GReply) /* system/supervisor/timekeeper_thread.h:340 */
+    0x1d: ntfn_wake_33 (R, W, G, GReply) /* system/supervisor/timekeeper_thread.h:352 */
     0x1e: ntfn_tk (W, badge: 0x1000000) /* system/supervisor/timekeeper_thread.h:tk_attach */
     0x100: ram_open_app_pages (R, W) /* system/procmgr/server.rs (dynamic runtime model) */
     0x101: tcb_open_app (R, W, G, GReply) /* system/procmgr/server.rs (dynamic runtime model) */
