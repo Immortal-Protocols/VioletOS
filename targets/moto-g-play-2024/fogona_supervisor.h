@@ -4,6 +4,8 @@
 #include "usb_schedule.h"
 #include "cpu_rest.h"
 #include "usb_access.h"
+#include "dma_windows.h"
+#include "smmu_route.h"
 #ifdef FOGONA_WLAN_LOADER
 #include "wlan/memory.h"
 #ifdef FOGONA_WLAN_LOADER
@@ -48,6 +50,7 @@ enum {
   FG_PA_QSCRATCH    = 0x04ef8000u,
   FG_PA_IMEM        = 0x0c125000u,
   FG_PA_MDSS_SMMU_CB3 = 0x0c643000u,
+  FG_PA_SMMU_GR0    = 0x0c600000u, /* apps_smmu global registers, read-only: every stream's route */
   FG_PA_SMMU_CB0    = 0x0c640000u, /* apps_smmu context bank 0; banks 4..47 mapped read-only */
   FG_PA_OSM_LITTLE  = 0x0f521000u,
   FG_PA_OSM_BIG     = 0x0f523000u,
@@ -99,6 +102,7 @@ enum {
   FG_VA_TOUCH_RING   = 0x0e07c000u,
   FG_VA_TLMM_GPIO80  = 0x0e07d000u,
   FG_VA_MDSS_DMA0_RO = 0x0e07e000u,
+  FG_VA_SMMU_GR0_RO  = 0x0e07f000u,
   /* apps_smmu context banks read-only, bank n at FG_VA_SMMU_CB_RO + n pages
    * (only 4..47 mapped): the IPA streams' fault registers (fg_report_ipa_smmu). */
   FG_VA_SMMU_CB_RO   = 0x0e0c0000u,
@@ -1062,8 +1066,56 @@ static bool fg_gpu_rate_snapshot(const volatile uint32_t *src, uint32_t out[12])
 /* Who asks the timekeeper to wake: each client's kicks (its bit in the badge). */
 static unsigned fg_tk_kicks[TK_CLIENTS];
 
+static volatile unsigned fg_smmu_cb_mapped, fg_smmu_gr0_mapped;
+
+/* Device DMA routes, read from the SMMU itself (smmu_route.h):
+ *   dma_ufs / dma_usb / dma_cam
+ *                 route << 60 | shared << 59 | bank << 48 | entry << 40 | FSR
+ *                 route (enum FgSmmuRoute): 0 unmatched, 1 confined to our
+ *                 table (dma_windows.h), 2 another table, 3 a bank that is
+ *                 off, 4 bypass, 5 fault, 6 a bank not readable here, 7
+ *                 several entries; shared: the entry also matches others
+ *   dma_far_ufs.. the first faulting address, only while FSR shows a fault
+ *   smmu_bypass   entries routed untranslated << 48 | unreadable << 32 |
+ *                 the first of those entries' SMR: 0 means no stream can
+ *                 reach memory without translation. */
+static unsigned fg_smmu_gr0_read(void *ctx, unsigned off) {
+  (void)ctx;
+  return *(volatile unsigned *)((unsigned long)FG_VA_SMMU_GR0_RO + off);
+}
+static int fg_smmu_cb_read(void *ctx, unsigned bank, unsigned off, unsigned *value) {
+  (void)ctx;
+  unsigned long base;
+  if (bank == 3u && fg_mdss_cb3_mapped) base = FG_VA_MDSS_SMMU_CB3_RO;
+  else if (bank >= 4u && bank <= 47u && fg_smmu_cb_mapped) base = FG_VA_SMMU_CB_RO + bank * PAGE;
+  else return 0;
+  *value = *(volatile unsigned *)(base + off);
+  return 1;
+}
+static unsigned fg_report_dma(unsigned char *dst, unsigned p, unsigned cap) {
+  static const struct { const char *key, *far; unsigned sid; unsigned long long l1; } streams[] = {
+    {"dma_ufs      ", "dma_far_ufs  ", FG_DMA_SID_UFS, FG_DMA_UFS_L1_PA},
+    {"dma_usb      ", "dma_far_usb  ", FG_DMA_SID_USB, 0},
+    {"dma_cam      ", "dma_far_cam  ", FG_DMA_SID_CAM, 0xc6904000ull},
+  };
+  if (!fg_smmu_gr0_mapped) return p;
+  const struct FgSmmuView view = {0, fg_smmu_gr0_read, fg_smmu_cb_read};
+  for (unsigned i = 0; i < sizeof(streams) / sizeof(*streams); i++) {
+    struct FgStreamRoute r;
+    fg_stream_route(&view, streams[i].sid, streams[i].l1, &r);
+    p = fg_append_kv(dst, p, cap, streams[i].key,
+                     ((unsigned long)r.route << 60) | ((unsigned long)r.shared << 59) |
+                     ((unsigned long)(r.bank & 0xffu) << 48) | ((unsigned long)(r.slot & 0xffu) << 40) | r.fsr);
+    if (r.fsr) p = fg_append_kv(dst, p, cap, streams[i].far, r.far);
+  }
+  struct FgBypassAudit a;
+  fg_smmu_audit(&view, &a);
+  p = fg_append_kv(dst, p, cap, "smmu_bypass  ",
+                   ((unsigned long)a.bypass << 48) | ((unsigned long)a.unknown << 32) | a.first);
+  return p;
+}
+
 #ifdef FOGONA_WLAN_LOADER
-static volatile unsigned fg_smmu_cb_mapped;
 /* The loader's IPA SMMU record and, per stream, its bank's fault registers:
  *   ipa_smmu      banks (0x140 | 0x141 << 8 | 0x142 << 16) << 32 | status
  *                 (wlan/memory.h FgIpaSmmuStatus: 1 confined, else the IPA is off)
@@ -1743,6 +1795,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     unsigned fsr = *(volatile unsigned *)(FG_VA_MDSS_SMMU_CB3_RO + 0x58u);
     p = fg_append_kv(dst, p, cap, "mdss_cb3     ", ((unsigned long)sctlr << 32) | fsr);
   }
+  p = fg_report_dma(dst, p, cap);
   if (glass && fg_disp_status_mapped && fg_disp_status) {
     p = fg_append_kv(dst, p, cap, "disp_flips   ", fg_disp_status[13]);
     p = fg_append_kv(dst, p, cap, "disp_irqs    ", fg_disp_status[14]);
@@ -2767,9 +2820,8 @@ static void fogona_wire_devices(void) {
   fg_mdss_root_mapped = 0;
   fg_mdss_ro_mapped = 0;
   fg_mdss_cb3_mapped = 0;
-#ifdef FOGONA_WLAN_LOADER
   fg_smmu_cb_mapped = 0;
-#endif
+  fg_smmu_gr0_mapped = 0;
   fg_open_surf_mapped = 0;
   fg_disp_status_mapped = 0;
   fg_disp_status = 0;
@@ -2908,22 +2960,23 @@ static void fogona_wire_devices(void) {
   fg_radio_window(0x0a7c5000u, PAGE, seL4_CanRead);
 #endif
   device(0, FG_PA_IMEM,      FG_VA_IMEM,      12);
-  /* Read-only apps-smmu CB3 (0x0c643000): strictly ascending between IMEM
-   * (0x0c125000) and WLAN CE (0x0ca40000), for EL0 confinement verification. */
+  /* Read-only apps-smmu GR0 (0x0c600000) and CB3 (0x0c643000): strictly
+   * ascending between IMEM (0x0c125000) and WLAN CE (0x0ca40000), for EL0
+   * confinement verification and the DMA route report (fg_report_dma). */
   mapping = &bootstrap;
+  map_device_rights(FG_PA_SMMU_GR0, FG_VA_SMMU_GR0_RO, 12, seL4_CanRead);
+  fg_smmu_gr0_mapped = 1;
   map_device_rights(FG_PA_MDSS_SMMU_CB3, FG_VA_MDSS_SMMU_CB3_RO, 12, seL4_CanRead);
   fg_mdss_cb3_cap = WINDOW_FIRST;
   fg_mdss_cb3_mapped = 1;
-#ifdef FOGONA_WLAN_LOADER
   /* Read-only context banks 4..47 (0x0c644000..0x0c66ffff), in ascending
-   * order right after CB3: wherever the loader put the IPA's banks, their
-   * fault status, address and syndrome are in the USB status. */
+   * order right after CB3: wherever the loader put the IPA's and devices'
+   * banks, their fault status, address and syndrome are in the USB status. */
   map_device_rights(FG_PA_SMMU_CB0 + 0x4000u, FG_VA_SMMU_CB_RO + 0x4000u, 14, seL4_CanRead);
   map_device_rights(FG_PA_SMMU_CB0 + 0x8000u, FG_VA_SMMU_CB_RO + 0x8000u, 15, seL4_CanRead);
   map_device_rights(FG_PA_SMMU_CB0 + 0x10000u, FG_VA_SMMU_CB_RO + 0x10000u, 16, seL4_CanRead);
   map_device_rights(FG_PA_SMMU_CB0 + 0x20000u, FG_VA_SMMU_CB_RO + 0x20000u, 16, seL4_CanRead);
   fg_smmu_cb_mapped = 1;
-#endif
 #ifdef FOGONA_WLAN_LOADER
   fg_radio_window(FG_WLAN_CE, 0xd000u, seL4_AllRights);
 #endif
