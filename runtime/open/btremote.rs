@@ -33,7 +33,17 @@ use proto::*;
 /// How requests travel: the service's endpoint and the shared window on
 /// the phone, the service's own code in memory on a host (tests/integration).
 pub trait Link {
-    fn call(&mut self, m: Message) -> Message;
+    #[cfg(target_os = "none")]
+    fn call(&mut self, m: super::services::Call) -> Message;
+    /// On a host, a link takes the message itself (`raw`), and the tests that
+    /// play a runtime that ignores services.rs send through that.
+    #[cfg(not(target_os = "none"))]
+    fn call(&mut self, m: super::services::Call) -> Message {
+        self.raw(m.m())
+    }
+    #[cfg(not(target_os = "none"))]
+    fn raw(&mut self, m: Message) -> Message;
+
     fn window(&mut self) -> &mut [u8];
 }
 
@@ -49,8 +59,8 @@ mod wire {
     pub struct Wire;
     #[cfg(not(no_bluetooth))]
     impl super::Link for Wire {
-        fn call(&mut self, m: Message) -> Message {
-            super::super::services::call(Service::Bluetooth, m)
+        fn call(&mut self, m: super::super::services::Call) -> Message {
+            super::super::services::call(m)
         }
         fn window(&mut self) -> &mut [u8] {
             unsafe { core::slice::from_raw_parts_mut(WINDOW_VA as *mut u8, WINDOW) }
@@ -63,7 +73,7 @@ mod wire {
     /// does not answer": the controller reads as off and opens fail.
     #[cfg(no_bluetooth)]
     impl super::Link for Wire {
-        fn call(&mut self, _: Message) -> Message {
+        fn call(&mut self, _: super::super::services::Call) -> Message {
             let _ = (SLOT, WINDOW_VA, WINDOW);
             super::proto::answer(Err(super::proto::ENETDOWN))
         }
@@ -153,7 +163,12 @@ fn forget_state() {
 /// bonded keyboard's return): the service asks for every pass it needs.
 const IDLE_TICK_NS: u64 = 250_000_000;
 
-fn call(m: Message) -> Message {
+use super::services::bt as q;
+/// A request of this link, by its name in services.rs.
+fn request(r: super::services::Req, key: u32, value: u32, arg: u32) -> super::services::Call {
+    r.over(proto::request(r.code(), key, value, arg))
+}
+fn call(m: super::services::Call) -> Message {
     let r = with(|l| l.call(m));
     // The service faulted on this request and the supervisor started it
     // again (services/bluetooth/process.rs): its clients are gone, and so
@@ -204,7 +219,7 @@ fn status() -> [u32; 3] {
 /// /dev/violet/hci: hci.rs's calls, forwarded.
 pub mod hci {
     use super::proto::*;
-    use super::{call, get, live, opened, put, stale, state};
+    use super::{call, get, live, opened, put, q, request, stale, state};
     use alloc::vec::Vec;
 
     pub mod mux {
@@ -230,17 +245,17 @@ pub mod hci {
     /// boot image), or None when the multiplexer has no place for it.
     pub fn open(pid: u32, app: &[u8], system: bool) -> Option<u8> {
         let n = put(&app[..app.len().min(32)]);
-        let r = call(request(HCI_OPEN, pid, system as u32, n));
+        let r = call(request(q::HCI_OPEN, pid, system as u32, n));
         let c = result(&r).ok()?;
         let h = opened(&mut state().hci, c as u8, pid);
         if h.is_none() {
-            call(request(HCI_CLOSE, pid, c, 0));
+            call(request(q::HCI_CLOSE, pid, c, 0));
         }
         h
     }
     pub fn close(c: u8) {
         if let Some(e) = live(&state().hci, c) {
-            call(request(HCI_CLOSE, e.pid, e.remote as u32, 0));
+            call(request(q::HCI_CLOSE, e.pid, e.remote as u32, 0));
         }
         if let Some(slot) = state().hci.get_mut(c as usize) {
             *slot = None;
@@ -253,7 +268,7 @@ pub mod hci {
         if let Some(v) = e.polled {
             return v;
         }
-        let v = result(&call(request(HCI_POLL, e.pid, e.remote as u32, 0))).unwrap_or(0);
+        let v = result(&call(request(q::HCI_POLL, e.pid, e.remote as u32, 0))).unwrap_or(0);
         if let Some(Some(slot)) = state().hci.get_mut(c as usize) {
             slot.polled = Some(v);
         }
@@ -279,7 +294,7 @@ pub mod hci {
         }
         let e = live(&state().hci, c)?;
         unpolled(c);
-        let r = call(request(HCI_TAKE, e.pid, e.remote as u32, max.min(WINDOW) as u32));
+        let r = call(request(q::HCI_TAKE, e.pid, e.remote as u32, max.min(WINDOW) as u32));
         result(&r).ok().map(|n| get(n as usize))
     }
     /// One packet from client `c`.
@@ -290,7 +305,7 @@ pub mod hci {
         }
         unpolled(c);
         let n = put(p);
-        match result(&call(request(HCI_SEND, e.pid, e.remote as u32, n))) {
+        match result(&call(request(q::HCI_SEND, e.pid, e.remote as u32, n))) {
             Ok(_) => Ok(()),
             Err(EAGAIN) => Err(Refusal::Full),
             Err(EPERM) => Err(Refusal::Denied),
@@ -302,7 +317,7 @@ pub mod hci {
 /// /dev/violet/bluetooth and the host's pass: btlink.rs's calls, forwarded.
 pub mod btlink {
     use super::proto::*;
-    use super::{call, get, live, opened, put, stale, state, Bonds};
+    use super::{call, get, live, opened, put, q, request, stale, state, Bonds};
     use alloc::vec::Vec;
 
     /// /data is read (mod.rs at boot, or `open_data` after the passcode).
@@ -319,16 +334,16 @@ pub mod btlink {
     /// no place for it.
     pub fn open(pid: u32, system: bool, app: &[u8]) -> Option<u8> {
         let n = put(&app[..app.len().min(32)]);
-        let c = result(&call(request(BT_OPEN, pid, system as u32, n))).ok()?;
+        let c = result(&call(request(q::BT_OPEN, pid, system as u32, n))).ok()?;
         let h = opened(&mut state().bt, c as u8, pid);
         if h.is_none() {
-            call(request(BT_CLOSE, pid, c, 0));
+            call(request(q::BT_CLOSE, pid, c, 0));
         }
         h
     }
     pub fn close(c: u8) {
         if let Some(e) = live(&state().bt, c) {
-            call(request(BT_CLOSE, e.pid, e.remote as u32, 0));
+            call(request(q::BT_CLOSE, e.pid, e.remote as u32, 0));
         }
         if let Some(slot) = state().bt.get_mut(c as usize) {
             *slot = None;
@@ -342,7 +357,7 @@ pub mod btlink {
         if let Some(v) = e.polled {
             return v & READABLE != 0;
         }
-        let v = result(&call(request(BT_POLL, e.pid, e.remote as u32, 0))).unwrap_or(0);
+        let v = result(&call(request(q::BT_POLL, e.pid, e.remote as u32, 0))).unwrap_or(0);
         if let Some(Some(slot)) = state().bt.get_mut(c as usize) {
             slot.polled = Some(v);
         }
@@ -358,7 +373,7 @@ pub mod btlink {
         if let Some(Some(slot)) = state().bt.get_mut(c as usize) {
             slot.polled = None;
         }
-        let n = result(&call(request(BT_READ, e.pid, e.remote as u32, max.min(WINDOW) as u32))).ok()?;
+        let n = result(&call(request(q::BT_READ, e.pid, e.remote as u32, max.min(WINDOW) as u32))).ok()?;
         Some(get(n as usize))
     }
     /// Command lines from client `c` (a write larger than the window goes
@@ -372,7 +387,7 @@ pub mod btlink {
                 n = rest[..n].iter().rposition(|&b| b == b'\n').map_or(n, |i| i + 1);
             }
             let sent = put(&rest[..n]);
-            call(request(BT_WRITE, e.pid, e.remote as u32, sent));
+            call(request(q::BT_WRITE, e.pid, e.remote as u32, sent));
             rest = &rest[n..];
         }
         if let Some(Some(slot)) = state().bt.get_mut(c as usize) {
@@ -383,7 +398,7 @@ pub mod btlink {
     /// own client for the cable; its answers come back as "bt-usb: ..." lines.
     pub fn usb(line: &str) -> bool {
         let n = put(line.as_bytes());
-        let ok = result(&call(request(USB, 0, 0, n))) == Ok(1);
+        let ok = result(&call(request(q::USB, 0, 0, n))) == Ok(1);
         state().again = true;
         ok
     }
@@ -403,9 +418,10 @@ pub mod btlink {
         for e in s.hci.iter_mut().chain(s.bt.iter_mut()).flatten() {
             e.polled = None;
         }
-        let req = request(TICK, 0, (data_open as u32) * DATA_OPEN, 0);
+        // What the sound adds is payload (the level in `key`, the bytes in `arg`).
+        let req = super::proto::request(TICK, 0, (data_open as u32) * DATA_OPEN, 0);
         let req = super::with(|wire| s.media.offer(req, now_ns, wire.window()));
-        let r = call(req);
+        let r = call(q::TICK.over(req));
         let Ok(v) = result(&r) else {
             state().again = true;
             return Vec::new();
@@ -430,12 +446,12 @@ pub mod btlink {
         if v & WANT_STORE != 0 && data_open {
             if let Some(b) = bonds.load() {
                 let n = put(&b[..b.len().min(WINDOW)]);
-                call(request(STORE_GIVE, 0, 0, n));
+                call(request(q::STORE_GIVE, 0, 0, n));
                 state().again = true;
             }
         }
         if v & SAVE_STORE != 0 {
-            if let Ok(n) = result(&call(request(STORE_TAKE, 0, 0, 0))) {
+            if let Ok(n) = result(&call(request(q::STORE_TAKE, 0, 0, 0))) {
                 bonds.save(&get(n as usize));
             }
         }
@@ -445,7 +461,7 @@ pub mod btlink {
     /// The service's first answer (mod.rs's boot line): the controller on,
     /// or None when it does not answer.
     pub fn boot() -> Option<bool> {
-        let r = call(request(STATUS, 0, 0, 0));
+        let r = call(request(q::STATUS, 0, 0, 0));
         let v = result(&r).ok()?;
         state().status = [v, word(&r, 0), word(&r, 1)];
         Some(v & UP != 0)
@@ -456,7 +472,7 @@ pub mod btlink {
     /// answer (EIO), and whether the next is answered.
     #[cfg(bt_fault_probe)]
     pub fn probe_fault() -> (i32, bool) {
-        let got = result(&call(request(PROBE_FAULT, 0, 0, 0))).err().unwrap_or(0);
+        let got = result(&call(request(q::PROBE_FAULT, 0, 0, 0))).err().unwrap_or(0);
         (got, boot().is_some())
     }
 

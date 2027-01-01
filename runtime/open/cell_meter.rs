@@ -116,7 +116,7 @@ impl Wifi {
         {
             return;
         }
-        let mut msg = Message::new(EXECUTE, CELLULAR, CELL_CMD_METER).with_arg(if m.allowed {
+        let mut msg = services::rt::EXECUTE_CELLULAR.of(CELL_CMD_METER).with_arg(if m.allowed {
             m.ceiling
         } else {
             u32::MAX

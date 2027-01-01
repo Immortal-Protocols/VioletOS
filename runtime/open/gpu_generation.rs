@@ -113,11 +113,13 @@ pub struct Exchange {
     pub blamed: u32,
 }
 impl Client {
-    /// Exactly this exchange path is used by the runtime Link wrapper.
+    /// Exactly this exchange path is used by the runtime Link wrapper. `raw`
+    /// sends: its first word is true for this exchange's own question about
+    /// the service's generation (OP_GET_PARAM), false for `request`.
     pub fn exchange(
         &mut self,
         mut request: Message,
-        mut raw: impl FnMut(Message) -> Message,
+        mut raw: impl FnMut(bool, Message) -> Message,
     ) -> Exchange {
         if self.exhausted {
             return Exchange {
@@ -129,7 +131,7 @@ impl Client {
         if self.bound.is_none() {
             // Inspect before binding: never adopt an already-bound service after a
             // fresh runtime restart, or reuse a prior process nonce after GPU restart.
-            let probe = raw(Message::new(super::proto::OP_GET_PARAM, BIND_PARAM, 0));
+            let probe = raw(true, Message::new(super::proto::OP_GET_PARAM, BIND_PARAM, 0));
             if probe.op != OK || probe.key != BIND_PARAM || probe.value != VERSION {
                 return Exchange {
                     reply: Message::error(crate::protocol::OFFLINE),
@@ -163,7 +165,7 @@ impl Client {
                     blamed: 0,
                 };
             };
-            let reply = raw(bind);
+            let reply = raw(true, bind);
             if !self.bind_reply(&reply) {
                 return Exchange {
                     reply: Message::error(crate::protocol::OFFLINE),
@@ -183,7 +185,7 @@ impl Client {
         #[cfg(fogona_vulkan)]
         let own = own || request.op == super::proto::OP_VK_PLAY;
         let served = if own { request.key } else { 0 };
-        let reply = raw(request);
+        let reply = raw(false, request);
         match self.reply(ticket, &reply) {
             Verdict::Accepted => Exchange {
                 reply,
@@ -248,10 +250,10 @@ mod tests {
             reset: 1,
         });
         c.next_call = u64::MAX;
-        let first = c.exchange(Message::new(1, 1, 1), |_| panic!("must not forward"));
+        let first = c.exchange(Message::new(1, 1, 1), |_, _| panic!("must not forward"));
         assert!(first.invalidate);
         assert!(c.bound().is_none());
-        let next = c.exchange(Message::new(1, 1, 1), |_| {
+        let next = c.exchange(Message::new(1, 1, 1), |_, _| {
             panic!("must not probe after exhaustion")
         });
         assert!(!next.invalidate);

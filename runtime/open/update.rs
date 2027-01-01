@@ -186,7 +186,7 @@ fn number(w: Option<&str>) -> Option<u32> {
 struct Verdict(Message);
 impl Verdict {
     fn ask(value: u32) -> Verdict {
-        Verdict(super::request(EXECUTE, INSTALL, value))
+        Verdict(super::request(super::services::rt::EXECUTE_INSTALL, value))
     }
     fn ok(&self) -> bool {
         self.0.op == OK

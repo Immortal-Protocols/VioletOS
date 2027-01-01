@@ -24,7 +24,7 @@ impl Location {
     }
 
     fn submit(&mut self, epoch: u32) -> bool {
-        let r = services::call(Service::Runtime, Message::new(GET, LOCATION_FIX, epoch));
+        let r = services::call(services::rt::GET_LOCATION_FIX.of(epoch));
         if r.op == OK {
             self.ticket = Some((r.value, epoch));
             true
@@ -40,7 +40,7 @@ impl Location {
             self.cancel();
         }
         if let Some((ticket, epoch)) = self.ticket {
-            let reply = services::call(Service::Runtime, Message::new(POLL, 0, ticket));
+            let reply = services::call(services::rt::POLL.of(ticket));
             if reply.op == BUSY {
                 return;
             }

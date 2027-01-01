@@ -931,7 +931,7 @@ impl gpu::Link for GpuLink {
         None
     }
     /// services/gpu/process.rs `run`: receive, dispatch, reply.
-    fn call(&mut self, m: Message) -> Message {
+    fn raw(&mut self, m: Message) -> Message {
         let s = &mut *self.service.borrow_mut();
         match m.op {
             proto::OP_GET_PARAM => Message::new(OK, 0, 0x0601_0001),
@@ -1179,8 +1179,8 @@ fn the_stand_ins_match_the_shipped_glue() {
     let ioctl = flat(include_str!("../../../runtime/open/syscall.rs"));
     assert!(ioctl.contains("let answer = client.borrow_mut().ioctl(self, i, cmd, ptr); return match answer {"));
     // The link is the synchronous IPC.
-    assert!(include_str!("../../../runtime/open/gpu.rs").contains("services::call(Service::Gpu, m)"));
-    assert!(include_str!("../../../runtime/open/services.rs").contains("fn send(_: Permit, s: Service, m: Message) -> Message {\n    m.call(s.slot())"));
+    assert!(include_str!("../../../runtime/open/gpu.rs").contains("fn call(&mut self, m: super::Call) -> crate::protocol::Message {\n            services::call(m)"));
+    assert!(include_str!("../../../runtime/open/services.rs").contains("pub fn call(c: Call) -> Message {\n    c.m().call(c.req.op.service.slot())"));
     assert!(include_str!("../../../runtime/transport.c").contains("seL4_Call(ep, send_words(words))"));
     // The service replies only after the dispatch returned.
     let service = flat(&between(include_str!("../../../services/gpu/process.rs"), "pub fn run() -> !", "fn dispatch_display"));

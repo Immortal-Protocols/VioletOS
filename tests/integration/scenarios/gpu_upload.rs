@@ -42,7 +42,7 @@ impl Link for UploadLink {
     fn show_gpu(&mut self) -> Option<u32> {
         self.inner.show_gpu()
     }
-    fn call(&mut self, m: Message) -> Message {
+    fn raw(&mut self, m: Message) -> Message {
         if m.op==proto::OP_VK_MESH_DATA {
             let offset=u32::from_le_bytes(self.inner.window[..4].try_into().unwrap());
             let data=&self.inner.window[8..8+m.arg as usize];
@@ -56,7 +56,7 @@ impl Link for UploadLink {
 
         if m.op==proto::OP_3D_CREATE_TARGET{if let Some(handle)=self.capture.borrow_mut().reuse_handle.take(){self.inner.state.borrow_mut().next_handle=handle;}}
         if m.op==proto::OP_3D_DESTROY_CLIENT{let mut c=self.capture.borrow_mut();c.destroy_calls.push(m.key);if let Some(error)=c.destroy_reply{return Message::error(error)}}
-        if m.op==proto::OP_3D_PRESENT_TARGET{let reply=self.inner.call(m);if let Some(owner)=self.capture.borrow_mut().pause_during_present.take(){gpu::suspend_owner(owner);}return reply;}
+        if m.op==proto::OP_3D_PRESENT_TARGET{let reply=self.inner.raw(m);if let Some(owner)=self.capture.borrow_mut().pause_during_present.take(){gpu::suspend_owner(owner);}return reply;}
         if m.op == proto::OP_VK_PAIR_KEY {
             assert_eq!(m.arg, 65);
             self.capture.borrow_mut().approvals.push(self.inner.window[..65].to_vec());
@@ -96,7 +96,7 @@ impl Link for UploadLink {
             self.capture.borrow_mut().draws.push(m.arg);
             return Message::new(OK, 1, 0xff00_0000);
         }
-        self.inner.call(m)
+        self.inner.raw(m)
     }
 }
 fn setup() -> (World, usize, i32, u32, Rc<RefCell<Capture>>) {

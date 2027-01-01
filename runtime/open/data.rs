@@ -100,21 +100,38 @@ mod edge {
     static mut TICKET: Option<u32> = None;
     static mut LANDED: Option<Reply> = None;
 
-    /// A message to Runtime. The Open Runtime's goes out through services.rs;
-    /// the file bridge calls its own endpoint (services/files/process.rs `sys`).
+    /// The three requests this lane sends to Runtime, and the call. The Open
+    /// Runtime's go out through services.rs, by name. The file bridge is its
+    /// own process and calls its own endpoint (services/files/process.rs
+    /// `sys`): there a request is the two words it fixes.
     #[cfg(not(files_bridge))]
-    #[inline(always)]
-    fn runtime(m: Message) -> Message {
-        super::super::services::call(super::super::services::Service::Runtime, m)
+    mod lane {
+        use super::super::super::services::{self, rt};
+        pub type Req = services::Req;
+        pub const POLL: Req = rt::POLL;
+        pub const READ: Req = rt::GET_APPSTORE;
+        pub const STORE: Req = rt::EXECUTE_APPSTORE;
+        #[inline(always)]
+        pub fn runtime(r: Req, value: u32, arg: u32) -> crate::protocol::Message {
+            services::call(r.of(value).with_arg(arg))
+        }
     }
     #[cfg(files_bridge)]
-    #[inline(always)]
-    fn runtime(m: Message) -> Message {
-        m.call(super::super::sys::SLOT_RUNTIME)
+    mod lane {
+        use crate::protocol::*;
+        pub type Req = (u32, u32);
+        pub const POLL: Req = (crate::protocol::POLL, 0);
+        pub const READ: Req = (GET, APPSTORE);
+        pub const STORE: Req = (EXECUTE, APPSTORE);
+        #[inline(always)]
+        pub fn runtime(r: Req, value: u32, arg: u32) -> Message {
+            Message::new(r.0, r.1, value).with_arg(arg).call(super::super::super::sys::SLOT_RUNTIME)
+        }
     }
+    use lane::runtime;
 
     fn poll(ticket: u32) -> Message {
-        runtime(Message::new(POLL, 0, ticket))
+        runtime(lane::POLL, ticket, 0)
     }
     /// What `look` finds once Storage has answered; until then this thread waits, so that Storage runs.
     fn answered(look: impl Fn() -> Message) -> Message {
@@ -181,7 +198,7 @@ mod edge {
             *job_landed() = Some((Reply { status: -22, epoch: 0, value: 0, more: false }, alloc::vec::Vec::new()));
             return true;
         };
-        let p = runtime(Message::new(EXECUTE, APPSTORE, VFS).with_arg(n as u32));
+        let p = runtime(lane::STORE, VFS, n as u32);
         if p.op == OK {
             *job() = Some(p.value);
         } else {
@@ -196,7 +213,7 @@ mod edge {
             return Some(got);
         }
         let Some(ticket) = *job() else { return Some((Reply { status: super::super::syscall::EIO, epoch: 0, value: 0, more: false }, alloc::vec::Vec::new())) };
-        let p = runtime(Message::new(POLL, 0, ticket));
+        let p = runtime(lane::POLL, ticket, 0);
         if p.op == BUSY {
             return None;
         }
@@ -227,7 +244,7 @@ mod edge {
     pub fn call_encoded(n: usize, len: &mut usize) -> Reply {
         settle();
         *len = 0;
-        let mut p = runtime(Message::new(EXECUTE, APPSTORE, VFS).with_arg(n as u32));
+        let mut p = runtime(lane::STORE, VFS, n as u32);
         if p.op == OK {
             let ticket = p.value;
             p = answered(|| poll(ticket));
@@ -260,7 +277,7 @@ mod edge {
             }
             self.0 = 0;
             let n = unsafe { encode_raw(WINDOW, r, path, data) };
-            let p = runtime(Message::new(EXECUTE, APPSTORE, VFS).with_arg(n as u32));
+            let p = runtime(lane::STORE, VFS, n as u32);
             if p.op == OK {
                 unsafe { TICKET = Some(p.value) };
             } else {
@@ -274,7 +291,7 @@ mod edge {
                 return Some(r);
             }
             let ticket = unsafe { TICKET }?;
-            let p = runtime(Message::new(POLL, 0, ticket));
+            let p = runtime(lane::POLL, ticket, 0);
             if p.op == BUSY {
                 return None;
             }
@@ -293,8 +310,8 @@ mod edge {
     /// extent, the inactive boot slot), waiting for its answer.
     pub fn app_call(op: u32, first: u32, count: u32) -> Message {
         settle();
-        let m = Message::new(op, APPSTORE, first).with_arg(count);
-        let r = runtime(m);
+        // GET reads the extent; anything else is the one other request, EXECUTE.
+        let r = runtime(if op == GET { lane::READ } else { lane::STORE }, first, count);
         if r.op != OK {
             return r;
         }
@@ -341,7 +358,7 @@ mod edge {
             return false;
         }
         settle();
-        let r = runtime(Message::new(GET, APPSTORE, first).with_arg(count));
+        let r = runtime(lane::READ, first, count);
         if r.op == OK {
             *read() = Some((r.value, count));
         } else {

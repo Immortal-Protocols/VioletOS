@@ -6,13 +6,13 @@ pub const PATH: &str = "/tmp/.agent-display";
 const GRANT_FILE: &str = "/data/.screen-share";
 const RELEASE_NS: u64 = 4_000_000_000;
 
-fn request(action: u32, id: u32, requester: u32) -> Message {
-    let mut m = Message::new(EXECUTE, SCREEN_SNAPSHOT, action).with_arg(id);
+fn request(action: u32, id: u32, requester: u32) -> super::services::Call {
+    let mut m = super::services::display::EXECUTE_SCREEN_SNAPSHOT.of(action).with_arg(id);
     m.data[..4].copy_from_slice(&requester.to_le_bytes());
     m
 }
 
-pub fn process_ended(requester: u32) -> Message {
+pub fn process_ended(requester: u32) -> super::services::Call {
     request(SNAPSHOT_CANCEL, 0, requester)
 }
 

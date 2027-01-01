@@ -290,11 +290,11 @@ pub const OK_GREEN: u32 = 0xff6ee7a8;
 /// What the finger holding the agent's screen did, to Display (protocol.rs SCREEN_LIP): the p
 /// it draws the screen's outline at (None: refused, it draws no liquid here).
 fn lip_call(value: u32, x: f32, under: bool, now: bool) -> Option<f32> {
-    let mut m = Message::new(EXECUTE, SCREEN_LIP, value);
+    let mut m = super::services::display::EXECUTE_SCREEN_LIP.of(value);
     m.arg = x.to_bits();
     m.data[0] = under as u8;
     m.data[1] = now as u8;
-    let r = super::services::call(super::services::Service::Display, m);
+    let r = super::services::call(m);
     super::trusted_ui::note_word(r.value);
     (r.op == OK).then(|| f32::from_bits(r.arg))
 }
@@ -617,7 +617,7 @@ pub mod mic {
         // Not under system UI (a prompt, the passcode pad, the lock screen):
         // it resumes when that goes (trusted_ui.rs ui_switch).
         if !super::super::trusted_ui::covers() {
-            request_with(EXECUTE, MICROPHONE, MIC_LISTEN, mic_policy::mic_listen_arg(keep_asleep));
+            request_with(super::services::rt::EXECUTE_MICROPHONE, MIC_LISTEN, mic_policy::mic_listen_arg(keep_asleep));
         }
         written()
     }
@@ -635,7 +635,7 @@ pub mod mic {
     pub fn resume(keep_asleep: bool) {
         let mode = super::super::trusted_ui::word() & SCREEN_MODE;
         if mic_policy::may_resume_mic(READERS.load(Ordering::Relaxed), mode, keep_asleep) {
-            request_with(EXECUTE, MICROPHONE, MIC_LISTEN, mic_policy::mic_listen_arg(keep_asleep));
+            request_with(super::services::rt::EXECUTE_MICROPHONE, MIC_LISTEN, mic_policy::mic_listen_arg(keep_asleep));
         }
     }
     /// Re-sync Runtime's `MIC_KEEP_ASLEEP` flag after a reader closes/exits/revokes
@@ -645,15 +645,15 @@ pub mod mic {
             return;
         }
         if !keep_asleep && stop_if_unprivileged {
-            request(EXECUTE, MICROPHONE, MIC_OFF);
+            request(super::services::rt::EXECUTE_MICROPHONE, MIC_OFF);
         } else if !super::super::trusted_ui::covers() {
-            request_with(EXECUTE, MICROPHONE, MIC_LISTEN, mic_policy::mic_listen_arg(keep_asleep));
+            request_with(super::services::rt::EXECUTE_MICROPHONE, MIC_LISTEN, mic_policy::mic_listen_arg(keep_asleep));
         }
     }
     pub fn close() {
         if READERS.fetch_sub(1, Ordering::Relaxed) == 1 {
             unsafe { HEADER.add(16).write_volatile(0) };
-            request(EXECUTE, MICROPHONE, MIC_OFF);
+            request(super::services::rt::EXECUTE_MICROPHONE, MIC_OFF);
         }
     }
     /// Samples after `seen`, up to `max`; an overrun skips to the oldest retained frame.
@@ -945,7 +945,7 @@ impl Runtime {
             if self.home.is_some() {
                 self.show_home();
             } else {
-                request(EXECUTE, OPEN, LAUNCHER);
+                request(super::services::rt::EXECUTE_OPEN, LAUNCHER);
             }
             return;
         }
@@ -1646,7 +1646,7 @@ impl Runtime {
             // An app that leaves the front stops recording, as with any app,
             // unless the agent is listening from the background (Home shows it).
             if self.background_listener().is_none() {
-                request(EXECUTE, MICROPHONE, MIC_OFF);
+                request(super::services::rt::EXECUTE_MICROPHONE, MIC_OFF);
             } else if Some(i) == self.background_listener() {
                 crate::log!("the agent keeps listening in the background");
             }
@@ -2644,7 +2644,7 @@ impl Runtime {
                     self.set_foreground(None);
                     self.shell.dirty = true;
                 }
-                request(EXECUTE, OPEN, LAUNCHER);
+                request(super::services::rt::EXECUTE_OPEN, LAUNCHER);
                 String::from("ok\n")
             }
             Some("multitouch") => {
@@ -3337,7 +3337,7 @@ impl Runtime {
     /// or trusted question may have arrived since Runtime's last ordinary sync.
     fn app_api_live_front(&mut self) -> Option<u32> {
         let front = self.app_api_front().filter(|&pid| {
-            super::trusted_ui::call(Message::new(GET, SCREEN_APP_QUERY, 0).with_arg(pid)).op == OK
+            super::trusted_ui::call(super::services::display::GET_SCREEN_APP_QUERY.of(0).with_arg(pid)).op == OK
         });
         self.app_api.retain_preview_session(self.shm.live_session());
         self.app_api.observe(front, sys::now_ns());
@@ -4079,9 +4079,9 @@ impl Runtime {
 
     #[inline(never)]
     fn sys_status(&mut self, i: usize) -> String {
-        let power = request(GET, POWER, 0);
+        let power = request(super::services::rt::GET_POWER, 0);
         let (percent, millivolts) = super::powerctl::battery(&power);
-        let volume = request(GET, VOLUME, 0);
+        let volume = request(super::services::rt::GET_VOLUME, 0);
         let mut s = String::new();
         push_kv_i(&mut s, "battery=", percent.map(i64::from).unwrap_or(-1));
         push_kv_i(&mut s, " volume=", if volume.op == OK { i64::from(volume.value as i32) } else { -1 });
@@ -4128,11 +4128,11 @@ impl Runtime {
     fn sys_volume(&self, cmd: &super::sysui::Command, mut words: core::str::SplitWhitespace<'_>, _: &super::sysui::Permit) -> String {
         let r = if cmd.arg.is_some_and(|w| w == "up" || w == "down") {
             let step = if words.next() == Some("up") { VOLUME_UP } else { VOLUME_DOWN };
-            request(EXECUTE, VOLUME, step)
+            request(super::services::rt::EXECUTE_VOLUME, step)
         } else {
             // Numeric volume is a level only, never a route command.
             let level = words.next().and_then(|w| w.parse::<u32>().ok()).filter(|&v| v <= VOLUME_MAX).unwrap_or(u32::MAX);
-            request(EXECUTE, VOLUME, level)
+            request(super::services::rt::EXECUTE_VOLUME, level)
         };
         if r.op == OK {
             let mut s = String::new();
@@ -4147,7 +4147,7 @@ impl Runtime {
     pub(super) fn restore_audio_route(&self) {
         if self.audio {
             if let Some(route) = self.fs.with(super::sysui::AUDIO_ROUTE_FILE, AudioRoute::decode).flatten() {
-                super::request_with(EXECUTE, VOLUME, VOLUME_ROUTE, route.wire());
+                super::request_with(super::services::rt::EXECUTE_VOLUME, VOLUME_ROUTE, route.wire());
             }
         }
     }
@@ -4158,10 +4158,10 @@ impl Runtime {
         let Some(route) = AudioRoute::decode(&[id(), id()]).filter(|_| words.next().is_none()) else {
             return String::from("error usage: audio-route INPUT OUTPUT\n");
         };
-        let current = request(GET, VOLUME, 0);
+        let current = request(super::services::rt::GET_VOLUME, 0);
         if current.op != OK { return String::from("error no audio\n"); }
         if !super::data::kept() { return String::from("error storage\n"); }
-        let apply = |r: AudioRoute| super::request_with(EXECUTE, VOLUME, VOLUME_ROUTE, r.wire());
+        let apply = |r: AudioRoute| super::request_with(super::services::rt::EXECUTE_VOLUME, VOLUME_ROUTE, r.wire());
         if apply(route).op != OK { return String::from("error route\n"); }
         if !self.fs.replace(super::sysui::AUDIO_ROUTE_FILE, &route.bytes(), 0) {
             apply(AudioRoute::decode(&current.tail[3..5]).unwrap_or_default());
@@ -4174,9 +4174,9 @@ impl Runtime {
     fn sys_audio(&self, verb: &str, mut words: core::str::SplitWhitespace<'_>, _: &super::sysui::Permit) -> String {
         match verb {
             "audio" => {
-                let volume = request(GET, VOLUME, 0);
-                let playback = request(GET, PLAYBACK, 0);
-                let mic = request(GET, MICROPHONE, 0);
+                let volume = request(super::services::rt::GET_VOLUME, 0);
+                let playback = request(super::services::rt::GET_PLAYBACK, 0);
+                let mic = request(super::services::rt::GET_MICROPHONE, 0);
                 if volume.op != OK {
                     return String::from("error no audio\n");
                 }
@@ -4231,7 +4231,7 @@ impl Runtime {
                 let hz = words.next().and_then(|w| w.parse::<u32>().ok()).unwrap_or(440).min(0xffff);
                 let ms = words.next().and_then(|w| w.parse::<u32>().ok()).unwrap_or(1500).min(0xffff);
                 let arg = if sound == SOUND_TONE { hz | ms << 16 } else { 0 };
-                ok_or_op(super::request_with(EXECUTE, PLAYBACK, sound, arg).op)
+                ok_or_op(super::request_with(super::services::rt::EXECUTE_PLAYBACK, sound, arg).op)
             }
             _ => {
                 let mode = match words.next() {
@@ -4240,7 +4240,7 @@ impl Runtime {
                     Some("off") => MIC_OFF,
                     _ => return String::from("error usage: mic record|listen|off\n"),
                 };
-                ok_or_op(request(EXECUTE, MICROPHONE, mode).op)
+                ok_or_op(request(super::services::rt::EXECUTE_MICROPHONE, mode).op)
             }
         }
     }

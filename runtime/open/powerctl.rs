@@ -148,7 +148,7 @@ fn long(m: &Message, i: usize) -> u64 {
 pub fn app_gone(pid: u32) {
     if let Some(h) = holders().iter_mut().find(|h| h.0 == pid && pid != 0) {
         h.0 = 0;
-        request_with(EXECUTE, POWER, POWER_LOCK | 2 << 4, pid);
+        request_with(super::services::rt::EXECUTE_POWER, POWER_LOCK | 2 << 4, pid);
         crate::log!("wakelock: pid {} ended holding its lock", pid);
     }
 }
@@ -165,7 +165,7 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
         (Some("wakelock"), Some(v @ ("0" | "1")), None) if pid != 0 => {
             let on = v == "1";
             let held = holders().iter().position(|h| h.0 == pid);
-            let r = request_with(EXECUTE, POWER, POWER_LOCK | (on as u32) << 4, pid);
+            let r = request_with(super::services::rt::EXECUTE_POWER, POWER_LOCK | (on as u32) << 4, pid);
             // After any answer the row says what Power holds: a lock until
             // the expiry its OK to a take gave (arg, ms; 0 from a Power that
             // gives none: it lapses at once here), else none.
@@ -194,7 +194,7 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
             // The held locks, then each owner's totals.
             for totals in 0..2 {
                 for i in 0..16 {
-                    let r = request_with(GET, POWER, POWER_LOCKS | i, totals);
+                    let r = request_with(super::services::rt::GET_POWER, POWER_LOCKS | i, totals);
                     if r.op != OK {
                         break;
                     }
@@ -216,7 +216,7 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
             out
         }
         (Some("power"), Some("accel"), None) => {
-            let r = request_with(GET, POWER, POWER_ACCEL, 0);
+            let r = request_with(super::services::rt::GET_POWER, POWER_ACCEL, 0);
             if r.op != OK {
                 return String::from("accel offline\n");
             }
@@ -240,7 +240,7 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
             )
         }
         (Some("power"), None, None) => {
-            let r = request_with(GET, POWER, POWER_INFO, 0);
+            let r = request_with(super::services::rt::GET_POWER, POWER_INFO, 0);
             if r.op != OK {
                 return String::from("error\n");
             }
@@ -267,14 +267,14 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
                 n => n.parse::<u32>().ok().filter(|&n| n < 16).map(|n| 0x10 | n),
             };
             let Some(code) = code else { return String::from("error\n") };
-            let r = request_with(EXECUTE, POWER, POWER_DVFS | code, 0);
+            let r = request_with(super::services::rt::EXECUTE_POWER, POWER_DVFS | code, 0);
             if r.op == OK { alloc::format!("ok opp={}\n", r.value) } else { String::from("error\n") }
         }
         (Some("power"), Some("hw"), Some(n)) => {
             use core::fmt::Write;
             // One page, which may act (the board's bring-up experiments).
             let Ok(page) = n.parse::<u32>() else { return String::from("error\n") };
-            let r = request_with(GET, POWER, POWER_HW | (page & 0xff), 0);
+            let r = request_with(super::services::rt::GET_POWER, POWER_HW | (page & 0xff), 0);
             if r.op != OK {
                 return String::from("error\n");
             }
@@ -294,7 +294,7 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
             // The board's power hardware, raw (POWER_HW), a line a page.
             let mut out = String::new();
             for page in 0..7 {
-                let r = request_with(GET, POWER, POWER_HW | page, 0);
+                let r = request_with(super::services::rt::GET_POWER, POWER_HW | page, 0);
                 if r.op != OK {
                     break;
                 }
@@ -325,7 +325,7 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
             use core::fmt::Write;
             let mut w = alloc::vec![0u32; 43 * 12];
             for page in 0..43u32 {
-                let r = request_with(GET, POWER, POWER_SUSPEND | (140 + page), 0);
+                let r = request_with(super::services::rt::GET_POWER, POWER_SUSPEND | (140 + page), 0);
                 if r.op != OK {
                     return String::from("watch: none\n");
                 }
@@ -376,7 +376,7 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
             };
             let mut out = String::new();
             for page in list {
-                let r = request_with(GET, POWER, POWER_SUSPEND | page, 0);
+                let r = request_with(super::services::rt::GET_POWER, POWER_SUSPEND | page, 0);
                 if r.op != OK {
                     if page < 16 && n.is_some() {
                         return String::from("error\n");
@@ -404,7 +404,7 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
                 Some("force") => 2,
                 _ => return String::from("error\n"),
             };
-            let r = request_with(EXECUTE, POWER, POWER_SUSPEND_AUTO | mode, 0);
+            let r = request_with(super::services::rt::EXECUTE_POWER, POWER_SUSPEND_AUTO | mode, 0);
             if r.op == OK { alloc::format!("ok auto={}\n", r.value) } else { String::from("error\n") }
         }
         (Some("power"), Some("suspend"), Some(s)) => {
@@ -429,13 +429,13 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
                 };
                 (seconds | how, count)
             };
-            let r = request_with(EXECUTE, POWER, POWER_SUSPEND | count, seconds);
+            let r = request_with(super::services::rt::EXECUTE_POWER, POWER_SUSPEND | count, seconds);
             if r.op == OK { alloc::format!("ok runs={}\n", r.value) } else { String::from("error\n") }
         }
         // Start the SPM's firmware as the factory kernel does at boot
         // (system/supervisor/suspend.h suspend_spm_start).
         (Some("power"), Some("spm-start"), None) => {
-            let r = request_with(EXECUTE, POWER, POWER_SUSPEND_FIRMWARE | 0x80, 0);
+            let r = request_with(super::services::rt::EXECUTE_POWER, POWER_SUSPEND_FIRMWARE | 0x80, 0);
             if r.op == OK { alloc::format!("ok {:08x}\n", r.value) } else { String::from("error\n") }
         }
         // Bring-up: the other cores parked and straight back (suspend.h).
@@ -449,19 +449,19 @@ pub fn command(pid: u32, name: &str, line: &str) -> String {
                 Some("sram") => 0x84,
                 Some(_) => return String::from("error\n"),
             };
-            let r = request_with(EXECUTE, POWER, POWER_SUSPEND_FIRMWARE | op, 0);
+            let r = request_with(super::services::rt::EXECUTE_POWER, POWER_SUSPEND_FIRMWARE | op, 0);
             if r.op == OK { alloc::format!("ok {:08x}\n", r.value) } else { String::from("error\n") }
         }
         // Bring-up: the MCDI masks (suspend.h suspend_mcdi): 0 Linux's start,
         // 1 only the boot core available, 2 every core available.
         (Some("power"), Some("spm-mcdi"), Some(n)) => {
             let Some(n) = n.parse::<u32>().ok().filter(|&n| n < 3) else { return String::from("error\n") };
-            let r = request_with(EXECUTE, POWER, POWER_SUSPEND_FIRMWARE | (0x90 + n), 0);
+            let r = request_with(super::services::rt::EXECUTE_POWER, POWER_SUSPEND_FIRMWARE | (0x90 + n), 0);
             if r.op == OK { alloc::format!("ok {:08x}\n", r.value) } else { String::from("error\n") }
         }
         (Some("power"), Some("spm-firmware"), Some(n)) => {
             let Some(n) = n.parse::<u32>().ok().filter(|&n| n < 5) else { return String::from("error\n") };
-            let r = request_with(EXECUTE, POWER, POWER_SUSPEND_FIRMWARE | n, 0);
+            let r = request_with(super::services::rt::EXECUTE_POWER, POWER_SUSPEND_FIRMWARE | n, 0);
             if r.op == OK { alloc::format!("ok {:08x}\n", r.value) } else { String::from("error\n") }
         }
         _ => String::from("error\n"),

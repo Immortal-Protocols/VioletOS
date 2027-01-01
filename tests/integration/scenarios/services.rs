@@ -31,15 +31,20 @@ fn no_file_calls_a_service_but_through_services_rs() {
             // The one call there is.
             "services.rs" => {
                 assert_eq!(found.len(), 1, "services.rs: {found:?}");
-                assert_eq!(lines[found[0]].trim(), "m.call(s.slot())");
+                assert_eq!(lines[found[0]].trim(), "c.m().call(c.req.op.service.slot())");
+                // And it takes only a `Call`, which only a named request makes.
+                assert_eq!(lines[found[0] - 1].trim(), "pub fn call(c: Call) -> Message {");
+                assert!(text.contains("const fn keyed(service: Service") && text.contains("const fn plain(service: Service"));
+                assert!(!text.contains("pub const fn keyed(") && !text.contains("pub const fn plain(") && !text.contains("pub fn keyed(") && !text.contains("pub fn plain("));
             }
             // data.rs is also the file bridge's source (services/files), a
             // process with its own Runtime endpoint: that build's one call.
             "data.rs" => {
                 assert_eq!(found.len(), 1, "data.rs: {found:?}");
                 let at = found[0];
-                assert_eq!(lines[at].trim(), "m.call(super::super::sys::SLOT_RUNTIME)");
-                assert!(lines[at - 3..at].iter().any(|l| l.trim() == "#[cfg(files_bridge)]"), "data.rs: the bridge's call is in the Open Runtime's build");
+                assert_eq!(lines[at].trim(), "Message::new(r.0, r.1, value).with_arg(arg).call(super::super::super::sys::SLOT_RUNTIME)");
+                let module = lines[..at].iter().rposition(|l| l.trim() == "mod lane {").unwrap();
+                assert_eq!(lines[module - 1].trim(), "#[cfg(files_bridge)]", "data.rs: the bridge's call is in the Open Runtime's build");
             }
             _ => assert!(found.is_empty(), "{name}:{} calls a service itself: {}", found[0] + 1, lines[found[0]].trim()),
         }
@@ -54,7 +59,7 @@ fn the_scan_sees_the_calls_it_is_for() {
     assert!(calls_out("m.call(s.slot())"));
     assert!(calls_out("unsafe { ipc_call(slot, &mut m) }"));
     assert!(!calls_out("let r = with(|l| l.call(m));"));
-    assert!(!calls_out("services::call(Service::Display, m)"));
+    assert!(!calls_out("services::call(m)"));
 }
 
 /// The Sentinel's first look at a request (system/sentinel/process.rs

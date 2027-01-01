@@ -211,16 +211,16 @@ use policy::Cap;
 use shield::{ShieldPolicy, Subject};
 
 /// A request to Runtime, waiting for its ticket (runtime/open/mod.rs).
-pub fn request(op: u32, key: u32, value: u32) -> Message {
-    request_with(op, key, value, 0)
+pub fn request(r: services::Req, value: u32) -> Message {
+    request_with(r, value, 0)
 }
-pub fn request_with(op: u32, key: u32, value: u32, arg: u32) -> Message {
-    let r = services::call(services::Service::Runtime, Message::new(op, key, value).with_arg(arg));
+pub fn request_with(r: services::Req, value: u32, arg: u32) -> Message {
+    let r = services::call(r.of(value).with_arg(arg));
     if r.op != OK {
         return Message::error(r.op);
     }
     loop {
-        let p = services::call(services::Service::Runtime, Message::new(POLL, 0, r.value));
+        let p = services::call(services::rt::POLL.of(r.value));
         if p.op != BUSY {
             return p;
         }

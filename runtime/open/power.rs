@@ -205,7 +205,7 @@ impl Runtime {
         super::device::fill(0, 0, super::device::WIDTH, super::device::HEIGHT, 0xff00_0000);
         self.power.asleep = true;
         log!("screen off{}", if trusted_ui::locked() { ", locked" } else { "" });
-        request(EXECUTE, POWER, 1);
+        request(super::services::rt::EXECUTE_POWER, 1);
     }
 
     /// The next poll of Runtime finds this process in front again and shows
@@ -227,7 +227,7 @@ impl Runtime {
             trusted_ui::fp_armed(),
         );
         log!("screen on");
-        request(EXECUTE, POWER, 0);
+        request(super::services::rt::EXECUTE_POWER, 0);
     }
 
     fn voice_route(&self) -> Option<&str> {
@@ -333,7 +333,7 @@ impl Runtime {
                 }
                 self.focused = false;
                 super::device::fill(0, 0, super::device::WIDTH, super::device::HEIGHT, 0xff00_0000);
-                let r = request(EXECUTE, POWER, code);
+                let r = request(super::services::rt::EXECUTE_POWER, code);
                 if r.op == OK {
                     String::from("ok\n")
                 } else {
