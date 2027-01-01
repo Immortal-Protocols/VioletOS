@@ -16,6 +16,10 @@ extern unsigned long fogona_station_rates(uint8_t *);
 enum JoinStage {
     JOIN_IDLE, JOIN_VDEV, JOIN_WAIT_VDEV, JOIN_PEER, JOIN_AUTH, JOIN_WAIT_AUTH,
     JOIN_ASSOC, JOIN_WAIT_ASSOC, JOIN_CONFIG_PEER, JOIN_UP, JOIN_ASSOCIATED, JOIN_FAILED,
+    /* Before JOIN_VDEV, for a network whose address is not the interface's
+       (station_address.h): delete it, wait for the firmware, make it again.
+       After the others, so the numbers Radio reports for them stay. */
+    JOIN_READDRESS, JOIN_WAIT_DELETE, JOIN_CREATE, JOIN_WAIT_CREATE,
 };
 
 static enum JoinStage station_stage;
@@ -235,6 +239,32 @@ static void station_poll(void (*log_value)(const char *, unsigned long))
         unsigned selected=fogona_station_select(station_ssid,station_ssid_len,station_bssid,&station_freq);
         log_value("wlan join: saved network match (0 absent, 1 WPA2, 2 other) ",selected);
         station_stage=selected==1?JOIN_VDEV:JOIN_FAILED;
+    }
+#endif
+#ifdef FOGONA_RADIO
+    if (station_stage==JOIN_READDRESS || station_stage==JOIN_CREATE) {
+        /* Not while a scan runs on the interface. */
+        if (station_stage==JOIN_READDRESS && wmi_scan_stage==4 && !station_scan_done && !wlan_scan_failed) return;
+        unsigned words[FG_VDEV_CREATE_WORDS];
+        unsigned n=station_stage==JOIN_READDRESS ? fg_vdev_delete(words) : fg_vdev_create(words, wmi_wanted);
+        uint8_t command[4*FG_VDEV_CREATE_WORDS];
+        for (unsigned i=0;i<n;++i) wlfw_put(command+4*i,words[i],4);
+        if (!wlan_htc_send(wmi_endpoint,command,4*n)) return;
+        if (station_stage==JOIN_CREATE) {
+            for (unsigned i=0;i<6;++i) wmi_mac[i]=wmi_wanted[i];
+            /* The new interface has none of the old one's settings. */
+            save_delay_sent=power_save=0;
+        }
+        log_value("wlan join: interface readdressed, step ",station_stage);
+        station_due=now+(station_stage==JOIN_READDRESS ? hz : hz/10);
+        station_stage=station_stage==JOIN_READDRESS ? JOIN_WAIT_DELETE : JOIN_WAIT_CREATE;
+        return;
+    }
+    if (station_stage==JOIN_WAIT_DELETE || station_stage==JOIN_WAIT_CREATE) {
+        if (now<station_due) return;
+        /* A firmware that does not answer a delete has still done it. */
+        station_stage=station_stage==JOIN_WAIT_DELETE ? JOIN_CREATE : JOIN_VDEV;
+        return;
     }
 #endif
     if (station_stage==JOIN_WAIT_VDEV || station_stage==JOIN_WAIT_AUTH || station_stage==JOIN_WAIT_ASSOC) {

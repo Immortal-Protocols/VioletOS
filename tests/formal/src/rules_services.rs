@@ -52,7 +52,7 @@ pub mod open {
     pub mod services;
 }
 
-pub use open::services::{allows, may, Op, Row, Service, Tier, TABLE, TIER};
+pub use open::services::{admits, admits_question, allows, may, Op, Row, Service, Tier, TABLE, TIER};
 
 /// The eight services, in the order of the enum.
 pub const SERVICES: [Service; 8] =
@@ -125,15 +125,49 @@ mod proofs {
     }
 
     // Bound: none on the inputs.
-    // Covers: today's table gives the two lower tiers nothing, whatever the
-    // operation. So what App or Jit may send is a subset of what Sys may.
+    // Covers: the contract's order of trust, whatever the operation: what
+    // OPEN_JIT may send OPEN_APP may, and what OPEN_APP may the system may.
     #[kani::proof]
     #[kani::unwind(260)]
-    fn kani_services_lower_tiers_are_allowed_nothing() {
+    fn kani_services_lower_tiers_are_allowed_a_subset() {
         let op = any_op();
-        assert!(!allows(Tier::App, op));
-        assert!(!allows(Tier::Jit, op));
+        assert!(!allows(Tier::Jit, op) || allows(Tier::App, op));
+        assert!(!allows(Tier::App, op) || allows(Tier::Sys, op));
         assert!(allows(Tier::Sys, op));
+    }
+
+    // Bound: none on the inputs. Covers: Runtime's endpoint and the
+    // system's powers elsewhere (the pool at boot, the lock, the consent
+    // store, the VPN, the volume's sectors) are the system runtime's alone.
+    #[kani::proof]
+    #[kani::unwind(260)]
+    fn kani_services_only_the_system_reaches_runtime() {
+        let (t, op) = (any_tier(), any_op());
+        if matches!(op.service, Service::Runtime) && allows(t, op) {
+            assert!(matches!(t, Tier::Sys));
+        }
+    }
+
+    // Bound: any service, badge, op and key. Covers: a service admits a
+    // request only from a runtime's badge, and then exactly what that
+    // runtime's tier may send; each badge is one tier.
+    #[kani::proof]
+    #[kani::unwind(260)]
+    fn kani_services_admits_by_badge_and_tier() {
+        let s = any_service();
+        let badge: u32 = kani::any();
+        let m = Message::new(kani::any(), kani::any(), kani::any());
+        match Tier::of_badge(s, badge) {
+            None => assert!(!admits(s, badge, &m)),
+            Some(t) => {
+                assert_eq!(admits(s, badge, &m), allows(t, Op::of(s, &m)));
+                match s {
+                    Service::Runtime => assert!(badge == 9 && matches!(t, Tier::Sys)),
+                    Service::Display => assert!(badge == 24 || badge == 32 || badge == 33),
+                    _ => assert!(badge == 9 || badge == 10 || badge == 11),
+                }
+            }
+        }
     }
 
     // Bound: none on the inputs. This is the host build of may(), which

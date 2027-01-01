@@ -33,13 +33,25 @@ pub(crate) struct Phone {
     window: Vec<u8>,
     status: Vec<u32>,
 }
+/// What one request was: the message, the window as sent, the answer.
+type Step = (Message, Vec<u8>, Message);
+thread_local! {
+    /// The runtime the link speaks for (server.rs `Client`), and where it
+    /// records what it sends, if anywhere.
+    static AS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RECORD: RefCell<Option<Vec<Step>>> = const { RefCell::new(None) };
+}
 struct Wire(Rc<RefCell<Phone>>);
 impl Link for Wire {
     fn call(&mut self, m: Message) -> Message {
         let mut p = self.0.borrow_mut();
         let Phone { server, window, status } = &mut *p;
-        let r = server.handle(&m, window);
+        let sent = RECORD.with(|r| r.borrow().is_some()).then(|| window.clone());
+        let r = server.handle(AS.with(|c| c.get()), &m, window);
         server.status(status);
+        if let Some(sent) = sent {
+            RECORD.with(|rec| rec.borrow_mut().as_mut().unwrap().push((m, sent, r)));
+        }
         r
     }
     fn window(&mut self) -> &mut [u8] {
@@ -112,7 +124,7 @@ fn the_runtime_sees_no_app_page_only_the_surfaces_it_shares() {
     assert!(HW.with(|h| h.borrow().runtime_view.is_empty()), "the runtime sees an app page");
     // A screen surface is the one window: exactly its pages, and only while the app holds it.
     let pages = memory::surface(0, 8).expect("a surface");
-    assert_eq!(HW.with(|h| h.borrow().runtime_view.iter().copied().collect::<Vec<_>>()), {
+    assert_eq!(HW.with(|h| h.borrow().runtime_view.iter().map(|&(c, i)| { assert_eq!(c, 0); i }).collect::<Vec<_>>()), {
         let mut v = pages.clone();
         v.sort();
         v
@@ -2031,4 +2043,141 @@ fn cached_file_reads_stop_at_logical_eof() {
     assert_eq!(object.read_cached(len + 1, 1), Some(vec![]));
     assert_eq!(object.read_cached(u64::MAX, 1), Some(vec![]));
     assert_eq!(object.read_cached(0, 0), Some(vec![]));
+}
+
+// ---- Several Open Runtimes (docs/open-runtime-split.md) ----
+//
+// The process manager serves each runtime as a client, told apart by its
+// badge (process.rs `client`). These are the changes #608 measured as
+// needed before a second runtime starts: loads per slot, slots that belong
+// to one runtime, and surfaces kept per runtime.
+
+/// A raw request from runtime `c`.
+fn ask_as(phone: &Rc<RefCell<Phone>>, c: usize, op: u32, slot: usize, value: u32, w: &[u64]) -> Message {
+    let mut p = phone.borrow_mut();
+    let Phone { server, window, status } = &mut *p;
+    let r = server.handle(c, &proto::request(op, slot, value, 0, w), window);
+    server.status(status);
+    r
+}
+
+/// Every request memory.rs sends to make slot `j` and load `tag` into it.
+fn recorded_load(j: usize, tag: &str) -> Vec<Step> {
+    let phone = manager(PAGES);
+    RECORD.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let _ = started(j, tag);
+    let steps = RECORD.with(|r| r.borrow_mut().take()).unwrap();
+    drop(phone);
+    steps
+}
+
+#[test]
+fn two_runtimes_load_programs_at_the_same_time() {
+    // Each runtime's load, as memory.rs sends it, one step of each in turn.
+    let (a, b) = (recorded_load(0, "a"), recorded_load(1, "b"));
+    assert!(a.iter().filter(|s| s.0.op == proto::LOAD).count() > 3 && b.len() > 3);
+    let phone = manager(PAGES);
+    let (mut ia, mut ib) = (a.iter(), b.iter());
+    loop {
+        let (x, y) = (ia.next(), ib.next());
+        if x.is_none() && y.is_none() {
+            break;
+        }
+        for (c, step) in [(0, x), (1, y)] {
+            let Some((m, sent, was)) = step else { continue };
+            let mut p = phone.borrow_mut();
+            let Phone { server, window, .. } = &mut *p;
+            window.copy_from_slice(sent);
+            let r = server.handle(c, m, window);
+            // The same answer as alone: neither load took the other's place.
+            assert_eq!((r.op, r.value, r.data), (was.op, was.value, was.data), "runtime {c}, op {} step {}", m.op, m.value);
+        }
+    }
+    // Each app's thread faults to its own runtime and is that runtime's copy.
+    let mut p = phone.borrow_mut();
+    let Phone { server, window, .. } = &mut *p;
+    for (c, j) in [(0usize, 0usize), (1, 1)] {
+        assert_eq!(server.handle(c, &proto::request(proto::THREAD, j, 0, proto::fault_badge(j, 0), &[900, 0]), window).op, 0);
+    }
+    HW.with(|h| {
+        let h = h.borrow();
+        assert_eq!(h.fault_runtime[h.fault_runtime.len() - 2..], [0, 1]);
+        assert!(h.runtime_caps.contains_key(&(0, 900)) && h.runtime_caps.contains_key(&(1, 900)));
+    });
+}
+
+#[test]
+fn a_runtime_sees_another_runtimes_slot_as_empty() {
+    let phone = manager(PAGES);
+    assert_eq!(ask_as(&phone, 0, proto::NEW, 0, 0, &[]).op, 0);
+    // Not free, and nothing in it to ask about, read, load or make a thread in.
+    assert_eq!(ask_as(&phone, 1, proto::NEW, 0, 0, &[]).op as i32, proto::EBUSY);
+    for (op, w) in [(proto::HOLDS, vec![0x1000u64]), (proto::FAULT, vec![0x1000]), (proto::READ, vec![0x1000, 8, 0, 8]), (proto::REGIONS, vec![0])] {
+        assert_eq!(ask_as(&phone, 1, op, 0, 0, &w).op as i32, proto::EINVAL, "op {op}");
+    }
+    assert_eq!(ask_as(&phone, 1, proto::LOAD, 0, proto::LOAD_HEAD, &[64, 64]).op as i32, proto::EINVAL);
+    assert_eq!(ask_as(&phone, 1, proto::THREAD, 0, 0, &[901, 0]).op as i32, proto::EINVAL);
+    // Its DROP answers as for an empty slot, and drops nothing.
+    assert_eq!(ask_as(&phone, 1, proto::DROP, 0, 0, &[]).op, 0);
+    assert_eq!(ask_as(&phone, 1, proto::DESTROY, 0, 0, &[]).op, 0);
+    assert_eq!(phone.borrow().status[proto::ST_SLOTS + 3], 1, "runtime 1 dropped runtime 0's slot");
+    // Neither copies another's space into its own (FORK) or joins its family.
+    assert_eq!(ask_as(&phone, 1, proto::NEW, 1, 0, &[]).op, 0);
+    assert_eq!(ask_as(&phone, 1, proto::FORK, 1, 0, &[]).op as i32, proto::EINVAL);
+    assert_eq!(ask_as(&phone, 0, proto::FORK, 0, 1, &[]).op as i32, proto::EINVAL);
+    assert_eq!(ask_as(&phone, 1, proto::JOIN, 1, 0, &[]).op as i32, proto::EINVAL);
+    // Nor makes a shared object that counts against another's app.
+    assert_eq!(ask_as(&phone, 1, proto::SHM_NEW, 0, 1, &[]).op as i32, proto::EINVAL);
+    // The system runtime may take a slot back; then it is free for anyone.
+    assert_eq!(ask_as(&phone, 0, proto::DROP, 1, 0, &[]).op, 0);
+    assert_eq!(phone.borrow().status[proto::ST_SLOTS + 4 + 3], 0);
+    assert_eq!(ask_as(&phone, 1, proto::NEW, 1, 0, &[]).op, 0);
+    // No other runtime may take back the system's.
+    assert_eq!(ask_as(&phone, 2, proto::DROP, 0, 0, &[]).op, 0);
+    assert_eq!(phone.borrow().status[proto::ST_SLOTS + 3], 1);
+}
+
+#[test]
+fn a_prepared_surface_is_reused_only_by_the_runtime_that_sees_it() {
+    let phone = manager(PAGES);
+    let view = |c: usize| HW.with(|h| h.borrow().runtime_view.iter().filter(|v| v.0 == c).count());
+    phone.borrow_mut().server.surface_pool_max = 2;
+    // Runtime 0 prepares one; runtime 1's prepare makes its own.
+    assert_eq!(ask_as(&phone, 0, proto::SURFACE_PREWARM, 0, 8, &[0]).value, 1);
+    assert_eq!(ask_as(&phone, 0, proto::SURFACE_PREWARM, 0, 8, &[0]).value, 0, "one each");
+    assert_eq!(ask_as(&phone, 1, proto::SURFACE_PREWARM, 0, 8, &[0]).value, 1);
+    assert_eq!((view(0), view(1)), (8, 8));
+    // A surface for runtime 1's app comes from runtime 1's, already in its view.
+    assert_eq!(ask_as(&phone, 1, proto::NEW, 2, 0, &[]).op, 0);
+    let r = ask_as(&phone, 1, proto::SURFACE, 2, 8, &[]);
+    assert_eq!((r.op, r.value), (0, 1), "recycled");
+    let mine: Vec<u32> = phone.borrow().window[..32].chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+    assert!(mine.iter().all(|p| HW.with(|h| h.borrow().runtime_view.contains(&(1, *p)))));
+    // With none of its own left, runtime 1's next surface is new, never runtime 0's.
+    assert_eq!(ask_as(&phone, 1, proto::NEW, 3, 0, &[]).op, 0);
+    let r = ask_as(&phone, 1, proto::SURFACE, 3, 8, &[]);
+    assert_eq!((r.op, r.value), (0, 0), "runtime 0's prepared surface went to runtime 1");
+    assert_eq!((view(0), view(1)), (8, 16));
+    // When its app ends, the surface leaves runtime 1's view or stays prepared for runtime 1 only.
+    assert_eq!(ask_as(&phone, 1, proto::DROP, 3, 0, &[]).op, 0);
+    assert_eq!(ask_as(&phone, 1, proto::DROP, 2, 0, &[]).op, 0);
+    assert_eq!(view(0), 8);
+    let pool = &phone.borrow().server.surface_pool;
+    assert!(pool.iter().all(|(c, pages)| pages.iter().all(|p| HW.with(|h| h.borrow().runtime_view.contains(&(*c, *p))))));
+}
+
+#[test]
+fn only_the_system_and_jit_runtimes_make_jit_memory() {
+    use crate::open::vma::PROT_JIT;
+    let phone = manager(PAGES);
+    let (start, end) = (0x4000_0000u64, 0x4010_0000u64);
+    for (c, j) in [(0usize, 0usize), (1, 1), (2, 2)] {
+        assert_eq!(ask_as(&phone, c, proto::NEW, j, 0, &[]).op, 0);
+    }
+    // OPEN_APP's JIT region is refused, whatever else it may do with its slot.
+    assert_eq!(ask_as(&phone, 1, proto::ADD, 1, PROT_READ | PROT_WRITE | PROT_JIT, &[start, end]).op as i32, -13);
+    assert_eq!(ask_as(&phone, 1, proto::ADD, 1, PROT_READ | PROT_WRITE, &[start, end]).op, 0);
+    // The system runtime keeps it until apps move out, and OPEN_JIT has it.
+    assert_eq!(ask_as(&phone, 0, proto::ADD, 0, PROT_READ | PROT_WRITE | PROT_JIT, &[start, end]).op, 0);
+    assert_eq!(ask_as(&phone, 2, proto::ADD, 2, PROT_READ | PROT_WRITE | PROT_JIT, &[start, end]).op, 0);
 }

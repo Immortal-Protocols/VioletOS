@@ -267,7 +267,7 @@ impl Axi {
         b[64..len].copy_from_slice(payload);
         self.send(1, &b[..len])
     }
-    fn station_address(&mut self, seq: u8) -> Result<[u8; 6], u32> {
+    fn nic_capability(&mut self, seq: u8) -> Result<(), u32> {
         // Motorola's wlanQueryNicCapability sends a 116-byte query body.
         self.normal_command(0x80, seq, false, &[0; 116])?;
         super::radio_io::trace(5, u32::from(seq) << 24);
@@ -296,23 +296,10 @@ impl Axi {
             if size < 12 + 116 || size > event.len() {
                 return Err(45);
             }
-            let mut mac: [u8; 6] = event[20..26].try_into().unwrap();
-            if mac == [0; 6] || mac[0] & 1 != 0 {
-                // Ellis can provide the permanent address outside the NIC.
-                // A locally administered unicast address, the same at every
-                // boot (from the unit's serial: `stable_address`): a new one
-                // each boot took a new DHCP lease each time, until the router
-                // had none left to give. Random only without the serial.
-                if let Some(seed) = super::radio_io::station_seed() {
-                    mac = stable_address(seed);
-                } else {
-                    if !super::radio_io::address_entropy(&mut mac) {
-                        return Err(45);
-                    }
-                    mac[0] = (mac[0] & !3) | 2;
-                }
-            }
-            return Ok(mac);
+            // The chip's own address (zero on this phone; the factory's on
+            // others) is never used: it would be the same on every network.
+            // The caller's is (address.rs).
+            return Ok(());
         }
         Err(45)
     }
@@ -747,7 +734,8 @@ impl Axi {
         }
         Ok(0)
     }
-    /// Upload and start the WLAN firmware, then read the station address.
+    /// Upload and start the WLAN firmware, and ask it what Motorola's driver
+    /// asks before using it (the NIC capability, whose address is ignored).
     /// Returns the last command sequence number used.
     pub fn boot(&mut self, image: &[u8], stage: fn(u32)) -> Result<u8, u32> {
         stage(31);
@@ -773,16 +761,21 @@ impl Axi {
         wr(GLO, rd(GLO) & !(1 << 9));
         stage(40);
         seq = seq.wrapping_add(2);
-        self.station = self.station_address(seq)?;
+        self.nic_capability(seq)?;
         self.sequence = seq;
         Ok(seq)
     }
+    /// Start the firmware as the station of the network named `ssid` (the
+    /// one about to be joined; empty for a scan alone), with that network's
+    /// address (address.rs), and scan.
     pub fn scan(
         &mut self,
         image: &[u8],
+        ssid: &[u8],
         result: &mut passive_scan::Results,
         stage: fn(u32),
     ) -> Result<(), u32> {
+        self.station = station_for(ssid).ok_or(45u32)?;
         let mut seq = self.boot(image, stage)?;
         let mut activate = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0];
         activate[4..10].copy_from_slice(&self.station);
@@ -829,11 +822,11 @@ impl Transport for Axi {
     }
 }
 
-/// The station's Wi-Fi address from this unit's serial-number hash
-/// (radio_io.rs `station_seed`): its low six bytes, locally administered
-/// (bit 1 of the first) and unicast (bit 0 clear), so it can be no vendor's
-/// and no group's.
-pub fn stable_address(seed: u64) -> [u8; 6] {
-    let b = seed.to_le_bytes();
-    [(b[0] & !3) | 2, b[1], b[2], b[3], b[4], b[5]]
+/// This boot's address before there is a key (address.rs `Boot`).
+static mut BOOT_ADDRESS: super::address::Boot = super::address::Boot::new();
+
+/// The station's address for the network named `ssid` (address.rs).
+pub fn station_for(ssid: &[u8]) -> Option<[u8; 6]> {
+    let boot = unsafe { &mut *core::ptr::addr_of_mut!(BOOT_ADDRESS) };
+    super::address::choose(super::radio_io::address_key(), ssid, boot, super::radio_io::address_entropy)
 }

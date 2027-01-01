@@ -1223,3 +1223,35 @@ fn partial_mapsync_write_preserves_accepted_bytes_across_peer_sync() {
     assert!(stored[..ACCEPTED].iter().all(|&b| b == 0x22));
     assert!(stored[ACCEPTED..].iter().all(|&b| b == 0x11));
 }
+
+/// The bridge's first look at a request (services/files/process.rs `run`):
+/// the badge contract (runtime/open/services.rs `gate`). A runtime's own
+/// files are every runtime's to ask for; loading the volume, its write-back,
+/// sectors, updates and the app store are the system runtime's. Every other
+/// badge is answered EACCES, never left waiting.
+#[test]
+fn the_bridge_serves_runtimes_only_and_each_what_the_contract_gives_it() {
+    use crate::open::services::{gate, Service, Tier};
+    use crate::protocol::Message;
+    let src = std::fs::read_to_string("services/files/process.rs").unwrap();
+    let run = &src[src.find("pub fn run() -> ! {").unwrap()..];
+    let lp = &run[run.find("    loop {").unwrap()..];
+    let gated = lp.find("contract::gate(Service::Files, badge, &m)").expect("the loop asks the gate");
+    assert!(gated < lp.find("s.handle(&m, window())").unwrap(), "the gate comes before the request is served");
+    assert!(!lp[..gated].contains("continue;"), "nothing is dropped before the gate");
+    let system = [proto::LOAD, proto::PASS, proto::SYNC, proto::STORED, proto::RELAY, proto::SECTORS, proto::UPDATE, proto::SECTORS_SEND, proto::SECTORS_TAKE, proto::NOTES];
+    let files = [proto::FSYNC, proto::ANSWER, proto::STAT, proto::READ, proto::CREATE, proto::WRITE, proto::RESIZE, proto::MKDIR, proto::UNLINK, proto::RENAME, proto::LIST, proto::REPLACE, proto::OPEN, proto::HREAD, proto::HWRITE, proto::HRESIZE, proto::HSTAT, proto::HCLOSE, proto::HSEND, proto::HTAKE, proto::STATFS];
+    for op in system.iter().chain(files.iter()) {
+        let m = Message::new(*op, 0, 0);
+        assert!(matches!(gate(Service::Files, 9, &m), Ok(Tier::Sys)), "op {op}");
+        for (badge, tier) in [(10, Tier::App), (11, Tier::Jit)] {
+            match gate(Service::Files, badge, &m) {
+                Ok(t) => assert!(t == tier && files.contains(op), "badge {badge} op {op}"),
+                Err(no) => assert!(system.contains(op) && no.op as i32 == EACCES, "badge {badge} op {op}"),
+            }
+        }
+    }
+    for badge in [0, 3, 8, 12, 24, 0x100, u32::MAX] {
+        assert_eq!(gate(Service::Files, badge, &Message::new(proto::OPEN, 0, 0)).err().map(|m| m.op as i32), Some(EACCES), "badge {badge}");
+    }
+}

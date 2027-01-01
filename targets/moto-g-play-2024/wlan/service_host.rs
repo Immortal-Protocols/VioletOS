@@ -29,6 +29,9 @@ mod hardware {
         pub cell_sync_calls: u32,
         pub cell_route_calls: Vec<i32>,
         pub sockets_online_calls: Vec<u32>,
+        /// The key in Radio's page (address.rs), and each address handed to the driver.
+        pub address_key: Option<[u8; 32]>,
+        pub addresses: Vec<[u8; 6]>,
     }
     impl Default for Fake {
         fn default() -> Self {
@@ -38,6 +41,7 @@ mod hardware {
                 now: 0, cell_qmi: c_zero_init(), cell_online: false, cell_wifi: 0, cell_default: false,
                 cell_clat: false, cell_sync_calls: 0, cell_route_calls: Vec::new(),
                 sockets_online_calls: Vec::new(),
+                address_key: None, addresses: Vec::new(),
             }
         }
     }
@@ -73,7 +77,17 @@ mod hardware {
         with(|h| h.link)
     }
     #[no_mangle]
-    extern "C" fn fg_driver_mac(_: *mut u8) {}
+    extern "C" fn fg_driver_station_mac(_: *mut u8) {}
+    #[no_mangle]
+    unsafe extern "C" fn fg_driver_address(mac: *const u8) {
+        let a: [u8; 6] = core::slice::from_raw_parts(mac, 6).try_into().unwrap();
+        with(|h| h.addresses.push(a));
+    }
+    #[no_mangle]
+    unsafe extern "C" fn radio_random(out: *mut u8, length: usize) -> i32 {
+        for i in 0..length { *out.add(i) = 0xf0 | i as u8; }
+        0
+    }
     #[no_mangle]
     extern "C" fn station_net_begin_join(_: *const u8) -> i32 {
         1
@@ -888,4 +902,40 @@ fn daily_cellular_limit_stops_the_bearer_and_respects_manual_off() {
     r.dispatch(&budget(102, 500_000));
     r.sync_cellular();
     hardware::with(|h| assert_eq!(h.cell_qmi.enabled, 0));
+}
+
+#[test]
+fn each_network_gets_its_own_address_and_never_the_factorys() {
+    let _lock = SERIAL.lock().unwrap();
+    let (a, b) = (ap(1, 1, 6), ap(2, 2, 36));
+    let key = [9u8; 32];
+    let mut r = radio(&[a, b]);
+    hardware::with(|h| h.address_key = Some(key));
+    let first = join(&mut r, a);
+    complete(&mut r, 1);
+    assert_eq!(r.dispatch(&first).value, a.profile_id());
+    let own_a = address::for_network(&key, &[1]);
+    hardware::with(|h| assert_eq!(h.addresses.last(), Some(&own_a)));
+    // Another network: another address, which nothing links to the first.
+    let second = join(&mut r, b);
+    complete(&mut r, 10);
+    assert_eq!(r.dispatch(&second).value, b.profile_id());
+    let own_b = address::for_network(&key, &[2]);
+    assert_ne!(own_a, own_b);
+    hardware::with(|h| assert_eq!(h.addresses.last(), Some(&own_b)));
+    // Back to the first: the same address it had (and so its DHCP lease).
+    let third = join(&mut r, a);
+    complete(&mut r, 20);
+    assert_eq!(r.dispatch(&third).value, a.profile_id());
+    hardware::with(|h| assert_eq!(h.addresses.last(), Some(&own_a)));
+    hardware::with(|h| assert!(h.addresses.iter().all(|m| m[0] & 3 == 2), "{:02x?}", h.addresses));
+
+    // Before Storage has written the key, one address made at random for the boot.
+    let mut r = radio(&[a, b]);
+    let first = join(&mut r, a);
+    complete(&mut r, 30);
+    assert_eq!(r.dispatch(&first).value, a.profile_id());
+    let boot = hardware::with(|h| *h.addresses.last().unwrap());
+    assert_eq!(boot[0] & 3, 2);
+    assert!(boot != own_a && boot != own_b);
 }

@@ -46,8 +46,11 @@ mod wiping;
 use wiping::wipe;
 use engine::common::{reply_words, REQ_MAGIC, V_BAD, WINDOW};
 
-/// The Open Runtime's badge on this endpoint (supervisor.c OPEN_RUNTIME_BADGE).
-const OPEN_RUNTIME: u32 = 9;
+/// The badge contract (docs/open-runtime-split.md): which runtime holds a
+/// badge on this endpoint and what it may ask (runtime/open/services.rs).
+#[path = "../../runtime/open/contract.rs"]
+mod contract;
+use contract::{Service, Tier};
 /// The request window: the Open Runtime writes, this process only reads.
 const REQUEST: usize = 0x0930_0000;
 /// The reply window: this process writes, the Open Runtime only reads.
@@ -96,13 +99,13 @@ pub fn run() -> ! {
     let mut out: Vec<u8> = Vec::with_capacity(WINDOW);
     loop {
         let (caller, m) = Message::receive(SERVER);
-        // Only the Open Runtime holds this endpoint; anything else that wakes
-        // the receive (a notification, were one ever bound) is nobody to answer.
-        if caller != OPEN_RUNTIME {
-            continue;
-        }
+        // Before anything in the request: a runtime's badge and the carrier
+        // its runtime may send. Refusals are answered (V_BAD, which the
+        // runtime refuses on), never dropped, so no caller is left blocked.
+        // Only the system runtime has windows here yet; another is refused
+        // until the supervisor maps it its own.
         let len = m.arg as usize;
-        if m.op != EXECUTE || m.key != REQ_MAGIC || len > WINDOW {
+        if !matches!(contract::gate(Service::Sentinel, caller, &m), Ok(Tier::Sys)) || m.op != EXECUTE || m.key != REQ_MAGIC || len > WINDOW {
             reply(reply_words(m.value, V_BAD, 0, &[]));
             continue;
         }
@@ -116,6 +119,13 @@ pub fn run() -> ! {
         }
         frame.clear();
         frame.extend_from_slice(unsafe { core::slice::from_raw_parts(REQUEST as *const u8, len) });
+        // The question is in the frame (common.rs Request: its byte 8): one
+        // its runtime may ask. Loading, recording, forgetting, exporting and
+        // sealing are the system runtime's.
+        if frame.len() <= 8 || !contract::services::admits_question(caller, frame[8]) {
+            reply(reply_words(m.value, V_BAD, 0, &[]));
+            continue;
+        }
         let crc = u32::from_le_bytes([m.data[0], m.data[1], m.data[2], m.data[3]]);
         let words = engine.serve(m.value, crc, &frame, &mut out, &mut scoring);
         unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), REPLY as *mut u8, out.len()) };

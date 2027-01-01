@@ -13,6 +13,10 @@ pub mod passive_scan;
 pub mod pmf;
 #[path = "../../../targets/moto-g-pure/sae.rs"]
 pub mod sae;
+#[path = "../../../targets/moto-g-pure/sha256.rs"]
+pub mod sha256;
+#[path = "../../../targets/moto-g-pure/address.rs"]
+pub mod address;
 #[path = "../../../targets/moto-g-pure/eap.rs"]
 pub mod eap;
 #[path = "../../../targets/moto-g-pure/station.rs"]
