@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { EventEmitter } from 'node:events';
+import { agentEnv } from './agent-env.mjs';
 import { researchConfig, verifyResearchMcp } from './life-research.mjs';
 import { supportsSessionPermissionsVersion, voiceSessionPermissions } from './session-permissions.mjs';
 
@@ -94,7 +95,7 @@ export class Codex extends EventEmitter {
     this.child = spawn(
       bin,
       ['app-server', '--listen', 'stdio://', '-c', 'agents.enabled=true', '-c', 'tool_output_token_limit=15000', ...providerArgs],
-      { cwd: this.root, stdio: ['pipe', 'pipe', 'pipe'], env: process.env }
+      { cwd: this.root, stdio: ['pipe', 'pipe', 'pipe'], env: agentEnv(['OPENAI_API_KEY']) }
     );
     this.child.stderr.on('data', () => {});
     this.child.on('error', () => this.emit('failure', 'Codex process failed to start'));

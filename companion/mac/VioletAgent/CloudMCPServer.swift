@@ -188,6 +188,9 @@ enum CloudPathSandbox {
         "read_file", "view_file", "view_file_outline", "view_code_item",
         "list_dir", "find_by_name", "grep_search",
     ]
+    /// Antigravity's shell tools. With the file tools above and Violet's own MCP tools, the only ones a builder
+    /// or workspace chat may use: any other (browser, web fetch, a tool a later CLI adds) is refused.
+    static let antigravityCommandTools: Set<String> = ["run_command", "command_status", "send_command_input"]
     static var antigravityMCPSchemaDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".gemini/antigravity-cli/mcp", isDirectory: true)

@@ -208,6 +208,10 @@ def assemble_app(
         sup_out = helpers_dir / "emulator-supervisor"
         subprocess.run(["bash", str(sup_build), str(sup_out)], check=True)
 
+    def _bundle_agent_jail() -> None:
+        jail_build = repo_root / "companion" / "mac" / "AgentJail" / "build.sh"
+        subprocess.run(["bash", str(jail_build), str(helpers_dir / "violet-jail")], check=True)
+
     def _bundle_toolchain() -> None:
         if not bundle_toolchain_flag:
             return
@@ -238,6 +242,7 @@ def assemble_app(
             pool.submit(_bundle_emu),
             pool.submit(_bundle_violet_glass),
             pool.submit(_bundle_emulator_supervisor),
+            pool.submit(_bundle_agent_jail),
             pool.submit(_bundle_toolchain),
         ]
         for fut in futs:

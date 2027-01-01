@@ -32,8 +32,8 @@ enum AgentJail {
         /// read only: toolchains, the OS checkout the app builds against
         var readable: [URL] = []
         var network: Network = .none
-        /// a preview draws windows and plays sound, which needs LaunchServices
-        var gui = false
+        /// closed even inside a readable root: other phones' workspaces, other worktrees
+        var closed: [URL] = []
         var home = FileManager.default.homeDirectoryForCurrentUser
     }
 
@@ -48,7 +48,7 @@ enum AgentJail {
                                  "com.apple.SecurityServer", "com.apple.security.agent", "com.apple.securityd.xpc",
                                  "com.apple.screencapture.interactive", "com.apple.replayd",
                                  "com.apple.coreservices.appleevents", "com.apple.accessibility.AXVisualSupportAgent"]
-    /// LaunchServices would let a job ask launchd to open an app outside the sandbox; previews need it to draw.
+    /// LaunchServices would let a job have an app opened outside the sandbox. Sound still plays without it.
     static let launchServices = ["com.apple.coreservices.launchservicesd", "com.apple.lsd.mapdb", "com.apple.lsd.modifydb"]
     /// Programs that hand work to something outside the sandbox.
     static let closedPrograms = ["/usr/bin/osascript", "/usr/bin/open", "/bin/launchctl", "/usr/bin/security",
@@ -97,7 +97,7 @@ enum AgentJail {
         let home = real(policy.home)
         var lines = ["(version 1)", "(allow default)"]
         lines.append("(deny appleevent-send)")
-        let services = closedServices + (policy.gui ? [] : launchServices)
+        let services = closedServices + launchServices
         lines.append("(deny mach-lookup " + services.map { "(global-name \(quote($0)))" }.joined(separator: " ") + ")")
         lines.append("(deny process-exec " + closedPrograms.map { "(literal \(quote($0)))" }.joined(separator: " ") + ")")
         // Files: other people's and this person's files, removable volumes and other programs' temp folders are
@@ -112,7 +112,11 @@ enum AgentJail {
         }
         let privateFolders = privateHomeFolders.map { "(subpath \(quote(home + "/" + $0)))" }.joined(separator: " ")
         let keyFiles = "(regex #\"^" + regexQuote(home) + "/.*\\.(pem|p12|pfx|key|keychain-db|mobileprovision)$\")"
-        lines.append("(deny file-read* file-write* \(privateFolders) \(keyFiles))")
+        let closed = policy.closed.map { "(subpath \(quote(real($0))))" }.joined(separator: " ")
+        lines.append("(deny file-read* file-write* \(privateFolders) \(keyFiles) \(closed))")
+        if !writable.isEmpty {
+            lines.append("(allow file-read* " + writable.map { "(subpath \(quote($0)))" }.joined(separator: " ") + ")")
+        }
         // Writes: nowhere but the job's own folders (Homebrew's prefix and /usr/local belong to this user too).
         lines.append("(deny file-write*)")
         var writes = writable.map { "(subpath \(quote($0)))" }
@@ -158,6 +162,11 @@ enum AgentJail {
         env.filter { key, _ in keeping.contains(key) || !isSecret(key) }
     }
 
+    /// The sign-in each coding-agent CLI reads from the environment, kept when everything else is scrubbed.
+    static let codexKeys: Set<String> = ["OPENAI_API_KEY"]
+    static let claudeKeys: Set<String> = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
+    static let antigravityKeys: Set<String> = ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"]
+
     // MARK: launching
 
     static let sandboxExec = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
@@ -192,15 +201,34 @@ enum AgentJail {
         process.environment = scrubbed(process.environment ?? ProcessInfo.processInfo.environment, keeping: keeping)
     }
 
+    /// SIGKILL a job started by `confine`: the helper leads a process group holding the job and its children.
+    static func forceStop(_ process: Process) {
+        let pid = process.processIdentifier
+        guard pid > 0 else { return }
+        if killpg(pid, SIGKILL) != 0 { kill(pid, SIGKILL) }
+    }
+
     /// The box for `agent_build.py build` and `cargo build` of a Mac preview: its workspace and target folders
-    /// read-write, the checkout and toolchains read-only, no network.
+    /// read-write, the checkout, the app and toolchains read-only, no network.
     static func buildPolicy(workspace: URL, writable extra: [URL] = [], repo: URL?, toolchain: URL?,
+                            readable more: [URL] = [], closed: [URL] = [],
                             home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Policy {
-        var readable: [URL] = []
+        var readable = more
         if let repo { readable.append(repo) }
         if let toolchain { readable.append(toolchain) }
         readable += toolchainRoots(home: home)
-        return Policy(writable: [workspace] + extra, readable: readable, network: .none, home: home)
+        return Policy(writable: [workspace] + extra, readable: readable, network: .none,
+                      closed: closed + (repo.map(repoClosed) ?? []), home: home)
+    }
+
+    /// Inside a checkout: other phones' old shared workspace, and other sessions' worktrees.
+    static func repoClosed(_ repo: URL) -> [URL] {
+        [repo.appendingPathComponent("build/agent-workspace"), repo.appendingPathComponent(".claude")]
+    }
+
+    /// The installation an interpreter or compiler belongs to (`…/bin/python3` → `…`), symlinks resolved.
+    static func installRoot(_ executable: String) -> URL {
+        URL(fileURLWithPath: real(URL(fileURLWithPath: executable))).deletingLastPathComponent().deletingLastPathComponent()
     }
 
     /// Where a person's Rust, Python and Android toolchains usually live in their home directory.

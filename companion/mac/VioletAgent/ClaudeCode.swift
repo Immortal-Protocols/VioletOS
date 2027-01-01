@@ -226,6 +226,7 @@ final class ClaudeCode: CloudAgentSession {
             var env = login.environment
             if let architecture = self.architecture { env["VIOLET_ARCH"] = architecture }
             p.environment = env
+            AgentJail.confine(p, policy: nil, keeping: AgentJail.claudeKeys)
             let inPipe = Pipe(), outPipe = Pipe()
             _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
             p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = FileHandle.nullDevice
@@ -359,6 +360,7 @@ final class ClaudeCode: CloudAgentSession {
         var env = login.environment
         if let architecture { env["VIOLET_ARCH"] = architecture }
         p.environment = env
+        AgentJail.confine(p, policy: nil, keeping: AgentJail.claudeKeys)
         let inPipe = Pipe(), outPipe = Pipe()
         _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = FileHandle.nullDevice

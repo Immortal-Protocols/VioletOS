@@ -179,6 +179,30 @@ class AntigravityBridgeTests(unittest.TestCase):
             client.request("open", "conversation", cwd=self.tmpdir.name, model="gemini-4-hydrogen", instructions="", tools=[])
         self.assertEqual(str(ctx.exception), "antigravity_missing")
 
+    def test_acp_runs_sandboxed_without_the_macs_credentials(self):
+        # Invariant 4 (docs/agent-security-rfc.md): Antigravity boxes its own commands with --sandbox, gets no
+        # extra arguments from the environment, and inherits no SSH agent or other services' tokens.
+        record = Path(self.tmpdir.name) / "launch.json"
+        wrapper = Path(self.tmpdir.name) / "rec_agy.py"
+        wrapper.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "if sys.argv[1:2] == ['acp']:\n"
+            f"    open({str(record)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], 'env': sorted(os.environ)}}))\n"
+            f"os.execv({str(FAKE_AGY)!r}, [{str(FAKE_AGY)!r}] + sys.argv[1:])\n"
+        )
+        wrapper.chmod(0o755)
+        client = self._spawn({"VIOLET_AGY_BIN": str(wrapper), "SSH_AUTH_SOCK": "/tmp/agent.sock",
+                              "GITHUB_TOKEN": "ghp_x", "AWS_SECRET_ACCESS_KEY": "a", "GEMINI_API_KEY": "g",
+                              "VIOLET_AGY_ACP_ARGS": "--no-sandbox"})
+        client.request("open", "conversation", cwd=self.tmpdir.name, model="gemini-4-hydrogen", modelPerTurn=True, instructions="", tools=[])
+        launched = json.loads(record.read_text())
+        self.assertIn("--sandbox", launched["argv"])
+        self.assertNotIn("--no-sandbox", launched["argv"])
+        for gone in ("SSH_AUTH_SOCK", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY"):
+            self.assertNotIn(gone, launched["env"])
+        self.assertIn("GEMINI_API_KEY", launched["env"])
+
     def test_reopen_account_switch_via_dynamic_email_file(self):
         email_file = Path(self.tmpdir.name) / "email.txt"
         email_file.write_text("alice@example.com\n")

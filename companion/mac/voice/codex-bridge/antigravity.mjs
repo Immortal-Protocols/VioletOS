@@ -5,6 +5,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import { createInterface } from 'node:readline';
+import { agentEnv } from './agent-env.mjs';
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const MAX_MCP_BODY = 8 * 1024 * 1024;
@@ -139,8 +140,12 @@ export class Antigravity extends EventEmitter {
   async init() {
     this.verifyAccount();
     const mcpServers = await this.startMcpServer();
-    const extra = process.env.VIOLET_AGY_ACP_ARGS ? process.env.VIOLET_AGY_ACP_ARGS.split(' ').filter(Boolean) : [];
-    this.child = spawn(this.binary(), ['acp', '--stdio', '--include-default-customizations=false', ...extra], { cwd: this.root, stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
+    // --sandbox: Antigravity's own Seatbelt box for any command it runs. No extra arguments from the
+    // environment, which could widen it.
+    this.child = spawn(this.binary(), ['acp', '--stdio', '--sandbox', '--include-default-customizations=false'], {
+      cwd: this.root, stdio: ['pipe', 'pipe', 'pipe'],
+      env: agentEnv(['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS']),
+    });
     this.child.stderr.on('data', () => {});
     this.child.stdin.on('error', () => {});
     this.child.on('error', () => this.emit('failure', 'Antigravity process failed to start'));

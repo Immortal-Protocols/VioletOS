@@ -10,7 +10,7 @@
 // Usually the program is /usr/bin/sandbox-exec with a profile from
 // AgentJail.swift. The helper forwards termination signals, exits with the
 // child's status (128+signal when it was killed), and kills the child if
-// the app that started it goes away. It refuses to run, rather than run
+// the app that started it goes away. It leads its own process group. It refuses to run, rather than run
 // unconfined, when this macOS cannot disclaim responsibility.
 #include <dlfcn.h>
 #include <errno.h>
@@ -57,6 +57,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "violet-jail: the app that started this job has gone\n");
         return 125;
     }
+    // Lead a process group of our own, so the app can stop the job and everything it started with one
+    // killpg(SIGKILL), even if this helper is the one killed (AgentJail.forceStop).
+    (void)setpgid(0, 0);
     disclaim_fn disclaim = (disclaim_fn)dlsym(RTLD_DEFAULT, "responsibility_spawnattrs_setdisclaim");
     if (disclaim == NULL) {
         fprintf(stderr, "violet-jail: this macOS cannot disclaim responsibility; not starting the job\n");

@@ -59,24 +59,18 @@ final class LocalInklingBuilder {
         }
         let p = Process()
         let workspace = self.workspace.resolvingSymlinksInPath()
-        let tenants = workspace.deletingLastPathComponent().deletingLastPathComponent()
-        // The harness runs generated Python in its smoke test and runs Cargo build
-        // scripts. Both inherit this policy, including for phones paired later.
-        let sandbox = """
-        (version 1)
-        (allow default)
-        (deny file-read* (require-all (subpath (param "PHONES")) (require-not (subpath (param "WORKSPACE")))))
-        (allow file-read-metadata (literal (param "PHONES")) (literal (param "TENANT")))
-        (deny file-read* (subpath (param "LEGACY")) (subpath (param "CODEX")) (subpath (param "CHARIOT")))
-        (deny file-write* (require-not (subpath (param "WORKSPACE"))))
-        """
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-        p.arguments = ["-D", "PHONES=" + tenants.path, "-D", "TENANT=" + workspace.deletingLastPathComponent().path,
-                       "-D", "WORKSPACE=" + workspace.path,
-                       "-D", "LEGACY=" + repo.appendingPathComponent("build/agent-workspace").resolvingSymlinksInPath().path,
-                       "-D", "CODEX=" + codexHome.resolvingSymlinksInPath().path,
-                       "-D", "CHARIOT=" + FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".chariot").path,
-                       "-p", sandbox, py, server.path, "--workspace", workspace.path, "--port", String(port)]
+        // The harness runs generated Python in its smoke test and runs Cargo build scripts, inside AgentJail:
+        // this phone's workspace read-write, the checkout and toolchains read-only, 127.0.0.1 only (its model
+        // server), and not Violet Agent's TCC grants.
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let toolchain = HermeticToolchain.shared.buildEnvironment(support: AppDelegate.shared.support)["VIOLET_TOOLCHAIN_DIR"]
+        var policy = AgentJail.buildPolicy(
+            workspace: workspace, repo: repo, toolchain: toolchain.map { URL(fileURLWithPath: $0) },
+            readable: [Bundle.main.bundleURL, AgentJail.installRoot(py)],
+            closed: [codexHome, home.appendingPathComponent(".chariot")])
+        policy.network = .loopback
+        p.executableURL = URL(fileURLWithPath: py)
+        p.arguments = [server.path, "--workspace", workspace.path, "--port", String(port)]
         p.currentDirectoryURL = workspace
         var env = AgentSetupTool.withoutChariot(
             HermeticToolchain.shared.buildEnvironment(
@@ -91,6 +85,7 @@ final class LocalInklingBuilder {
         env["TMPDIR"] = workspace.appendingPathComponent("target/tmp").path
         env["VIOLET_CAS_DIR"] = workspace.appendingPathComponent("target/cas").path
         p.environment = env
+        AgentJail.confine(p, policy: policy)
         let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe

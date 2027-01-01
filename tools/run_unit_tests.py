@@ -1215,6 +1215,10 @@ def add_swift_test(
         dependencies += ["AppBundleDelivery"]
     if "AppBundleDelivery.swift" in owned or "GitHubApps.swift" in owned or "AppBundleDelivery" in dependencies:
         dependencies += ["AppBundleDelivery", "EmulatorCPIO"]
+    # Every launcher of agent CLIs, builds and previews starts them through AgentJail.
+    if owned & {"CodexLogin.swift", "ClaudeCodeLogin.swift", "AntigravityLogin.swift", "Codex.swift", "ClaudeCode.swift",
+                "Antigravity.swift", "MacAppBuild.swift", "MacAppRunner.swift", "LocalInklingBuilder.swift"}:
+        dependencies += ["AgentJail"]
     for dependency in dependencies:
         file = va / (dependency + ".swift")
         if file not in srcs: srcs = [*srcs, file]

@@ -484,6 +484,7 @@ def smoke_test_helpers(runner: Runner, app: Path) -> list[dict]:
                 or name == "qemu-system-aarch64"
                 or name == "violet-glass"
                 or name == "emulator-supervisor"
+                or name == "violet-jail"
             ) and inspect_macho(p) is not None:
                 rp = p.resolve()
                 if rp not in seen_targets:
