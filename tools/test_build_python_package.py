@@ -81,6 +81,18 @@ class PythonBytecode(unittest.TestCase):
         with self.assertRaises(SystemExit):
             pkg.phone_font(b"nope")
 
+    def test_startup_modules_keep_only_the_copy_that_runs(self):
+        names = [name.replace(".", "_") for name in build_python.FROZEN]
+        source = "".join(f'#include "frozen_modules/{name}.h"\n' for name in build_python.FROZEN)
+        rows = "".join(f'    {{"{name}", _Py_M__{name}, (int)sizeof(_Py_M__{name}), false, GET_CODE({name})}},\n'
+                       for name in names)
+        out = build_python.ready_modules_only(source + rows)
+        self.assertIn('    {"os", NULL, 0, false, GET_CODE(os)},\n', out)
+        self.assertNotIn("sizeof", out)
+        for other in (source, source.replace("frozen_modules/os.h", "") + rows, source + rows + "_Py_M__new, 3, false"):
+            with self.assertRaises(SystemExit):
+                build_python.ready_modules_only(other)
+
     def test_image_without_python_does_not_compile_archive(self):
         with mock.patch.object(pkg, 'stdlib_zip') as pack:
             build_initfs.include_python_bytecode({}, self.root)
