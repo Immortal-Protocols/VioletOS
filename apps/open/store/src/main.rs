@@ -682,6 +682,7 @@ struct Deleted {
     key: String,
     title: String,
     undo: bool,
+    undo_requested: bool,
     receipt: Option<github::versions::Receipt>,
 }
 
@@ -978,7 +979,7 @@ impl Store {
     }
     fn gone(&self, key: &str, pkg_id: &str, undo: bool, receipt: Option<github::versions::Receipt>) -> Deleted {
         let title = self.entries.iter().find(|e| e.key == key).map_or_else(|| pkg_id.to_string(), |e| e.title.clone());
-        Deleted { title, id: pkg_id.into(), key: key.into(), undo, receipt }
+        Deleted { title, id: pkg_id.into(), key: key.into(), undo, undo_requested: false, receipt }
     }
     /// What the installer did is on the phone, or gone from it. (Read apart, the phone has said so already.)
     fn seen_again(&mut self) {
@@ -1718,7 +1719,7 @@ impl Store {
     fn show_sheet(&mut self) {
         self.address.clear();
         self.message.clear();
-        self.sheet_busy = false;
+        self.sheet_busy = self.downloading.contains_key(SHEET_KEY);
         self.sheet_no_release = None;
         self.sheet_open = true;
         self.sheet_shown = true;
@@ -3983,6 +3984,26 @@ mod tests {
         s.input(Key::Typed('a'));
         assert!(s.sheet_no_release.is_none());
         assert!(s.message.is_empty());
+    }
+
+    #[test]
+    fn install_timeout_releases_only_its_own_key_and_reopens_the_sheet_for_retry() {
+        let mut s = store();
+        s.show_sheet();
+        s.sheet_busy = true;
+        s.downloading.insert(SHEET_KEY.into(), github::InstallStage::Checking);
+        s.downloading.insert("bravo".into(), github::InstallStage::Downloading(47));
+        s.hide_sheet(0.0);
+        s.show_sheet();
+        assert!(s.sheet_busy);
+        s.worker_tx.send(github::WorkerMsg::InstallDone(github::InstallOutcome::Error {
+            key: SHEET_KEY.into(), message: "Install timed out. Try again.".into(),
+        })).unwrap();
+        assert!(s.poll_worker());
+        assert!(s.sheet_open && !s.sheet_busy);
+        assert_eq!(front::in_short(&s.message), "Timed out, retry");
+        assert!(!s.downloading.contains_key(SHEET_KEY));
+        assert_eq!(s.downloading.get("bravo"), Some(&github::InstallStage::Downloading(47)));
     }
 
     #[test]
