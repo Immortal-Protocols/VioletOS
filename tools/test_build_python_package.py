@@ -3,6 +3,7 @@ import io
 import json
 import os
 import shutil
+import struct
 from pathlib import Path
 import subprocess
 import sys
@@ -58,6 +59,27 @@ class PythonBytecode(unittest.TestCase):
             pack.assert_called_once_with(self.root, preview=True)
         self.assertEqual(files.pop('lib/python312.zip'), (b'zip', 0o100644))
         self.assertEqual(files, old)
+
+    def test_phone_font_keeps_every_size_and_a_font_of_those_letters(self):
+        import font_trim
+        face, letter = struct.pack("<BBHhhH", 1, 0, 40, 30, -8, 2), "<IfhhHHI"
+        letters = (ord("A"), 20.5, 1, -2, 2, 3), (ord("b"), 18.0, 0, 0, 1, 2)
+        atlas = (b"VFNT\1\0" + face + struct.pack(letter, *letters[0], 0) + struct.pack(letter, *letters[1], 6)
+                 + bytes(range(8)))
+        out = pkg.phone_font(atlas)
+        table = b"VFNP\1\0" + face + b"".join(struct.pack(letter, *one, 0) for one in letters)
+        self.assertTrue(out.startswith(table))
+        rest = out[len(table):]
+        for name in ("Regular", "Bold"):
+            size = struct.unpack_from("<I", rest)[0]
+            small, rest = rest[4:4 + size], rest[4 + size:]
+            whole = (pkg.ROOT / f"apps/lib/violet/fonts/Go-{name}.ttf").read_bytes()
+            cmap = font_trim._cmap(whole, font_trim._tables(whole))
+            self.assertEqual(font_trim._cmap(small, font_trim._tables(small)), {c: cmap[c] for c in (65, 98)})
+            self.assertLess(size, 8000)
+        self.assertEqual(rest, b"")
+        with self.assertRaises(SystemExit):
+            pkg.phone_font(b"nope")
 
     def test_image_without_python_does_not_compile_archive(self):
         with mock.patch.object(pkg, 'stdlib_zip') as pack:

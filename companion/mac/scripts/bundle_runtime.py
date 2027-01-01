@@ -102,6 +102,7 @@ REQUIRED_FILES = (
     "apps/lib/python/violet.py",
     "apps/lib/python/violet_gpu.py",
     "apps/lib/python/violet_list.py",
+    "apps/lib/python/_violet_font.c",
     "apps/lib/python/_violet_gpu.c",
     "apps/lib/python/_violet_https.c",
     "apps/Cargo.toml",

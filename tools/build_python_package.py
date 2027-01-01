@@ -14,7 +14,7 @@ and the gzip of a cpio archive holding:
 - /lib/python312.zip: the standard library, compiled to .pyc on this Mac
   (Homebrew's python3.12, the same release), minus what cannot run on the phone
 - /lib/python3.12/violet.py and violet_font.bin: the phone's API for Python apps
-  (apps/lib/python) and the Go fonts baked at fixed sizes
+  (apps/lib/python) and the letters of the Go fonts at fixed sizes
 
 About 5 MB, unpacked into /bin and /lib at every start.
 """
@@ -93,6 +93,43 @@ def font():
                         "--target-dir", str(ROOT / "build/open-cargo-host"), "--", str(FONT)],
                        cwd=ROOT / "apps", env=env, check=True)
     return FONT.read_bytes()
+
+
+def small_font(ttf, letters):
+    """A font of only these letters, and only what fontdue reads of it, which parses all of a font at once."""
+    import font_trim
+    ttf = font_trim.trim(ttf, [(c, c) for c in letters])
+    tables = font_trim._tables(ttf)
+    glyphs = font_trim._cmap(ttf, tables)
+    keep = {tag: ttf[at:at + size] for tag, (at, size) in tables.items()
+            if tag in ("glyf", "head", "hhea", "hmtx", "loca", "maxp")}
+    groups = b"".join(struct.pack(">3I", c, c, glyphs[c]) for c in sorted(letters) if glyphs.get(c))
+    keep["cmap"] = struct.pack(">HHHHIHHIII", 0, 1, 3, 10, 12, 12, 0, 16 + len(groups), 0, len(groups) // 12) + groups
+    out, body, at = struct.pack(">IHHHH", 0x00010000, len(keep), 0, 0, 0), b"", 12 + 16 * len(keep)
+    for tag, data in sorted(keep.items()):
+        out += struct.pack(">4sIII", tag.encode(), 0, at + len(body), len(data))
+        body += data + bytes(-len(data) % 4)
+    return out + body
+
+
+def phone_font(atlas):
+    """The atlas with two small fonts in place of its drawn letters, which the phone's Python draws from
+    them (apps/lib/violet/src/python_font.rs): "VFNP", the atlas's table, then each font after its length."""
+    if atlas[:4] != b"VFNT":
+        raise SystemExit("Not a font atlas")
+    out, at, letters = bytearray(b"VFNP" + atlas[4:6]), 6, set()
+    for _ in range(struct.unpack_from("<H", atlas, 4)[0]):
+        count = struct.unpack_from("<H", atlas, at + 8)[0]
+        out += atlas[at:at + 10]
+        at += 10
+        for _ in range(count):
+            letters.add(struct.unpack_from("<I", atlas, at)[0])
+            out += atlas[at:at + 16] + bytes(4)   # the place of its pixels in the atlas
+            at += 20
+    for name in ("Go-Regular.ttf", "Go-Bold.ttf"):
+        ttf = small_font((ROOT / "apps/lib/violet/fonts" / name).read_bytes(), letters)
+        out += struct.pack("<I", len(ttf)) + ttf
+    return bytes(out)
 
 
 def default_out(arch):
@@ -204,7 +241,7 @@ def runtime_files(arch, *, compact=False):
         "lib/python3.12/violet.py": ((ROOT / "apps/lib/python/violet.py").read_bytes(), 0o100644),
         "lib/python3.12/violet_gpu.py": ((ROOT / "apps/lib/python/violet_gpu.py").read_bytes(), 0o100644),
         "lib/python3.12/violet_list.py": ((ROOT / "apps/lib/python/violet_list.py").read_bytes(), 0o100644),
-        "lib/python3.12/violet_font.bin": (font(), 0o100644),
+        "lib/python3.12/violet_font.bin": (phone_font(font()), 0o100644),
     }
 
 
