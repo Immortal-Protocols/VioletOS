@@ -3,7 +3,7 @@
 VioletOS combines **two complementary, source-driven formal verification layers** targeting the actual shipped code for Moto G Play 2024 (`fogona`, 8-core AArch64 seL4):
 
 1. **System-wide seL4 Capability-Graph & Authority-Confinement Verification (`tools/cap_verify/`)** — parses the real C supervisor wiring (`targets/moto-g-play-2024/fogona_supervisor.h`, `system/supervisor/supervisor.c`, `system/supervisor/timekeeper_thread.h`, and platform headers), computes the exact least fixpoint of seL4 Take-Grant authority propagation, proves hardware-isolation and secret-confidentiality theorems, and exports a standard AArch64 CapDL specification (`tools/cap_verify/fogona.cdl`).
-2. **Component-level Rust Enforcement-Boundary Verification (`tests/formal/`, detailed in `docs/rust-formal-proofs.md`)** — imports the real shipped `system/compositor/scene.rs`, `system/procmgr/frames.rs`, and `runtime/open/vma.rs` directly via `#[path]` and verifies trusted UI band/cover/touch-routing invariants, physical frame single-ownership/accounting, and W^X + 64 KiB window invariants via exhaustive finite-domain proofs, unbounded-depth BFS state-space model checking, and `#[cfg(kani)]` symbolic harnesses.
+2. **Component-level Rust Enforcement-Boundary Verification (`tests/formal/`, detailed in `docs/rust-formal-proofs.md`)** — imports the real shipped `system/compositor/scene.rs`, `system/procmgr/frames.rs`, and `runtime/open/vma.rs` directly via `#[path]` and verifies trusted UI band/cover/touch-routing invariants, physical frame single-ownership/accounting, and W^X + 64 KiB window invariants via exhaustive finite-domain proofs, unbounded-depth BFS state-space model checking, and `#[cfg(kani)]` symbolic harnesses. Since December 31, 2026 the same crate also holds proofs of the Open Runtime's parsers and rule modules: 144 Kani harnesses and 184 plain tests in all, of which 16 and 36 are kept as marked known failures ([tests/formal/KNOWN-FAILURES.md](../tests/formal/KNOWN-FAILURES.md)).
 
 Together, Layer 1 proves that the **seL4 capability topology** makes untrusted code (`OpenRuntime` and dynamically spawned `OPEN_APP` processes) incapable of bypassing the trusted enforcement services (`Display`, `Storage`, `Sentinel`, `Touch`, `ProcMgr`, `Fingerprint`), while Layer 2 proves that the **core enforcement algorithms inside those trusted services** uphold their security invariants across all reachable states.
 
@@ -46,6 +46,7 @@ See [`docs/rust-formal-proofs.md`](rust-formal-proofs.md) for the complete theor
 - **`system/compositor/scene.rs`:** Trusted UI band partition, overflow-free `Scene::submit`, lock-screen/cover blocking, `Damage::add` closure, and 128-state / 10,880-transition complete BFS touch-routing confidentiality.
 - **`system/procmgr/frames.rs`:** 400-state / 28,400-transition complete BFS ownership partitioning, `SHARED`/`SEALED`/`ORPHAN`/`SEALED_ORPHAN` isolation, exact 12-bit refcount saturation, and accounting invariants.
 - **`runtime/open/vma.rs`:** Hardware W^X backstop over all $2^{32}$ inputs, 825-state non-JIT BFS, and 5,913-state / 1.48M-transition JIT BFS W^X + 64 KiB non-mixing verification (0 mixed-window transitions).
+- **The Open Runtime's parsers and rule modules** (`sockaddr`, `cmsg`, `shm_ring`, `decode`, `elf`, `inflate`, `bundle`, and the rules for commands, service calls, paths, channels, state machines and limits): 129 Kani harnesses and 170 plain tests, for the guarantees of [`docs/open-runtime-provable.md`](open-runtime-provable.md). These do not all pass: 9 faults an app can reach were found and are not fixed yet. The three modules above have 15 Kani harnesses, which ran for the first time on that day, and 14 plain tests.
 
 ---
 
@@ -98,7 +99,8 @@ python3 -m unittest -v tools/cap_verify/test_cap_verify.py
 # 2. Full Fogona capability report (exits 0; all 6 theorems A/B/C/D1/D/E pass)
 python3 -m tools.cap_verify --profile full
 
-# 3. Rust formal proof suite (14 exhaustive proofs + unbounded-depth BFS model checks)
+# 3. Rust formal proof suite (204 plain tests: the 14 exhaustive proofs and BFS model checks above, and the Open Runtime's)
+#    The Kani harnesses are run apart from this, with tests/formal/run.sh (docs/rust-formal-proofs.md).
 cargo test --release --tests --manifest-path tests/formal/Cargo.toml
 
 # 4. Existing VioletOS source-level confinement & page-rights checks
