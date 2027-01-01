@@ -138,6 +138,9 @@ def stdlib_zip(python_root, *, preview=False, store_modules=False):
             # venv, which reads adjacent scripts) at their existing source paths.
             return rel.parts[0] not in LEAVE_OUT
         parts = rel.parts
+        # The program itself has these, and imports its own before it looks in the zip.
+        if ".".join(rel.with_suffix("").parts) in build_python.FROZEN:
+            return False
         if any(part in LEAVE_OUT for part in parts):
             return False
         return parts[0] != "encodings" or parts[-1] in ENCODINGS

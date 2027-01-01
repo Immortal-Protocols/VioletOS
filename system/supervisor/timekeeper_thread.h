@@ -36,8 +36,12 @@
 #endif
 
 enum {
-  // The clients' pages in the supervisor, in the section the lane pages use.
+  // The clients' pages in the supervisor, in the section the lane pages use:
+  // the first 32 here, below the load meter's page (loadmeter.h LM_VA), and
+  // the Open Runtimes' from TK_RUNTIME_CLIENTS on at TK_ROOT_VA2.
   TK_ROOT_VA = LANE_BASE + 0x80000,
+  TK_ROOT_VA2 = LANE_BASE + 0xc0000,
+  TK_LOAD_METER_VA = LANE_BASE + 0xa0000, // loadmeter.h LM_VA, included after this
   // Root CNode slots left alone for whatever is allocated after start-up.
   TK_SLOT_RESERVE = 192,
   // The supervisor's own look at its processes' health.
@@ -103,8 +107,8 @@ static void tk_main(void) {
     }
 #endif
 #ifdef VIOLET_FOGONA
-    extern void fogona_usb_tick(unsigned);
-    fogona_usb_tick((unsigned)badge);
+    extern void fogona_usb_tick(tk_mask);
+    fogona_usb_tick((tk_mask)badge);
 #endif
     unsigned long long now = tk_now(), next = 0;
 #ifdef VIOLET_FOGONA
@@ -112,7 +116,7 @@ static void tk_main(void) {
     extern unsigned fogona_resting(void);
     tk_rest(&tk, 1u << AUDIO | 1u << LAUNCHER | 1u << CAMERA, fogona_resting() ? TK_REST_MS * tk_per_ms : 0);
 #endif
-    unsigned fire = tk_scan(&tk, now, badge & ((1u << TK_CLIENTS) - 1), &next);
+    tk_mask fire = tk_scan(&tk, now, badge & (((tk_mask)1 << TK_CLIENTS) - 1), &next);
     for (unsigned i = 0; fire; i++, fire >>= 1)
       if ((fire & 1) && tk_notify[i]) tk_signal(tk_notify[i]);
     // The timer is level-triggered: move it on before taking the interrupt again.
@@ -154,7 +158,7 @@ static bool tk_guard_run(void) {
   return !seL4_TCB_WriteRegisters(tk_guard, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
 }
 static seL4_CPtr tk_make(unsigned type);
-static seL4_CPtr tk_mint(seL4_CPtr source, seL4_CapRights_t rights, unsigned badge);
+static seL4_CPtr tk_mint(seL4_CPtr source, seL4_CapRights_t rights, seL4_Word badge);
 // The guard's thread, at the priority apps run at. False: no guard, and so
 // no timekeeper (a timer any app can stop must not be the one every
 // process waits on).
@@ -186,7 +190,7 @@ static seL4_CPtr tk_make(unsigned type) {
   if (seL4_Untyped_Retype(ram, type, 0, seL4_CapInitThreadCNode, 0, 0, next_slot, 1)) return 0;
   return next_slot++;
 }
-static seL4_CPtr tk_mint(seL4_CPtr source, seL4_CapRights_t rights, unsigned badge) {
+static seL4_CPtr tk_mint(seL4_CPtr source, seL4_CapRights_t rights, seL4_Word badge) {
   if (boot->empty.end - next_slot <= TK_SLOT_RESERVE) return 0;
   if (seL4_CNode_Mint(seL4_CapInitThreadCNode, next_slot, SEL4_DEPTH, seL4_CapInitThreadCNode, source, SEL4_DEPTH, rights, badge))
     return 0;
@@ -197,6 +201,14 @@ static void tk_arm_root(unsigned ticks) {
   tk_page_arm(&tk_root_page, ticks);
   seL4_Signal(tk_root_kick);
 }
+
+// Where client `client`'s page is in the supervisor.
+static unsigned tk_root_va(unsigned client) {
+  return client < TK_RUNTIME_CLIENTS ? TK_ROOT_VA + client * PAGE : TK_ROOT_VA2 + (client - TK_RUNTIME_CLIENTS) * PAGE;
+}
+_Static_assert(TK_ROOT_VA + TK_RUNTIME_CLIENTS * PAGE <= TK_LOAD_METER_VA, "the first clients' pages end below the load meter's");
+_Static_assert(TK_ROOT_VA2 > TK_LOAD_METER_VA && TK_ROOT_VA2 + (TK_CLIENTS > TK_RUNTIME_CLIENTS ? TK_CLIENTS - TK_RUNTIME_CLIENTS : 0) * PAGE <= LANE_BASE + 0x100000,
+               "the Open Runtimes' pages stay in the lane section, above the load meter's");
 
 // Give process `id` its page, its notification and the kick. `notify`: the
 // capability to signal its deadlines on, or 0 for a notification of its own
@@ -216,7 +228,7 @@ static bool tk_attach_client(unsigned id, unsigned client, seL4_CPtr notify) {
   if (seL4_ARM_Page_Map(frame, t->pd, TK_PAGE, seL4_AllRights,
                         seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever))
     return false;
-  unsigned va = TK_ROOT_VA + client * PAGE;
+  unsigned va = tk_root_va(client);
   ensure_table(&bootstrap, va);
   if (seL4_ARM_Page_Map(copy, bootstrap.pd, va, seL4_AllRights,
                         seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever))
@@ -234,7 +246,7 @@ static bool tk_attach_client(unsigned id, unsigned client, seL4_CPtr notify) {
     if (id == POWER && seL4_TCB_BindNotification(t->thread, own)) return false;
   }
   if (seL4_CNode_Mint(t->caps, TK_KICK_SLOT, bits, seL4_CapInitThreadCNode, tk_ntfn, SEL4_DEPTH,
-                      seL4_CapRights_new(0, 0, 0, 1), 1u << client))
+                      seL4_CapRights_new(0, 0, 0, 1), (tk_mask)1 << client))
     return false;
   tk_notify[client] = notify;
   tk.c[client].page = (struct tk_page *)(uintptr_t)va;
@@ -351,7 +363,7 @@ static void timekeeper_attach_all(void) {
 #ifdef VIOLET_FOGONA
   // GPU's process ID31 exceeds the27 kick bits. Index26 is deliberately
   // unused: Sentinel never sleeps or receives a timekeeper page.
-  _Static_assert(SENTINEL == 26 && GPU >= TK_CLIENTS, "review GPU timer client alias");
+  _Static_assert(SENTINEL == 26 && GPU >= TK_PROCESS_CLIENTS, "review GPU timer client alias");
   if (gpu_timer_note && tk_attach_client(GPU, SENTINEL, gpu_timer_note))
     // Only root grants this exemption. Clients cannot change it via pages.
     tk.urgent_mask |= 1u << SENTINEL;
@@ -360,7 +372,7 @@ static void timekeeper_attach_all(void) {
   // (runtime/transport.c), so its core never reached the idle thread, screen
   // on or off. Fogona has no USB Diagnostics process (the supervisor serves
   // USB itself), so that index is free; where one is attached this refuses.
-  _Static_assert(USB_DIAG < TK_CLIENTS && FINGERPRINT >= TK_CLIENTS, "review Fingerprint timer client alias");
+  _Static_assert(USB_DIAG < TK_PROCESS_CLIENTS && FINGERPRINT >= TK_PROCESS_CLIENTS, "review Fingerprint timer client alias");
   tk_fingerprint = procs[FINGERPRINT].task.pd && tk_attach_client(FINGERPRINT, USB_DIAG, 0);
 #endif
 }
@@ -373,7 +385,7 @@ static unsigned timekeeper_token(unsigned id) {
   if (id == USB_DIAG && tk_fingerprint) return 0;
   if (id == FINGERPRINT) return tk_ready && tk_fingerprint ? TK_LIVE : 0;
 #endif
-  return tk_ready && id < TK_CLIENTS && tk.c[id].page ? TK_LIVE : 0;
+  return tk_ready && id < TK_PROCESS_CLIENTS && tk.c[id].page ? TK_LIVE : 0;
 }
 
 // Before the system is taken apart: the thread stops and the interrupt is free.

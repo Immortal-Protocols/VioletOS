@@ -24,6 +24,7 @@ struct Session {
     id: u32,
     generation: u64,
     vulkan: bool,
+    developer_game: bool,
     /// The service made something for it: only then is there anything to destroy.
     used: bool,
     phase: Phase,
@@ -117,6 +118,7 @@ impl Registry {
             id,
             generation: 1,
             vulkan: false,
+            developer_game: false,
             used: false,
             phase: if self.paused.contains(&owner) {
                 Phase::Paused
@@ -173,7 +175,11 @@ impl Registry {
             s.used = true;
         }
     }
+    #[cfg(test)]
     pub fn mark_vulkan(&mut self, id: u32) -> bool {
+        self.mark_program(id, false)
+    }
+    pub fn mark_program(&mut self, id: u32, developer: bool) -> bool {
         let Some(s) = self
             .sessions
             .iter_mut()
@@ -182,6 +188,7 @@ impl Registry {
             return false;
         };
         (s.vulkan, s.used) = (true, true);
+        s.developer_game |= developer;
         true
     }
     fn invalidate(s: &mut Session, next: Phase) {
@@ -189,6 +196,11 @@ impl Registry {
         match s.generation.checked_add(1) {
             Some(n) => s.generation = n,
             None => s.phase = Phase::Retiring,
+        }
+    }
+    pub fn retire_developer_games(&mut self) {
+        for s in self.sessions.iter_mut().filter(|s| s.developer_game && s.phase == Phase::Live) {
+            Self::invalidate(s, Phase::Retiring);
         }
     }
     pub fn suspend(&mut self, owner: usize) {
@@ -363,6 +375,15 @@ mod tests {
         r.backend_lost();
         r.register(2, 10_002);
         assert_eq!(r.pending(), [1, 2], "what the service made is destroyed by it alone");
+    }
+    #[test]
+    fn only_developer_leases_are_retired_on_revocation() {
+        let mut r = Registry::new();
+        assert!(r.register(1, 1) && r.register(2, 2));
+        assert!(r.mark_program(1, true) && r.mark_program(2, false));
+        r.retire_developer_games();
+        assert_eq!(r.phase(1), Some(Phase::Retiring));
+        assert_eq!(r.phase(2), Some(Phase::Live));
     }
     #[test]
     fn a_vulkan_client_is_destroyed_first_and_starves_nobody() {

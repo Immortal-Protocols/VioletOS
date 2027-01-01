@@ -192,7 +192,7 @@ impl Gpu {
         }
         Ok(())
     }
-    pub fn mesh_open(&mut self, client: u32, handle: u32, header: &[u8]) -> Result<(), u32> {
+    pub fn mesh_open(&mut self, client: u32, handle: u32, header: &[u8], developer: Option<&[u8; 65]>) -> Result<bool, u32> {
         if header.len() != 16 {
             return Err(INVALID);
         }
@@ -203,12 +203,12 @@ impl Gpu {
             }
             PROGRESS = (0, 0, 0);
             let ptr = pa_to_va(STAGING) as *const u8;
-            let result = self.mesh_install(client, handle, core::slice::from_raw_parts(ptr, len));
+            let result = self.mesh_install(client, handle, core::slice::from_raw_parts(ptr, len), developer);
             zero_device_words(pa_to_va(STAGING), len as u32);
             result
         }
     }
-    fn mesh_install(&mut self, client: u32, handle: u32, data: &[u8]) -> Result<(), u32> {
+    fn mesh_install(&mut self, client: u32, handle: u32, data: &[u8], developer: Option<&[u8; 65]>) -> Result<bool, u32> {
         let dst = self.get_res(client, handle)?;
         if self.mesh.owner != 0 {
             return Err(BUSY);
@@ -224,11 +224,12 @@ impl Gpu {
         if self.play_programs[q] != 0 {
             return Err(BUSY);
         }
-        let Some(payload)=signature::verified(data,&PUBLIC) else {
+        let Some((payload, local)) = gpu_play::authenticate(&PUBLIC, developer, |key| signature::verified(data, key)) else {
             dram_w32(COUNT + 36, dram_r32(COUNT + 36).saturating_add(1));
             return Err(DENIED);
         };
-        self.mesh_place(client, handle, dst, q, payload)
+        self.mesh_place(client, handle, dst, q, payload)?;
+        Ok(local)
     }
     /// A program of any size, for a test that has no key to sign it with.
     #[cfg(test)]

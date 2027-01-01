@@ -4,6 +4,10 @@ mod meter;
 mod scan;
 #[path = "../../moto-g-pure/station.rs"]
 mod station;
+#[path = "../../moto-g-pure/sha256.rs"]
+mod sha256;
+#[path = "../../moto-g-pure/address.rs"]
+mod address;
 #[cfg(not(test))]
 #[path = "../bt.rs"]
 mod bt;
@@ -26,6 +30,25 @@ use scan::{scan_entry, select};
 use scan::passive_scan;
 
 const SOCKETS: *mut u8 = 0x0b00_0000 as *mut u8;
+
+/// This boot's station address before the key (address.rs `Boot`).
+static mut BOOT_ADDRESS: address::Boot = address::Boot::new();
+
+/// The key Storage wrote into Radio's page (address.rs KEY_VA).
+#[cfg(not(test))]
+fn address_key() -> Option<[u8; 32]> {
+    unsafe { address::read_key(address::KEY_VA as *const u8) }
+}
+#[cfg(test)]
+fn address_key() -> Option<[u8; 32]> {
+    hardware::with(|h| h.address_key)
+}
+
+/// The station's address for the network named `ssid` (empty: a scan).
+fn station_address(ssid: &[u8]) -> Option<[u8; 6]> {
+    let boot = unsafe { &mut *addr_of_mut!(BOOT_ADDRESS) };
+    address::choose(address_key(), ssid, boot, |a| unsafe { radio_random(a.as_mut_ptr(), a.len()) == 0 })
+}
 static mut RESULTS: Results = unsafe { core::mem::zeroed() };
 static mut PREVIOUS: [scan::ScanIdentity; 64] = unsafe { core::mem::zeroed() };
 static mut PREVIOUS_COUNT: usize = 0;
@@ -43,7 +66,9 @@ extern "C" {
     fn fg_driver_join(pmk: *const u8, open: u32) -> i32;
     fn fg_driver_link() -> i32;
     fn fg_driver_leave_step() -> i32;
-    fn fg_driver_mac(mac: *mut u8);
+    fn fg_driver_station_mac(mac: *mut u8);
+    fn fg_driver_address(mac: *const u8);
+    fn radio_random(out: *mut u8, length: usize) -> i32;
     fn fg_radio_stage(stage: u32);
     fn fg_radio_rest() -> i32;
     fn fg_wifi_signal(channel: u32, rssi: i32);
@@ -702,6 +727,11 @@ impl Radio {
             }
             Operation::Scan { mut started, mut scanning } => {
                 if !self.draining {
+                    // The interface a first scan makes has this boot's address,
+                    // never the factory's (address.rs).
+                    if !started {
+                        if let Some(boot) = station_address(b"") { unsafe { fg_driver_address(boot.as_ptr()) } }
+                    }
                     let status = unsafe { fg_driver_scan((!started) as i32) };
                     started = true;
                     if status == 1 {
@@ -746,6 +776,12 @@ impl Radio {
                     Phase::Drain => {
                         profile.ap.mfp = 0;
                         unsafe { *addr_of_mut!(SELECTED) = profile.ap; }
+                        // This network's own address (address.rs): the driver makes
+                        // the interface again under it if it has another.
+                        let Some(own) = station_address(&profile.ap.ssid[..profile.ap.ssid_len]) else {
+                            return self.failed_attempt(profile, purpose, JOIN_NO_ANSWER, now);
+                        };
+                        unsafe { fg_driver_address(own.as_ptr()) };
                         if unsafe { fg_driver_join(profile.key.0.as_ptr(), profile.ap.open as u32) } == 0 {
                             return self.failed_attempt(profile, purpose, JOIN_NO_ANSWER, now);
                         }
@@ -757,7 +793,7 @@ impl Radio {
                         let link = unsafe { fg_driver_link() };
                         if link == 1 {
                             let mut mac = [0; 6];
-                            unsafe { fg_radio_stage(5); fg_driver_mac(mac.as_mut_ptr()); }
+                            unsafe { fg_radio_stage(5); fg_driver_station_mac(mac.as_mut_ptr()); }
                             if unsafe { station_net_begin_join(mac.as_ptr()) } == 0 {
                                 unsafe { fg_wifi_event(8, 0); }
                                 return self.failed_attempt(profile, purpose, JOIN_NO_ADDRESS, now);

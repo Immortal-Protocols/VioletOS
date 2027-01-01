@@ -23,51 +23,18 @@
  *   u64 fg_smmu_r64(u64 pa);          void fg_smmu_w64(u64 pa, u64 v);
  *   volatile u64 *fg_smmu_table(u64 pa);    a page-table page by its address
  *   void fg_smmu_clean(u64 pa, u64 bytes);  clean to the point of coherency
- * and the types u32 and u64. The host test (test_ipa_smmu.c) fakes them. */
+ * and the types u32 and u64. The host test (test_ipa_smmu.c) fakes them.
+ * Registers and the bank setup are in smmu_bank.h. */
 #pragma once
 
-#define FG_SMMU_BASE        0x0c600000ul
-#define FG_SMMU_CB(bank)    (FG_SMMU_BASE + 0x40000ul + (u64)(bank) * 4096ul)
-#define FG_SMMU_SMR(n)      (FG_SMMU_BASE + 0x800ul + 4ul * (n))
-#define FG_SMMU_S2CR(n)     (FG_SMMU_BASE + 0xc00ul + 4ul * (n))
-#define FG_SMMU_CBAR(n)     (FG_SMMU_BASE + 0x1000ul + 4ul * (n))
-#define FG_SMMU_CBA2R(n)    (FG_SMMU_BASE + 0x1800ul + 4ul * (n))
-#define FG_SMMU_SMR_SLOTS   50u
-#define FG_SMMU_BANKS       48u
-/* The supervisor maps banks 4..47 read-only (fogona_supervisor.h
- * FG_VA_SMMU_CB_RO), after the display's CB3. */
-#define FG_IPA_SMMU_BANK_MIN 4u
+#include "smmu_bank.h"
 
-/* Context bank registers. */
-#define FG_CB_SCTLR   0x00ul
-#define FG_CB_TCR2    0x10ul
-#define FG_CB_TTBR0   0x20ul
-#define FG_CB_TTBR1   0x28ul
-#define FG_CB_TCR     0x30ul
-#define FG_CB_MAIR0   0x38ul
-#define FG_CB_MAIR1   0x3cul
-#define FG_CB_FSR     0x58ul
-#define FG_CB_FAR     0x60ul
-#define FG_CB_FSYNR0  0x68ul
-#define FG_CB_TLBIASID 0x610ul
-#define FG_CB_TLBSYNC  0x7f0ul
-#define FG_CB_TLBSTATUS 0x7f4ul
-
-/* S2CR.TYPE (bits 17:16): 0 translate through CBNDX, 1 bypass, 2 fault. */
-#define FG_S2CR_TYPE(v)    (((v) >> 16) & 3u)
-#define FG_S2CR_FAULT      (2u << 16)
-#define FG_SMR_VALID       0x80000000u
-
-/* SCTLR: M, TRE, AFE, ASIDPNE (as the display's CB3 and the old 0x140 bank). */
-#define FG_IPA_CB_SCTLR    0x1007u
-/* TCR: T0SZ 32 (4 GiB of IOVA), inner shareable, 4 KiB granule, EPD1. */
-#define FG_IPA_CB_TCR      0x803020u
-/* MAIR0 attribute 0: normal memory, non-cacheable. */
-#define FG_IPA_CB_MAIR0    0x44u
-/* Page descriptor: page, AttrIndx 0, AP[1] (any privilege), read/write,
- * inner shareable, AF; PXN | XN. */
-#define FG_IPA_PTE_RW      ((3ul << 53) | 0x743ul)
-#define FG_IPA_PTE_TABLE   3ul
+#define FG_IPA_SMMU_BANK_MIN FG_SMMU_BANK_MIN
+#define FG_IPA_CB_SCTLR    FG_CB_SCTLR_ON
+#define FG_IPA_CB_TCR      FG_CB_TCR_4G
+#define FG_IPA_CB_MAIR0    FG_CB_MAIR0_NC
+#define FG_IPA_PTE_RW      FG_PTE_RW_XN
+#define FG_IPA_PTE_TABLE   FG_PTE_NEXT
 
 #define FG_IPA_SID_AP   0x140u
 #define FG_IPA_SID_WLAN 0x141u
@@ -87,11 +54,7 @@ static inline u64 fg_ipa_smmu_l1(u32 stream)
     return stream == 0u ? (u64)FG_IPA_SMMU_L1_PA : (u64)FG_IPA_SMMU_EMPTY_L1_PA;
 }
 
-static void fg_ipa_smmu_zero(u64 pa)
-{
-    volatile u64 *t = fg_smmu_table(pa);
-    for (u32 i = 0u; i < 512u; i++) t[i] = 0ul;
-}
+#define fg_ipa_smmu_zero fg_smmu_zero
 
 /* The 0x140 tables (L1 -> L2 -> two L3s) and the empty L1 of 0x141/0x142. */
 static void fg_ipa_smmu_build_tables(void)
@@ -128,9 +91,7 @@ static u32 fg_ipa_smmu_plan(struct FgIpaSmmuPlan *plan)
 {
     u32 free_n = 0u;
     u64 used = 0ul;
-    if (fg_smmu_r32(FG_SMMU_BASE + 0x20ul) != 0x4c017e32u ||
-        fg_smmu_r32(FG_SMMU_BASE + 0x24ul) != 0x50000030u ||
-        (fg_smmu_r32(FG_SMMU_BASE) & 0x409u) != 0x400u)
+    if (!fg_smmu_ready())
         return FG_IPA_SMMU_BAD_SMMU;
     for (u32 slot = 0u; slot < FG_SMMU_SMR_SLOTS; slot++) {
         u32 smr = fg_smmu_r32(FG_SMMU_SMR(slot));
@@ -164,27 +125,7 @@ static void fg_ipa_smmu_undo(const struct FgIpaSmmuPlan *plan, u32 banks_on, u32
         fg_smmu_w32(FG_SMMU_CB(plan->banks[i]) + FG_CB_SCTLR, 0u);
 }
 
-/* Turn on one bank translating through l1. Returns 0 if it did not keep it. */
-static int fg_ipa_smmu_bank_on(u32 bank, u64 l1)
-{
-    u64 cb = FG_SMMU_CB(bank);
-    u32 asid = 0x100u + bank;
-    u64 ttbr = ((u64)asid << 48) | l1;
-    fg_smmu_w32(FG_SMMU_CBA2R(bank), 1u);        /* AArch64 descriptors */
-    fg_smmu_w32(FG_SMMU_CBAR(bank), 0x1f300u);   /* Stage 1, Stage 2 bypass */
-    fg_smmu_w32(cb + FG_CB_TCR2, 0x38010u);
-    fg_smmu_w32(cb + FG_CB_TCR, FG_IPA_CB_TCR);
-    fg_smmu_w64(cb + FG_CB_TTBR0, ttbr);
-    fg_smmu_w64(cb + FG_CB_TTBR1, 0ul);
-    fg_smmu_w32(cb + FG_CB_MAIR0, FG_IPA_CB_MAIR0);
-    fg_smmu_w32(cb + FG_CB_MAIR1, 0u);
-    fg_smmu_w32(cb + FG_CB_FSR, fg_smmu_r32(cb + FG_CB_FSR)); /* clear a stale fault */
-    fg_smmu_w32(cb + FG_CB_TLBIASID, asid);
-    fg_smmu_w32(cb + FG_CB_TLBSYNC, 0u);
-    for (u32 i = 0u; i < 10000u && (fg_smmu_r32(cb + FG_CB_TLBSTATUS) & 1u); i++) {}
-    fg_smmu_w32(cb + FG_CB_SCTLR, FG_IPA_CB_SCTLR);
-    return (fg_smmu_r32(cb + FG_CB_SCTLR) & 1u) != 0u && fg_smmu_r64(cb + FG_CB_TTBR0) == ttbr;
-}
+#define fg_ipa_smmu_bank_on fg_smmu_bank_on
 
 /* Confine all three streams or none. Each stream's S2CR is written before
  * its match entry becomes valid, so a stream is never matched to anything

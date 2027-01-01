@@ -240,7 +240,7 @@ def build_rust(source, out, arch="aarch32"):
                 pass
 
 
-def cargo_build_env(arch):
+def cargo_build_env(arch, fold=True):
     """The Cargo workspace in apps/ (the built-in apps and their shared crate),
     for ARMv7 (or AArch64) musl. ring, under rustls, compiles C with clang + llvm-ar."""
     a = ARCHES[arch]
@@ -288,6 +288,11 @@ def cargo_build_env(arch):
         "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(map(str, [
             "-C", "linker-flavor=ld.lld", *a["cpu"], *pie_flags(rustc, seal=seal, arch=arch),
             *remap_rust, "-C", f"link-arg=-T{ROOT / 'tools/no-unwind.ld'}",
+            # A bit instead of 24 bytes for each pointer to move (tools/relro_seal.rs `violet_start` applies them).
+            *(["-C", "link-arg=--pack-dyn-relocs=relr", "-C", "link-arg=--entry=violet_start"] if arch == "aarch64" and pie() else []),
+            # Functions that came out the same are kept once. Not on the Pure (`compact`): its LZMA already finds
+            # what the apps have in common, and packs them 87 KB worse when they are folded.
+            *(["-C", "link-arg=--icf=all"] if fold and arch == "aarch64" and pie() else []),
         ])),
         "CARGO_TARGET_DIR": str(target_dir),
         "RUSTC": str(rustc),
@@ -327,7 +332,7 @@ PURE_SIZE = ("violet", "home", "topedge", "hypernova", "moonlander", "meld", "ch
 def build_cargo(work, arch="aarch32", board=None, skip=(), *, compact=False):
     from agent_support import configure
     configure(os.environ, arch, board, skip)
-    cargo, env = cargo_build_env(arch)
+    cargo, env = cargo_build_env(arch, fold=not compact)
     TARGET = ARCHES[arch]["target"]
     skip = set(skip) | {n for n in os.environ.get("VIOLET_OPEN_SKIP", "").split(",") if n}
     listed = re.search(r"members\s*=\s*\[(.*?)\]", (ROOT / "apps/Cargo.toml").read_text(), re.S).group(1)
@@ -457,6 +462,8 @@ def build_ladybird(folder, arch="aarch32", *, compact=False):
         # Its pointers' relocations, a bit each. Ladybird's Rust brings musl 1.2.5,
         # whose start code reads them; that of the other apps' Rust (1.2.3) does not.
         build.extend(["-C", "link-arg=--pack-dyn-relocs=relr"])
+        if not compact:
+            build.extend(["-C", "link-arg=--icf=all"])
     subprocess.run([cargo, *build], cwd=folder, env=env, check=True)
     return ROOT / "build/ladybird-cargo" / TARGET / "release/ladybird"
 
@@ -1059,7 +1066,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
 
     def _build_one(app):
         if app.name == "wireguard":
-            cargo, env = cargo_build_env(arch)
+            cargo, env = cargo_build_env(arch, fold=not compact)
             target = ARCHES[arch]["target"]
             subprocess.run([cargo, "build", "--release", "--locked", "--target", target,
                             "--manifest-path", str(app / "Cargo.toml"), "--bin", "wireguard",

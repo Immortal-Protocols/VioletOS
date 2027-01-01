@@ -1727,6 +1727,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("fogona_telemetry", "targets/moto-g-play-2024/test_telemetry.rs", "build/tests/fogona_telemetry", ["-O"], [], None, 15),
         ("bt_fogona", "targets/moto-g-play-2024/test_bt_qca.rs", "build/tests/bt_fogona", ["-O"], [], None, 15),
         ("intf_beam", "targets/moto-g-play-2024/test_intf_beam.rs", "build/tests/intf_beam", [], [], None, 15),
+        ("camera_dma", "targets/moto-g-play-2024/test_camera_dma.rs", "build/tests/camera_dma", [], [], None, 15),
         ("powerctl_host", "runtime/open/tests/powerctl_host.rs", "build/tests/powerctl_host", ["-A", "dead_code"], [], None, 15),
         ("resume_host", "runtime/open/tests/resume_host.rs", "build/tests/resume_host", ["-A", "dead_code"], [], None, 15),
         ("power_tables", "targets/moto-g-pure/test_power_tables.rs", "build/tests/power2/power_tables_test", [], [], None, 15),
@@ -1792,6 +1793,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("fogona_scan_timing", ["targets/moto-g-play-2024/wlan/test_scan_timing.c"], "build/tests/fogona-scan-timing", wlan_c_flags),
         ("fogona_scan_request", ["targets/moto-g-play-2024/wlan/test_scan_request.c"], "build/tests/fogona-scan-request", wlan_c_flags),
         ("fogona_bt_address", ["targets/moto-g-play-2024/wlan/test_bt_address.c"], "build/tests/fogona-bt-address", wlan_c_flags),
+        ("fogona_station_address", ["targets/moto-g-play-2024/wlan/test_station_address.c"], "build/tests/fogona-station-address", wlan_c_flags),
         ("fogona_htt_tx", ["targets/moto-g-play-2024/wlan/test_htt_tx.c"], "build/tests/fogona-htt-tx", wlan_c_flags),
         ("fogona_htt_rx", ["targets/moto-g-play-2024/wlan/test_htt_rx.c"], "build/tests/fogona-htt-rx", wlan_c_flags),
         ("fogona_gtk_witness", ["targets/moto-g-play-2024/wlan/test_gtk_witness.c"], "build/tests/fogona-gtk-witness", wlan_c_flags),
@@ -1823,7 +1825,8 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("sockets_c", ["targets/moto-g-pure/ip/test/test_sockets.c"], "build/tests/netcaps/sockets_c", sock_flags),
         ("sockets_c_wide", ["targets/moto-g-pure/ip/test/test_sockets.c"], "build/tests/netcaps/sockets_c_wide", ["-DVIOLET_WIDE_SOCKETS", *sock_flags]),
         ("sockets_c_fogona", ["targets/moto-g-pure/ip/test/test_sockets.c"], "build/tests/netcaps/sockets_c_fogona", ["-DVIOLET_WIDE_SOCKETS", "-DVIOLET_FOGONA_WIDE_SOCKETS", *sock_flags]),
-        ("timekeeper_test", ["system/supervisor/tests/timekeeper_test.c"], "build/tests/power2/timekeeper_test", [*sys_c_flags, "-I", "platform/sel4/include"]),
+        ("timekeeper_test", ["system/supervisor/tests/timekeeper_test.c"], "build/tests/power2/timekeeper_test", [*sys_c_flags, "-DTK_BADGE_BITS=28", "-I", "platform/sel4/include"]),
+        ("timekeeper_test_wide", ["system/supervisor/tests/timekeeper_test.c"], "build/tests/power2/timekeeper_test_wide", [*sys_c_flags, "-DTK_BADGE_BITS=64", "-I", "platform/sel4/include"]),
         ("strings_test", ["platform/sel4/loader/test_strings.c"], "build/tests/power2/strings_test", [*sys_c_flags, "-Werror", "-fno-builtin"]),
         ("suspend_test", ["system/supervisor/tests/suspend_test.c"], "build/tests/power2/suspend_test", [*sys_c_flags, "-Werror"]),
         ("memory_test", ["system/supervisor/tests/memory_test.c"], "build/tests/aarch64-supervisor/memory_test", [*sys_c_flags, "-I", "system/supervisor/tests/model", "-I", "platform/sel4/include"]),
@@ -1842,6 +1845,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("radio_memory", ["targets/moto-g-pure/test_radio_memory.c"], "build/tests/bootchain/radio-memory", ["-std=c11", "-Wall", "-Wextra", "-Werror"]),
         ("fogona_mmu", ["targets/moto-g-play-2024/test_fg_mmu.c"], "build/tests/bootchain/fogona-mmu", ["-std=c11", "-Wall", "-Wextra", "-Werror"]),
         ("fogona_ipa_smmu", ["targets/moto-g-play-2024/test_ipa_smmu.c"], "build/tests/bootchain/fogona-ipa-smmu", ["-std=c11", "-Wall", "-Wextra", "-Werror", "-I", "targets/moto-g-play-2024"]),
+        ("fogona_dma_smmu", ["targets/moto-g-play-2024/test_dma_smmu.c"], "build/tests/bootchain/fogona-dma-smmu", ["-std=c11", "-Wall", "-Wextra", "-Werror", "-I", "targets/moto-g-play-2024"]),
         ("fogona_microphone", ["targets/moto-g-play-2024/test_microphone.c"], "build/tests/fogona-microphone", ["-std=c11", "-Wall", "-Wextra", "-Werror"]),
     ]
     for name, srcs, outp, flags in c_tests:

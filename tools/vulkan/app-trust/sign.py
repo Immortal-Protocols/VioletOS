@@ -6,8 +6,8 @@
                                                  that the key in PUBLIC.pem already signed
     sign.py --init                               this Mac's development key (its public point)
 
-Without VIOLET_RELEASE=1 the key is build/vulkan-app-trust/compiler.pem, made on first
-use: a developer image of this checkout pins it. With it, the key is the one a release
+Without VIOLET_RELEASE=1 the local compiler key is made on first use. macOS
+checkouts share a per-user key and advertise only its public point through Violet Agent. With it, the key is the one a release
 image pins, reached through VIOLET_GAMES_SIGNING_KEY (a PEM file) or
 VIOLET_GAMES_SIGN_COMMAND (reads the bytes on stdin, writes a DER ECDSA-SHA256 signature
 to stdout, for a key in an HSM). No signature leaves here that the pinned key refuses.
@@ -31,8 +31,11 @@ import repo_paths
 def identity():
     if os.environ.get("VIOLET_RELEASE", "0") not in ("", "0"):
         raise ValueError("developer shader trust unavailable for release")
-    directory = ROOT / "build/vulkan-app-trust"
+    directory = (Path.home() / "Library/Application Support/Violet Agent/GameSigning"
+                 if sys.platform == "darwin" else ROOT / "build/vulkan-app-trust")
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if directory.is_symlink() or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o022:
+        raise ValueError("unsafe game signing directory")
     key = directory / "compiler.pem"
     if not key.exists():
         with tempfile.TemporaryDirectory(dir=directory) as d:
@@ -46,7 +49,15 @@ def identity():
                 pass  # parallel first use, other builder won
     if key.is_symlink() or key.stat().st_mode & 0o077:
         raise ValueError("unsafe shader key permissions")
-    return key, package_sign.public_point(key)
+    point = package_sign.public_point(key)
+    if sys.platform == "darwin":
+        # The companion never needs the signing key. Publish only a full,
+        # validated X9.63 public point, atomically across parallel builds.
+        with tempfile.TemporaryDirectory(dir=directory) as d:
+            public = Path(d) / "compiler.x963"
+            public.write_bytes(point)
+            public.replace(directory / public.name)
+    return key, point
 
 def program_signer():
     """What signs a program (bytes to r|s) for this kind of build. Fails before any work is done."""
