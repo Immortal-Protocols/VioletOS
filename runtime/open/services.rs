@@ -464,6 +464,20 @@ pub const fn admits_question(badge: u32, frame_op: u8) -> bool {
     }
 }
 
+/// A service's first look at a request, before anything in it: the
+/// runtime to serve it for, or the answer for a caller that is no runtime
+/// or asks what its runtime may not. A refusal is answered, never dropped,
+/// so a caller is not left blocked (docs/open-runtime-split.md). A service
+/// with other clients (Display's Runtime and Bluetooth badges) looks at
+/// those before it asks here.
+#[inline(always)]
+pub fn gate(s: Service, badge: u32, m: &Message) -> Result<Tier, Message> {
+    match Tier::of_badge(s, badge) {
+        Some(t) if allows(t, Op::of(s, m)) => Ok(t),
+        _ => Err(refused(s)),
+    }
+}
+
 /// Leave to send one request. Only `may` makes one.
 pub struct Permit(());
 
@@ -590,6 +604,15 @@ mod tests {
         assert!(Op::of(Service::Procmgr, &Message::new(procmgr::FAULT, 3, 0)).same(Op { service: Service::Procmgr, code: procmgr::FAULT, sel: 0 }));
         assert!(listed(Tier::Sys, Op::of(Service::Sentinel, &Message::new(EXECUTE, sentinel::REQ_MAGIC, 1))));
         assert!(listed(Tier::Sys, Op::sentinel(sentinel::OP_SCORE)));
+    }
+
+    #[test]
+    fn the_gate_answers_every_refusal() {
+        assert!(matches!(gate(Service::Files, 9, &Message::new(files::SECTORS, 0, 0)), Ok(Tier::Sys)));
+        assert!(matches!(gate(Service::Files, 10, &Message::new(files::OPEN, 0, 0)), Ok(Tier::App)));
+        assert_eq!(gate(Service::Files, 10, &Message::new(files::SECTORS, 0, 0)).err().map(|m| m.op as i32), Some(errno::EACCES));
+        assert_eq!(gate(Service::Net, 0x100, &Message::new(net::OPEN, 0, 0)).err().map(|m| m.op as i32), Some(errno::EACCES));
+        assert_eq!(gate(Service::Display, 32, &Message::new(EXECUTE, SCREEN_LOCK, 0)).err().map(|m| m.op), Some(DENIED));
     }
 
     #[test]

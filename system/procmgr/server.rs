@@ -49,6 +49,10 @@ struct Ans {
 pub type Client = usize;
 /// The client that may take back any other's slot.
 pub const SYSTEM: Client = 0;
+/// The clients that may make JIT memory (vma.rs PROT_JIT), one bit each:
+/// the system runtime, which keeps every right until apps move out of it,
+/// and OPEN_JIT (process.rs `client`). Never OPEN_APP, whatever it asks.
+pub const JIT_CLIENTS: u32 = 1 << SYSTEM | 1 << 2;
 
 /// A program part way through LOAD.
 struct Load {
@@ -331,6 +335,7 @@ impl Server {
                 self.copy(j, m.op, w, window).map(|()| none)
             }
             READ_STRING => self.read_string(j, w[0], w[1] as usize, window).map(|(n, ended)| Ans { value: n as u32, arg: ended as u32, word: 0 }),
+            ADD if m.value & vma::PROT_JIT != 0 && (c >= 32 || JIT_CLIENTS >> c & 1 == 0) => Err(-13), // EACCES
             ADD => self.add(j, w[0], w[1], m.value).map(|()| none),
             ADD_CODE => self.add_code(j, w[0], w[1]).map(|()| none),
             // Each app's regions are bounded (vma.rs MAX_REGIONS), so this
