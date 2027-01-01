@@ -81,7 +81,60 @@ pub struct SessionConfig {
     pub persona: String,
     /// A rejoin after a drop.
     pub resume: bool,
+    /// Where the call is shown: the app's own screen, or the Agent's (purple) screen.
+    pub surface: Surface,
 }
+
+/// Where the call is shown. `Agent`: the Agent comes to the front in purple with the app's name,
+/// the orb, the captions, Mute and End, and what the app puts there with `Session::show`; the app
+/// keeps running behind it and still answers the tools. `App` (the default): the app draws its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Surface {
+    #[default]
+    App,
+    Agent,
+}
+
+/// What the app puts on the Agent's screen during an `Agent`-surface session: the system draws it
+/// (the app cannot draw there). Each `show` replaces the last one; an empty one clears it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Show {
+    /// At most 80 characters each.
+    pub title: String,
+    pub line: String,
+    pub timer: Option<ShowTimer>,
+    /// At most two; a tap comes back as `Event::Key`.
+    pub keys: Vec<ShowKey>,
+    /// At most three, newest first.
+    pub cards: Vec<ShowCard>,
+}
+
+/// A countdown: it ends at `end_ms` (UTC milliseconds), or stands still with `paused_ms` left.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShowTimer {
+    pub label: String,
+    pub end_ms: i64,
+    pub paused_ms: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShowKey {
+    /// At most 32 characters: letters, digits, `_` and `-`.
+    pub id: String,
+    /// At most 16 characters.
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShowCard {
+    pub title: String,
+    pub line: String,
+}
+
+/// The limits the Agent applies to `show` (longer text is cut, extra keys and cards dropped).
+pub const SHOW_TEXT: usize = 80;
+pub const SHOW_KEYS: usize = 2;
+pub const SHOW_CARDS: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Phase {
@@ -127,6 +180,11 @@ pub enum Event {
     Error(Error),
     /// The last event: end, replaced, lost, denied, error, frozen or user.
     Ended { reason: String },
+    /// A key the app put on the Agent's screen (`Session::show`) was tapped.
+    Key { id: String },
+    /// The user holds the session to ask Violet something (`on`), and is back (`!on`). While it
+    /// is held the coach neither hears nor speaks and nudges wait.
+    Aside { on: bool },
 }
 
 /// An app-started coach turn (a timer finished, a button). It waits on the Mac while the user
@@ -220,6 +278,9 @@ impl Session {
         }
         if cfg.resume {
             head += ",\"resume\":true";
+        }
+        if cfg.surface == Surface::Agent {
+            head += ",\"surface\":\"agent\"";
         }
         let mut items: Vec<(usize, String)> = Vec::new();
         items.extend(cfg.context.iter().map(|c| (0, quote(c))));
@@ -333,6 +394,12 @@ impl Session {
             "{{\"t\":\"instructions\",\"system\":{},\"tools\":[{}],\"persona\":{}{kick}}}",
             quote(system), list.join(","), quote(persona)
         ));
+    }
+
+    /// Put a title, a line, a timer, keys and cards on the Agent's screen (an `Agent`-surface
+    /// session; ignored otherwise). Replaces the last one; `Show::default()` clears it.
+    pub fn show(&self, v: &Show) {
+        self.put(&show_json(v));
     }
 
     /// The microphone off (privacy) or on. The coach can still speak.
@@ -477,8 +544,32 @@ pub fn event(msg: &Json) -> Option<Event> {
         },
         "error" => Event::Error(Error { code: text("code"), message: text("message") }),
         "ended" => Event::Ended { reason: text("reason") },
+        "key" => Event::Key { id: text("id") },
+        "aside" => Event::Aside { on: flag("on", false) },
         _ => return None,
     })
+}
+
+fn clip(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// A `show` frame, with the limits applied.
+pub fn show_json(v: &Show) -> String {
+    let mut out = format!("{{\"t\":\"show\",\"title\":{},\"line\":{}", quote(&clip(&v.title, SHOW_TEXT)), quote(&clip(&v.line, SHOW_TEXT)));
+    if let Some(t) = &v.timer {
+        out += &format!(",\"timer\":{{\"label\":{},\"end_ms\":{}", quote(&clip(&t.label, SHOW_TEXT)), t.end_ms);
+        if let Some(p) = t.paused_ms {
+            out += &format!(",\"paused_ms\":{p}");
+        }
+        out += "}";
+    }
+    let ok_id = |id: &str| !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let keys: Vec<String> = v.keys.iter().filter(|k| ok_id(&k.id)).take(SHOW_KEYS)
+        .map(|k| format!("{{\"id\":{},\"label\":{}}}", quote(&k.id), quote(&clip(&k.label, 16)))).collect();
+    let cards: Vec<String> = v.cards.iter().take(SHOW_CARDS)
+        .map(|c| format!("{{\"title\":{},\"line\":{}}}", quote(&clip(&c.title, SHOW_TEXT)), quote(&clip(&c.line, SHOW_TEXT)))).collect();
+    out + &format!(",\"keys\":[{}],\"cards\":[{}]}}", keys.join(","), cards.join(","))
 }
 
 /// A value as JSON text.
@@ -548,6 +639,7 @@ mod tests {
             turn: Some(TurnRules { holds: vec![], backchannels: vec!["yeah".into()], merge: true }),
             persona: "live".into(),
             resume: false,
+            surface: Surface::App,
         };
         let frames = bodies(&Session::encode(&cfg).unwrap());
         assert_eq!(frames.len(), 1);
@@ -742,6 +834,35 @@ mod tests {
         s.end();
         std::thread::sleep(every * 2);
         assert_eq!(beats(), 3, "no heartbeat after the end");
+    }
+
+    #[test]
+    fn the_agent_surface_and_show_go_up_and_keys_and_asides_come_back() {
+        let cfg = SessionConfig { system: "s".into(), kickoff: "k".into(), surface: Surface::Agent, ..SessionConfig::default() };
+        let first = &bodies(&Session::encode(&cfg).unwrap())[0];
+        assert_eq!(first.get("session").and_then(|s| s.get("surface")).and_then(Json::as_str), Some("agent"));
+        let plain = SessionConfig { system: "s".into(), kickoff: "k".into(), ..SessionConfig::default() };
+        assert!(bodies(&Session::encode(&plain).unwrap())[0].get("session").unwrap().get("surface").is_none());
+        let v = Show {
+            title: "x".repeat(200),
+            line: "Next: Bench press".into(),
+            timer: Some(ShowTimer { label: "Rest".into(), end_ms: 1_800_000_000_000, paused_ms: Some(42_000) }),
+            keys: vec![
+                ShowKey { id: "done".into(), label: "Done".into() },
+                ShowKey { id: "bad id".into(), label: "No".into() },
+                ShowKey { id: "skip".into(), label: "Skip".into() },
+                ShowKey { id: "third".into(), label: "Third".into() },
+            ],
+            cards: (0..5).map(|i| ShowCard { title: format!("Set {i}"), line: "Logged".into() }).collect(),
+        };
+        let j = Json::parse(&show_json(&v)).unwrap();
+        assert_eq!(j.get("title").and_then(Json::as_str).unwrap().chars().count(), SHOW_TEXT);
+        let keys: Vec<_> = j.get("keys").unwrap().as_array().unwrap().iter().map(|k| k.get("id").and_then(Json::as_str).unwrap().to_string()).collect();
+        assert_eq!(keys, ["done", "skip"], "bad ids dropped, at most two");
+        assert_eq!(j.get("cards").unwrap().as_array().unwrap().len(), SHOW_CARDS);
+        assert_eq!(j.get("timer").and_then(|t| t.get("paused_ms")).and_then(Json::as_f64), Some(42_000.0));
+        assert!(matches!(event(&Json::parse(r#"{"t":"key","id":"done"}"#).unwrap()), Some(Event::Key { id }) if id == "done"));
+        assert!(matches!(event(&Json::parse(r#"{"t":"aside","on":true}"#).unwrap()), Some(Event::Aside { on: true })));
     }
 
     #[test]

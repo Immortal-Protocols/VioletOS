@@ -231,3 +231,59 @@ server routes the listener to the app session's conductor, not Violet's conversa
 - While `agent.session` names an app, that app has a reason to run behind (lifecycle.rs
   `carries_session`): it is never frozen with the screen off, so its heartbeats and timers go on.
   The reason ends with `-`; when the Agent exits the runtime sets `agent.session` to `-` itself.
+
+## 5. The Agent surface (purple)
+
+A session can ask to be shown on the Agent's own screen instead of the app's:
+`"surface": "agent"` in the `session` frame (SDK: `SessionConfig::surface = Surface::Agent`).
+Same API level (2). The app still starts it from the front, unlocked; then:
+
+- **The Agent comes to the front in purple** (Violet's own screen stays black: the colour
+  says who is listening). The system draws everything on it and the app cannot draw there,
+  so an app can never pass for Violet:
+  - the app's title and icon (from `/apps/.home` and its sign), and "Open TITLE" to go to the app;
+  - the orb, tinted for the phase (listening, user, thinking, speaking, muted, lost);
+  - captions: the user's words (partial, then final) and the coach's, as heard;
+  - what the app puts there with `show` (below);
+  - Mute and End. End ends the session with `user`.
+- **The app keeps running behind** (it carries the session, runtime/open/lifecycle.rs) and
+  answers the tools as before; it may come to the front at any time (the user taps "Open
+  TITLE" or opens it from Home) and show its own screen. The top-edge session tile, Home's mic
+  button and the power key's talk bring back the purple screen, not the app.
+- The Agent keeps the purple screen for the session's whole life, a rejoin included; at the
+  end it goes back to where the user was (the app if it was in front, else stays on Home).
+
+### `show` (app → Agent)
+
+`{"t":"show","title","line","timer":{"label","end_ms","paused_ms"?},"keys":[{"id","label"}],"cards":[{"title","line"}]}`,
+at most 4 KiB. Each replaces the last; an empty one clears it. The Agent cuts text to 80
+characters (key labels to 16), keeps at most two keys (ids: letters, digits, `_`, `-`, at most
+32) and three cards (newest first), and ignores `show` in an `app`-surface session. The timer
+counts down to `end_ms` (UTC ms), or stands with `paused_ms` left; at zero it shows 0:00 until
+the next `show` (the app's own timer decides what happens). SDK: `Session::show(&Show)`.
+
+Down: `{"t":"key","id"}` when a key is tapped (SDK `Event::Key`). Keys go to the app even
+while it is behind.
+
+### Aside: ask Violet mid-session
+
+Holding the talk-to-Violet key (the Agent's hold gesture, or the power key's long press where
+it asks Violet) during a session puts the session on hold, like call waiting:
+
+- phone → Mac `{"t":"live_aside","id","on":true}`; the app gets `{"t":"aside","on":true}`
+  (SDK `Event::Aside`). The coach's speech stops (what was heard is kept), the session's
+  microphone path goes to Violet, the session's nudges wait, and the screen shows Violet's black
+  orb inside the purple frame with "Violet" over it.
+- Violet hears and answers as in her own push-to-talk call (her voice, her chat).
+- When Violet's reply has been heard (or the user taps "Back to TITLE"), the phone sends
+  `live_aside {on:false}`; the app gets `aside {on:false}`; the coach gets the context note
+  "The user talked to Violet for N s." and the session goes on. A mute set before stays.
+- Mac: `app_session_aside {on}` to the voice server: while on, the app session's listening and
+  speaking are held (its turn cut as for a barge, nudges held) and Violet's conductor takes the
+  listener for one push-to-talk exchange; off gives the listener back to the session.
+
+### Inside the phone
+
+- The Agent sets `agent.surface agent|app` (ephemeral, only `/apps/agent` writes it) with
+  `agent.session`, and `app` at the end. While it is `agent`, the runtime's session tile opens
+  `/apps/agent` (not the app) and shows the app's title over a purple sign.

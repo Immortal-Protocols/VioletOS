@@ -28,7 +28,7 @@ use std::io::{Read, Write};
 
 #[path = "session.rs"]
 mod session;
-pub use session::{Event, Nudge, Phase, Session, SessionConfig, Tool, TurnRules, Who, HEARTBEAT, SESSION_API_LEVEL, SESSION_BYTES, SESSION_FRAME};
+pub use session::{Event, Nudge, Phase, Session, SessionConfig, Show, ShowCard, ShowKey, ShowTimer, Surface, Tool, TurnRules, Who, HEARTBEAT, SESSION_API_LEVEL, SESSION_BYTES, SESSION_FRAME, SHOW_CARDS, SHOW_KEYS, SHOW_TEXT};
 
 /// An image for the model: JPEG or PNG bytes, or 8-bit RGB pixels (the
 /// Agent scales those down to 768 pixels on the longer side). Keep them
