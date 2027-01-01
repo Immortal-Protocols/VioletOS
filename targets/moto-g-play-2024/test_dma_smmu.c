@@ -25,7 +25,7 @@ static unsigned order_n;
 #define TABLES 6
 static u64 pages[TABLES][512];
 static const u64 page_pa[TABLES] = {
-    FG_DMA_UFS_L1_PA, FG_DMA_UFS_L2_PA, FG_DMA_UFS_L3_PA, 0xc6809000u, 0xc680a000u, 0xc680b000u,
+    FG_DMA_UFS_L1_PA, FG_DMA_UFS_L2_PA, FG_DMA_UFS_L3_PA, FG_DMA_USB_L1_PA, FG_DMA_USB_L2_PA, FG_DMA_USB_L3_PA,
 };
 static unsigned cleaned[TABLES];
 
@@ -84,6 +84,14 @@ static const struct FgDmaWindow ufs_windows[] = {
 };
 static const struct FgDmaStream ufs = {
     FG_DMA_SID_UFS, FG_DMA_UFS_L1_PA, FG_DMA_UFS_L2_PA, FG_DMA_UFS_L3_PA, ufs_windows, 2u,
+};
+
+static const struct FgDmaWindow usb_windows[] = {
+    { FG_DMA_USB_EVT_PA, FG_DMA_USB_CTRL_BYTES },
+    { FG_DMA_USB_INSTALL_PA, FG_DMA_USB_INSTALL_BYTES },
+};
+static const struct FgDmaStream usb = {
+    FG_DMA_SID_USB, FG_DMA_USB_L1_PA, FG_DMA_USB_L2_PA, FG_DMA_USB_L3_PA, usb_windows, 2u,
 };
 
 /* The phone as ABL may leave it: the display on CB3, UFS and USB matched
@@ -319,6 +327,108 @@ static void test_report_edges(void)
     assert(route_of(0x420u, 0) == FG_ROUTE_OTHER_TABLE);
 }
 
+/* Both streams, as the loader runs them: each its own bank and table, USB
+ * mapping its 22 pages and nothing else, and no bypass left for either. */
+static void test_usb_and_ufs(void)
+{
+    struct FgDmaResult ru, rs;
+    struct FgBypassAudit a;
+    static u64 iova[64], desc[64];
+    reset_smmu();
+    assert(fg_dma_smmu_confine(&ufs, &ru) == FG_DMA_SMMU_CONFINED);
+    assert(fg_dma_smmu_confine(&usb, &rs) == FG_DMA_SMMU_CONFINED);
+    assert(ru.bank == 47u && rs.bank == 46u && rs.slot == 2u && rs.before == (1u << 16));
+    fg_smmu_audit(&view, &a);
+    assert(a.bypass == 0 && a.unknown == 0 && bypass_writes == 0);
+    assert(route_of(FG_DMA_SID_USB, FG_DMA_USB_L1_PA) == FG_ROUTE_CONFINED);
+    assert(route_of(FG_DMA_SID_USB, FG_DMA_UFS_L1_PA) == FG_ROUTE_OTHER_TABLE);
+    u64 ttbr = fg_smmu_r64(0x0c600000ul + CB_OFF(46) + 0x20);
+    unsigned n = leaves(ttbr, iova, desc, 64);
+    assert(n == 6u + 16u);
+    for (unsigned i = 0; i < n; i++) {
+        assert((desc[i] & 0x0000fffffffff000ull) == iova[i] && (desc[i] & ~0x0000fffffffff000ull) == FG_PTE_RW_XN);
+        assert((iova[i] >= FG_DMA_USB_EVT_PA && iova[i] < FG_DMA_USB_EVT_PA + FG_DMA_USB_CTRL_BYTES) ||
+               (iova[i] >= FG_DMA_USB_INSTALL_PA && iova[i] < FG_DMA_USB_INSTALL_PA + FG_DMA_USB_INSTALL_BYTES));
+    }
+    static const u64 outside[] = {
+        FG_DMA_UFS_RUN_PA, FG_DMA_UFS_DESC_PA, 0xc5906000u, 0xc590f000u, 0xc5920000u, 0xc58ff000u,
+        0xc5013000u, 0xc0000000u, 0xf4000000u, 0xd0000000u,
+    };
+    for (unsigned i = 0; i < sizeof(outside) / sizeof(*outside); i++) assert(walk(ttbr, outside[i]) == 0);
+    /* And UFS cannot reach USB's pages. */
+    assert(walk(fg_smmu_r64(0x0c600000ul + CB_OFF(47) + 0x20), FG_DMA_USB_EVT_PA) == 0);
+}
+
+/* No window or table page overlaps another reserved region, or another. */
+static void test_layout(void)
+{
+    static const struct { u64 lo, hi; } used[] = {
+        {0xc5000000u, 0xc5008000u}, {0xc500a000u, 0xc5100000u}, {0xc5110000u, 0xc5230000u},
+        {0xc5300000u, 0xc5900000u},                                  /* catalogs */
+        {0xc5a00000u, 0xc5a10000u}, {0xc5c01000u, 0xc5e01000u},      /* PAS metadata, RMTFS */
+        {0xc6000000u, 0xc6500000u}, {0xc6600000u, 0xc6803000u},      /* memshare, WLAN DMA .. handoff */
+        {0xc6900000u, 0xc6a00000u},                                  /* audio, IPA, camera, FastRPC, MDSS tables, DMA */
+    };
+    static const struct { u64 lo, hi; } ours[] = {
+        {FG_DMA_UFS_DESC_PA, FG_DMA_UFS_DESC_PA + FG_DMA_UFS_DESC_BYTES},
+        {FG_DMA_UFS_RUN_PA, FG_DMA_UFS_RUN_PA + FG_DMA_UFS_RUN_BYTES},
+        {FG_DMA_USB_EVT_PA, FG_DMA_USB_EVT_PA + FG_DMA_USB_CTRL_BYTES},
+        {FG_DMA_USB_INSTALL_PA, FG_DMA_USB_INSTALL_PA + FG_DMA_USB_INSTALL_BYTES},
+        {FG_DMA_UFS_L1_PA, FG_DMA_UFS_L3_PA + 4096u}, {FG_DMA_USB_L1_PA, FG_DMA_USB_L3_PA + 4096u},
+    };
+    for (unsigned i = 0; i < 6; i++) {
+        for (unsigned j = 0; j < 6; j++)
+            assert(i == j || ours[i].hi <= ours[j].lo || ours[j].hi <= ours[i].lo);
+        for (unsigned j = 0; j < sizeof(used) / sizeof(*used); j++) {
+            if (i < 2) continue; /* UFS's windows are Storage's own pages in the scratch region */
+            assert(ours[i].hi <= used[j].lo || used[j].hi <= ours[i].lo);
+        }
+    }
+    assert(FG_DMA_USB_EP0_PA == FG_DMA_USB_EVT_PA + 4096u && FG_DMA_USB_SCRATCH_PA == FG_DMA_USB_EP0_PA + 4096u);
+    assert(FG_DMA_USB_SCRATCH_PA + 4u * 4096u == FG_DMA_USB_EVT_PA + FG_DMA_USB_CTRL_BYTES);
+    assert(FG_DMA_USB_INSTALL_BYTES == 16u * 4096u && (FG_DMA_USB_INSTALL_PA & 0xffffu) == 0u);
+}
+
+static char *slurp(const char *path, size_t *len)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "dma_smmu: run from the repository root (%s)\n", path); exit(1); }
+    static char buf[2][1 << 20];
+    static int which;
+    char *src = buf[which++ & 1];
+    *len = fread(src, 1, sizeof(buf[0]) - 1, f);
+    fclose(f);
+    src[*len] = 0;
+    return src;
+}
+
+/* The supervisor gives the USB controller only the fixed pages. */
+static void test_usb_pages_are_fixed(void)
+{
+    size_t len;
+    const char *src = slurp("targets/moto-g-play-2024/fogona_supervisor.h", &len);
+    assert(strstr(src, "fg_pa_evt = FG_DMA_USB_EVT_PA;") && strstr(src, "fg_pa_ep0 = FG_DMA_USB_EP0_PA;"));
+    assert(strstr(src, "fg_scratch[i] = FG_DMA_USB_SCRATCH_PA + i * PAGE;"));
+    assert(strstr(src, "fg_install_pa[i] = FG_DMA_USB_INSTALL_PA + i * PAGE;"));
+    assert(strstr(src, "device(0, FG_DMA_USB_EVT_PA, FG_VA_DMA_EVT, 12);"));
+    assert(strstr(src, "device(0, FG_DMA_USB_EP0_PA, FG_VA_DMA_EP0, 12);"));
+    assert(strstr(src, "device(0, FG_DMA_USB_INSTALL_PA, 0x0c0f0000u, 16);"));
+    /* No other assignment gives the controller an address. */
+    unsigned evt = 0, ep0 = 0, install = 0, scratch = 0;
+    for (const char *p = src; (p = strstr(p, "fg_pa_evt = ")) != 0; p++) evt++;
+    for (const char *p = src; (p = strstr(p, "fg_pa_ep0 = ")) != 0; p++) ep0++;
+    for (const char *p = src; (p = strstr(p, "fg_install_pa[")) != 0; p++) if (strstr(p, "] = ") == strchr(p, ']')) install++;
+    for (const char *p = src; (p = strstr(p, "fg_scratch[i] = ")) != 0; p++) scratch++;
+    assert(evt == 1 && ep0 == 1 && install == 1 && scratch == 1);
+    /* Endpoint 0's buffers are inside its page or an install page. */
+    for (const char *p = src; (p = strstr(p, "fg_ep0_trb(")) != 0; p++) {
+        if (!strncmp(p - 12, "static void ", 12)) continue;
+        const char *arg = strchr(p, ',') + 1;
+        while (*arg == ' ') arg++;
+        assert(!strncmp(arg, "fg_pa_ep0 + ", 12) || !strncmp(arg, "data ? fg_install_pa[", 21));
+    }
+}
+
 /* ufs.rs must still hand the controller only what dma_windows.h maps. */
 static void test_windows_match_ufs_rs(void)
 {
@@ -353,6 +463,9 @@ int main(void)
     test_fails_closed();
     test_report_edges();
     test_windows_match_ufs_rs();
+    test_usb_and_ufs();
+    test_layout();
+    test_usb_pages_are_fixed();
     printf("dma_smmu: all passed\n");
     return 0;
 }
