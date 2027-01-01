@@ -12,6 +12,41 @@ use std::collections::VecDeque;
 pub const SERVICE: u128 = 0xF47B5E2D_4A9E_4C5A_9B3F_8E1D2C3A4B5C;
 pub const CHARACTERISTIC: u128 = 0xA1B2C3D4_E5F6_4A5B_8C9D_0E1F2A3B4C5D;
 
+/// How long one address is used before the next (the Core specification's
+/// default for a resolvable private address, and about what phones do).
+pub const ROTATE_EVERY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// A resolvable private address from its 3 random bytes (`prand`, the top two
+/// bits 01) and the 16 bytes the controller's LE Encrypt returned for them
+/// under the identity key: the hash (the low 24 bits) then `prand`, least
+/// significant byte first, as HCI takes it (Core Vol 3 Part C 10.8.2.2, the
+/// `ah` function of Vol 3 Part H 2.2.2).
+pub fn resolvable(prand: [u8; 3], encrypted: &[u8]) -> [u8; 6] {
+    [encrypted[0], encrypted[1], encrypted[2], prand[0], prand[1], prand[2]]
+}
+
+/// `prand` from random bytes: top two bits 01, and the other 22 neither all
+/// zero nor all one.
+pub fn prand(random: &[u8]) -> [u8; 3] {
+    let mut p = [random[0], random[1], random[2] & 0x3f | 0x40];
+    let rest = (p[2] as u32 & 0x3f) << 16 | (p[1] as u32) << 8 | p[0] as u32;
+    if rest == 0 || rest == 0x3f_ffff {
+        p[0] ^= 1;
+    }
+    p
+}
+
+/// Where a change of address stands.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Rotation {
+    Idle,
+    /// LE Rand asked for `prand`.
+    Rand,
+    /// LE Encrypt asked for the hash of this `prand` (and three more random
+    /// bytes, should the controller have no AES).
+    Hash([u8; 3], [u8; 3]),
+}
+
 /// The largest ATT MTU this host accepts.
 const MTU: u16 = 517;
 
@@ -26,6 +61,7 @@ const LE_SET_ADV_PARAMS: u16 = 0x2006;
 const LE_SET_ADV_DATA: u16 = 0x2008;
 const LE_SET_SCAN_RESPONSE: u16 = 0x2009;
 const LE_SET_ADV_ENABLE: u16 = 0x200a;
+const LE_ENCRYPT: u16 = 0x2017;
 const LE_RAND: u16 = 0x2018;
 const LE_SET_SCAN_PARAMS: u16 = 0x200b;
 const LE_SET_SCAN_ENABLE: u16 = 0x200c;
@@ -102,6 +138,15 @@ pub struct Host {
     /// Command results the app asked for (LE Rand), by opcode.
     pub results: Vec<(u16, u8, Vec<u8>)>,
     pub address: [u8; 6],
+    /// The identity key the addresses are made with. It never leaves the
+    /// phone (pairing is refused), so no one can tell two of them belong together.
+    irk: [u8; 16],
+    rotation: Rotation,
+    /// When the address in use was set, and how many have been.
+    pub rotated_at: Option<std::time::Instant>,
+    pub rotations: u32,
+    /// Advertising is to go on once the first address is set.
+    first: bool,
     pub ready: bool,
     pub advertising: bool,
     pub failure: Option<String>,
@@ -143,6 +188,11 @@ impl Host {
             commands: VecDeque::new(),
             results: Vec::new(),
             address: [0; 6],
+            irk: [0; 16],
+            rotation: Rotation::Idle,
+            rotated_at: None,
+            rotations: 0,
+            first: false,
             ready: false,
             advertising: false,
             failure: None,
@@ -176,11 +226,52 @@ impl Host {
         self.queue(LE_RAND, &[]);
     }
 
-    /// Takes a random static address and starts advertising the bitchat service.
-    pub fn advertise(&mut self, mut address: [u8; 6]) {
-        address[5] |= 0xc0;
+    /// Starts advertising the bitchat service from a resolvable private
+    /// address made with `irk` (16 random bytes), and a new one every
+    /// ROTATE_EVERY (`tick`).
+    pub fn advertise(&mut self, irk: [u8; 16]) {
+        self.irk = irk;
+        self.first = true;
+        self.rotate();
+    }
+
+    /// Time for the next address?
+    pub fn tick(&mut self, now: std::time::Instant) {
+        if self.ready && self.rotation == Rotation::Idle && self.rotated_at.is_some_and(|t| now.duration_since(t) >= ROTATE_EVERY) {
+            self.rotate();
+        }
+    }
+
+    fn rotate(&mut self) {
+        self.rotation = Rotation::Rand;
+        self.queue(LE_RAND, &[]);
+    }
+
+    /// The new address is made: use it. Connections keep the address they
+    /// were made on; advertising and scanning must be off while it changes.
+    fn set_address(&mut self, address: [u8; 6]) {
         self.address = address;
+        self.rotation = Rotation::Idle;
+        self.rotated_at = Some(std::time::Instant::now());
+        self.rotations += 1;
+        if std::mem::take(&mut self.first) {
+            self.queue(LE_SET_RANDOM_ADDRESS, &address);
+            self.begin_advertising();
+            return;
+        }
+        let advertising = self.advertising;
+        if advertising {
+            self.queue(LE_SET_ADV_ENABLE, &[0]);
+        }
+        self.queue(LE_SET_SCAN_ENABLE, &[0, 0]);
         self.queue(LE_SET_RANDOM_ADDRESS, &address);
+        if advertising {
+            self.queue(LE_SET_ADV_ENABLE, &[1]);
+        }
+        self.queue(LE_SET_SCAN_ENABLE, &[1, 1]);
+    }
+
+    fn begin_advertising(&mut self) {
         // 100 ms connectable undirected advertising from the random address.
         self.queue(LE_SET_ADV_PARAMS, &[0xa0, 0, 0xa0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7, 0]);
         let mut adv = vec![2, 0x01, 0x06, 17, 0x07];
@@ -305,7 +396,40 @@ impl Host {
                     self.acl_free = n;
                 }
             }
+            LE_RAND if self.rotation == Rotation::Rand => {
+                if status == 0 && ret.len() >= 6 {
+                    let p = prand(ret);
+                    self.rotation = Rotation::Hash(p, ret[3..6].try_into().unwrap());
+                    let mut params = self.irk.to_vec();
+                    params.extend_from_slice(&p);
+                    params.extend_from_slice(&[0u8; 13]);
+                    self.queue(LE_ENCRYPT, &params);
+                } else if self.first {
+                    // Advertise all the same: a non-resolvable address from the key's
+                    // random bytes (new each start), until the next rotation.
+                    let k = self.irk;
+                    self.set_address([k[0], k[1], k[2], k[3], k[4], k[5] & 0x3f]);
+                } else {
+                    self.rotation = Rotation::Idle;
+                }
+            }
+            LE_ENCRYPT => {
+                if let Rotation::Hash(p, more) = self.rotation {
+                    if status == 0 && ret.len() >= 16 {
+                        self.set_address(resolvable(p, ret));
+                    } else {
+                        // No AES in this controller: a non-resolvable private
+                        // address (top bits 00), as private, from the same random bytes.
+                        println!("bitchat: LE Encrypt failed ({status:02x}): a non-resolvable address");
+                        self.set_address([more[0], more[1], more[2], p[0], p[1], p[2] & 0x3f]);
+                    }
+                }
+            }
             LE_RAND | RESET | LE_SET_ADV_ENABLE | LE_SET_SCAN_ENABLE => {}
+            // A controller that refuses a new address while it connects keeps the old one.
+            LE_SET_RANDOM_ADDRESS if status != 0 && self.rotations > 1 => {
+                println!("bitchat: the new address was refused ({status:02x}); the old one stays");
+            }
             // Optional: older controllers do not know it.
             LE_SET_DATA_LENGTH => {}
             _ if status != 0 && self.failure.is_none() => {
@@ -608,17 +732,35 @@ impl Host {
 mod tests {
     use super::*;
 
+    /// Answers every command the host sent: LE Rand with `rand`, LE Encrypt with
+    /// `hash` and zeros, the rest with success. Returns the commands.
+    fn answer(h: &mut Host, rand: [u8; 8], hash: [u8; 3]) -> Vec<Vec<u8>> {
+        let mut sent = Vec::new();
+        while let Some(p) = h.out.pop_front() {
+            let op = u16::from_le_bytes([p[1], p[2]]);
+            let ret: Vec<u8> = match op {
+                LE_RAND => rand.to_vec(),
+                LE_ENCRYPT => [&hash[..], &[0; 13]].concat(),
+                _ => vec![],
+            };
+            let mut e = vec![4, 0x0e, 0, 1, p[1], p[2], 0];
+            e.extend_from_slice(&ret);
+            e[2] = (e.len() - 3) as u8;
+            h.receive(&e);
+            sent.push(p);
+        }
+        sent
+    }
+    fn ops(sent: &[Vec<u8>]) -> Vec<u16> {
+        sent.iter().map(|p| u16::from_le_bytes([p[1], p[2]])).collect()
+    }
+
     /// Starts advertising and returns the commands that did it.
     fn advertise(h: &mut Host) -> Vec<Vec<u8>> {
         h.pending = None; // `connected` drops the last command unanswered
         h.out.clear();
-        h.advertise([1, 2, 3, 4, 5, 6]);
-        let mut sent = Vec::new();
-        while let Some(p) = h.out.pop_front() {
-            h.receive(&[4, 0x0e, 4, 1, p[1], p[2], 0]);
-            sent.push(p);
-        }
-        sent
+        h.advertise([0xaa; 16]);
+        answer(h, [0x94, 0x81, 0x70, 9, 9, 9, 0, 0], [0xaa, 0xfb, 0x0d])
     }
 
     fn connected() -> Host {
@@ -641,7 +783,7 @@ mod tests {
             h.receive(&e);
         }
         advertise(&mut h);
-        assert!(h.ready && h.address[5] == 0xc6);
+        assert!(h.ready && h.address == [0xaa, 0xfb, 0x0d, 0x94, 0x81, 0x70]);
         // Connection Complete for handle 0x40, peripheral role.
         h.receive(&[4, 0x3e, 19, 0x01, 0, 0x40, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x18, 0, 0, 0, 0x48, 0, 0]);
         h.out.clear();
@@ -698,6 +840,64 @@ mod tests {
         assert_eq!(h.subscribed(), vec![(0x40, 514)]);
         // Unknown requests get an error, not silence.
         assert_eq!(att(&mut h, &[0x20, 1]), vec![0x01, 0x20, 0, 0, 0x06]);
+    }
+
+    #[test]
+    fn the_address_is_resolvable_private_made_with_the_controllers_aes() {
+        // Core Vol 3 Part H D.7 (ah): IRK ec0234a357c8ad05341010a60a397d9b, prand 708194,
+        // hash 0dfbaa. HCI takes both least significant byte first.
+        let irk: Vec<u8> = (0..16).map(|i| u8::from_str_radix(&"ec0234a357c8ad05341010a60a397d9b"[2 * i..2 * i + 2], 16).unwrap()).rev().collect();
+        let mut h = Host::new();
+        h.advertise(irk.clone().try_into().unwrap());
+        let sent = answer(&mut h, [0x94, 0x81, 0x70, 1, 2, 3, 4, 5], [0xaa, 0xfb, 0x0d]);
+        assert_eq!(ops(&sent)[..3], [LE_RAND, LE_ENCRYPT, LE_SET_RANDOM_ADDRESS]);
+        let enc = &sent[1][4..];
+        assert_eq!(&enc[..16], &irk[..], "the key");
+        assert_eq!(&enc[16..], &[0x94, 0x81, 0x70, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "r' is prand in the low 24 bits");
+        assert_eq!(&sent[2][4..], &[0xaa, 0xfb, 0x0d, 0x94, 0x81, 0x70], "hash, then prand (top bits 01)");
+        assert!(h.ready && h.address[5] >> 6 == 0b01);
+        // prand's top bits are set whatever the random bytes, and its rest is never all one value.
+        assert_eq!(prand(&[0xff, 0xff, 0xff])[2] >> 6, 0b01);
+        assert_ne!(prand(&[0, 0, 0]), [0, 0, 0x40]);
+        assert_ne!(prand(&[0xff, 0xff, 0x3f]), [0xff, 0xff, 0x7f]);
+    }
+
+    #[test]
+    fn the_address_changes_every_fifteen_minutes_and_links_stay() {
+        let mut h = connected();
+        h.pending = None; // `connected` leaves its last command unanswered
+        h.commands.clear();
+        let (first, links) = (h.address, h.links());
+        let at = h.rotated_at.unwrap();
+        h.tick(at + ROTATE_EVERY - std::time::Duration::from_secs(1));
+        assert!(h.out.is_empty(), "not yet");
+        h.tick(at + ROTATE_EVERY);
+        let sent = answer(&mut h, [1, 2, 3, 4, 5, 6, 7, 8], [7, 8, 9]);
+        assert_eq!(
+            ops(&sent),
+            [LE_RAND, LE_ENCRYPT, LE_SET_ADV_ENABLE, LE_SET_SCAN_ENABLE, LE_SET_RANDOM_ADDRESS, LE_SET_ADV_ENABLE, LE_SET_SCAN_ENABLE],
+            "off, the new address, on again"
+        );
+        assert_eq!((sent[2][4], sent[5][4]), (0, 1));
+        assert_eq!(h.address, [7, 8, 9, 1, 2, 0x43]);
+        assert_ne!(h.address, first);
+        assert_eq!((h.links(), h.rotations, h.ready), (links, 2, true), "the connection stays");
+        // A controller without AES: a non-resolvable private address from other random bytes.
+        h.tick(h.rotated_at.unwrap() + ROTATE_EVERY);
+        let mut guard = 0;
+        while let Some(p) = h.out.pop_front() {
+            guard += 1;
+            assert!(guard < 20);
+            let op = u16::from_le_bytes([p[1], p[2]]);
+            let (status, ret): (u8, Vec<u8>) = if op == LE_RAND { (0, vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0, 0]) } else if op == LE_ENCRYPT { (0x01, vec![]) } else { (0, vec![]) };
+            let mut e = vec![4, 0x0e, 0, 1, p[1], p[2], status];
+            e.extend_from_slice(&ret);
+            e[2] = (e.len() - 3) as u8;
+            h.receive(&e);
+        }
+        assert_eq!(h.address, [0x44, 0x55, 0x66, 0x11, 0x22, 0x33]);
+        assert_eq!(h.address[5] >> 6, 0, "top bits 00");
+        assert!(h.failure.is_none());
     }
 
     #[test]

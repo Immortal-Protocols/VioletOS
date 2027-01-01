@@ -2,8 +2,7 @@
 //! services are up it hands the screen to the Open Runtime, where Home and
 //! Settings run. It stays running to restore the saved radio choice in QEMU
 //! and to pick up Wi-Fi jobs the Mac sends over USB on the handset (Radio
-//! takes those only through here). Phone Internet is restored by the Open
-//! Runtime from Settings' saved choice.
+//! takes those only through here).
 //!
 //! It is also the one client Runtime takes sleep and wake from, so it carries
 //! out what Power asks for (services/power): sleep when the power key is

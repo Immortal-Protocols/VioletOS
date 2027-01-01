@@ -21,6 +21,7 @@ import ast
 import hashlib
 import pprint
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -324,6 +325,24 @@ NATIVE_INPUTS = (
 )
 
 
+# The standard modules CPython starts with. It has each as an object ready to run (Python/deepfreeze.c).
+FROZEN = ("_collections_abc", "_sitebuiltins", "abc", "codecs", "genericpath", "importlib._bootstrap",
+          "importlib._bootstrap_external", "importlib.machinery", "importlib.util", "io", "ntpath", "os",
+          "posixpath", "runpy", "site", "stat", "zipimport")
+
+
+def ready_modules_only(text):
+    """Python/frozen.c without the second copy of each such module, in bytecode: 416 KB that only a second
+    interpreter in the same process reads (Python/import.c unmarshal_frozen_code), which this Python cannot
+    start (_xxsubinterpreters is left out). import.c takes such an entry as it is: "It is only deepfrozen"."""
+    headers = set(re.findall(r'#include "frozen_modules/(.+)\.h"', text))
+    missing = set(FROZEN) - headers
+    text, n = re.subn(r"(_Py_M__\w+), \(int\)sizeof\(\1\), (true|false), (GET_CODE\()", r"NULL, 0, \2, \3", text)
+    if missing or not n or re.search(r"_Py_M__\w+,", text):
+        sys.exit(f"Python/frozen.c is not as expected: {', '.join(sorted(missing)) or n}")
+    return text
+
+
 def install_violet_modules(t, source, build):
     import build_initfs
     cargo, env = build_initfs.cargo_build_env(t.arch)
@@ -402,6 +421,9 @@ def build_python(t=None):
     if not (SYSROOT / "lib/libz.a").exists():
         build_zlib(t)
     source = fetch(PYTHON, t.work)
+    frozen = source / "Python/frozen.c"
+    if "{\"os\", NULL" not in frozen.read_text():
+        frozen.write_text(ready_modules_only(frozen.read_text()))
     cc = compiler_wrapper(t)
     ar = plain(_llvm_tool("llvm-ar"))
     ranlib = plain(_llvm_tool("llvm-ranlib"))

@@ -11,9 +11,20 @@ sh tools/agent-workspace/build --vulkan-app "$PWD/tools/vulkan/app-shader/exampl
 python3 tools/vulkan/app-trust/test.py
 ```
 
-Build the G Play trial with VIOLET_TURNIP_PLAY=1 and VIOLET_RELEASE=0 using the same checkout and compiler identity. The image pins the public point of an automatically generated development key at build/vulkan-app-trust/compiler.pem. Keep the private file local and outside any game workspace. Losing it requires rebuilding the test image and signing the apps again. For a release, see [the games key](../../image/keys/README.md#vulkan-games). The pre-existing four fixtures remain available for compatibility.
+### Approve games from your Mac
 
-The new path supports one full-screen fragment shader, a fixed vertex shader, RGBA8 at 192 × 384 and 64 bytes of push constants. It does not offer arbitrary command submission, new descriptor layouts, textures, general vertex programs or compute. A different Mac needs its own development trust setup. Neither the public Mac app nor the production OS enables this.
+A Vulkan-enabled phone and the matching Mac companion support Store games without setup. To test locally signed games, pair the Mac and open Violet Agent. Build a game as above or run this once from a VioletOS checkout to create your compiler identity and display the key ID.
+
+```sh
+python3 tools/vulkan/app-trust/sign.py --init
+shasum -a 256 "$HOME/Library/Application Support/Violet Agent/GameSigning/compiler.x963"
+```
+
+On the phone, open **Settings → Your Mac → Mac developer games**. The switch appears after the Mac offers a key. Compare the 12 characters shown in the confirmation with the start of the checksum, then tap **Trust** on the phone. Turn the switch off to revoke access. Approval survives a reboot. A new pairing or a different key requires another confirmation.
+
+All checkouts under this Mac login use the same private `compiler.pem` in that GameSigning folder. Keep it private. Violet Agent reads only `compiler.x963`. Rebuild older local games signed with a checkout-specific key. The phone’s distribution key stays in place. See [Vulkan games](../../image/keys/README.md#vulkan-games) for release signing.
+
+The new path supports one full-screen fragment shader, a fixed vertex shader, RGBA8 at 192 × 384 and 64 bytes of push constants. It does not offer arbitrary command submission, new descriptor layouts, textures, general vertex programs or compute. A different Mac needs its own development trust setup. The phone verifies the compiler signature before loading a program.
 
 ### Hardware record
 

@@ -82,10 +82,12 @@ struct Controller {
     rand: u8,
     pending: VecDeque<Vec<u8>>,
     resets: u32,
+    /// The random address it was last given.
+    address: Option<[u8; 6]>,
 }
 impl Controller {
     fn new(buffers: u16) -> Controller {
-        Controller { le_mask: 0x1f, family: 0, refuse: vec![], commands: vec![], acl: vec![], buffers, in_buffers: 0, scan: None, adv: false, silent: false, rand: 0, pending: VecDeque::new(), resets: 0 }
+        Controller { le_mask: 0x1f, family: 0, refuse: vec![], commands: vec![], acl: vec![], buffers, in_buffers: 0, scan: None, adv: false, silent: false, rand: 0, pending: VecDeque::new(), resets: 0, address: None }
     }
     fn take(&mut self, p: Vec<u8>) {
         if p[0] == 2 {
@@ -131,6 +133,15 @@ impl Controller {
             0x2018 => {
                 self.rand += 1;
                 complete(&[self.rand; 8])
+            }
+            // LE Encrypt: a stand-in for AES (the first bytes of the key XOR the plaintext).
+            0x2017 => {
+                let out: Vec<u8> = (0..16).map(|i| params[i] ^ params[16 + i]).collect();
+                complete(&out)
+            }
+            0x2005 => {
+                self.address = Some(params[..6].try_into().unwrap());
+                complete(&[])
             }
             0x200a => {
                 self.adv = params[0] == 1;
@@ -623,11 +634,14 @@ fn bitchat_works_through_the_multiplexer_beside_a_scanner() {
     assert_eq!(b.ctl.resets, 0, "bitchat's reset stayed virtual");
     let rand: Vec<_> = h.results.iter().filter(|r| r.0 == 0x2018 && r.1 == 0).collect();
     assert_eq!(rand.len(), 2, "LE Rand answered twice");
-    h.advertise([1, 2, 3, 4, 5, 6]);
+    h.advertise([1; 16]);
     serve(&mut b, chat, &mut h);
     assert!(h.ready && h.advertising, "advertising: {:?}", h.failure);
     assert!(h.failure.is_none(), "{:?}", h.failure);
     assert!(b.ctl.adv && b.ctl.scan == Some(true));
+    // A resolvable private address (top bits 01), made with LE Encrypt through the multiplexer.
+    assert_eq!(b.ctl.address, Some(h.address));
+    assert_eq!(h.address[5] >> 6, 0b01);
     // Another app scans too; both hear an advertisement.
     b.write(other, &cmd(0x200c, &[1, 0])).unwrap();
     b.read(other);
@@ -658,12 +672,21 @@ fn bitchat_works_through_the_multiplexer_beside_a_scanner() {
     assert_eq!(&reply[5..], &[3, 0, 4, 0, 0x03, 0x05, 0x02]);
     // The other app may not touch it.
     assert_eq!(b.write(other, &acl(0x40, &[0, 0, 4, 0])), Err(Refusal::Denied));
+    // Fifteen minutes on, a new address: through the multiplexer too, with the link kept and
+    // advertising and scanning on again after the change.
+    let first = h.address;
+    h.tick(h.rotated_at.unwrap() + ble::ROTATE_EVERY);
+    serve(&mut b, chat, &mut h);
+    assert!(h.failure.is_none(), "{:?}", h.failure);
+    assert_ne!(h.address, first);
+    assert_eq!(b.ctl.address, Some(h.address));
+    assert!(b.ctl.adv && h.links() == 1, "advertising {} links {}", b.ctl.adv, h.links());
     // A second bitchat cannot advertise while the first does, and says so.
     let second = b.mux.open(12, b"bitchat2", false).unwrap();
     let mut h2 = ble::Host::new();
     h2.start();
     serve(&mut b, second, &mut h2);
-    h2.advertise([9, 9, 9, 9, 9, 9]);
+    h2.advertise([9; 16]);
     serve(&mut b, second, &mut h2);
     assert_eq!(h2.failure.as_deref(), Some("command 2005 failed with 0c"));
     assert!(!h2.ready);
