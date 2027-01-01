@@ -40,17 +40,17 @@ fn audio_routes_are_public_to_read_but_only_settings_in_front_can_choose() {
     let mut phone = World::boot(Image::new().app("player", "caps: audio-out mic\n"));
     let choose = "audio-route 1 2";
     let player = phone.open_app("player");
-    assert!(phone.rt.ui_may(player, "audio").is_ok());
-    assert!(phone.rt.ui_may(player, choose).is_err());
+    assert!(phone.rt.ui_may_line(player, "audio").is_ok());
+    assert!(phone.rt.ui_may_line(player, choose).is_err());
     let settings = phone.open_app("settings");
-    assert!(phone.rt.ui_may(settings, choose).is_ok());
-    assert!(phone.rt.ui_may(player, "audio").is_ok());
+    assert!(phone.rt.ui_may_line(settings, choose).is_ok());
+    assert!(phone.rt.ui_may_line(player, "audio").is_ok());
     phone.front(None);
-    assert!(phone.rt.ui_may(settings, choose).is_err());
+    assert!(phone.rt.ui_may_line(settings, choose).is_err());
     phone.front(Some(settings));
     assert_eq!(phone.app(settings).sys("passcode set"), "ok");
     phone.settle();
-    assert!(phone.rt.ui_may(settings, choose).is_err());
+    assert!(phone.rt.ui_may_line(settings, choose).is_err());
 }
 
 #[path = "../../../targets/moto-g-play-2024/speaker_tone.rs"]
