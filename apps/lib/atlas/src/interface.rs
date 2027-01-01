@@ -46,6 +46,9 @@ pub fn run(compass: bool) {
                 screen.show_all(&cv);
                 dirty = false;
             }
+            if let View::Maps(maps) = &mut view {
+                maps.finish_frame(now, moving);
+            }
         }
         let mut wait = next.saturating_duration_since(Instant::now());
         if let View::Maps(maps) = &view {
