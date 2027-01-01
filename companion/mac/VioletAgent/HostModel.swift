@@ -2341,10 +2341,10 @@ final class HostModel: ObservableObject {
     private var localRunEnabled: Bool { !args.contains("--no-speech") && !args.contains("--no-inference") }
 
     /// a made-up or scripted run: nothing real is started or downloaded for it
-    private var madeUpRun: Bool {
-        activeFixtureMode != nil || onboarding.fixture.fresh || Snapshot.directory != nil
-            || PreviewScreen.requested != nil || args.contains(where: OnboardingLaunch.automation.contains)
+    private var fixtureRun: Bool {
+        activeFixtureMode != nil || onboarding.fixture.fresh || Snapshot.directory != nil || PreviewScreen.requested != nil
     }
+    private var madeUpRun: Bool { fixtureRun || args.contains(where: OnboardingLaunch.automation.contains) }
 
     private var localInstalled: (inkling: Bool, speech: Bool) {
         let probe = InklingAssetProbe.inspect()
@@ -2951,8 +2951,12 @@ final class HostModel: ObservableObject {
         // local models chosen at setup and not all here (the app quit mid-download): carry on, unless the user stopped it
         // never in a made-up or scripted run
         let madeUp = madeUpRun
+        let restoreSpeech = localRunEnabled && !fixtureRun && OnboardingLaunch.allowsSpeechRecovery(args)
+            && !localInstalled.speech
+            && onboarding.record.shouldRestoreCheckoutSpeech(profile: support, repo: repo, env: ProcessInfo.processInfo.environment)
+        if restoreSpeech { onboarding.requestedLocal([.speechStack]) }
         if localRunEnabled, LocalWait.resumes(record: onboarding.record, snapshot: modelInstallSnapshot, support: onboarding.support,
-                             fixture: madeUp) {
+                             fixture: madeUp && !restoreSpeech) {
             switch SetupPlan.installRequest(LocalWait.resumeUnits(record: onboarding.record, snapshot: modelInstallSnapshot)) {
             case .both: modelInstaller.installAllLocalVoice()
             case .one(let id): modelInstaller.install(modelID: id)
