@@ -13,6 +13,10 @@
 //! line's 24 kHz µ-law audio in 0x25 records and a `tts_clip` after them;
 //! the app gets one `clip` frame per line (base64), then `done`.
 //!
+//! A first frame `{"session": ...}` opens an app's live session instead
+//! (docs/app-sessions.md): the connection stays open and app_session.rs
+//! serves it, apart from the requests (not counted in PER_APP, no time limit).
+//!
 //! Frames both ways are a 4-byte little-endian length and that many bytes.
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -231,12 +235,8 @@ impl Read for RequestReader<'_> {
         self.stream.read(out)
     }
 }
-fn read_request(s: &mut TcpStream) -> Result<(String, Value, Vec<Image>), Value> {
-    let until = Instant::now() + TIMEOUT;
-    let result = read_request_from(&mut RequestReader { stream: s, until });
-    if result.is_err() && Instant::now() >= until { Err(error("timeout", "The app request timed out.")) } else { result }
-}
-fn read_request_from(s: &mut impl Read) -> Result<(String, Value, Vec<Image>), Value> {
+/// The caller's name and its first frame.
+fn read_head(s: &mut impl Read) -> Result<(String, Vec<u8>), Value> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     while line.last() != Some(&b'\n') {
@@ -247,7 +247,21 @@ fn read_request_from(s: &mut impl Read) -> Result<(String, Value, Vec<Image>), V
     }
     let app = parse_hello(&line).ok_or_else(|| error("invalid", "Not a connection from /dev/violet/agent."))?;
     let header = read_frame(s, MAX_HEADER).map_err(|_| error("invalid", "The request ended early."))?;
-    let (header, list) = parse_request(&header)?;
+    Ok((app, header))
+}
+
+/// A live session's first frame (`{"session": ...}`), as JSON.
+fn session_start(header: &[u8]) -> Option<Value> {
+    // (a cheap look first: a request's prompt could hold the word)
+    if !header.windows(9).any(|w| w == b"\"session\"") {
+        return None;
+    }
+    serde_json::from_slice::<Value>(header).ok().filter(|v| v.get("session").is_some())
+}
+
+/// The rest of a request after its first frame: its images.
+fn read_rest(s: &mut impl Read, app: String, header: &[u8]) -> Result<(String, Value, Vec<Image>), Value> {
+    let (header, list) = parse_request(header)?;
     let mut images = Vec::new();
     let mut upload = 0;
     for (kind, w, h, bytes) in list {
@@ -286,10 +300,30 @@ fn closed(s: &mut TcpStream) -> bool {
 }
 
 /// Serve one connection: read the request, hand it over, relay the answers.
-fn connection(mut s: TcpStream, submit: impl Fn(Request) -> bool, cancel: impl Fn(u32)) {
-    let (app, header, images) = match read_request(&mut s) {
+/// A live session goes to `sessions` (none in On-phone mode: refused, `no_live`).
+fn connection(mut s: TcpStream, submit: impl Fn(Request) -> bool, cancel: impl Fn(u32), sessions: Option<&crate::app_session::Hub>) {
+    let until = Instant::now() + TIMEOUT;
+    let head = read_head(&mut RequestReader { stream: &mut s, until });
+    let (app, header) = match head {
         Ok(r) => r,
         Err(e) => {
+            let e = if Instant::now() >= until { error("timeout", "The app request timed out.") } else { e };
+            send(&mut s, &e);
+            return;
+        }
+    };
+    if let Some(first) = session_start(&header) {
+        match sessions {
+            Some(hub) => crate::app_session::serve(s, app, first, header.len(), hub.clone()),
+            None => crate::app_session::refuse(&mut s, "no_live", "Live sessions need the Mac: the Agent is in On-phone mode."),
+        }
+        return;
+    }
+    let rest = read_rest(&mut RequestReader { stream: &mut s, until }, app, &header);
+    let (app, header, images) = match rest {
+        Ok(r) => r,
+        Err(e) => {
+            let e = if Instant::now() >= until { error("timeout", "The app request timed out.") } else { e };
             send(&mut s, &e);
             return;
         }
@@ -379,10 +413,21 @@ impl Drop for Client {
 }
 /// Serve one mode using the already acquired process listener. A second mode
 /// cannot accept until the previous Server has stopped and joined its loop.
+/// Live sessions are refused (On-phone mode): `serve_with_sessions` takes them.
 pub fn serve(
     owner: &Owner,
     submit: impl Fn(Request) -> bool + Send + Sync + Clone + 'static,
     cancel: impl Fn(u32) + Send + Sync + Clone + 'static,
+) -> io::Result<Server> {
+    serve_with_sessions(owner, submit, cancel, None)
+}
+
+/// `serve`, with apps' live sessions going to `sessions`.
+pub fn serve_with_sessions(
+    owner: &Owner,
+    submit: impl Fn(Request) -> bool + Send + Sync + Clone + 'static,
+    cancel: impl Fn(u32) + Send + Sync + Clone + 'static,
+    sessions: Option<crate::app_session::Hub>,
 ) -> io::Result<Server> {
     if owner.lease.serving.swap(true, Ordering::AcqRel) {
         return Err(io::Error::new(io::ErrorKind::AddrInUse, "The Agent model listener is already serving."));
@@ -407,10 +452,10 @@ pub fn serve(
                         let id = next;
                         if let Ok(mut clients) = active.lock() { clients.insert(id, held); } else { break; }
                         let registered = Client { id, clients: active.clone(), _owner: worker.clone() };
-                        let (submit, cancel) = (submit.clone(), cancel.clone());
+                        let (submit, cancel, sessions) = (submit.clone(), cancel.clone(), sessions.clone());
                         let _ = std::thread::Builder::new().name("agent-model-request".into()).spawn(move || {
                             let _registered = registered;
-                            connection(stream, submit, cancel);
+                            connection(stream, submit, cancel, sessions.as_ref());
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -760,6 +805,58 @@ mod tests {
         app.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&read_frame(&mut app, 1 << 20).unwrap()).unwrap()["t"], "clip");
         assert_eq!(serde_json::from_slice::<Value>(&read_frame(&mut app, 1 << 20).unwrap()).unwrap()["t"], "done");
+    }
+
+    /// An app's connection as the runtime makes it: its line, then `frames`.
+    fn app_connection(address: std::net::SocketAddr, frames: &[Value]) -> TcpStream {
+        let mut app = TcpStream::connect(address).unwrap();
+        app.write_all(b"violet-agent 1 trainer\n").unwrap();
+        for f in frames {
+            app.write_all(&frame(f.to_string().as_bytes())).unwrap();
+        }
+        app.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        app
+    }
+
+    fn answer(app: &mut TcpStream) -> Value {
+        serde_json::from_slice(&read_frame(app, 1 << 20).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_session_is_not_a_request_and_needs_the_mac_mode() {
+        assert!(session_start(br#"{"prompt":"session"}"#).is_none());
+        assert!(session_start(br#"{"prompt":"x","note":{"session":1}}"#).is_none(), "only at the top");
+        assert!(session_start(br#"{"session":{"kickoff":"Go"}}"#).is_some());
+        let start = json!({"session": {"system": "s", "kickoff": "Go", "persona": "p"}});
+
+        // On-phone mode: refused, and never counted as a request.
+        let owner = owner::local_test_owner();
+        let address = owner.lease.listener.local_addr().unwrap();
+        let server = serve(&owner, |_| panic!("a session is not a request"), |_| {}).unwrap();
+        let mut app = app_connection(address, &[start.clone()]);
+        assert_eq!(answer(&mut app)["code"], "no_live");
+        assert_eq!(answer(&mut app), json!({"t": "ended", "reason": "error"}));
+        drop(server);
+
+        // The Mac mode: the session's, and the app's two requests are still free.
+        let hub = crate::app_session::tests::hub(&[]);
+        crate::app_session::tests::online(&hub);
+        let asked = Arc::new(Mutex::new(0));
+        let count = asked.clone();
+        let server = serve_with_sessions(&owner, move |_| { *count.lock().unwrap() += 1; true }, |_| {}, Some(hub.clone())).unwrap();
+        let _session = app_connection(address, &[start]);
+        let until = Instant::now() + Duration::from_secs(3);
+        while hub.app().is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(hub.app().as_deref(), Some("trainer"));
+        let _a = app_connection(address, &[json!({"prompt": "one"})]);
+        let _b = app_connection(address, &[json!({"prompt": "two"})]);
+        while *asked.lock().unwrap() < 2 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*asked.lock().unwrap(), 2);
+        drop(server);
     }
 
     #[test]

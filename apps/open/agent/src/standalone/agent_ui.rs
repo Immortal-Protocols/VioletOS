@@ -81,14 +81,19 @@ impl Service {
             )?);
             Ok(Self { _mac: None })
         } else {
-            let (submit, cancel) = (view.tx.clone(), view.tx.clone());
+            let (submit, cancel, wake) = (view.tx.clone(), view.tx.clone(), view.tx.clone());
+            // Apps' live sessions are the Mac's only (docs/app-sessions.md): On-phone mode refuses them.
+            view.live.set_wake(move || {
+                let _ = wake.send(Msg::Live);
+            });
             Ok(Self {
-                _mac: Some(llm::serve(
+                _mac: Some(llm::serve_with_sessions(
                     owner,
                     move |r| submit.send(Msg::Llm(r)).is_ok(),
                     move |id| {
                         let _ = cancel.send(Msg::LlmCancel(id));
                     },
+                    Some(view.live.clone()),
                 )?),
             })
         }

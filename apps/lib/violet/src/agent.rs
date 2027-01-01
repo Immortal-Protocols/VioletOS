@@ -20,8 +20,15 @@
 //! it which app is asking). Frames both ways are a u32 LE length and bytes:
 //! the request's JSON, then each image; answers are JSON (`status`, `delta`
 //! or `clip`, then `done` or `error`). docs/agent-protocol.md, "Apps and the model".
+//!
+//! `Session` holds a live voice conversation on the same connection instead
+//! (docs/app-sessions.md; API level 3).
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
+
+#[path = "session.rs"]
+mod session;
+pub use session::{Event, Nudge, Phase, Session, SessionConfig, Tool, TurnRules, Who, HEARTBEAT, SESSION_API_LEVEL, SESSION_BYTES, SESSION_FRAME};
 
 /// An image for the model: JPEG or PNG bytes, or 8-bit RGB pixels (the
 /// Agent scales those down to 768 pixels on the longer side). Keep them

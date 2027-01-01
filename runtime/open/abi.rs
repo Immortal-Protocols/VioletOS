@@ -12,7 +12,7 @@
 /// from before API levels answers that line with an error, which is level 0.
 /// tools/abi_snapshot.py keeps what each level added (abi.levels) and
 /// `make test-unit` fails when this file and that record disagree.
-pub const API_LEVEL: u32 = 2;
+pub const API_LEVEL: u32 = 3;
 
 /// The commands of /dev/violet/sys that are part of the device ABI, by their
 /// first word: the ones an app from outside may count on. Every other
@@ -21,8 +21,14 @@ pub const API_LEVEL: u32 = 2;
 /// takes a new API level like any other addition. tools/abi_snapshot.py
 /// checks that each of these is still answered (device.rs `system`).
 pub const SYS_COMMANDS: &[&str] = &[
-    "api", "consent", "device", "get", "haptic", "home", "location", "log", "multitouch", "python-fault", "running", "set", "time", "top",
+    "api", "consent", "device", "get", "haptic", "home", "location", "log", "multitouch", "notify", "python-fault", "running", "set", "time", "top",
+    "wakelock",
 ];
+
+/// The protocol of apps' live sessions on /dev/violet/agent (docs/app-sessions.md): a first
+/// frame `{"session": ...}` holds a voice conversation through the Agent. Level 3 added it;
+/// a system below answers that frame with an error.
+pub const AGENT_SESSION_VERSION: u32 = 1;
 
 pub const DEV_SCREEN: &str = "/dev/violet/screen";
 pub const DEV_AUDIO: &str = "/dev/violet/audio";

@@ -53,6 +53,10 @@ pub enum What {
     /// Counts down to `end_ms` (`now_ms`), `of_s` long in all.
     Timer { end_ms: u64, of_s: u32 },
     Music { title: String, line: String, playing: bool },
+    /// An application's live session through the Agent (docs/app-sessions.md): the app's title, how it stands ("Live",
+    /// "Muted"), and its two keys, Mute or Unmute ("key") and End ("end"). Only the phone says it, under the key `session`
+    /// (runtime/open/topedge.rs); no application may show one of its own (`tamed`).
+    Call { title: String, line: String, muted: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +127,9 @@ impl Say {
     }
     pub fn music(title: &str, line: &str, playing: bool) -> Self {
         Self::of(What::Music { title: title.into(), line: line.into(), playing })
+    }
+    pub fn call(title: &str, muted: bool) -> Self {
+        Self::of(What::Call { title: title.into(), line: (if muted { "Muted" } else { "Live" }).into(), muted })
     }
     pub fn sign(mut self, name: &str) -> Self {
         self.sign = name.into();
@@ -251,6 +258,11 @@ impl Say {
                 put("l", q(line));
                 put("on", playing.to_string());
             }
+            What::Call { title, line, muted } => {
+                put("c", q(title));
+                put("l", q(line));
+                put("mu", muted.to_string());
+            }
         }
         if !self.sign.is_empty() {
             put("s", q(&self.sign));
@@ -317,7 +329,7 @@ impl Say {
                 (*key, *light) = (key.chars().take(12).collect(), false);
             }
             What::Timer { .. } => {}
-            What::Ask { .. } | What::Try { .. } | What::Music { .. } => return None,
+            What::Ask { .. } | What::Try { .. } | What::Music { .. } | What::Call { .. } => return None,
         }
         Some(Say { sign: format!("app:{name}"), open: path.into(), taps: None, talk: false, says: None, stay_s: self.stay_s.min(12), what: self.what })
     }
@@ -333,6 +345,8 @@ impl Say {
             What::Try { title: s("try"), no: s("no"), yes: s("yes") }
         } else if let Some(e) = n("e") {
             What::Timer { end_ms: e.max(0.0) as u64, of_s: n("of").unwrap_or(0.0).max(0.0) as u32 }
+        } else if j.get("c").is_some() {
+            What::Call { title: s("c"), line: s("l"), muted: j.get("mu").and_then(Json::as_bool).unwrap_or(false) }
         } else if j.get("n").is_some() {
             What::Music { title: s("n"), line: s("l"), playing: j.get("on").and_then(Json::as_bool).unwrap_or(false) }
         } else if j.get("t").is_some() {
@@ -575,6 +589,7 @@ mod tests {
             Say::ask("Install \"Bigger\" drops?", "Your phone restarts once.", "Not now", "Install").sign("ring:hand"),
             Say::of(What::Timer { end_ms: 123_456_789, of_s: 300 }),
             Say::music("Tin roof", "Side A", true).sign("app:music"),
+            Say::call("Trainer", true).sign("app:trainer").opens("/apps/trainer"),
         ] {
             let wire = s.wire();
             assert_eq!(Say::read(&wire), Some(s), "{wire}");
@@ -590,6 +605,19 @@ mod tests {
         assert!(long.len() < 580 && long.len() > 500 && steps.len() == 4 && steps[1].0 == "Short" && [0, 2, 3].iter().all(|i| steps[*i].0.ends_with('…')), "{} {long}", long.len());
         let long = Say::note(&"ä\n".repeat(400), &"\"".repeat(400)).sign("ring").key("Open").wire();
         assert!(!long.contains('\n') && long.len() < 560, "{}", long.len());
+    }
+
+    /// The live session's tile is the phone's: an application's own live item cannot be one, nor pass for the Agent's.
+    #[test]
+    fn an_app_cannot_show_a_call_or_the_agent_s_sign() {
+        assert_eq!(Say::call("Trainer", false).tamed("/apps/trainer"), None);
+        let timer = Say::timer(60).sign("ring:listen").opens("/apps/agent").talks(true).tamed("/apps/trainer").unwrap();
+        assert_eq!((timer.sign.as_str(), timer.open.as_str(), timer.talk), ("app:trainer", "/apps/trainer", false));
+        let word = Say::word("Violet is listening", With::Voice).tamed("/apps/trainer").unwrap();
+        assert_eq!(word.what, What::Word { word: "trainer".into(), with: With::Nothing });
+        // (what the runtime says for it: runtime/open/topedge.rs `session_say`, whose test has the same line)
+        let said = r#"{"c":"Trainer","l":"Muted","mu":true,"s":"app:trainer","open":"/apps/trainer"}"#;
+        assert_eq!(Say::read(said), Some(Say::call("Trainer", true).sign("app:trainer").opens("/apps/trainer")));
     }
 
     #[test]

@@ -1,0 +1,1141 @@
+//! Apps' live sessions (docs/app-sessions.md): an app's own voice conversation carried by this
+//! Agent's voice call. The app's connection to /dev/violet/agent (llm.rs) opens with
+//! `{"session": ...}`; from then on it is this module's. Its thread reads the app's frames and
+//! watches the app (heartbeats, tool answers, a phone call); a second thread writes to the app.
+//! The main loop only moves records: it takes the `live_*` records for the Mac and the voice
+//! actions from the `Hub` (`take`), and hands it the Mac's answers (`from_mac`), so a slow app
+//! or a large session never holds it up (the runtime ends a call whose Agent is quiet for 5 s).
+//!
+//! One session per phone. A link loss keeps the app's connection: the app hears `state lost`,
+//! and when the Mac is back (`hello` with `live: true`) the session starts again on it with
+//! `resume: true`, the latest prompt and tools, and the turns said so far.
+use serde_json::{json, Map, Value};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// One frame from the app, at most.
+pub const MAX_FRAME: usize = 60 << 10;
+/// The frames of one `session` start together, at most.
+pub const MAX_SESSION: usize = 256 << 10;
+/// Nothing from the app for this long: it is frozen or gone.
+pub const FROZEN: Duration = Duration::from_secs(15);
+/// The app answers a tool call within 5 s (the Mac then answers for it); a second more for the way.
+pub const TOOL_ANSWER: Duration = Duration::from_secs(6);
+/// Tool calls in a row the app did not answer before the session counts as frozen.
+pub const MISSED_TOOLS: u32 = 2;
+/// How often the app's thread looks at the clock when the app says nothing.
+const TICK: Duration = Duration::from_millis(500);
+/// How often it asks the runtime about a phone call.
+const CALL_EVERY: Duration = Duration::from_secs(1);
+/// The tool that hands over to another persona: the new persona answers it, not the app.
+const HANDOFF: &str = "handoff_agent";
+
+/// A system command (violet::sys; a fake in the tests).
+pub type Sys = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// What the main loop does to its voice call for a session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Control {
+    /// Carry this app's session: the call in the app route, the microphone open.
+    Begin(String),
+    /// The Mac is back: ask for the voice again.
+    Resume,
+    /// The microphone off (privacy) or on.
+    Mute(bool),
+    /// Stop the coach's speech at once.
+    Interrupt,
+    /// The session is over: Violet's own state again.
+    End,
+}
+
+/// The sessions' shared state. Clones share it.
+#[derive(Clone)]
+pub struct Hub {
+    inner: Arc<Mutex<State>>,
+    sys: Sys,
+}
+
+#[derive(Default)]
+struct State {
+    /// A paired Mac; its session is up and its hello said; it carries sessions (`live`).
+    paired: bool,
+    online: bool,
+    live_ok: bool,
+    next_id: u32,
+    next_conn: u64,
+    live: Option<Live>,
+    to_mac: Vec<Value>,
+    controls: Vec<Control>,
+    wake: Option<Box<dyn Fn() + Send>>,
+}
+
+/// The session now.
+struct Live {
+    /// The app's connection and the thread that writes to it.
+    conn: u64,
+    out: Sender<Value>,
+    app: String,
+    /// The Mac's name for it; new each time it starts there.
+    id: u32,
+    /// As the app started it, and its latest `instructions`.
+    session: Value,
+    instructions: Option<Value>,
+    /// The app's `context` notes since, and the final turns since (user's, and the coach's as heard).
+    notes: Vec<String>,
+    said: Vec<Value>,
+    lost: bool,
+    muted: bool,
+    /// Muted for a phone call, and since when.
+    call: Option<Instant>,
+    heard: Instant,
+    /// Tool calls the app has yet to answer, and when each went to it.
+    tools: Vec<(String, Instant)>,
+    missed: u32,
+}
+
+impl Default for Hub {
+    fn default() -> Hub {
+        Hub::new()
+    }
+}
+
+impl Hub {
+    pub fn new() -> Hub {
+        Hub::with_sys(Arc::new(|line: &str| violet::sys(line)))
+    }
+
+    pub fn with_sys(sys: Sys) -> Hub {
+        Hub { inner: Arc::new(Mutex::new(State { next_id: 0, ..State::default() })), sys }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Called when there is something to `take` (the main loop's `Msg::Live`).
+    pub fn set_wake(&self, wake: impl Fn() + Send + 'static) {
+        self.lock().wake = Some(Box::new(wake));
+    }
+
+    /// What the main loop has to do: records for the Mac, then voice actions.
+    pub fn take(&self) -> (Vec<Value>, Vec<Control>) {
+        let mut s = self.lock();
+        (std::mem::take(&mut s.to_mac), std::mem::take(&mut s.controls))
+    }
+
+    /// The app whose session is up (also while the link is lost).
+    pub fn app(&self) -> Option<String> {
+        self.lock().live.as_ref().map(|l| l.app.clone())
+    }
+
+    pub fn muted(&self) -> bool {
+        self.lock().live.as_ref().is_some_and(|l| l.muted)
+    }
+
+    pub fn set_paired(&self, paired: bool) {
+        let mut s = self.lock();
+        s.paired = paired;
+        if !paired && s.live.is_some() {
+            s.end_with(Some(("unpaired", "The phone is no longer paired with a Mac.")), "error", false);
+        }
+    }
+
+    /// The Mac's hello: it is there, and whether it carries sessions. A session lost on the
+    /// way starts again now.
+    pub fn hello(&self, live: bool) {
+        let mut s = self.lock();
+        s.online = true;
+        s.live_ok = live;
+        let Some(l) = s.live.as_ref() else { return };
+        if !live {
+            let reason = if l.lost { "lost" } else { "error" };
+            let tell = !l.lost;
+            s.end_with(Some(("no_live", "Violet Agent on the Mac cannot hold live sessions.")), reason, tell);
+        } else if l.lost {
+            s.restart();
+        }
+        s.poke();
+    }
+
+    /// `live_available`: the Mac's switch for sessions changed.
+    pub fn available(&self, enabled: bool) {
+        let mut s = self.lock();
+        s.live_ok = enabled;
+        if !enabled && s.live.as_ref().is_some_and(|l| !l.lost) {
+            s.end_with(Some(("no_live", "Violet Agent on the Mac stopped holding live sessions.")), "error", true);
+            s.poke();
+        }
+    }
+
+    /// The Mac's session is gone: the app hears `lost`, and keeps its connection.
+    pub fn lost(&self) {
+        let mut s = self.lock();
+        s.online = false;
+        s.live_ok = false;
+        if let Some(l) = s.live.as_mut().filter(|l| !l.lost) {
+            l.lost = true;
+            l.tools.clear();
+            l.missed = 0;
+            let _ = l.out.send(json!({"t": "state", "phase": "lost", "barge_in": false}));
+        }
+    }
+
+    /// End the session from the phone's side (On-phone mode, the voice gone, the microphone
+    /// taken away): the app hears `code`, then `ended {reason}`.
+    pub fn abort(&self, code: &str, message: &str, reason: &str) {
+        let mut s = self.lock();
+        if s.live.is_some() {
+            s.end_with(Some((code, message)), reason, true);
+            s.poke();
+        }
+    }
+
+    /// The person ended it (the top edge's End, Home, the power key's menu).
+    pub fn end_by_user(&self) {
+        let mut s = self.lock();
+        if s.live.is_some() {
+            s.end_with(None, "user", true);
+            s.poke();
+        }
+    }
+
+    /// The person muted or unmuted on the phone (the power key, the top edge): the Mac and the
+    /// app are told. The main loop changes its own microphone itself.
+    pub fn phone_mute(&self, on: bool) {
+        let mut s = self.lock();
+        let Some(l) = s.live.as_mut() else { return };
+        l.muted = on;
+        l.call = None;
+        let _ = l.out.send(json!({"t": "state", "phase": if on { "muted" } else { "listening" }, "barge_in": false}));
+        let (id, lost) = (l.id, l.lost);
+        if !lost {
+            s.to_mac.push(json!({"t": "live_mute", "id": id, "on": on}));
+            s.poke();
+        }
+    }
+
+    /// The person spoke over the coach on the phone (a tap): the Mac stops it too.
+    pub fn phone_interrupt(&self) {
+        let mut s = self.lock();
+        let Some(l) = s.live.as_ref().filter(|l| !l.lost) else { return };
+        let id = l.id;
+        s.to_mac.push(json!({"t": "live_interrupt", "id": id}));
+        s.poke();
+    }
+
+    /// A `live_*` record from the Mac, for the app.
+    pub fn from_mac(&self, v: &Value) {
+        let mut s = self.lock();
+        let Some(l) = s.live.as_mut() else { return };
+        if v["id"].as_u64() != Some(l.id as u64) || l.lost {
+            return; // an earlier start's, or one from before the link went
+        }
+        let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        let out = match v["t"].as_str().unwrap_or("") {
+            "live_ready" => json!({"t": "ready", "backend": text("backend"), "voice": text("voice")}),
+            "live_state" => json!({"t": "state", "phase": text("phase"), "barge_in": v["barge_in"] == true}),
+            "live_user" => {
+                let fin = v["final"] != false;
+                if fin && !text("text").trim().is_empty() {
+                    l.said.push(json!({"who": "user", "text": text("text")}));
+                }
+                json!({"t": "user", "text": text("text"), "final": fin})
+            }
+            "live_coach" => {
+                let fin = v["final"] != false;
+                if fin && !text("text").trim().is_empty() {
+                    l.said.push(json!({"who": "coach", "text": text("text")}));
+                }
+                json!({"t": "coach", "text": text("text"), "final": fin, "heard": v["heard"] != false})
+            }
+            "live_tool" => {
+                let call = text("call");
+                if text("name") != HANDOFF {
+                    l.tools.push((call.clone(), Instant::now()));
+                }
+                let arguments = if v["arguments"].is_object() { v["arguments"].clone() } else { json!({}) };
+                json!({"t": "tool", "id": call, "name": text("name"), "arguments": arguments})
+            }
+            "live_error" => json!({"t": "error", "code": text("code"), "message": text("message")}),
+            "live_ended" => {
+                let reason = Some(text("reason")).filter(|r| !r.is_empty()).unwrap_or_else(|| "error".into());
+                s.end_with(None, &reason, false);
+                s.poke();
+                return;
+            }
+            _ => return,
+        };
+        let _ = l.out.send(out);
+    }
+
+    /// Why `app` may not start a session now, as the app's error code and words.
+    fn refused(&self, app: &str) -> Option<(&'static str, &'static str)> {
+        // Both powers, granted. A built-in app's powers are its image manifest's: it lists no
+        // consents at all. A system without the command lets the runtime's own checks stand.
+        let consents = (self.sys)(&format!("consents {app}"));
+        let answer = |cap: &str| consents.split_whitespace().find_map(|w| w.strip_prefix(cap)?.strip_prefix('=')).map(str::to_string);
+        if !consents.starts_with("error") && !consents.trim().is_empty() {
+            if answer("mic").as_deref() != Some("allow") {
+                return Some(("mic_denied", "The app may not use the microphone (manifest 'caps: llm mic', and the user's yes)."));
+            }
+            if answer("llm").as_deref() != Some("allow") {
+                return Some(("denied", "The app may not use the Agent's model (manifest 'caps: llm', and the user's yes)."));
+            }
+        }
+        if in_front(&self.sys, app) == Some(false) {
+            return Some(("not_front", "A session starts only while the app is in front and the phone is unlocked."));
+        }
+        if phone_call(&self.sys) == Some(true) {
+            return Some(("in_call", "Please try again after your call ends."));
+        }
+        let s = self.lock();
+        if !s.paired {
+            return Some(("unpaired", "The phone is not paired with a Mac."));
+        }
+        if !s.online {
+            return Some(("unreachable", "The phone is not connected to the Mac."));
+        }
+        if !s.live_ok {
+            return Some(("no_live", "Violet Agent on the Mac cannot hold live sessions (update it, or check Phone apps may ask this model)."));
+        }
+        None
+    }
+
+    /// A new session on connection `out`: the one before it ends (`replaced`).
+    fn begin(&self, app: &str, session: Value, out: Sender<Value>) -> u64 {
+        let mut s = self.lock();
+        if s.live.is_some() {
+            s.end_with(None, "replaced", true);
+            // The call goes on for the new one: its End is not the voice's.
+            if s.controls.last() == Some(&Control::End) {
+                s.controls.pop();
+            }
+        }
+        s.next_conn += 1;
+        s.next_id = s.next_id.wrapping_add(1).max(1);
+        let (conn, id) = (s.next_conn, s.next_id);
+        s.to_mac.push(json!({"t": "live_start", "id": id, "app": app, "session": session}));
+        s.controls.push(Control::Begin(app.to_string()));
+        s.live = Some(Live {
+            conn, out, app: app.to_string(), id, session, instructions: None, notes: Vec::new(), said: Vec::new(),
+            lost: false, muted: false, call: None, heard: Instant::now(), tools: Vec::new(), missed: 0,
+        });
+        s.poke();
+        conn
+    }
+
+    /// For the Agent's tests: a session from `app` as if it came on a connection, and what the app hears.
+    #[cfg(test)]
+    pub(crate) fn test_open(&self, app: &str) -> (u64, mpsc::Receiver<Value>) {
+        let (out, rx) = mpsc::channel();
+        (self.begin(app, tests::start("Go")["session"].clone(), out), rx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_from_app(&self, conn: u64, v: Value) {
+        self.from_app(conn, v.to_string().as_bytes());
+    }
+
+    /// The app's connection closed: the session ends with it.
+    fn closed(&self, conn: u64) {
+        let mut s = self.lock();
+        if s.live.as_ref().is_some_and(|l| l.conn == conn) {
+            s.end_with(None, "end", true);
+            s.poke();
+        }
+    }
+
+    /// One frame from the app.
+    fn from_app(&self, conn: u64, body: &[u8]) {
+        let mut s = self.lock();
+        let Some(l) = s.live.as_mut().filter(|l| l.conn == conn) else { return };
+        l.heard = Instant::now();
+        let bad = |l: &Live, message: &str| {
+            let _ = l.out.send(json!({"t": "error", "code": "invalid", "message": message}));
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(body) else { return bad(l, "A frame is not JSON.") };
+        let (id, lost) = (l.id, l.lost);
+        let up = |s: &mut State, m: Value| {
+            if !lost {
+                s.to_mac.push(m);
+            }
+        };
+        match v["t"].as_str().unwrap_or("") {
+            "heartbeat" => return,
+            "tool_result" => {
+                let call = v["id"].as_str().unwrap_or("").to_string();
+                l.tools.retain(|(c, _)| *c != call);
+                l.missed = 0;
+                let output = v["output"].as_str().map(str::to_string).unwrap_or_else(|| v["output"].to_string());
+                up(&mut s, json!({"t": "live_tool_result", "id": id, "call": call, "output": output, "reply": v["reply"] != false}));
+            }
+            "nudge" => {
+                let Some(text) = v["text"].as_str().filter(|t| !t.trim().is_empty()) else { return bad(l, "A nudge needs text.") };
+                let expires = v["expires_ms"].as_u64().unwrap_or(60000).min(600000);
+                let mut m = json!({"t": "live_nudge", "id": id, "text": text, "reply": v["reply"] != false, "expires_ms": expires, "urgent": v["urgent"] == true});
+                if let Some(key) = v["key"].as_str() {
+                    m["key"] = json!(key);
+                }
+                up(&mut s, m);
+            }
+            "cancel_nudge" => {
+                let key = v["key"].as_str().unwrap_or("").to_string();
+                up(&mut s, json!({"t": "live_cancel_nudge", "id": id, "key": key}));
+            }
+            "context" => {
+                let Some(text) = v["text"].as_str() else { return bad(l, "A context note needs text.") };
+                l.notes.push(text.to_string());
+                up(&mut s, json!({"t": "live_context", "id": id, "text": text}));
+            }
+            "instructions" => {
+                let tools = match check_tools(&v["tools"]) {
+                    Ok(t) => t,
+                    Err(why) => return bad(l, why),
+                };
+                let Some(system) = v["system"].as_str() else { return bad(l, "Instructions need a system prompt.") };
+                let mut i = json!({"system": system, "tools": tools, "persona": v["persona"].as_str().unwrap_or("")});
+                if let Some(k) = v["kickoff"].as_str() {
+                    i["kickoff"] = json!(k);
+                }
+                l.instructions = Some(i.clone());
+                i["t"] = json!("live_instructions");
+                i["id"] = json!(id);
+                up(&mut s, i);
+            }
+            "mute" => {
+                let on = v["on"] == true;
+                l.muted = on;
+                l.call = None;
+                s.controls.push(Control::Mute(on));
+                up(&mut s, json!({"t": "live_mute", "id": id, "on": on}));
+            }
+            "interrupt" => {
+                s.controls.push(Control::Interrupt);
+                up(&mut s, json!({"t": "live_interrupt", "id": id}));
+            }
+            "end" => s.end_with(None, "end", true),
+            "session" | "session_part" => return bad(l, "The session has started; a new one needs a new connection."),
+            _ => return bad(l, "An unknown frame."),
+        }
+        s.poke();
+    }
+
+    /// The clock, when the app has been quiet: false once `conn` is not the session.
+    fn tick(&self, conn: u64, now: Instant, call: Option<bool>) -> bool {
+        let mut s = self.lock();
+        let Some(l) = s.live.as_mut().filter(|l| l.conn == conn) else { return false };
+        let late = l.tools.iter().filter(|(_, at)| now.saturating_duration_since(*at) >= TOOL_ANSWER).count() as u32;
+        l.tools.retain(|(_, at)| now.saturating_duration_since(*at) < TOOL_ANSWER);
+        l.missed += late;
+        if now.saturating_duration_since(l.heard) >= FROZEN || l.missed >= MISSED_TOOLS {
+            s.end_with(None, "frozen", true);
+            s.poke();
+            return false;
+        }
+        // A phone call mutes the microphone and holds the coach; after it the coach is told.
+        let (id, lost) = (l.id, l.lost);
+        match (call, l.call) {
+            (Some(true), None) if !l.muted => {
+                l.muted = true;
+                l.call = Some(now);
+                let _ = l.out.send(json!({"t": "state", "phase": "muted", "barge_in": false}));
+                s.controls.push(Control::Mute(true));
+                s.controls.push(Control::Interrupt);
+                if !lost {
+                    s.to_mac.push(json!({"t": "live_mute", "id": id, "on": true}));
+                    s.to_mac.push(json!({"t": "live_interrupt", "id": id}));
+                    s.to_mac.push(json!({"t": "live_context", "id": id, "text": "The user is on a phone call; the microphone is off until it ends."}));
+                }
+                s.poke();
+            }
+            (Some(false), Some(since)) => {
+                l.muted = false;
+                l.call = None;
+                let _ = l.out.send(json!({"t": "state", "phase": "listening", "barge_in": false}));
+                s.controls.push(Control::Mute(false));
+                if !lost {
+                    let minutes = (now.saturating_duration_since(since).as_secs() + 30) / 60;
+                    let away = if minutes <= 1 { "a minute".to_string() } else { format!("{minutes} minutes") };
+                    s.to_mac.push(json!({"t": "live_mute", "id": id, "on": false}));
+                    s.to_mac.push(json!({"t": "live_nudge", "id": id, "text": format!("The phone call is over. The user was away for {away}."),
+                        "reply": true, "key": "phone_call", "expires_ms": 60000, "urgent": false}));
+                }
+                s.poke();
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+impl State {
+    fn poke(&self) {
+        if let Some(w) = &self.wake {
+            w();
+        }
+    }
+
+    /// The session ends: the app hears why (`error`, then `ended`) and its connection closes
+    /// once that is written; the Mac is told when `tell` and it knows the session.
+    fn end_with(&mut self, error: Option<(&str, &str)>, reason: &str, tell: bool) {
+        let Some(l) = self.live.take() else { return };
+        if let Some((code, message)) = error {
+            let _ = l.out.send(json!({"t": "error", "code": code, "message": message}));
+        }
+        let _ = l.out.send(json!({"t": "ended", "reason": reason}));
+        if tell && !l.lost {
+            self.to_mac.push(json!({"t": "live_end", "id": l.id}));
+        }
+        self.controls.push(Control::End);
+    }
+
+    /// Start the lost session again on a Mac that is back.
+    fn restart(&mut self) {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        let Some(l) = self.live.as_mut() else { return };
+        l.id = id;
+        l.lost = false;
+        l.heard = Instant::now();
+        let session = resumed(l);
+        let (app, muted) = (l.app.clone(), l.muted);
+        self.to_mac.push(json!({"t": "live_start", "id": id, "app": app, "session": session}));
+        if muted {
+            self.to_mac.push(json!({"t": "live_mute", "id": id, "on": true}));
+        }
+        self.controls.push(Control::Resume);
+    }
+}
+
+/// Whether `app` is in front of an open phone: `front session` answers "ok NAME locked|unlocked";
+/// a system without it, `front`: "ok NAME", or "error unavailable" while the phone is locked,
+/// covered or asleep. None: the system cannot say (the session may start).
+fn in_front(sys: &Sys, app: &str) -> Option<bool> {
+    let answer = sys("front session");
+    match answer.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["ok", name, "unlocked"] => return Some(*name == app),
+        ["ok", _, "locked"] => return Some(false),
+        _ => {}
+    }
+    let answer = sys("front");
+    match answer.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["ok", name] => Some(*name == app),
+        ["error", "unavailable"] => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a phone call is on (`front phone_call`: "ok yes|no"); None: the system cannot say.
+fn phone_call(sys: &Sys) -> Option<bool> {
+    match sys("front phone_call").trim() {
+        "ok yes" => Some(true),
+        "ok no" => Some(false),
+        _ => None,
+    }
+}
+
+/// The session as it stands now, to start again: the latest prompt and tools, the notes and
+/// the turns since, `resume: true`; the oldest turns go first if it grew past the limit.
+fn resumed(l: &Live) -> Value {
+    let mut s = l.session.clone();
+    if let Some(i) = &l.instructions {
+        for k in ["system", "tools", "persona", "kickoff"] {
+            if !i[k].is_null() {
+                s[k] = i[k].clone();
+            }
+        }
+    }
+    let base: Vec<Value> = s["history"].as_array().cloned().unwrap_or_default();
+    if let Some(c) = s["context"].as_array_mut() {
+        c.extend(l.notes.iter().map(|n| json!(n)));
+    }
+    s["resume"] = json!(true);
+    let mut history: Vec<Value> = base.into_iter().chain(l.said.iter().cloned()).collect();
+    loop {
+        s["history"] = json!(history);
+        if s.to_string().len() <= MAX_SESSION || history.is_empty() {
+            return s;
+        }
+        let drop = (history.len() / 8).max(1);
+        history.drain(..drop);
+    }
+}
+
+/// Tools as the Mac takes them: each with a name, a description and a JSON Schema object.
+fn check_tools(v: &Value) -> Result<Vec<Value>, &'static str> {
+    let Some(list) = v.as_array() else { return Err("The tools must be a list.") };
+    list.iter()
+        .map(|t| match (t["name"].as_str(), t["parameters"].is_object()) {
+            (Some(name), true) if !name.trim().is_empty() => Ok(json!({
+                "name": name, "description": t["description"].as_str().unwrap_or(""), "parameters": t["parameters"]})),
+            _ => Err("Each tool needs a name and a JSON Schema object as its parameters."),
+        })
+        .collect()
+}
+
+/// The start, put together from its frames and checked: what the Mac is sent.
+#[derive(Default)]
+pub struct Assembly {
+    system: String,
+    lists: [Vec<Value>; 3],
+    head: Map<String, Value>,
+    bytes: usize,
+    pub more: bool,
+}
+
+const LISTS: [&str; 3] = ["context", "history", "tools"];
+
+impl Assembly {
+    /// The first frame's `session` object.
+    pub fn first(v: &Value, bytes: usize) -> Result<Assembly, (&'static str, &'static str)> {
+        let Some(s) = v["session"].as_object() else { return Err(("invalid", "The session must be an object.")) };
+        let mut a = Assembly { bytes, ..Assembly::default() };
+        for k in ["kickoff", "persona", "voice", "turn", "resume"] {
+            if let Some(x) = s.get(k) {
+                a.head.insert(k.into(), x.clone());
+            }
+        }
+        a.part(&Value::Object(s.clone()), 0)?;
+        Ok(a)
+    }
+
+    /// A frame's strings and lists, appended.
+    pub fn part(&mut self, v: &Value, bytes: usize) -> Result<(), (&'static str, &'static str)> {
+        self.bytes += bytes;
+        if self.bytes > MAX_SESSION {
+            return Err(("too_large", "The session is larger than 256 KiB."));
+        }
+        match &v["system"] {
+            Value::Null => {}
+            Value::String(s) => self.system.push_str(s),
+            _ => return Err(("invalid", "The system prompt must be text.")),
+        }
+        for (k, name) in LISTS.iter().enumerate() {
+            match &v[*name] {
+                Value::Null => {}
+                Value::Array(items) => self.lists[k].extend(items.iter().cloned()),
+                _ => return Err(("invalid", "context, history and tools must be lists.")),
+            }
+        }
+        self.more = v["more"] == true;
+        Ok(())
+    }
+
+    /// The whole session, checked.
+    pub fn finish(self) -> Result<Value, (&'static str, &'static str)> {
+        let [context, history, tools] = self.lists;
+        if context.iter().any(|c| !c.is_string()) {
+            return Err(("invalid", "Each context note must be text."));
+        }
+        if history.iter().any(|h| !matches!(h["who"].as_str(), Some("user" | "coach")) || !h["text"].is_string()) {
+            return Err(("invalid", "Each history entry needs who (user or coach) and text."));
+        }
+        let history: Vec<Value> = history.iter().map(|h| json!({"who": h["who"], "text": h["text"]})).collect();
+        let tools = check_tools(&Value::Array(tools)).map_err(|why| ("invalid", why))?;
+        let text = |k: &str| self.head.get(k).and_then(Value::as_str);
+        let Some(kickoff) = text("kickoff").filter(|k| !k.trim().is_empty()) else {
+            return Err(("invalid", "The session needs a kickoff: the coach speaks first."));
+        };
+        let mut out = json!({
+            "system": self.system, "context": context, "history": history, "tools": tools,
+            "kickoff": kickoff, "persona": text("persona").unwrap_or(""), "resume": self.head.get("resume") == Some(&json!(true)),
+        });
+        match self.head.get("voice") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(v)) if v.len() <= 64 => out["voice"] = json!(v),
+            _ => return Err(("invalid", "The voice must be a voice's name.")),
+        }
+        match self.head.get("turn") {
+            None | Some(Value::Null) => {}
+            Some(t) if t.is_object() => {
+                let words = |k: &str| -> Option<Vec<Value>> {
+                    match &t[k] {
+                        Value::Null => Some(Vec::new()),
+                        Value::Array(w) if w.iter().all(Value::is_string) => Some(w.clone()),
+                        _ => None,
+                    }
+                };
+                let (Some(holds), Some(back)) = (words("holds"), words("backchannels")) else {
+                    return Err(("invalid", "Turn rules are lists of words."));
+                };
+                out["turn"] = json!({"holds": holds, "backchannels": back, "merge": t["merge"] == true});
+            }
+            _ => return Err(("invalid", "Turn rules must be an object.")),
+        }
+        Ok(out)
+    }
+}
+
+/// Frames from a connection read with a short timeout: whole frames as they complete, `None`
+/// at each timeout. A frame over the limit is skipped and reported as `Err(Some(len))`.
+struct Frames {
+    buf: Vec<u8>,
+    skip: usize,
+}
+
+enum Read1 {
+    Frame(Vec<u8>),
+    TooLarge,
+    Idle,
+    Closed,
+}
+
+impl Frames {
+    fn next(&mut self, r: &mut impl Read) -> Read1 {
+        loop {
+            if self.skip > 0 {
+                let n = self.skip.min(self.buf.len());
+                self.buf.drain(..n);
+                self.skip -= n;
+            }
+            if self.skip == 0 && self.buf.len() >= 4 {
+                let n = u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+                if n > MAX_FRAME {
+                    self.buf.drain(..4);
+                    self.skip = n;
+                    return Read1::TooLarge;
+                }
+                if self.buf.len() >= 4 + n {
+                    let body = self.buf[4..4 + n].to_vec();
+                    self.buf.drain(..4 + n);
+                    return Read1::Frame(body);
+                }
+            }
+            let mut chunk = [0u8; 16 << 10];
+            match r.read(&mut chunk) {
+                Ok(0) => return Read1::Closed,
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => return Read1::Idle,
+                Err(_) => return Read1::Closed,
+            }
+        }
+    }
+}
+
+fn write_frame(w: &mut impl Write, v: &Value) -> bool {
+    let body = v.to_string();
+    let mut out = Vec::with_capacity(body.len() + 4);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body.as_bytes());
+    w.write_all(&out).is_ok()
+}
+
+/// Refuse a session on its connection: the error, then `ended`.
+pub fn refuse(s: &mut impl Write, code: &str, message: &str) {
+    let reason = if matches!(code, "mic_denied" | "denied") { "denied" } else { "error" };
+    write_frame(s, &json!({"t": "error", "code": code, "message": message}));
+    write_frame(s, &json!({"t": "ended", "reason": reason}));
+}
+
+/// Serve one app's session connection: `first` is its first frame (`{"session": ...}`,
+/// `bytes` long), already read by llm.rs. Returns when the session is over.
+pub fn serve(mut s: TcpStream, app: String, first: Value, bytes: usize, hub: Hub) {
+    if s.set_read_timeout(Some(TICK)).is_err() {
+        return;
+    }
+    let mut frames = Frames { buf: Vec::new(), skip: 0 };
+    let session = match assemble(&mut s, &mut frames, &first, bytes) {
+        Ok(v) => v,
+        Err((code, message)) => return refuse(&mut s, code, message),
+    };
+    if let Some((code, message)) = hub.refused(&app) {
+        println!("agent: session from {app} refused: {code}");
+        return refuse(&mut s, code, message);
+    }
+    let Ok(mut writer) = s.try_clone() else { return };
+    let (out, queue) = mpsc::channel::<Value>();
+    // The app's frames go out in order from here; when the session is over and the last is
+    // written, the connection closes (which also ends the read below).
+    let written = std::thread::Builder::new().name("agent-session-write".into()).spawn(move || {
+        for v in queue {
+            if !write_frame(&mut writer, &v) {
+                break;
+            }
+        }
+        let _ = writer.shutdown(Shutdown::Both);
+    });
+    if written.is_err() {
+        return refuse(&mut s, "failed", "The Agent could not start the session.");
+    }
+    println!("agent: live session from {app} ({} bytes)", session.to_string().len());
+    let conn = hub.begin(&app, session, out);
+    watch(&mut s, &mut frames, &hub, conn);
+}
+
+/// Put the start together from its frames.
+fn assemble(s: &mut impl Read, frames: &mut Frames, first: &Value, bytes: usize) -> Result<Value, (&'static str, &'static str)> {
+    if bytes > MAX_FRAME {
+        return Err(("too_large", "A frame is larger than 60 KiB."));
+    }
+    let mut a = Assembly::first(first, bytes)?;
+    let mut since = Instant::now();
+    while a.more {
+        match frames.next(s) {
+            Read1::Frame(body) => {
+                let v: Value = serde_json::from_slice(&body).map_err(|_| ("invalid", "A frame is not JSON."))?;
+                if v["t"] != "session_part" {
+                    return Err(("invalid", "The session is not finished: session_part frames come next."));
+                }
+                a.part(&v, body.len())?;
+                since = Instant::now();
+            }
+            Read1::TooLarge => return Err(("too_large", "A frame is larger than 60 KiB.")),
+            Read1::Idle if since.elapsed() < FROZEN => {}
+            Read1::Idle | Read1::Closed => return Err(("invalid", "The session ended before all of it came.")),
+        }
+    }
+    a.finish()
+}
+
+/// Read the app's frames until the session is over.
+fn watch(s: &mut impl Read, frames: &mut Frames, hub: &Hub, conn: u64) {
+    let mut asked = Instant::now() - CALL_EVERY;
+    let mut call = None;
+    loop {
+        match frames.next(s) {
+            Read1::Frame(body) => hub.from_app(conn, &body),
+            Read1::TooLarge => {
+                let mut st = hub.lock();
+                if let Some(l) = st.live.as_mut().filter(|l| l.conn == conn) {
+                    l.heard = Instant::now();
+                    let _ = l.out.send(json!({"t": "error", "code": "too_large", "message": "A frame is larger than 60 KiB."}));
+                }
+            }
+            Read1::Closed => return hub.closed(conn),
+            Read1::Idle => {}
+        }
+        let now = Instant::now();
+        if now.saturating_duration_since(asked) >= CALL_EVERY {
+            asked = now;
+            call = phone_call(&hub.sys);
+        }
+        if !hub.tick(conn, now, call) {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// A hub whose runtime says `answers` to each command (the rest: nothing).
+    pub(crate) fn hub(answers: &[(&str, &str)]) -> Hub {
+        let answers: Vec<(String, String)> = answers.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let answers = Arc::new(Mutex::new(answers));
+        Hub::with_sys(Arc::new(move |line: &str| {
+            answers.lock().unwrap().iter().find(|(k, _)| k == line).map_or(String::new(), |(_, v)| v.clone())
+        }))
+    }
+
+    pub(crate) fn online(h: &Hub) {
+        h.set_paired(true);
+        h.hello(true);
+    }
+
+    fn frame(v: &Value) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_frame(&mut out, v);
+        out
+    }
+
+    fn read(r: &mut TcpStream) -> Option<Value> {
+        r.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        crate::llm::read_frame(r, 1 << 20).ok().map(|b| serde_json::from_slice(&b).unwrap())
+    }
+
+    pub(crate) fn start(kickoff: &str) -> Value {
+        json!({"session": {"system": "You coach.", "context": ["User memory:\nnone"], "history": [{"who": "user", "text": "hi"}],
+            "tools": [{"name": "log_set", "description": "Log", "parameters": {"type": "object"}}], "kickoff": kickoff, "persona": "live"}})
+    }
+
+    /// An app connected to `serve` on a thread: (the app's end, the thread).
+    fn connect(hub: &Hub, app: &str, first: Value, rest: &[Value]) -> (TcpStream, std::thread::JoinHandle<()>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut phone = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (agent, _) = l.accept().unwrap();
+        for v in rest {
+            phone.write_all(&frame(v)).unwrap();
+        }
+        let (h, app, bytes) = (hub.clone(), app.to_string(), first.to_string().len());
+        let t = std::thread::spawn(move || serve(agent, app, first, bytes, h));
+        (phone, t)
+    }
+
+    fn wait_for(hub: &Hub, what: impl Fn(&(Vec<Value>, Vec<Control>)) -> bool) -> (Vec<Value>, Vec<Control>) {
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut all = (Vec::new(), Vec::new());
+        loop {
+            let (m, c) = hub.take();
+            all.0.extend(m);
+            all.1.extend(c);
+            if what(&all) || Instant::now() > until {
+                return all;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_session_in_parts_is_put_together_and_checked() {
+        let mut a = Assembly::first(&json!({"session": {"system": "ab", "tools": [], "kickoff": "Go", "persona": "p", "more": true,
+            "voice": "nova", "turn": {"holds": ["wait"], "merge": true}}}), 100).unwrap();
+        assert!(a.more);
+        a.part(&json!({"t": "session_part", "system": "cd", "context": ["x"], "more": true}), 100).unwrap();
+        a.part(&json!({"t": "session_part", "history": [{"who": "coach", "text": "hey", "extra": 1}], "more": false}), 100).unwrap();
+        assert!(!a.more);
+        let v = a.finish().unwrap();
+        assert_eq!(v, json!({"system": "abcd", "context": ["x"], "history": [{"who": "coach", "text": "hey"}], "tools": [],
+            "kickoff": "Go", "persona": "p", "resume": false, "voice": "nova", "turn": {"holds": ["wait"], "backchannels": [], "merge": true}}));
+        for bad in [
+            json!({"session": {"kickoff": ""}}),
+            json!({"session": {"kickoff": "k", "system": 3}}),
+            json!({"session": {"kickoff": "k", "context": [1]}}),
+            json!({"session": {"kickoff": "k", "history": [{"who": "violet", "text": "x"}]}}),
+            json!({"session": {"kickoff": "k", "tools": [{"name": "t", "parameters": []}]}}),
+            json!({"session": {"kickoff": "k", "turn": {"holds": "wait"}}}),
+            json!({"session": "x"}),
+        ] {
+            let r = Assembly::first(&bad, 10).and_then(Assembly::finish);
+            assert_eq!(r.err().map(|e| e.0), Some("invalid"), "{bad}");
+        }
+        let mut big = Assembly::first(&start("k"), MAX_SESSION - 10).unwrap();
+        assert_eq!(big.part(&json!({}), 11).unwrap_err().0, "too_large");
+    }
+
+    #[test]
+    fn frames_are_read_whole_and_a_large_one_is_skipped() {
+        let big = vec![b'x'; MAX_FRAME + 1];
+        let mut wire = frame(&json!({"t": "heartbeat"}));
+        wire.extend_from_slice(&((big.len()) as u32).to_le_bytes());
+        wire.extend_from_slice(&big);
+        wire.extend(frame(&json!({"t": "end"})));
+        let mut r = io::Cursor::new(wire);
+        let mut f = Frames { buf: Vec::new(), skip: 0 };
+        assert!(matches!(f.next(&mut r), Read1::Frame(b) if b == br#"{"t":"heartbeat"}"#));
+        assert!(matches!(f.next(&mut r), Read1::TooLarge));
+        assert!(matches!(f.next(&mut r), Read1::Frame(b) if b == br#"{"t":"end"}"#));
+        assert!(matches!(f.next(&mut r), Read1::Closed));
+    }
+
+    #[test]
+    fn a_session_is_refused_for_each_reason() {
+        let cases: &[(&[(&str, &str)], bool, &str, &str)] = &[
+            (&[("consents trainer", "llm=allow mic=ask")], true, "mic_denied", "denied"),
+            (&[("consents trainer", "llm=allow")], true, "mic_denied", "denied"),
+            (&[("consents trainer", "llm=deny mic=allow")], true, "denied", "denied"),
+            (&[("front session", "ok notes unlocked")], true, "not_front", "error"),
+            (&[("front session", "ok trainer locked")], true, "not_front", "error"),
+            (&[("front", "ok notes")], true, "not_front", "error"),
+            (&[("front", "error unavailable")], true, "not_front", "error"),
+            (&[("front phone_call", "ok yes")], true, "in_call", "error"),
+            (&[], false, "unpaired", "error"),
+        ];
+        for (answers, paired, code, reason) in cases {
+            let h = hub(answers);
+            if *paired {
+                online(&h);
+            }
+            let (mut app, t) = connect(&h, "trainer", start("Go"), &[]);
+            assert_eq!(read(&mut app).unwrap()["code"], *code, "{answers:?}");
+            assert_eq!(read(&mut app).unwrap(), json!({"t": "ended", "reason": reason}));
+            t.join().unwrap();
+            assert!(h.app().is_none() && h.take().0.is_empty());
+        }
+        let h = hub(&[]);
+        h.set_paired(true);
+        let (mut app, _) = connect(&h, "trainer", start("Go"), &[]);
+        assert_eq!(read(&mut app).unwrap()["code"], "unreachable");
+        h.hello(false);
+        let (mut app, _) = connect(&h, "trainer", start("Go"), &[]);
+        assert_eq!(read(&mut app).unwrap()["code"], "no_live", "a Mac without live sessions");
+    }
+
+    #[test]
+    fn a_session_relays_both_ways_and_ends() {
+        // A built-in app (no consents), in front of an open phone, no call.
+        let h = hub(&[("consents trainer", ""), ("front session", "ok trainer unlocked"), ("front", "error unavailable"), ("front phone_call", "ok no")]);
+        online(&h);
+        let mut first = start("Go");
+        first["session"]["more"] = json!(true);
+        let part = json!({"t": "session_part", "context": ["plan"], "more": false});
+        let (mut app, t) = connect(&h, "trainer", first, &[part]);
+        let (to_mac, controls) = wait_for(&h, |(m, _)| !m.is_empty());
+        assert_eq!(controls, [Control::Begin("trainer".into())]);
+        let id = to_mac[0]["id"].as_u64().unwrap();
+        assert_eq!(to_mac[0]["t"], "live_start");
+        assert_eq!(to_mac[0]["session"]["context"], json!(["User memory:\nnone", "plan"]));
+        assert_eq!(h.app().as_deref(), Some("trainer"));
+
+        h.from_mac(&json!({"t": "live_ready", "id": id, "backend": "codex", "voice": "nova"}));
+        h.from_mac(&json!({"t": "live_ready", "id": id + 7, "backend": "other"}));
+        h.from_mac(&json!({"t": "live_tool", "id": id, "call": "c1", "name": "log_set", "arguments": {"reps": 8}}));
+        assert_eq!(read(&mut app).unwrap(), json!({"t": "ready", "backend": "codex", "voice": "nova"}));
+        assert_eq!(read(&mut app).unwrap(), json!({"t": "tool", "id": "c1", "name": "log_set", "arguments": {"reps": 8}}));
+        for v in [json!({"t": "tool_result", "id": "c1", "output": "Logged", "reply": false}), json!({"t": "mute", "on": true}),
+                  json!({"t": "nudge", "text": "Rest is over", "key": "rest"}), json!({"t": "bogus"})] {
+            app.write_all(&frame(&v)).unwrap();
+        }
+        assert_eq!(read(&mut app).unwrap()["code"], "invalid", "an unknown frame is an error, not the end");
+        let (to_mac, controls) = wait_for(&h, |(m, _)| m.len() >= 3);
+        assert_eq!(to_mac[0], json!({"t": "live_tool_result", "id": id, "call": "c1", "output": "Logged", "reply": false}));
+        assert_eq!(to_mac[1], json!({"t": "live_mute", "id": id, "on": true}));
+        assert_eq!(to_mac[2], json!({"t": "live_nudge", "id": id, "text": "Rest is over", "reply": true, "key": "rest", "expires_ms": 60000, "urgent": false}));
+        assert_eq!(controls, [Control::Mute(true)]);
+        assert!(h.muted());
+
+        app.write_all(&frame(&json!({"t": "end"}))).unwrap();
+        assert_eq!(read(&mut app).unwrap(), json!({"t": "ended", "reason": "end"}));
+        assert!(read(&mut app).is_none(), "the Agent closes after the last frame");
+        t.join().unwrap();
+        let (to_mac, controls) = h.take();
+        assert_eq!((to_mac, controls), (vec![json!({"t": "live_end", "id": id})], vec![Control::End]));
+    }
+
+    #[test]
+    fn a_new_session_replaces_the_one_before() {
+        let h = hub(&[]);
+        online(&h);
+        let (mut first, t1) = connect(&h, "trainer", start("Go"), &[]);
+        wait_for(&h, |(_, c)| !c.is_empty());
+        let (_second, _t2) = connect(&h, "notes", start("Hi"), &[]);
+        let (to_mac, controls) = wait_for(&h, |(m, _)| m.len() >= 2);
+        assert_eq!(read(&mut first).unwrap(), json!({"t": "ended", "reason": "replaced"}));
+        t1.join().unwrap();
+        assert_eq!(to_mac.iter().map(|m| m["t"].as_str().unwrap()).collect::<Vec<_>>(), ["live_end", "live_start"]);
+        assert_eq!(controls, [Control::Begin("notes".into())], "the call goes on for the new app");
+        assert_eq!(h.app().as_deref(), Some("notes"));
+    }
+
+    #[test]
+    fn a_quiet_app_or_two_unanswered_tools_end_it_as_frozen() {
+        let h = hub(&[]);
+        online(&h);
+        let (out, _rx) = mpsc::channel();
+        let conn = h.begin("trainer", json!({}), out);
+        let now = Instant::now();
+        assert!(h.tick(conn, now + FROZEN - Duration::from_secs(1), None));
+        assert!(!h.tick(conn, now + FROZEN, None));
+        assert!(h.take().0.iter().any(|m| m["t"] == "live_end"));
+
+        let (out, rx) = mpsc::channel();
+        let conn = h.begin("trainer", json!({}), out);
+        let id = h.take().0[0]["id"].clone();
+        for call in ["a", "b"] {
+            h.from_mac(&json!({"t": "live_tool", "id": id, "call": call, "name": "log_set", "arguments": {}}));
+        }
+        h.from_mac(&json!({"t": "live_tool", "id": id, "call": "h", "name": HANDOFF, "arguments": {}}));
+        h.from_app(conn, br#"{"t":"tool_result","id":"a","output":"ok"}"#);
+        let now = Instant::now();
+        assert!(h.tick(conn, now + TOOL_ANSWER, None), "one miss is not enough (and the handoff does not count)");
+        h.from_mac(&json!({"t": "live_tool", "id": id, "call": "c", "name": "log_set", "arguments": {}}));
+        assert!(!h.tick(conn, Instant::now() + TOOL_ANSWER, None));
+        assert_eq!(rx.try_iter().last().unwrap(), json!({"t": "ended", "reason": "frozen"}));
+    }
+
+    #[test]
+    fn a_lost_link_keeps_the_app_and_starts_again_with_what_was_said() {
+        let h = hub(&[]);
+        online(&h);
+        let (out, rx) = mpsc::channel();
+        let conn = h.begin("trainer", start("Go")["session"].clone(), out);
+        let id = h.take().0[0]["id"].as_u64().unwrap();
+        h.from_mac(&json!({"t": "live_user", "id": id, "text": "did ten", "final": true}));
+        h.from_mac(&json!({"t": "live_user", "id": id, "text": "did", "final": false}));
+        h.from_mac(&json!({"t": "live_coach", "id": id, "text": "Nice, ten", "final": true, "heard": true}));
+        h.from_app(conn, br#"{"t":"context","text":"Muted by the user."}"#);
+        h.from_app(conn, br#"{"t":"instructions","system":"Plan now.","tools":[],"persona":"planner","kickoff":"Say hi"}"#);
+        h.from_app(conn, br#"{"t":"mute","on":true}"#);
+        h.take();
+        h.lost();
+        h.from_app(conn, br#"{"t":"nudge","text":"later"}"#);
+        h.from_mac(&json!({"t": "live_coach", "id": id, "text": "late", "final": true}));
+        assert!(h.take().0.is_empty(), "nothing goes to a Mac that is not there");
+        assert!(rx.try_iter().any(|v| v == json!({"t": "state", "phase": "lost", "barge_in": false})));
+        assert_eq!(h.app().as_deref(), Some("trainer"), "the app keeps its session");
+
+        h.hello(true);
+        let (to_mac, controls) = h.take();
+        assert_eq!(controls, [Control::Resume]);
+        let s = &to_mac[0]["session"];
+        assert_eq!((to_mac[0]["t"].as_str(), s["resume"].as_bool(), s["system"].as_str(), s["kickoff"].as_str(), s["persona"].as_str()),
+            (Some("live_start"), Some(true), Some("Plan now."), Some("Say hi"), Some("planner")));
+        assert_eq!(s["history"], json!([{"who": "user", "text": "hi"}, {"who": "user", "text": "did ten"}, {"who": "coach", "text": "Nice, ten"}]));
+        assert_eq!(s["context"], json!(["User memory:\nnone", "Muted by the user."]));
+        assert_eq!(to_mac[1], json!({"t": "live_mute", "id": to_mac[0]["id"], "on": true}), "still muted on the Mac that is back");
+        assert_ne!(to_mac[0]["id"].as_u64(), Some(id));
+        h.from_mac(&json!({"t": "live_ready", "id": id, "backend": "codex"}));
+        assert!(rx.try_iter().next().is_none(), "the earlier start's records are not this one's");
+    }
+
+    #[test]
+    fn the_resumed_history_keeps_to_the_limit() {
+        let (out, _rx) = mpsc::channel();
+        let said: Vec<Value> = (0..400).map(|i| json!({"who": "user", "text": format!("{i} {}", "w".repeat(1000))})).collect();
+        let l = Live { conn: 1, out, app: "t".into(), id: 1, session: start("Go")["session"].clone(), instructions: None, notes: vec![],
+            said, lost: true, muted: false, call: None, heard: Instant::now(), tools: vec![], missed: 0 };
+        let s = resumed(&l);
+        assert!(s.to_string().len() <= MAX_SESSION);
+        let h = s["history"].as_array().unwrap();
+        assert!(h.last().unwrap()["text"].as_str().unwrap().starts_with("399 "), "the newest turns stay");
+    }
+
+    #[test]
+    fn a_mac_back_without_live_sessions_ends_the_lost_one() {
+        let h = hub(&[]);
+        online(&h);
+        let (out, rx) = mpsc::channel();
+        h.begin("trainer", json!({}), out);
+        h.take();
+        h.lost();
+        h.hello(false);
+        let got: Vec<Value> = rx.try_iter().collect();
+        assert_eq!(got[1]["code"], "no_live");
+        assert_eq!(got[2], json!({"t": "ended", "reason": "lost"}));
+        assert_eq!(h.take(), (vec![], vec![Control::End]), "the Mac is not told of a session it does not have");
+    }
+
+    #[test]
+    fn a_phone_call_mutes_and_holds_the_coach_then_tells_it() {
+        let h = hub(&[]);
+        online(&h);
+        let (out, rx) = mpsc::channel();
+        let conn = h.begin("trainer", json!({}), out);
+        h.take();
+        let now = Instant::now();
+        assert!(h.tick(conn, now, Some(true)));
+        let (m, c) = h.take();
+        assert_eq!(c, [Control::Mute(true), Control::Interrupt]);
+        assert_eq!(m.iter().map(|v| v["t"].as_str().unwrap()).collect::<Vec<_>>(), ["live_mute", "live_interrupt", "live_context"]);
+        h.lock().live.as_mut().unwrap().heard = now + Duration::from_secs(3 * 60);
+        assert!(h.tick(conn, now + Duration::from_secs(3 * 60), Some(false)));
+        let (m, c) = h.take();
+        assert_eq!(c, [Control::Mute(false)]);
+        assert_eq!(m[1]["text"], "The phone call is over. The user was away for 3 minutes.");
+        assert_eq!(rx.try_iter().map(|v| v["phase"].clone()).collect::<Vec<_>>(), [json!("muted"), json!("listening")]);
+        // A user's own mute is left as it is by a call.
+        h.from_app(conn, br#"{"t":"mute","on":true}"#);
+        h.take();
+        assert!(h.tick(conn, Instant::now(), Some(true)));
+        assert!(h.tick(conn, Instant::now(), Some(false)));
+        assert!(h.take().1.is_empty() && h.muted());
+    }
+
+    #[test]
+    fn the_mac_ending_it_closes_the_app() {
+        let h = hub(&[]);
+        online(&h);
+        let (out, rx) = mpsc::channel();
+        h.begin("trainer", json!({}), out);
+        let id = h.take().0[0]["id"].clone();
+        h.from_mac(&json!({"t": "live_error", "id": id, "code": "failed", "message": "model"}));
+        h.from_mac(&json!({"t": "live_ended", "id": id, "reason": "lost"}));
+        assert_eq!(rx.try_iter().map(|v| v["t"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["error", "ended"]);
+        assert_eq!(h.take(), (vec![], vec![Control::End]));
+        assert!(h.app().is_none());
+    }
+}

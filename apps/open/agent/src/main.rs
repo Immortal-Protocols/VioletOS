@@ -6,6 +6,7 @@
 //! path when the networks allow one, and encrypt end to end:
 //! docs/agent-protocol.md.
 extern crate alloc;
+mod app_session;
 mod bundle_install;
 #[cfg(test)]
 mod bundle_install_agent_tests;
@@ -97,6 +98,8 @@ enum Msg {
     /// An app's request for the Mac's model (llm.rs), and an app that gave up on one.
     Llm(llm::Request),
     LlmCancel(u32),
+    /// An app's live session has records for the Mac or voice actions (app_session.rs `Hub::take`).
+    Live,
     /// Ladybird's VioletGlass HTTP/1.1 request over local loopback (glass.rs), and timeout cancel.
     Glass(glass::Request),
     GlassCancel(String),
@@ -421,6 +424,11 @@ struct Agent {
     locomo: locomo::Locomo,
     llm: llm::Broker,
     glass: glass::Broker,
+    /// Apps' live sessions (app_session.rs), and the app whose session this Agent's voice call
+    /// carries now, with what Violet's own call was before it (in a call, muted).
+    live: app_session::Hub,
+    app_call: Option<String>,
+    app_prior: Option<(bool, bool)>,
     /// The newest installed app: (name, title).
     built: Option<(String, String)>,
     listening: Arc<AtomicBool>,
@@ -551,6 +559,9 @@ pub(crate) fn test_agent() -> Agent {
         locomo: locomo::Locomo::default(),
         llm: llm::Broker::default(),
         glass: glass::Broker::default(),
+        live: app_session::Hub::new(),
+        app_call: None,
+        app_prior: None,
         built: None,
         listening: Arc::new(AtomicBool::new(false)),
         muted: true,
@@ -919,7 +930,15 @@ impl Agent {
         self.abort_overlay_install();
         self.abort_bundle_install("connection lost", false);
         self.overlay_enroll_poll = None;
-        if had_session && (self.home_session || !self.muted || self.speaking) {
+        self.live.lost();
+        if had_session && self.app_call.is_some() {
+            // An app's session outlives the link: it starts again on the Mac when it is back
+            // (the `hello` below), and the app hears `lost` meanwhile.
+            self.awaiting_voice = None;
+            self.stop_speaking(false);
+            self.update_mic();
+            self.sync_wakelock();
+        } else if had_session && (self.home_session || !self.muted || self.speaking) {
             self.end_voice_session(false);
         } else {
             self.update_mic();
@@ -1030,6 +1049,9 @@ impl Agent {
         self.abort_bundle_install("connection changed", false);
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         let _ = violet::sys("app-api disconnect");
+        // A new session is a new Mac side: an app's session there is gone too, and starts again
+        // at the Mac's hello.
+        self.live.lost();
         self.session = Some(session);
         self.met_again();
         self.resumes = false; // until its hello says so
@@ -1049,7 +1071,8 @@ impl Agent {
         self.status = self.connected();
         self.say_hello();
         self.os_session();
-        if !self.muted && (self.pending_mic_wake || self.home_session) {
+        // (an app's session asks for the voice again once the Mac's hello says it holds sessions)
+        if !self.muted && (self.pending_mic_wake || self.home_session) && self.app_call.is_none() {
             println!("agent: waking Mac voice session after handshake");
             self.request_voice(false);
         }
@@ -1178,7 +1201,7 @@ impl Agent {
     }
 
     fn allow_incoming_speech(&self) -> bool {
-        !self.speech_origin_mac || self.speak_mac_replies
+        self.app_call.is_some() || !self.speech_origin_mac || self.speak_mac_replies
     }
 
     fn read_auto_apps(&mut self) -> bool {
@@ -1283,8 +1306,26 @@ impl Agent {
             "glass_resp" | "glass_chunk" | "glass_end" => self.glass.answer(&v),
             "llm_available" => self.llm.available = v["enabled"] == true,
             "tts_available" => self.llm.speech = v["enabled"] == true,
+            "live_available" => {
+                self.live.available(v["enabled"] == true);
+                self.pump_live();
+            }
+            "live_ready" | "live_state" | "live_user" | "live_coach" | "live_tool" | "live_error" | "live_ended" => {
+                // The coach's phase shows on this Agent's own screen too.
+                if v["t"] == "live_state" && self.app_call.is_some() {
+                    self.activity = match v["phase"].as_str() {
+                        Some("thinking") => Activity::Thinking,
+                        Some("speaking") => Activity::Speaking,
+                        _ => Activity::Listening,
+                    };
+                    self.dirty = true;
+                }
+                self.live.from_mac(&v);
+                self.pump_live();
+            }
             "voice_status" => {
-                if !self.voice_ack || self.muted || !self.home_session
+                // (an app's call asks for the voice even while muted: unmuting then only opens the microphone)
+                if !self.voice_ack || (self.muted && self.app_call.is_none()) || !self.home_session
                     || v["request"].as_u64() != Some(self.voice_request as u64) { return }
                 match v["ready"].as_bool() {
                     Some(true) if self.awaiting_voice.take().is_some() => {
@@ -1311,6 +1352,8 @@ impl Agent {
                 self.flush_pending_send();
                 self.llm.available = v["llm"] == true;
                 self.llm.speech = v["tts"] == true;
+                self.live.hello(v["live"] == true);
+                self.pump_live();
                 self.locomo.set_available(v["locomo"] == true);
                 self.locomo.set_endpoint(&v);
                 if let Some(request) = self.locomo.resume() {
@@ -1355,6 +1398,8 @@ impl Agent {
             "typed_status" => self.receive_typed_status(&v),
             "conversation_status" => self.receive_conversation_status(&v),
             "new_conversation" => self.receive_new_conversation(&v),
+            // Violet's own conversation waits on the Mac while an app's session has the call.
+            "state" | "transcript" | "voice" if self.app_call.is_some() => {}
             "state" => {
                 if !self.chat_packet_current(&v) { return }
                 let was = self.activity;
@@ -1831,6 +1876,8 @@ impl Agent {
         if tell {
             self.send_json_sure(json!({"t": "unpair"}));
         }
+        self.live.set_paired(false);
+        self.pump_live();
         self.end_voice_session(false);
         println!("agent: unpaired");
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
@@ -1867,6 +1914,12 @@ impl Agent {
     }
 
     fn voice_unavailable(&mut self, reason: &str) {
+        if self.app_call.is_some() {
+            let reason = if reason.is_empty() { "Violet's voice on the Mac is not ready." } else { reason };
+            self.live.abort("no_live", reason, "error");
+            self.pump_live();
+            return;
+        }
         self.end_voice_session(true);
         let reason: String = reason.chars().filter(|c| !c.is_control()).take(120).collect();
         self.status = if reason.is_empty() { "Check Voice in Mac Settings > Models".into() } else { reason };
@@ -1887,6 +1940,7 @@ impl Agent {
     pub(crate) fn voice_session_active(&self) -> bool {
         self.phone_voice_phase() != "idle" || (self.home_session || !self.muted || self.speaking)
             && (self.session.is_some() || self.pending_mic_since.is_some())
+            || self.app_call.is_some()
     }
 
     /// Header corners describe a live conversation. Playback from a typed message or
@@ -1894,6 +1948,7 @@ impl Agent {
     pub(crate) fn header_voice_active(&self) -> bool {
         (self.home_session || !self.muted)
             && (self.session.is_some() || self.pending_mic_since.is_some())
+            || self.app_call.is_some()
     }
 
     /// Hold a CPU wake lock only while a live voice session is active, renewing before the
@@ -1925,6 +1980,10 @@ impl Agent {
 
     // Route changes, unlike ordinary focus loss, retire the old microphone owner.
     fn leave_voice_route(&mut self) {
+        if self.app_call.is_some() {
+            self.live.abort("no_live", "The Agent switched to On-phone mode.", "error");
+            self.pump_live();
+        }
         self.cancel_dictation();
         #[cfg(feature = "phone-voice")]
         if self.phone.is_some() {
@@ -1984,6 +2043,10 @@ impl Agent {
     /// release power holds.
     pub(crate) fn on_mic_permission_denied(&mut self, why: String) {
         println!("agent: {why}");
+        if self.app_call.is_some() {
+            self.live.abort("mic_denied", "The Agent may not use the microphone now.", "denied");
+            self.pump_live();
+        }
         if self.composer.dictation.is_some() {
             self.cancel_dictation();
             self.composer.message = "Microphone access denied".into();
@@ -1997,7 +2060,12 @@ impl Agent {
     // 16 kHz voice stream and silence frames so its selected model answers.
     fn mac_hold_input(&mut self, value: &str) {
         use violet::voice_hold::Action;
-        match self.mac_hold.read(value) {
+        let action = self.mac_hold.read(value);
+        // (holding the key to talk to Violet does nothing while an app's session has the call)
+        if self.app_call.is_some() {
+            return;
+        }
+        match action {
             Some(Action::Begin(_)) if self.session.is_some() && self.composer.dictation.is_none() => {
                 self.held_audio = None;
                 self.handle_agent_cmd(if self.speaking { "barge" } else { "talk" });
@@ -2027,6 +2095,9 @@ impl Agent {
     pub(crate) fn handle_agent_cmd(&mut self, verb: &str) -> bool {
         if matches!(verb, "talk" | "mute" | "barge" | "end") && self.held_audio.take().is_some() {
             self.mac_hold.clear();
+        }
+        if let Some(app) = self.app_call.clone().filter(|_| matches!(verb, "talk" | "mute" | "barge" | "end")) {
+            return self.app_call_cmd(&app, verb);
         }
         match verb {
             "talk" => {
@@ -2823,7 +2894,141 @@ impl Agent {
         }
         self.dirty = true;
     }
+    /// What the voice verbs do while an app's session has the call (docs/app-sessions.md,
+    /// "One conversation at a time"): they act on that session and never start Violet's own.
+    /// `talk` (Home's microphone, the top edge's call, a long press, this Agent's orb) brings the
+    /// app to the front and unmutes; `barge` stops the coach and unmutes; `mute` toggles the
+    /// microphone (the power key, the tile); `end` ends the session.
+    fn app_call_cmd(&mut self, app: &str, verb: &str) -> bool {
+        match verb {
+            "talk" | "barge" => {
+                if verb == "barge" {
+                    self.live.phone_interrupt();
+                    self.stop_speaking(false);
+                } else {
+                    let _ = violet::sys(&format!("open /apps/{app}"));
+                }
+                if self.muted {
+                    self.live.phone_mute(false);
+                    self.set_app_mute(false);
+                }
+                self.pump_live();
+                false
+            }
+            "mute" => {
+                let on = !self.muted;
+                self.live.phone_mute(on);
+                self.set_app_mute(on);
+                self.pump_live();
+                true
+            }
+            _ => {
+                self.live.end_by_user();
+                self.pump_live();
+                true
+            }
+        }
+    }
+
+    /// Move what apps' sessions have for the Mac and do what they ask of the voice call.
+    pub(crate) fn pump_live(&mut self) {
+        self.live.set_paired(self.paired());
+        loop {
+            let (to_mac, controls) = self.live.take();
+            if to_mac.is_empty() && controls.is_empty() {
+                return;
+            }
+            for m in to_mac {
+                self.send_json(m);
+            }
+            for c in controls {
+                match c {
+                    app_session::Control::Begin(app) => self.begin_app_call(app),
+                    app_session::Control::Resume => self.resume_app_call(),
+                    app_session::Control::Mute(on) => self.set_app_mute(on),
+                    app_session::Control::Interrupt => self.stop_speaking(false),
+                    app_session::Control::End => self.end_app_call(),
+                }
+            }
+        }
+    }
+
+    /// This Agent's voice call carries `app`'s session now: the app route, the microphone open,
+    /// the voice asked for after `live_start` (which went first). Violet's own call, if one
+    /// was up, waits and comes back at the end.
+    fn begin_app_call(&mut self, app: String) {
+        if self.app_call.is_none() {
+            self.app_prior = Some((self.home_session || !self.muted, self.muted));
+            self.cancel_dictation();
+            self.held_audio = None;
+            self.mac_hold.clear();
+        }
+        println!("agent: the voice call carries {app}'s session");
+        self.stop_speaking(false);
+        let _ = violet::sys("set agent.voice app");
+        let _ = violet::sys(&format!("set agent.session {app}"));
+        self.status = format!("{app} is using the microphone. Tap to open it.");
+        self.app_call = Some(app);
+        self.home_session = true;
+        self.muted = false;
+        self.speech_origin_mac = false;
+        self.pending_mic_wake = false;
+        self.pending_mic_since = None;
+        self.request_voice(false);
+        self.sync_wakelock();
+        self.dirty = true;
+    }
+
+    /// The Mac is back and has the session again: the voice again (muted or not).
+    fn resume_app_call(&mut self) {
+        let Some(app) = self.app_call.clone() else { return };
+        println!("agent: {app}'s session starts again on the Mac");
+        self.status = format!("{app} is using the microphone. Tap to open it.");
+        self.home_session = true;
+        self.request_voice(false);
+        self.sync_wakelock();
+        self.dirty = true;
+    }
+
+    fn set_app_mute(&mut self, on: bool) {
+        if self.app_call.is_none() {
+            return;
+        }
+        self.muted = on;
+        if on {
+            self.gate.reset_buffers();
+            self.silence = 0;
+        }
+        self.update_mic();
+        self.sync_wakelock();
+        self.dirty = true;
+    }
+
+    /// The session is over: Violet's own route and state again, her call too if it was up.
+    fn end_app_call(&mut self) {
+        let Some(app) = self.app_call.take() else { return };
+        println!("agent: {app}'s session ended");
+        let _ = violet::sys("set agent.voice live");
+        let _ = violet::sys("set agent.session -");
+        self.stop_speaking(false);
+        if self.session.is_some() {
+            self.status = self.connected();
+        }
+        match self.app_prior.take() {
+            Some((true, muted)) if self.session.is_some() => {
+                self.handle_agent_cmd(if muted { "mute" } else { "talk" });
+            }
+            _ => self.end_voice_session(true),
+        }
+        self.dirty = true;
+    }
+
     fn toggle_voice(&mut self) {
+        // The orb during an app's session shows that session: its app comes to the front.
+        if let Some(app) = self.app_call.clone() {
+            self.app_call_cmd(&app, "talk");
+            return;
+        }
         if self.speaking || self.activity == Activity::Speaking {
             self.stop_speaking(true);
         } else if !self.muted {
@@ -3289,6 +3494,9 @@ fn main() {
         locomo: locomo::Locomo::default(),
         llm: llm::Broker::default(),
         glass: glass::Broker::default(),
+        live: app_session::Hub::new(),
+        app_call: None,
+        app_prior: None,
         built: None,
         listening: listening.clone(),
         // Start muted when booted behind Home so Home shows calm TAP TO TALK until tapped.
@@ -3420,6 +3628,8 @@ fn main() {
                 violet::sys(if on_phone { "set agent.mode text" } else { "set agent.mode mac" });
                 violet::sys(if on_phone { "set agent.voice text" } else { "set agent.voice live" });
                 violet::sys("set agent.hold -");
+                // (no app's session survives a restart or a change of mode: no tile is left)
+                violet::sys("set agent.session -");
             }
             match standalone::Service::start(view, &model_owner) {
                 Ok(service) => server = Some(service),
@@ -3504,6 +3714,7 @@ fn main() {
                         a.send_json(m);
                     }
                 }
+                Msg::Live => a.pump_live(),
                 Msg::Glass(r) => {
                     if let Some(msg) = a.glass.start(r, a.session.is_some()) {
                         a.send_json_sure(msg);
@@ -3647,6 +3858,7 @@ fn main() {
             }
         }
         a.poll_chat_models(Instant::now());
+        a.pump_live();
         a.flush_pending_send();
         a.check_pending_mic_timeout(Instant::now());
         a.tick_keys(Instant::now());
@@ -3832,7 +4044,8 @@ fn main() {
                 shown_words = caption.1;
                 a.dirty = true;
             }
-            let edge = edge_status(phase, a.activity, building).map(|(word, sign)| {
+            // (during an app's session the runtime's tile names that app instead)
+            let edge = edge_status(phase, a.activity, building).filter(|_| on_phone || a.app_call.is_none()).map(|(word, sign)| {
                 let say = violet::top::Say::word(word, sign).opens("/apps/agent").talks(live);
                 if !focused && caption.1 > 0 { say.says(&caption.0, caption.1) } else { say }
             });
@@ -4615,6 +4828,138 @@ pub(crate) mod tests {
         a.check_resume(Instant::now() + super::RESUME_ANSWER + Duration::from_secs(1));
         assert!(a.session.is_none() && a.muted);
         assert_eq!(rx.try_recv().unwrap()[0], secure::HELLO);
+    }
+
+    /// An Agent whose Mac holds apps' live sessions (docs/app-sessions.md).
+    fn live_agent() -> (Agent, Receiver<Vec<u8>>, secure::Session) {
+        let (mut a, rx, mut mac_s, ..) = connected_agent();
+        a.live = crate::app_session::tests::hub(&[]);
+        a.peer_up = true;
+        a.on_json(json!({"t": "hello", "voice_ack": true, "live": true, "resume": true}));
+        drain_json(&rx, &mut mac_s);
+        (a, rx, mac_s)
+    }
+
+    fn kinds(sent: &[Value]) -> Vec<&str> {
+        sent.iter().map(|m| m["t"].as_str().unwrap_or("")).collect()
+    }
+
+    #[test]
+    fn an_app_session_carries_the_call_and_the_voice_verbs_act_on_it() {
+        let (mut a, rx, mut mac) = live_agent();
+        let (_conn, app) = a.live.test_open("trainer");
+        a.pump_live();
+        let sent = drain_json(&rx, &mut mac);
+        assert_eq!(kinds(&sent), ["live_start", "mic"], "the session first, then the voice");
+        let id = sent[0]["id"].clone();
+        assert_eq!(sent[0]["app"], "trainer");
+        assert!(a.app_call.as_deref() == Some("trainer") && !a.muted && a.wakelock_held);
+        assert!(!a.listening.load(Ordering::Relaxed), "the microphone waits for the Mac's voice");
+        a.on_json(json!({"t": "voice_status", "request": a.voice_request, "ready": true}));
+        assert!(a.listening.load(Ordering::Relaxed));
+
+        // The power key's short press (and the tile's Mute) toggles the microphone.
+        assert!(a.handle_agent_cmd("mute"));
+        assert!(a.muted && !a.listening.load(Ordering::Relaxed) && a.wakelock_held);
+        assert_eq!(drain_json(&rx, &mut mac), vec![json!({"t": "live_mute", "id": id, "on": true})], "no `mic` off: the call stays");
+        assert!(a.header_voice_active());
+        a.handle_agent_cmd("mute");
+        assert!(!a.muted && a.listening.load(Ordering::Relaxed));
+        assert_eq!(drain_json(&rx, &mut mac)[0]["on"], false);
+        let heard: Vec<Value> = app.try_iter().collect();
+        assert_eq!(heard.iter().map(|v| v["phase"].clone()).collect::<Vec<_>>(), [json!("muted"), json!("listening")]);
+
+        // Home's microphone, a long press and the orb show the session; they never start Violet's call.
+        a.handle_agent_cmd("talk");
+        a.toggle_voice();
+        a.mac_hold_input("1");
+        assert!(drain_json(&rx, &mut mac).is_empty());
+        assert_eq!(a.app_call.as_deref(), Some("trainer"));
+        // A tap while the coach speaks stops it, here and on the Mac.
+        a.speaking = true;
+        a.handle_agent_cmd("barge");
+        assert!(!a.speaking);
+        assert_eq!(drain_json(&rx, &mut mac), vec![json!({"t": "live_interrupt", "id": id})]);
+
+        // The Mac's records reach the app; Violet's own conversation does not show meanwhile.
+        a.on_json(json!({"t": "live_coach", "id": id, "text": "Nice set", "final": true, "heard": true}));
+        a.on_json(json!({"t": "transcript", "who": "assistant", "text": "Violet here", "final": true}));
+        assert_eq!(app.try_recv().unwrap(), json!({"t": "coach", "text": "Nice set", "final": true, "heard": true}));
+        assert!(a.lines.is_empty());
+
+        // The tile's End: the session ends, and with no call of Violet's before it, the call too.
+        a.handle_agent_cmd("end");
+        let sent = drain_json(&rx, &mut mac);
+        assert_eq!(sent[0], json!({"t": "live_end", "id": id}));
+        assert!(sent.iter().any(|m| m["t"] == "mic" && m["end"] == true));
+        assert!(a.app_call.is_none() && a.muted && !a.home_session && !a.wakelock_held);
+        assert_eq!(app.try_iter().last().unwrap(), json!({"t": "ended", "reason": "user"}));
+    }
+
+    #[test]
+    fn violets_own_call_comes_back_after_an_app_session() {
+        let (mut a, rx, mut mac) = live_agent();
+        a.handle_agent_cmd("talk");
+        drain_json(&rx, &mut mac);
+        let (conn, _app) = a.live.test_open("trainer");
+        a.pump_live();
+        assert_eq!(kinds(&drain_json(&rx, &mut mac)), ["live_start", "mic"]);
+        a.live.test_from_app(conn, json!({"t": "mute", "on": true}));
+        a.pump_live();
+        assert!(a.muted, "the app's mute closes the microphone here");
+        a.live.test_from_app(conn, json!({"t": "end"}));
+        a.pump_live();
+        let sent = drain_json(&rx, &mut mac);
+        assert_eq!(kinds(&sent), ["live_mute", "live_end", "mic"]);
+        assert_eq!(sent[2]["listening"], true, "Violet listens again");
+        assert!(a.app_call.is_none() && a.home_session && !a.muted);
+    }
+
+    #[test]
+    fn an_app_session_outlives_the_link_and_starts_again_on_the_mac() {
+        let (mut a, rx, mut mac) = live_agent();
+        let (_conn, app) = a.live.test_open("trainer");
+        a.pump_live();
+        a.on_json(json!({"t": "voice_status", "request": a.voice_request, "ready": true}));
+        let first = drain_json(&rx, &mut mac)[0]["id"].clone();
+        a.on_net(link::Net::PeerDown);
+        a.check_resume(Instant::now() + super::RESUME_WITHIN + Duration::from_secs(1));
+        assert!(a.session.is_none(), "Violet's session ended");
+        assert!(a.app_call.is_some() && !a.muted && a.wakelock_held && a.header_voice_active(), "the app's did not");
+        assert!(!a.listening.load(Ordering::Relaxed));
+        assert!(app.try_iter().any(|v| v["phase"] == "lost"));
+        a.check_pending_mic_timeout(Instant::now() + Duration::from_secs(60));
+        assert!(a.app_call.is_some(), "no voice timeout while the Mac is away");
+
+        // A new session with the Mac; its hello says it holds sessions.
+        let (phone_s, mut mac_s, ..) = paired_sessions();
+        a.session = Some(phone_s);
+        a.on_json(json!({"t": "hello", "voice_ack": true, "live": true}));
+        let sent = drain_json(&rx, &mut mac_s);
+        assert_eq!(kinds(&sent), ["live_start", "mic"]);
+        assert_eq!(sent[0]["session"]["resume"], true);
+        assert_ne!(sent[0]["id"], first);
+        a.on_json(json!({"t": "voice_status", "request": a.voice_request, "ready": true}));
+        assert!(a.listening.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn on_phone_mode_and_a_lost_microphone_end_an_app_session() {
+        let (mut a, rx, mut mac) = live_agent();
+        let (_c, app) = a.live.test_open("trainer");
+        a.pump_live();
+        drain_json(&rx, &mut mac);
+        a.leave_voice_route();
+        assert!(a.app_call.is_none() && a.muted);
+        let heard: Vec<Value> = app.try_iter().collect();
+        assert_eq!(heard[0]["code"], "no_live");
+        assert!(kinds(&drain_json(&rx, &mut mac)).contains(&"live_end"));
+
+        let (_c, app) = a.live.test_open("trainer");
+        a.pump_live();
+        a.on_mic_permission_denied("revoked".into());
+        assert_eq!(app.try_iter().last().unwrap(), json!({"t": "ended", "reason": "denied"}));
+        assert!(a.app_call.is_none());
     }
 
     #[test]
