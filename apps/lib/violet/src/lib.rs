@@ -73,8 +73,6 @@ pub fn header(c: &mut Canvas, fonts: &Fonts, title: &str) {
     fonts.regular(48.0).draw(c, title, 40, 214, colors::INK);
 }
 
-#[cfg(any(feature = "python-https", test))]
-mod python_font;
 #[cfg(feature = "python-https")]
 mod python_https;
 

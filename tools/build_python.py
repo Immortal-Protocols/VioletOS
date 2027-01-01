@@ -321,7 +321,6 @@ def build_zlib(t=None):
 NATIVE_INPUTS = (
     ROOT / "apps/lib/python/_violet_https.c",
     ROOT / "apps/lib/python/_violet_gpu.c",
-    ROOT / "apps/lib/python/_violet_font.c",
     ROOT / "apps/lib/violet/include/violet_gpu.h",
 )
 
@@ -348,9 +347,7 @@ def install_violet_modules(t, source, build):
     import build_initfs
     cargo, env = build_initfs.cargo_build_env(t.arch)
     triple = build_initfs.ARCHES[t.arch]["target"]
-    # It parses a font and draws letters while a Python app starts: for speed, as the apps' own drawing.
-    quick = [arg for name in ("fontdue", "ttf-parser") for arg in ("--config", f"profile.release.package.{name}.opt-level=3")]
-    subprocess.run([cargo, "rustc", *quick, "--locked", "--release", "--target", triple,
+    subprocess.run([cargo, "rustc", "--locked", "--release", "--target", triple,
                     "-p", "violet", "--lib", "--crate-type", "staticlib", "--features", "python-https"],
                    cwd=ROOT / "apps", env=env, check=True)
     library = Path(env["CARGO_TARGET_DIR"]) / triple / "release/libviolet.a"
@@ -363,7 +360,7 @@ def install_violet_modules(t, source, build):
     setup.parent.mkdir(exist_ok=True)
     rust_sysroot = subprocess.check_output([env["RUSTC"], "--print", "sysroot"], text=True).strip()
     unwind = Path(rust_sysroot) / "lib/rustlib" / triple / "lib/self-contained/libunwind.a"
-    definition = f"*static*\n_violet_https _violet_https.c {plain(library)} {plain(unwind)}\n_violet_gpu _violet_gpu.c\n_violet_font _violet_font.c\n"
+    definition = f"*static*\n_violet_https _violet_https.c {plain(library)} {plain(unwind)}\n_violet_gpu _violet_gpu.c\n"
     if not setup.exists() or setup.read_text() != definition:
         setup.write_text(definition)
     return library, unwind
@@ -523,9 +520,8 @@ def build_python(t=None):
     elf_check.check({"bin/python3": python.read_bytes()}, allow_fixed=elf_check.fixed_allowed())
     if not has_https(python):
         sys.exit("The linked Python is missing its built-in _violet_https module")
-    for name in ("_violet_gpu", "_violet_font"):
-        if name.encode() + b"\0" not in python.read_bytes():
-            sys.exit(f"The linked Python is missing its built-in {name} module")
+    if b"_violet_gpu\x00" not in python.read_bytes():
+        sys.exit("The linked Python is missing its built-in _violet_gpu module")
     # Use actual build roots. CPython docstrings include example home directories.
     roots = {ROOT, t.work, t.work.resolve(), Path.home()}
     for file in (python, *lib.glob("_sysconfigdata_*.py")):

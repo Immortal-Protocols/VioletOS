@@ -3,7 +3,6 @@ import io
 import json
 import os
 import shutil
-import struct
 from pathlib import Path
 import subprocess
 import sys
@@ -59,29 +58,6 @@ class PythonBytecode(unittest.TestCase):
             pack.assert_called_once_with(self.root, preview=True)
         self.assertEqual(files.pop('lib/python312.zip'), (b'zip', 0o100644))
         self.assertEqual(files, old)
-
-    def test_phone_font_keeps_every_size_and_a_font_of_each_letter(self):
-        import font_trim
-        face, letter = struct.pack("<BBHhhH", 1, 0, 40, 30, -8, 2), "<IfhhHHI"
-        letters = (ord("A"), 20.5, 1, -2, 2, 3), (ord("b"), 18.0, 0, 0, 1, 2)
-        atlas = (b"VFNT\1\0" + face + struct.pack(letter, *letters[0], 0) + struct.pack(letter, *letters[1], 6)
-                 + bytes(range(8)))
-        out = pkg.phone_font(atlas)
-        table = b"VFNP\1\0" + face + b"".join(struct.pack(letter, *one, 0) for one in letters)
-        self.assertTrue(out.startswith(table))
-        rest = out[len(table):]
-        for name in ("Regular", "Bold"):
-            self.assertEqual(struct.unpack_from("<H", rest), (2,))
-            rest = rest[2:]
-            for letter in (65, 98):
-                got, size = struct.unpack_from("<IH", rest)
-                small, rest = rest[6:6 + size], rest[6 + size:]
-                self.assertEqual(got, letter)
-                self.assertEqual(font_trim._cmap(small, font_trim._tables(small)), {letter: 1})
-                self.assertLess(size, 800)
-        self.assertEqual(rest, b"")
-        with self.assertRaises(SystemExit):
-            pkg.phone_font(b"nope")
 
     def test_startup_modules_keep_only_the_copy_that_runs(self):
         names = [name.replace(".", "_") for name in build_python.FROZEN]

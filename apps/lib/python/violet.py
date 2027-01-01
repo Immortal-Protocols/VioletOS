@@ -84,7 +84,7 @@ class _Face:
 
 
 _faces = None
-_atlas = b""   # the drawn letters, or where the phone draws them itself a font of each, by weight
+_atlas = b""
 _emoji = None
 
 
@@ -155,7 +155,7 @@ def _load_faces():
             data = f.read()
     except OSError:
         return _faces
-    if data[:4] not in (b"VFNT", b"VFNP"):
+    if data[:4] != b"VFNT":
         return _faces
     (count,) = struct.unpack_from("<H", data, 4)
     at = 6
@@ -164,29 +164,14 @@ def _load_faces():
         weight, _, size, ascent, descent, n = struct.unpack_from("<BBHhhH", data, at)
         at += 10
         face = _Face(size, weight == 1, ascent, descent)
-        face.glyphs = {chr(cp): place for cp, *place in struct.iter_unpack("<IfhhHHI", data[at:at + 20 * n])}
-        at += 20 * n
+        for _ in range(n):
+            cp, adv, xmin, ymin, w, h, off = struct.unpack_from("<IfhhHHI", data, at)
+            at += 20
+            face.glyphs[chr(cp)] = (adv, xmin, ymin, w, h, off)
         entries.append(face)
     _atlas = memoryview(data)[at:]
-    if data[:4] == b"VFNP":
-        _atlas = {}, {}
-        for fonts in _atlas:
-            (count,) = struct.unpack_from("<H", data, at)
-            at += 2
-            for _ in range(count):
-                letter, n = struct.unpack_from("<IH", data, at)
-                fonts[chr(letter)] = data[at + 6:at + 6 + n]
-                at += 6 + n
     _faces = entries
     return _faces
-
-
-def _coverage(face, ch, off, n):
-    """How much of each of a letter's n pixels is ink."""
-    if type(_atlas) is not tuple:
-        return _atlas[off:off + n]
-    from _violet_font import draw
-    return draw(_atlas[face.bold][ch], face.size, ord(ch), n) or bytes(n)
 
 
 def _face(size, bold):
@@ -345,7 +330,7 @@ class Screen:
                 if rows is None:
                     if table is None:
                         table = _blend_table(color, bg)
-                    cov = _coverage(f, ch if ch in f.glyphs else "?", off, w * h)
+                    cov = _atlas[off:off + w * h]
                     rows = [b"".join([table[a] for a in cov[r * w:(r + 1) * w]]) for r in range(h)]
                     rows_for[ch] = rows
                 gx = int(round(pen + xmin))

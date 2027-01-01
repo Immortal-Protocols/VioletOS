@@ -4,9 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
-import types
 import unittest
-from unittest import mock
 
 os.environ["VIOLET_FAKE"] = "1"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -126,28 +124,6 @@ with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(pixel(s, x, gy), violet.ACCENT & 0xFFFFFF)
         finally:
             violet._faces, violet._atlas = old_faces, old_atlas
-
-    def test_letters_the_phone_draws_itself_are_the_drawn_ones(self):
-        old = violet._faces, violet._atlas
-        drawn = []
-        def draw(font, size, letter, n):
-            drawn.append((font, size, chr(letter), n))
-            return bytes([255] * n)
-        try:
-            pixels = []
-            for atlas in (bytes([255] * 4), ({}, {"A": b"bold A", "?": b"bold ?"})):
-                face = violet._Face(48, True, 44, -4)
-                face.glyphs["A"] = face.glyphs["?"] = (20, 0, 0, 2, 2, 0)
-                violet._faces, violet._atlas = [face], atlas
-                s = violet.Screen()
-                s.fill(violet.WHITE)
-                with mock.patch.dict(sys.modules, _violet_font=types.SimpleNamespace(draw=draw)):
-                    s.text(10, 80, "AA\u4e00", size=48, bold=True)
-                pixels.append(bytes(s.fb))
-            self.assertEqual(pixels[0], pixels[1])
-            self.assertEqual(drawn, [(b"bold A", 48, "A", 4), (b"bold ?", 48, "?", 4)])
-        finally:
-            violet._faces, violet._atlas = old
 
     def test_pixels_clips_horizontally(self):
         s = violet.Screen()
