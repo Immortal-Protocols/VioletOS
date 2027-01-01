@@ -170,7 +170,7 @@ mod hardware {
         });
     }
     #[no_mangle]
-    extern "C" fn cell_netif_sync_route(wifi_online: i32, _: i32) -> i32 {
+    extern "C" fn cell_netif_sync_route(wifi_online: i32) -> i32 {
         with(|h| {
             h.cell_sync_calls += 1;
             h.cell_route_calls.push(wifi_online);

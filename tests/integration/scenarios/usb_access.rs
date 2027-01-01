@@ -100,11 +100,11 @@ impl Cable {
     pub(super) fn shut(&self) -> bool {
         (0..1600).step_by(200).all(|y| self.row(y).is_none())
             && !self.touch(360, 800, true)
-            && [(0xc0, 0x52), (0xc0, 0x57), (0x40, 0x4e), (0x40, 0x56)].iter().all(|&(bm, b)| !Cable::ok(bm, b))
+            && [(0xc0, 0x52), (0xc0, 0x57), (0x40, 0x4e), (0x40, 0x56), (0x40, 0x5d), (0x40, 0x5e)].iter().all(|&(bm, b)| !Cable::ok(bm, b))
             && may(0xc0, 0x51, 0, word()) == HEALTH
     }
     pub(super) fn open(&self) -> bool {
-        self.row(800).is_some() && Cable::ok(0x40, 0x54) && Cable::ok(0xc0, 0x52) && may(0xc0, 0x51, 0, word()) == YES
+        self.row(800).is_some() && Cable::ok(0x40, 0x54) && Cable::ok(0xc0, 0x52) && Cable::ok(0x40, 0x5e) && may(0xc0, 0x51, 0, word()) == YES
     }
 }
 
@@ -147,9 +147,9 @@ fn only_finding_checking_and_restarting_the_phone_are_open() {
                 for value in [0, 1, 2, 6, 7, 9] {
                     let want = match (bm, b) {
                         (0xc0, 0x51) => HEALTH,
-                        (0x40, 0x5e | 0x5f) => YES,
-                        // Off USB power for a while: with the switch on, locked or not.
-                        (0x40, 0x5d) if w == single(USB_ON) => YES,
+                        // A plain restart. Not one into Fastboot (0x5e), and not off USB power
+                        // (0x5d), also with the switch on while the phone is locked.
+                        (0x40, 0x5f) => YES,
                         _ => REFUSE,
                     };
                     assert_eq!(may(bm, b, value, w), want, "{bm:#x}/{b:#x} value {value} word {w:#x}");
@@ -174,17 +174,50 @@ fn only_finding_checking_and_restarting_the_phone_are_open() {
     // Not set up: the installs' requests pass, for the runtime to look at the name.
     let setup = USB_TAG | USB_UNLOCKED | USB_SETUP | USB_CLEAR;
     for b in 0..256u32 {
-        let want = matches!(b, 0x49 | 0x4a | 0x4b | 0x5e | 0x5f);
+        let want = matches!(b, 0x49 | 0x4a | 0x4b | 0x5f);
         assert_eq!(may(0x40, b, 1, setup) == YES, want, "{b:#x}");
         assert_eq!(may(0xc0, b, 1, setup) == YES, b == 0x48, "{b:#x}");
     }
 }
 
+/// The Pure takes install data on an endpoint of its own, where no request comes with it.
+#[test]
+fn install_data_lands_on_a_moto_g_pure_only_while_an_install_may() {
+    use moto_g_pure::{land, may, WINDOW};
+    let on = USB_TAG | USB_ON | USB_UNLOCKED;
+    for word in [0, u32::MAX, ALL, USB_TAG, USB_TAG | USB_ON, USB_TAG | USB_ON | USB_CLEAR, USB_TAG | USB_UNLOCKED, USB_TAG | USB_SETUP, on, USB_TAG | USB_UNLOCKED | USB_SETUP] {
+        assert_eq!(land(&mut 0, 512, word).is_some(), may(0x40, 0x4a, word), "{word:#x}");
+    }
+    // a whole block, and not a byte past the window
+    let mut at = 0;
+    for packet in 0..WINDOW / 512 {
+        assert_eq!(land(&mut at, 512, on), Some(packet * 512));
+    }
+    assert_eq!(land(&mut at, 1, on), None);
+    assert_eq!(land(&mut (WINDOW - 511), 512, on), None);
+    // locked half-way: the rest is dropped, also once it is unlocked again, until the next 0x4b
+    let mut at = 0;
+    assert_eq!(land(&mut at, 512, on), Some(0));
+    assert_eq!(land(&mut at, 512, USB_TAG | USB_ON), None);
+    assert_eq!(land(&mut at, 512, on), None);
+    at = 0;
+    assert_eq!(land(&mut at, 512, on), Some(0));
+
+    // And with the phone's own switch, as the person turns it on and the phone locks.
+    let mut w = phone(Some("2580"));
+    assert_eq!(land(&mut 0, 512, word()), None, "USB access is off");
+    turn_on(&mut w, Some("2580"));
+    assert_eq!(land(&mut 0, 512, word()), Some(0));
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("lock"), "ok");
+    assert_eq!(land(&mut 0, 512, word()), None, "{}", w.log());
+}
+
 #[test]
 fn the_moto_g_pure_keeps_to_the_same_switch() {
     let open = |bm: u8, b: u8| match bm {
-        0xc0 => [0x46, 0x4b, 0x51, 0x52, 0x53, 0x56, 0x57, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x62, 0x64, 0x6d].contains(&b),
-        0x40 => [0x65, 0x6e, 0x70].contains(&b),
+        0xc0 => [0x46, 0x4b, 0x51, 0x52, 0x53, 0x56, 0x57, 0x59, 0x5a, 0x5b, 0x5c, 0x62, 0x64, 0x6d].contains(&b),
+        0x40 => [0x65, 0x6e].contains(&b),
         _ => false,
     };
     let installs = |bm: u8, b: u8| bm == 0xc0 && b == 0x48 || bm == 0x40 && matches!(b, 0x49 | 0x4a | 0x4b);
@@ -215,13 +248,15 @@ fn the_moto_g_pure_keeps_to_the_same_switch() {
 fn a_test_image_lifts_only_the_screens_own_questions() {
     let test = |bm, b, value, word| unsafe { violet_fogona_usb_may(bm, b, value, word, true) };
     let on = USB_TAG | USB_ON;
-    // locked, and a question up: with the switch on it may look, tap and enrol
-    assert!([(0xc0, 0x55, 0), (0x40, 0x54, 0), (0x40, 0x56, 2), (0x40, 0x49, 0), (0x40, 0x53, 1)].iter().all(|&(bm, b, v)| test(bm, b, v, on) == YES));
+    // locked, and a question up: with the switch on it may look and tap
+    assert!([(0xc0, 0x55, 0), (0x40, 0x54, 0), (0x40, 0x56, 4), (0x40, 0x49, 0), (0x40, 0x53, 1)].iter().all(|&(bm, b, v)| test(bm, b, v, on) == YES));
+    // whose finger opens the phone is not the cable's there either
+    assert!([2, 6, 7].iter().all(|&op| test(0x40, 0x56, op, u32::MAX & 0xff | USB_TAG) == REFUSE));
     // off is off there too
     for w in [0, USB_TAG, USB_TAG | USB_UNLOCKED | USB_CLEAR] {
         for b in 0..256 {
-            assert_eq!(test(0x40, b, 2, w) == YES, matches!(b, 0x5e | 0x5f));
-            // but for the log of a start that never got as far as Display
+            // but for the log of a start that never got as far as Display, and the way out of it
+            assert_eq!(test(0x40, b, 2, w) == YES, b == 0x5f || b == 0x5e && w == 0);
             let want = if b == 0x51 { HEALTH } else if b == 0x52 && w == 0 { YES } else { REFUSE };
             assert_eq!(test(0xc0, b, 2, w), want, "{b:#x} word {w:#x}");
         }
@@ -433,6 +468,20 @@ fn usb_can_answer_permissions_but_not_enter_passcodes() {
     assert!(Cable.open());
     assert_eq!(w.app(game).sys("consent mic"), "allow");
     let settings = w.open_app("settings");
+    w.present(settings, 0xff11_cc55);
+    w.advance_ms(500);
+    assert!(Cable.open());
+    // The sheet that lets Violet see the screen is the person's alone: neither seen nor answered.
+    assert_eq!(w.app(settings).sys("screen-access on"), "pending");
+    w.advance_ms(1200);
+    assert_eq!((w.mode(), word() & USB_CLEAR), (sysui::Mode::Prompt, 0));
+    let [x, y, width, height] = crate::display::trusted::snapshot_rect(sysui::ALLOW);
+    assert!(Cable.row(800).is_none() && !Cable.touch((x + width / 2) as i32, (y + height / 2) as i32, true));
+    let [x, y, width, height] = crate::display::trusted::snapshot_rect(sysui::DENY);
+    w.tap((x + width / 2) as i32, (y + height / 2) as i32);
+    assert_eq!(w.app(settings).sys("screen-access status"), "paired=0 on=0 save_failed=0");
+    w.settle();
+    w.present(settings, 0xff11_cc55);
     w.advance_ms(500);
     assert!(Cable.open());
     assert_eq!(w.app(settings).sys("passcode set"), "ok");
@@ -522,7 +571,7 @@ fn authorized_usb_taps_never_start_a_cooldown() {
     assert!(Cable.touch(360, 800, true) && Cable.touch(360, 800, false));
     w.settle();
     for line in ["update hand", "update manifest", "update keep", "update back", "incident read"] {
-        assert_eq!(w.rt.ui_may(settings, line), Ok(()), "{line}");
+        assert_eq!(w.rt.ui_may_line(settings, line), Ok(()), "{line}");
     }
     assert!(w.app(settings).sys("usb").ends_with("wait=0"));
     assert_eq!(w.app(settings).sys("set agent.offer app|ready|0|Fake"), "error not allowed");
@@ -533,7 +582,7 @@ fn authorized_usb_taps_never_start_a_cooldown() {
         assert_eq!(w.app(home).sys(&format!("set agent.cmd home1:{verb}")), "ok");
     }
     trusted_ui::with(|s| s.usb = true);
-    assert!(w.rt.ui_may(home, "set agent.cmd home1:offer_accept").is_err());
+    assert!(w.rt.ui_may_line(home, "set agent.cmd home1:offer_accept").is_err());
     trusted_ui::with(|s| s.usb = false);
     w.front(Some(settings));
     assert_eq!(w.app(settings).sys("usb off"), "ok");

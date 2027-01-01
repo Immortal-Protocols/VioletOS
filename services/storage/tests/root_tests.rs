@@ -166,7 +166,7 @@ fn a_cut_anywhere_in_the_move_loses_nothing() {
         let base = dev.0.borrow().base.clone();
         let nth: Vec<_> = (0..=log.len()).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
         let checked = std::sync::atomic::AtomicUsize::new(0);
-        sweep_par(&base, &log, |cut, image| {
+        sweep_cuts_par(&base, &log, |cut, left| {
             let n = nth[cut].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Without a passcode the same steps run: fewer cuts will do.
             if !full && ((n + cut) % 3 != 0 || !pin && cut % 5 != 0) {
@@ -174,6 +174,7 @@ fn a_cut_anywhere_in_the_move_loses_nothing() {
             }
             checked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let at = format!("{what}: cut at {cut} of {}, image {n}", log.len());
+            let image = left.image();
             // Back to an image from before the move: /data opens.
             let d = TestDisk::from_image(image.clone());
             if let Some(root) = earlier_image_root(&d) {

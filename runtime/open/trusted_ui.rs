@@ -132,7 +132,9 @@ struct State {
     battery_form: Option<u32>,
     /// The night light's settings have to be read (again).
     night_stale: bool,
-    pub(super) fp_unlock: Option<bool>,
+    /// What became of the last question to Display about the fingers (`finger`).
+    finger_ask: Decision,
+    finger_asked: bool,
     battery_checked: Option<u64>,
     battery_present: bool,
     /// Its charge, percent (the band's battery pill prints it: bars.js `.bat`).
@@ -192,7 +194,8 @@ fn st() -> &'static mut State {
             time_24h: None,
             battery_form: None,
             night_stale: true,
-            fp_unlock: None,
+            finger_ask: Decision::Ask,
+            finger_asked: false,
             battery_checked: None,
             battery_present: false,
             battery_percent: 0,
@@ -211,7 +214,7 @@ fn st() -> &'static mut State {
 
 /// A call to Display; its state word is kept.
 pub(super) fn call(m: Message) -> Message {
-    let r = m.call(sys::SLOT_DISPLAY);
+    let r = super::services::call(super::services::Service::Display, m);
     st().word = r.value;
     if m.key == SCREEN_SYNC && r.op == OK && r.data[SYNC_MOVED] != 0 {
         super::device::moving::of_display(&r.data[SYNC_MOVED..]);
@@ -277,20 +280,41 @@ pub fn shown_over() -> bool {
 pub fn locked() -> bool {
     st().word & ST_LOCKED != 0
 }
-/// Notify Display whether fingerprint lock-screen unlock is enabled.
-pub fn fp_unlock_set(on: bool) -> bool {
-    let r = call(Message::new(EXECUTE, SCREEN_FP, on as u32));
-    if r.op == OK {
-        st().fp_unlock = Some(r.arg == 1);
-        true
-    } else {
-        false
+/// Ask Display to change what opens the phone with a finger, or which fingers do (protocol.rs
+/// FINGER_*). It asks for the passcode and gives the order itself; here is only heard how it went.
+pub fn finger(op: u32, id: u32) -> &'static str {
+    if st().consent.prompt.is_some() {
+        return "error not now\n";
     }
+    let r = call(Message::new(EXECUTE, SCREEN_FP, op).with_arg(id));
+    match (r.op, r.arg) {
+        (OK, 0) => "ok\n",
+        (OK, _) => {
+            (st().finger_asked, st().finger_ask) = (true, Decision::Ask);
+            note("fingerprint passcode");
+            "ok pending\n"
+        }
+        (INVALID, _) => "error needs a passcode\n",
+        _ => "error not now\n",
+    }
+}
+/// How the last `finger` that said "ok pending" went.
+pub fn finger_answer() -> &'static str {
+    match st().finger_ask {
+        _ if !st().finger_asked => "none",
+        Decision::Ask => "pending",
+        Decision::Allow => "allowed",
+        Decision::Deny => "denied",
+    }
+}
+/// A finger opens the phone, as Display and Storage have it.
+pub fn finger_opens() -> bool {
+    st().word & ST_FINGER != 0
 }
 /// True when lock-screen fingerprint unlock should actively arm identification.
 pub fn fp_armed() -> bool {
     let w = st().word;
-    locked() && (w & ST_OPENED != 0) && (w & ST_FP_LOCKOUT == 0) && st().fp_unlock == Some(true)
+    locked() && (w & ST_OPENED != 0) && (w & ST_FP_LOCKOUT == 0) && finger_opens()
 }
 /// Display's state word as it last answered.
 pub fn word() -> u32 {
@@ -304,6 +328,10 @@ pub fn forget_usb() {
 #[cfg_attr(not(any(moto_board, fogona_board)), allow(dead_code))]
 pub fn usb_access() -> bool {
     st().word & ST_USB != 0
+}
+/// Display holds the person's standing approval of screen captures (snapshot.rs).
+pub fn screen_allowed() -> bool {
+    st().word & ST_SCREEN_ALLOWED != 0
 }
 /// Keep the state word from a call made elsewhere (touches, presents).
 pub fn note_word(w: u32) {
@@ -590,7 +618,7 @@ fn voice_pack(now: u64, host_demo: bool) -> (u8, u8, u8) {
 }
 /// Files no app may open, list, rename or remove.
 pub fn private_path(path: &str) -> bool {
-    path == LOCK_FILE || path == sysui::incident::FILE
+    path == LOCK_FILE || path == sysui::incident::FILE || path == sysui::AUDIO_ROUTE_FILE
 }
 
 /// Ask the user whether app `pid` (Violet Shield owner `owner`) may use
@@ -939,10 +967,6 @@ impl Runtime {
         if st().battery_form.is_none() {
             battery_set(&self.setting("fp.battery").unwrap_or_default());
         }
-        if st().fp_unlock.is_none() && opened() {
-            let on = self.setting("fp.unlock").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"));
-            fp_unlock_set(on);
-        }
         let utc_secs = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
         let minute = super::tz::band_minute(utc_secs, st().time_city.unwrap_or(0), st().time_24h.unwrap_or(false));
         let words = self.wifi.cell_band_words() | if st().charging { BAND_CHARGING } else { 0 } | st().battery_form.unwrap_or(0);
@@ -1103,9 +1127,6 @@ impl Runtime {
         if events & EV_CHANGED != 0 {
             let set = st().word & ST_PIN_SET != 0;
             note(if set { "passcode set" } else { "passcode off" });
-            if !set {
-                fp_unlock_set(false);
-            }
         }
         let migration_answer = events & (EV_ANSWER | EV_CREDENTIAL_MIGRATION)
             == (EV_ANSWER | EV_CREDENTIAL_MIGRATION);
@@ -1150,6 +1171,10 @@ impl Runtime {
         } else if events & EV_ANSWER != 0 && answered == sysui::USB_PROMPT_PID {
             st().usb_asking = false;
             note(if events & EV_ALLOW != 0 { "usb access on" } else { "usb access not turned on" });
+        } else if events & EV_ANSWER != 0 && answered == FINGER_PID {
+            let allow = events & EV_ALLOW != 0;
+            st().finger_ask = if allow { Decision::Allow } else { Decision::Deny };
+            note(if allow { "fingerprint change allowed" } else { "fingerprint change refused" });
         } else if events & EV_ANSWER != 0 && st().enroll_prompt.as_ref().is_some_and(|(p, _, _)| *p == answered) {
             let (_, pubkey, mac_name) = st().enroll_prompt.take().unwrap();
             let allow = events & EV_ALLOW != 0;
@@ -1421,13 +1446,13 @@ impl Runtime {
 
     /// What `may` needs to know about the caller of a /dev/violet/sys command.
     pub(super) fn caller(&self, i: usize) -> sysui::Caller {
-        let path = self.apps[i].as_ref().map_or("", |a| a.path.as_str());
+        let app = self.apps[i].as_ref();
+        let path = app.map_or("", |a| a.path.as_str());
         // new_hash: written since boot, or another app's program started by
         // an app (manifest.rs `exec_identity`), which is not that app.
-        let image = self
-            .apps[i]
-            .as_ref()
-            .is_some_and(|a| !a.new_hash && (!self.fs.from_layer(path) || self.is_authentic_layer(path, &a.digest)));
+        // (`bare`: of the image itself; `image`: that, or a layer over it that is vouched for)
+        let bare = app.is_some_and(|a| !a.new_hash && !self.fs.from_layer(path));
+        let image = bare || app.is_some_and(|a| !a.new_hash && self.is_authentic_layer(path, &a.digest));
         let own = if image { path.strip_prefix("/apps/").map_or(0, sysui::own) } else { 0 };
         let is = |app: u16| own & app != 0;
         let (home, settings, agent, edge) = (is(sysui::HOME_), is(sysui::SETTINGS), is(sysui::AGENT), is(sysui::EDGE));
@@ -1444,6 +1469,13 @@ impl Runtime {
             own,
             locked: locked(),
             covered,
+            // What the arms asked after `may` and `may` asks now, each as its arm has it (power.rs `power_command`,
+            // device.rs `image_store` and `vpn_service`). `sys` and `data` are the Sentinel's answers: `ui_may` fills them in.
+            sys: false,
+            power: path == super::HOME_APP || path == super::wifi::SETTINGS_APP || self.is_top(i),
+            bare,
+            vpn: image && path == "/apps/wireguard" && app.is_some_and(|a| a.owner == "wireguard"),
+            data: false,
         }
     }
 
@@ -1557,18 +1589,24 @@ impl Runtime {
         }
     }
 
-    /// The trusted UI's check of a /dev/violet/sys command, before it runs.
-    pub fn ui_may(&self, i: usize, line: &str) -> Result<(), &'static str> {
-        let mut w = line.split_whitespace();
-        let Some(verb) = w.next() else { return Ok(()) };
-        let caller = self.caller(i);
-        sysui::may(verb, w.next(), &caller)?;
+    /// The trusted UI's check of a /dev/violet/sys command, before it runs. `sys`: the command needs `system` and the
+    /// Sentinel gave it (manifest.rs `sys_refused`, which device.rs `system` asks first).
+    pub fn ui_may(&self, i: usize, cmd: &sysui::Command, sys: bool) -> Result<sysui::Permit, &'static str> {
+        let mut caller = self.caller(i);
+        caller.sys = sys;
+        // `storage` is for who holds `system` or `phone-data`. Asked here and not again in its arm, and only for a line
+        // that arm would take from an app of the image: `may` refuses every other before it looks.
+        // (the 32-bit emulator's image has no such command: nothing is asked, and the word stays unknown there)
+        if cmd.verb == "storage" && cmd.third.is_none() && caller.own != 0 {
+            caller.data = cfg!(small_catalog) || self.holds(i, Cap::System) || self.holds(i, Cap::PhoneData);
+        }
+        let permit = sysui::may(cmd, &caller)?;
         let agent = self.apps[i].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER);
-        if caller.usb && sysui::direct_usb_blocked(line, agent) {
+        if caller.usb && sysui::direct_usb_blocked(cmd, agent) {
             note("refused: direct USB command");
             return Err("error touch the phone\n");
         }
-        Ok(())
+        Ok(permit)
     }
 
     /// Whether the cable may write this now (sysui.rs `usb_install`).
@@ -1594,8 +1632,8 @@ impl Runtime {
     /// in front; Display's keypad asks for the digits), "lock", "consent
     /// CAP" (allow, deny or pending), "notify TEXT", "notifications" (Home),
     /// "usb" (on=0|1 busy=0|1 here=0|1 wait=0 for older clients), "usb on" (Settings: Display asks), "usb off".
-    pub fn ui_sys(&mut self, i: usize, verb: &str, line: &str) -> String {
-        let mut words = line.split_whitespace().skip(1);
+    pub fn ui_sys(&mut self, i: usize, cmd: &sysui::Command, _: &sysui::Permit) -> String {
+        let (verb, line, mut words) = (cmd.verb, cmd.line, cmd.words());
         let ok = |b: bool| String::from(if b { "ok\n" } else { "error\n" });
         match (verb, words.next()) {
             ("passcode", None) => {
@@ -1613,7 +1651,7 @@ impl Runtime {
                 m.put_text(&salts);
                 let r = call(m);
                 if r.op == OK && what == "set" {
-                    crate::log!("trusted ui: passcode KDF {} iterations", r.arg);
+                    crate::log!("trusted ui: passcode KDF {:?}", sysui::kdf::Cost::decode(r.arg));
                 }
                 ok(r.op == OK)
             }

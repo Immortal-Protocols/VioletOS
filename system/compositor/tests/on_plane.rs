@@ -372,6 +372,7 @@ fn a_picture_of_a_question_is_what_the_glass_shows_on(surfaces: usize) {
     let mut g = Glass::new(surfaces);
     g.asks();
     g.frames(8, |_, _| ());
+    g.d.ui.pass.screen = true;
     let ask = |g: &mut Glass, what: u32, id: u32| {
         let mut m = Message::new(EXECUTE, SCREEN_SNAPSHOT, what).with_arg(id);
         m.data[..4].copy_from_slice(&7u32.to_le_bytes());

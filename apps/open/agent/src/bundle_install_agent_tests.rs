@@ -10,6 +10,8 @@ struct Disk {
     pushes: usize,
     aborts: usize,
     fail_write: bool,
+    review: Option<&'static str>,
+    finishes: usize,
 }
 fn bundle(size: usize) -> Vec<u8> {
     bundle_install::format::encode_with(
@@ -75,6 +77,10 @@ fn fake(a: &mut Agent, auto: bool) -> Arc<Mutex<Disk>> {
                 || bundle_install::format::parse_metadata(&disk.staged).is_err()
             {
                 return "error download changed\n".into();
+            }
+            disk.finishes += 1;
+            if let Some(answer) = disk.review {
+                return format!("error {answer}\n");
             }
             disk.installed = disk.staged.clone();
             return "ok\n".into();
@@ -233,4 +239,62 @@ fn bundle_send_advertises_capability_and_rejects_invalid_header_without_writing(
     a.on_record(&wire(0, &raw[..512]));
     assert!(a.bundle_install.is_none());
     assert_eq!(disk.lock().unwrap().pushes, 0);
+}
+
+#[test]
+fn pending_review_keeps_the_exact_upload_until_a_terminal_answer() {
+    for outcome in ["allow", "deny", "expire", "cancel"] {
+        let (mut a, rx, mut mac, ..) = connected_agent();
+        let disk = fake(&mut a, true);
+        let raw = bundle(4096);
+        disk.lock().unwrap().review = Some("install approval pending");
+        a.on_json(begin(&raw, "review"));
+        for (i, part) in raw.chunks(14336).enumerate() {
+            a.on_record(&wire(i * 14336, part));
+        }
+        a.on_json(end("review"));
+        let now = Instant::now();
+        for m in drain_json(&rx, &mut mac) {
+            assert_ne!(m["t"], "installed", "{m}");
+        }
+        let pushes = raw.chunks(14336).count();
+        a.on_json(end("review"));
+        a.on_json(end("stale"));
+        assert_eq!(disk.lock().unwrap().finishes, 1);
+        a.poll_bundle_install(now + Duration::from_secs(61));
+        assert!(drain_json(&rx, &mut mac).is_empty());
+        {
+            let mut d = disk.lock().unwrap();
+            assert_eq!((d.finishes, d.pushes, d.aborts), (2, pushes, 0));
+            assert_eq!(d.staged, raw);
+            assert_eq!(d.installed, b"prior-installed");
+            match outcome {
+                "allow" => d.review = None,
+                "deny" => d.review = Some("install approval denied"),
+                _ => {}
+            }
+        }
+        if outcome == "cancel" {
+            a.on_json(json!({"t":"install_cancel","encoding":"vbdl1","name":"game","request":"review"}));
+        }
+        let seconds = if outcome == "expire" { 121 } else { 63 };
+        a.poll_bundle_install(now + Duration::from_secs(seconds));
+        a.poll_bundle_install(now + Duration::from_secs(130));
+        assert!(a.bundle_install.is_none());
+        let replies = drain_json(&rx, &mut mac);
+        let installed: Vec<_> = replies.iter().filter(|m| m["t"] == "installed").collect();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0]["request"], "review");
+        assert_eq!(installed[0]["ok"], outcome == "allow");
+        let d = disk.lock().unwrap();
+        assert_eq!(d.pushes, pushes);
+        if outcome == "allow" {
+            assert_eq!(d.installed, raw);
+            assert_eq!(d.aborts, 0);
+        } else {
+            assert_eq!(d.installed, b"prior-installed");
+            assert_eq!(d.aborts, 1);
+            assert!(d.staged.is_empty());
+        }
+    }
 }

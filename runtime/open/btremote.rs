@@ -39,16 +39,18 @@ pub trait Link {
 
 #[cfg(target_os = "none")]
 mod wire {
+    use super::super::services::Service;
     use super::proto::WINDOW;
     use crate::protocol::Message;
-    /// supervisor.c OPEN_SLOT_BT, OPEN_BT_WINDOW.
-    const SLOT: u32 = 19;
+    /// supervisor.c OPEN_SLOT_BT (services.rs), OPEN_BT_WINDOW.
+    #[cfg(no_bluetooth)]
+    const SLOT: u32 = Service::Bluetooth.slot();
     const WINDOW_VA: usize = 0x091a_0000;
     pub struct Wire;
     #[cfg(not(no_bluetooth))]
     impl super::Link for Wire {
         fn call(&mut self, m: Message) -> Message {
-            m.call(SLOT)
+            super::super::services::call(Service::Bluetooth, m)
         }
         fn window(&mut self) -> &mut [u8] {
             unsafe { core::slice::from_raw_parts_mut(WINDOW_VA as *mut u8, WINDOW) }

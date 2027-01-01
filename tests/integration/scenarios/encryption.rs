@@ -311,3 +311,85 @@ fn credential_vault_display_gate_and_storage_latch_follow_trusted_ui() {
     assert!(display_allows(pid));
     assert!(storage_allows(),"successful verified PIN reopens the same Storage vault latch");
 }
+
+/// What a passcode's key block says it was derived with.
+fn cost(disk: &TestDisk) -> crate::open::sysui::kdf::Cost {
+    crate::open::sysui::kdf::Cost::decode(params(disk).pin_iterations)
+}
+
+#[test]
+fn a_passcode_an_earlier_build_set_moves_to_argon2id_at_the_next_unlock() {
+    use crate::open::sysui::kdf::Cost;
+    // An earlier build: no memory for Argon2id, so PBKDF2, in a version 1 key block.
+    crate::display::lend_kdf(0);
+    let mut w = phone();
+    set_passcode(&mut w, "1357");
+    let notes = w.open_app("settings");
+    w.app(notes).write_file("/data/settings.city", b"city=Lisbon\n").unwrap();
+    let disk = crate::storage::disk().unwrap();
+    assert_eq!(cost(&disk), Cost::Pbkdf2 { iterations: 1000 });
+    assert_eq!(&sector(&disk, KEY_BLOCK)[..8], b"VKB1\x01\0\0\0");
+
+    // This build (with 1 MiB here; the phone's 16): a wrong passcode moves nothing.
+    crate::display::lend_kdf(1);
+    let mut w = w.reboot();
+    assert!(w.locked());
+    w.enter("2468");
+    w.advance_ms(200);
+    assert_eq!(cost(&crate::storage::disk().unwrap()), Cost::Pbkdf2 { iterations: 1000 });
+    // The right one opens the phone at once (PBKDF2, as the key block says), and the move follows.
+    w.enter("1357");
+    assert!(!w.locked() && crate::open::trusted_ui::opened());
+    w.advance_ms(200);
+    let disk = crate::storage::disk().unwrap();
+    assert!(matches!(cost(&disk), Cost::Argon2id { mib: 1, .. }), "{:?}", cost(&disk));
+    assert_eq!(&sector(&disk, KEY_BLOCK)[..8], b"VKB1\x02\0\0\0");
+    assert_eq!(&sector(&disk, KEY_BLOCK + 1)[..8], b"VKB1\x02\0\0\0", "both copies");
+    assert_eq!(params(&disk).failures, 0);
+    assert_eq!(w.rt.fs.contents("/data/settings.city"), Some(&b"city=Lisbon\n"[..]));
+
+    // The next boot checks it with Argon2id: wrong is counted, right opens /data.
+    let mut w = w.reboot();
+    w.enter("2468");
+    assert_eq!(w.logged("trusted ui: wrong passcode"), 1);
+    assert!(w.locked());
+    w.enter("1357");
+    assert!(!w.locked(), "{}", w.log());
+    assert_eq!(w.rt.fs.contents("/data/settings.city"), Some(&b"city=Lisbon\n"[..]));
+
+    // A build with less memory than the passcode was set with cannot check
+    // it and says so, without counting an attempt; the phone stays as it is.
+    crate::display::lend_kdf(0);
+    let mut w = w.reboot();
+    w.enter("1357");
+    assert!(w.locked());
+    assert_eq!(crate::display::with(|d, _| d.ui.pass.note), "NEEDS THE 64-BIT SYSTEM");
+    assert_eq!(params(&crate::storage::disk().unwrap()).failures, 0);
+    crate::display::lend_kdf(1);
+    let mut w = w.reboot();
+    w.enter("1357");
+    assert!(!w.locked());
+}
+
+#[test]
+fn a_new_passcode_is_argon2id_and_changes_and_turns_off_as_before() {
+    use crate::open::sysui::kdf::Cost;
+    crate::display::lend_kdf(1);
+    let mut w = phone();
+    set_passcode(&mut w, "1357");
+    let disk = crate::storage::disk().unwrap();
+    assert!(matches!(cost(&disk), Cost::Argon2id { mib: 1, .. }));
+    assert!(w.log().contains("trusted ui: passcode KDF Argon2id"), "{}", w.log());
+    let mut w = w.reboot();
+    w.enter("1357");
+    assert!(!w.locked(), "{}", w.log());
+    // Off: no passcode, a version 1 block an earlier build reads.
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("passcode off"), "ok");
+    w.settle();
+    w.type_code("1357");
+    let disk = crate::storage::disk().unwrap();
+    assert!(!params(&disk).pin_set, "{}", w.log());
+    assert_eq!(&sector(&disk, KEY_BLOCK)[..8], b"VKB1\x01\0\0\0");
+    crate::display::lend_kdf(0);
+}

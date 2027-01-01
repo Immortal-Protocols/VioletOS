@@ -14,6 +14,6 @@ for t in ShieldRelayEvidence ShieldTier0; do
 done
 shield=companion/mac/VioletAgent/Shield
 swiftc "$shield/../AgentIsolation.swift" "$shield/../Secure.swift" "$shield/../Store.swift" "$shield/ShieldWindows.swift" "$shield/ShieldChecker.swift" "$shield/ShieldSigner.swift" \
-    companion/ios/App/Socks5Server.swift companion/mac/Tests/ShieldMultiDeviceHost.swift -o "$out/ShieldMultiDeviceHost"
+    "$shield/../Socks5Server.swift" companion/mac/Tests/ShieldMultiDeviceHost.swift -o "$out/ShieldMultiDeviceHost"
 "$out/ShieldMultiDeviceHost"
 echo "companion Shield tests: passed"

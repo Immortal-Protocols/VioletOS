@@ -133,7 +133,6 @@ pub struct View<'a> {
     pub nets: &'a [Network],
     pub state: &'a violet::wifi::State,
     pub connected_name: String,
-    pub hosting: bool,
     /// "scanning", "joining" or "leaving".
     pub busy: Option<&'a str>,
     /// The network being joined, by profile ID.
@@ -338,8 +337,6 @@ fn list(c: &mut Canvas, f: &Typography, v: &View) {
         "Disconnecting\u{2026}"
     } else if v.joining.is_some() {
         "Connecting\u{2026}"
-    } else if v.hosting {
-        "Phone internet"
     } else if v.state.connected != 0 {
         if v.connected_name.is_empty() { "Connected" } else { &v.connected_name }
     } else {
@@ -348,7 +345,7 @@ fn list(c: &mut Canvas, f: &Typography, v: &View) {
     // the state of Wi-Fi: a lamp and a word (Wi-Fi has no switch: the radio stays on)
     let lamp = if v.joining.is_some() || v.busy == Some("leaving") {
         Lamp::Busy
-    } else if v.state.connected != 0 || v.hosting {
+    } else if v.state.connected != 0 {
         Lamp::On
     } else {
         Lamp::None

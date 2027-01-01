@@ -847,7 +847,13 @@ if "trusted ui: unlocked" in everything()[start:]:
     fail("a wrong passcode unlocked the phone")
 time.sleep(0.45)
 enter("1357")
+checked = time.monotonic()
 until("the passcode unlocks", lambda: "trusted ui: unlocked" in everything()[start:], 60)
+# What the passcode costs here (emulated: slower than the phone, and the
+# passes were timed on this same emulated core): its Argon2id parameters and
+# the time from OK to unlocked, polled.
+kdf = [line for line in everything()[start:].splitlines() if "trusted ui: passcode KDF" in line]
+print(f"AArch64 passcode: {kdf[-1].split('KDF ', 1)[1] if kdf else 'no KDF line'}; unlocked {time.monotonic() - checked:.2f} s after OK", file=sys.stderr)
 time.sleep(0.25)
 if px(2, 2) == ACCENT:
     fail("the lock screen stayed after the passcode")
@@ -933,7 +939,8 @@ def encrypted_at_rest(disk):
     header = raw[DATA_FIRST * 512:DATA_FIRST * 512 + 512]
     if not header.startswith(b"VioletOS data volume v1\n") or header[24:28] != (2).to_bytes(4, "little"):
         fail(f"/data's volume header does not name the cipher: {header[:40]!r}")
-    if raw[(DATA_FIRST + 8) * 512:][:8] != b"VKB1\x01\0\0\0":
+    # (version 2 with an Argon2id passcode, crypt/keys.rs)
+    if raw[(DATA_FIRST + 8) * 512:][:8] not in (b"VKB1\x01\0\0\0", b"VKB1\x02\0\0\0"):
         fail("no key block after /data's volume header")
     if b"abi64" in raw[DATA_FIRST * 512:(DATA_FIRST + 4096) * 512]:
         fail("a file name of /data is on the raw disk in the clear")

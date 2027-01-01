@@ -26,7 +26,7 @@
 //! DNS never leaves the phone as a query: the Open Runtime answers a program's
 //! UDP queries to port 53 itself, giving each name an address in 198.18.0.0/15,
 //! and a connect to such an address hands Radio the name instead. Radio then
-//! resolves it on a joined network, or lets the phone's relay resolve it.
+//! resolves it on a joined network (in the emulator, the Mac or its SOCKS relay does).
 //!
 //! On AArch64 this file runs in the network bridge (component 28,
 //! services/net), which alone maps these pages beside Radio; the Open
@@ -152,8 +152,8 @@ pub const CMD_UDP: u32 = 3;
 /// port (never 0: the Open Runtime picks ports, loopback.rs). Radio listens
 /// on every address the phone has; OPEN once listening (word 12 the port, 13
 /// the phone's address), and word 15 counts the connections waiting to be
-/// accepted. FAILED with EADDRINUSE, or EOPNOTSUPP through the phone's relay
-/// (it carries outgoing connections only).
+/// accepted. FAILED with EADDRINUSE, or EOPNOTSUPP through the emulator's
+/// SOCKS relay (it carries outgoing connections only).
 pub const CMD_LISTEN: u32 = 4;
 /// Take the oldest connection waiting on a listening slot (word 5) of the
 /// same owner: OPEN (or PEER_CLOSED) with the peer's port in word 12 and its

@@ -32,7 +32,13 @@ fn any_rect() -> Rect {
 /// - `client_region()` and `system_region()` are strictly disjoint.
 /// - Whenever `client_region()` is non-empty, `y0 >= band.min(H)` and inside `SCREEN`.
 /// - Whenever `covered || !on`, `client_region()` is empty.
+// Bound: unwind 17, for the 16 gesture slots in cancel_client_gesture
+// (set_front, set_cover). Values are not bounded. The damage list is cleared
+// after each setter, so every Damage::add here starts from an empty list:
+// the scene rules never read the list, and its own merging is proved in
+// kani_scene_damage_add_preserves_band_lower_bound and the plain tests.
 #[kani::proof]
+#[kani::unwind(17)]
 fn kani_scene_region_partition() {
     let mut s = Scene::new();
     let band: u32 = kani::any();
@@ -40,8 +46,11 @@ fn kani_scene_region_partition() {
     let on: bool = kani::any();
 
     s.set_band(band);
+    s.damage.clear();
     s.set_cover(covered);
+    s.damage.clear();
     s.set_power(on);
+    s.damage.clear();
 
     let cr = s.client_region();
     let sr = s.system_region();
@@ -66,8 +75,13 @@ fn kani_scene_region_partition() {
 ///   `band.min(H)` (never intersecting `system_region()`).
 /// - All resulting damage rectangles (when starting from clean damage) satisfy
 ///   `d.y0 >= band.min(H)` and never intersect `system_region()`.
+// Bound: unwind 17, for the 16 gesture slots in cancel_client_gesture
+// (set_front, set_cover). Values are not bounded. The damage list is cleared
+// after each setter, so every Damage::add here starts from an empty list:
+// the scene rules never read the list, and its own merging is proved in
+// kani_scene_damage_add_preserves_band_lower_bound and the plain tests.
 #[kani::proof]
-#[kani::unwind(11)]
+#[kani::unwind(17)]
 fn kani_scene_submit_trusted_band_integrity() {
     let mut s = Scene::new();
     let band: u32 = kani::any();
@@ -78,8 +92,11 @@ fn kani_scene_submit_trusted_band_integrity() {
     let on: bool = kani::any();
 
     s.set_band(band);
+    s.damage.clear();
     let _ = s.set_front(front, sx, sy);
+    s.damage.clear();
     s.set_cover(covered);
+    s.damage.clear();
     s.set_power(on);
     s.damage.clear();
 
@@ -116,8 +133,13 @@ fn kani_scene_submit_trusted_band_integrity() {
 /// Cover / lock-screen & screen-off integrity of `Scene::submit`:
 /// Whenever `covered == true` (lock screen, passcode pad, permission prompt)
 /// OR `on == false`, NO client submission can succeed or mutate `damage`.
+// Bound: unwind 17, for the 16 gesture slots in cancel_client_gesture
+// (set_front, set_cover). Values are not bounded. The damage list is cleared
+// after each setter, so every Damage::add here starts from an empty list:
+// the scene rules never read the list, and its own merging is proved in
+// kani_scene_damage_add_preserves_band_lower_bound and the plain tests.
 #[kani::proof]
-#[kani::unwind(11)]
+#[kani::unwind(17)]
 fn kani_scene_submit_blocked_when_covered_or_off() {
     let mut s = Scene::new();
     let band: u32 = kani::any();
@@ -129,8 +151,11 @@ fn kani_scene_submit_blocked_when_covered_or_off() {
     kani::assume(covered || !on);
 
     s.set_band(band);
+    s.damage.clear();
     let _ = s.set_front(front, sx, sy);
+    s.damage.clear();
     s.set_cover(covered);
+    s.damage.clear();
     s.set_power(on);
     s.damage.clear();
 
@@ -147,10 +172,17 @@ fn kani_scene_submit_blocked_when_covered_or_off() {
 
 /// Damage closure under band bound:
 /// Adding any sequence of rectangles contained in `client_region` (`y0 >= band`)
-/// — including coalescing and full-table collapse — never produces a damage rect
+/// (including coalescing; the full-table collapse is in the plain test) never produces a damage rect
 /// intersecting `y < band`.
+// Bound: unwind 4, three adds to an empty list. That covers insert, swallow
+// and the merge that grows and swallows again. It does not cover the full
+// table (8 rectangles) collapsing to one: the plain test
+// proof_damage_add_closed_below_trusted_band_including_full_collapse does.
+// The list is checked once, after the third add. An added rectangle may be
+// empty, which adds nothing, so the lists after one and after two adds are
+// among those checked. Checking after each add sent the solver past 4 GiB.
 #[kani::proof]
-#[kani::unwind(11)]
+#[kani::unwind(4)]
 fn kani_scene_damage_add_preserves_band_lower_bound() {
     let band: u32 = kani::any();
     kani::assume(band <= H);
@@ -158,17 +190,19 @@ fn kani_scene_damage_add_preserves_band_lower_bound() {
     let mut dmg = Damage::new();
 
     // Add 3 arbitrary client-clipped rectangles (covers insert, swallow, and merge).
-    for _ in 0..3 {
-        let r = any_rect().intersect(&client_region);
-        dmg.add(r);
-        assert!(dmg.len() <= DAMAGE_RECTS);
-        for d in dmg.rects() {
-            assert!(!d.is_empty());
-            assert!(d.y0 >= band);
-            assert!(d.y1 <= H);
-            assert!(d.x1 <= W);
-        }
+    // Any of them may be empty.
+    dmg.add(any_rect().intersect(&client_region));
+    dmg.add(any_rect().intersect(&client_region));
+    dmg.add(any_rect().intersect(&client_region));
+    assert!(dmg.len() <= 3);
+    for d in dmg.rects() {
+        assert!(!d.is_empty());
+        assert!(d.y0 >= band);
+        assert!(d.y1 <= H);
+        assert!(d.x1 <= W);
     }
+    kani::cover!(dmg.len() == 3);
+    kani::cover!(dmg.len() == 1);
     kani::cover!(!dmg.is_empty());
 }
 
@@ -177,7 +211,13 @@ fn kani_scene_damage_add_preserves_band_lower_bound() {
 /// the screen, or while `cover` is active is NEVER delivered to any client
 /// (`Route::Client(_)`) for the entire gesture through touch-up, even if
 /// `set_cover(false)`, `set_band(...)`, or `set_front(...)` occur mid-gesture.
+// Bound: unwind 17, for the 16 gesture slots in cancel_client_gesture
+// (set_front, set_cover). Values are not bounded. The damage list is cleared
+// after each setter, so every Damage::add here starts from an empty list:
+// the scene rules never read the list, and its own merging is proved in
+// kani_scene_damage_add_preserves_band_lower_bound and the plain tests.
 #[kani::proof]
+#[kani::unwind(17)]
 fn kani_scene_route_band_and_cover_confidentiality() {
     let mut s = Scene::new();
     let band: u32 = kani::any();
@@ -188,9 +228,13 @@ fn kani_scene_route_band_and_cover_confidentiality() {
     let on: bool = kani::any();
 
     s.set_band(band);
+    s.damage.clear();
     let _ = s.set_front(front, sx, sy);
+    s.damage.clear();
     s.set_cover(covered);
+    s.damage.clear();
     s.set_power(on);
+    s.damage.clear();
 
     // Touch-down starting on trusted band / outside screen / while covered / screen off.
     let x0: i32 = kani::any();
@@ -204,12 +248,15 @@ fn kani_scene_route_band_and_cover_confidentiality() {
     // Arbitrary mid-gesture state changes (without powering off, which explicitly drops grabs).
     if kani::any() {
         s.set_cover(kani::any());
+        s.damage.clear();
     }
     if kani::any() {
         s.set_band(kani::any());
+        s.damage.clear();
     }
     if kani::any() {
         let _ = s.set_front(kani::any(), kani::any(), kani::any());
+        s.damage.clear();
     }
 
     // Synthetic touch injection mid-gesture cannot hijack or leak to client while System holds grab.
@@ -233,7 +280,13 @@ fn kani_scene_route_band_and_cover_confidentiality() {
 /// If a client gesture is active and `set_cover(true)` fires mid-gesture,
 /// subsequent moves and touch-up go to `Route::Nowhere` (never to `Client`,
 /// and never handing the tail of an app gesture to `System`).
+// Bound: unwind 17, for the 16 gesture slots in cancel_client_gesture
+// (set_front, set_cover). Values are not bounded. The damage list is cleared
+// after each setter, so every Damage::add here starts from an empty list:
+// the scene rules never read the list, and its own merging is proved in
+// kani_scene_damage_add_preserves_band_lower_bound and the plain tests.
 #[kani::proof]
+#[kani::unwind(17)]
 fn kani_scene_route_mid_gesture_cover_cancels_cleanly() {
     let mut s = Scene::new();
     let band: u32 = kani::any();
@@ -242,7 +295,9 @@ fn kani_scene_route_mid_gesture_cover_cancels_cleanly() {
     kani::assume(band < H);
 
     s.set_band(band);
+    s.damage.clear();
     assert!(s.set_front(front, 1, 1).is_ok());
+    s.damage.clear();
 
     // Start a genuine client gesture inside client_region.
     let x0: i32 = kani::any();
@@ -252,6 +307,7 @@ fn kani_scene_route_mid_gesture_cover_cancels_cleanly() {
 
     // Cover activates mid-gesture: returns cancelled client id.
     assert_eq!(s.set_cover(true), Some(front));
+    s.damage.clear();
 
     // Any move while finger remains down -> Nowhere (neither Client nor System).
     let r_move = s.route(kani::any(), kani::any(), true, false, kani::any());
@@ -260,6 +316,7 @@ fn kani_scene_route_mid_gesture_cover_cancels_cleanly() {
     // Even if cover drops before finger lifts, dead gesture stays Nowhere until up.
     if kani::any() {
         s.set_cover(false);
+        s.damage.clear();
     }
     let r_up = s.route(kani::any(), kani::any(), false, false, kani::any());
     assert_eq!(r_up, Route::Nowhere);
@@ -271,7 +328,13 @@ fn kani_scene_route_mid_gesture_cover_cancels_cleanly() {
 /// Synthetic touch isolation:
 /// Synthetic touches NEVER reach `Route::System`, NEVER reach `Route::Client`
 /// when untrusted, covered, off, or on the trusted band.
+// Bound: unwind 17, for the 16 gesture slots in cancel_client_gesture
+// (set_front, set_cover). Values are not bounded. The damage list is cleared
+// after each setter, so every Damage::add here starts from an empty list:
+// the scene rules never read the list, and its own merging is proved in
+// kani_scene_damage_add_preserves_band_lower_bound and the plain tests.
 #[kani::proof]
+#[kani::unwind(17)]
 fn kani_scene_route_synthetic_isolation() {
     let mut s = Scene::new();
     let band: u32 = kani::any();
@@ -280,9 +343,13 @@ fn kani_scene_route_synthetic_isolation() {
     let on: bool = kani::any();
 
     s.set_band(band);
+    s.damage.clear();
     let _ = s.set_front(front, 1, 1);
+    s.damage.clear();
     s.set_cover(covered);
+    s.damage.clear();
     s.set_power(on);
+    s.damage.clear();
 
     let x: i32 = kani::any();
     let y: i32 = kani::any();
@@ -306,18 +373,45 @@ fn kani_scene_route_synthetic_isolation() {
 /// A physical frame claimed by App Slot A can never be claimed by App Slot B
 /// (`owner_b != owner_a`), never released by App Slot B, and never turned into
 /// a SHARED/SEALED page until A releases it.
+// Bound: every ledger [lo, hi) with lo <= 2 and hi <= 4, and every page 0
+// to 3, each tried in turn on a fresh ledger (60 rounds, 46 s; the 360
+// rounds of lo <= 4, hi <= 8 and 8 pages did not finish in 570 s). Owners are not
+// bounded. lo, hi and the page number are plain numbers in each round and
+// not symbolic ones, and the ledger is first grown to the page by a claim
+// and release with the plain owner 1. The reason: claim grows the ledger
+// (Vec::resize) only after its range and owner checks, and a resize whose
+// length depends on a symbolic value sent the solver past 4 GiB in 10 s.
+// So this does not cover a symbolic owner's first claim of a page past the
+// ledger's length; the claim by owner 1 goes that way in every round.
+// Unwind 10 is more than the loops of up to 5 rounds and a resize of 4
+// entries need.
 #[kani::proof]
 #[kani::unwind(10)]
 fn kani_frames_strict_ownership_partitioning() {
-    let lo: u32 = kani::any();
-    let hi: u32 = kani::any();
-    kani::assume(lo <= 4 && hi <= 8);
+    let mut lo = 0u32;
+    while lo <= 2 {
+        let mut hi = 0u32;
+        while hi <= 4 {
+            let mut idx = 0u32;
+            while idx < 4 {
+                frames_strict_ownership_at(lo, hi, idx);
+                idx += 1;
+            }
+            hi += 1;
+        }
+        lo += 1;
+    }
+}
+
+fn frames_strict_ownership_at(lo: u32, hi: u32, idx: u32) {
     let mut f = Frames::new(lo, hi);
+    let inside = idx >= lo && idx < hi;
+    assert_eq!(f.claim(1, idx), if inside { Ok(()) } else { Err(Refused::Range) });
+    assert_eq!(f.release(1, idx), inside);
+    assert_eq!(f.owner(idx), 0);
 
     let owner_a: u32 = kani::any();
     let owner_b: u32 = kani::any();
-    let idx: u32 = kani::any();
-    kani::assume(idx < 8);
     kani::assume(owner_a != owner_b);
 
     if f.claim(owner_a, idx).is_ok() {
@@ -343,6 +437,9 @@ fn kani_frames_strict_ownership_partitioning() {
         assert!(f.release(owner_a, idx));
         assert_eq!(f.owner(idx), 0);
         assert!(!f.release(owner_a, idx));
+        // Some round has a symbolic owner's claim accepted, so the checks
+        // above are reached.
+        kani::cover!(true);
     }
     kani::cover!(f.owner(idx) == 0);
 }
@@ -352,13 +449,24 @@ fn kani_frames_strict_ownership_partitioning() {
 /// as a private app page by ANY `owner: u32` across its entire lifecycle
 /// (live, mapped, orphaned), and freeing leaves zero stale ownership and exact
 /// `shared`/`sealed` counts.
+// Bound: a ledger of pages 1 to 5, and pages 0 to 5 each tried in turn on a
+// fresh ledger. The owner and the sealed flag are not bounded. The page
+// number is a plain number in each round, for the reason given above
+// kani_frames_strict_ownership_partitioning. Unwind 10 is for the 6 rounds
+// and for a resize of up to 6 entries.
 #[kani::proof]
 #[kani::unwind(10)]
 fn kani_frames_shared_and_sealed_isolation() {
+    let mut idx = 0u32;
+    while idx < 6 {
+        frames_shared_and_sealed_at(idx);
+        idx += 1;
+    }
+}
+
+fn frames_shared_and_sealed_at(idx: u32) {
     let mut f = Frames::new(1, 6);
     f.limit(1, 6);
-    let idx: u32 = kani::any();
-    kani::assume(idx < 6);
     let sealed: bool = kani::any();
     let attacker: u32 = kani::any();
 
@@ -399,12 +507,23 @@ fn kani_frames_shared_and_sealed_isolation() {
 /// reference specification over **unconstrained** `u32` owners (including
 /// `0`, `SEALED_ORPHAN`, `SEALED`, `ORPHAN`, `SHARED`, `OWNERS`, `u32::MAX`)
 /// for both `claim` and `release`.
+// Bound: a ledger of 3 pages and any 5 operations, each on any of the 3
+// pages. Owners are not bounded. The ledger is first grown to its 3 pages by
+// a claim and release with the plain owner 1, and each step runs with the
+// page as a plain number (one call per page under a match). The reason is
+// given above kani_frames_strict_ownership_partitioning: a resize whose
+// length depends on a symbolic value sent the solver past 4 GiB in 25 s. So
+// this does not cover an operation on a page past the ledger's length, and
+// not more than 5 operations; the plain tests in tests/frames_proofs.rs go
+// further. Unwind 10 is more than the 5 steps and the 3 pages need.
 #[kani::proof]
 #[kani::unwind(10)]
 fn kani_frames_bounded_sequence_accounting_and_uaf() {
-    const N: usize = 3;
+    const N: usize = FRAMES_SEQ_PAGES;
     let mut f = Frames::new(0, N as u32);
     f.limit(0, N as u32);
+    assert_eq!(f.claim(1, N as u32 - 1), Ok(()));
+    assert!(f.release(1, N as u32 - 1));
 
     // Ghost state per page: (owner, count, code_ready)
     let mut g_owner = [0u32; N];
@@ -415,6 +534,28 @@ fn kani_frames_bounded_sequence_accounting_and_uaf() {
         let op: u8 = kani::any();
         let idx: u32 = kani::any();
         kani::assume((idx as usize) < N);
+        match idx {
+            0 => frames_seq_step(&mut f, &mut g_owner, &mut g_count, &mut g_ready, op, 0),
+            1 => frames_seq_step(&mut f, &mut g_owner, &mut g_count, &mut g_ready, op, 1),
+            _ => frames_seq_step(&mut f, &mut g_owner, &mut g_count, &mut g_ready, op, 2),
+        }
+    }
+}
+
+const FRAMES_SEQ_PAGES: usize = 3;
+
+/// One operation `op` on page `idx` of the ledger and of the ghost state,
+/// then the invariants over every page.
+fn frames_seq_step(
+    f: &mut Frames,
+    g_owner: &mut [u32; FRAMES_SEQ_PAGES],
+    g_count: &mut [u32; FRAMES_SEQ_PAGES],
+    g_ready: &mut [bool; FRAMES_SEQ_PAGES],
+    op: u8,
+    idx: u32,
+) {
+    const N: usize = FRAMES_SEQ_PAGES;
+    {
         let i = idx as usize;
 
         match op % 7 {
@@ -574,21 +715,30 @@ fn kani_vma_hardware_never_wx() {
 /// ANY `prot: u32`, and ANY `fresh: bool`:
 /// - `PROT_WRITE | PROT_EXEC` is ALWAYS refused.
 /// - Non-JIT fresh `PROT_EXEC` is ALWAYS refused.
+// Bound: up to 3 regions, sorted and disjoint, with any addresses below
+// USER_TOP64 and any protection words. The regions are the first n of an
+// array of 3 and not a Vec, since refuses only reads a slice, and refuses
+// is called once: the first form (a Vec of symbolic length and five calls)
+// sent the solver past 4 GiB in 20 s. Unwind 5 is for the loops over 3
+// regions and the binary search. It does not cover more regions.
 #[kani::proof]
 #[kani::unwind(5)]
 fn kani_vma_refuses_wx_and_fresh_exec() {
     let n: usize = kani::any();
     kani::assume(n <= 3);
-    let mut vmas = alloc::vec::Vec::with_capacity(n);
+    let mut all = [Vma { start: 0, end: 0, prot: 0 }; 3];
     let mut prev_end = 0u64;
-    for _ in 0..n {
+    let mut k = 0;
+    while k < 3 {
         let s: u64 = kani::any();
         let e: u64 = kani::any();
         let p: u32 = kani::any();
-        kani::assume(s >= prev_end && s < e && e <= vma::USER_TOP64);
-        vmas.push(Vma { start: s, end: e, prot: p });
+        kani::assume(k >= n || (s >= prev_end && s < e && e <= vma::USER_TOP64));
+        all[k] = Vma { start: s, end: e, prot: p };
         prev_end = e;
+        k += 1;
     }
+    let vmas = &all[..n];
 
     let start: u64 = kani::any();
     let end: u64 = kani::any();
@@ -596,39 +746,42 @@ fn kani_vma_refuses_wx_and_fresh_exec() {
     let fresh: bool = kani::any();
     kani::assume(start < end && end <= vma::USER_TOP64);
 
+    // One call serves every check below (five calls made the problem too big).
+    let refused = vma::refuses(vmas, start, end, prot, fresh);
     if (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) {
-        assert!(vma::refuses(&vmas, start, end, prot, fresh));
+        assert!(refused);
     }
     if fresh && (prot & PROT_EXEC != 0) && (prot & PROT_JIT == 0) {
-        assert!(vma::refuses(&vmas, start, end, prot, true));
+        assert!(refused);
     }
-    kani::cover!(fresh && (prot & PROT_JIT != 0) && !vma::refuses(&vmas, start, end, prot, fresh));
-    kani::cover!(!fresh && !vma::refuses(&vmas, start, end, prot, fresh));
+    kani::cover!(fresh && (prot & PROT_JIT != 0) && !refused);
+    kani::cover!(!fresh && !refused);
+    kani::cover!(n == 3);
 }
 
-/// Inductive W^X preservation across `vma::refuses` + `vma::insert`:
-/// Starting from ANY valid non-mixed W^X VMA table (up to 2 4KiB-aligned regions
-/// inside user space), ANY `fresh` mapping accepted by `vma::refuses` yields a
-/// VMA table with zero W&X regions and `!vma::mixed(&vmas)`.
+/// Inductive W^X preservation across `vma::refuses` + `vma::insert`, for the
+/// first mapping of a table: ANY `fresh` mapping accepted by `vma::refuses`
+/// into an empty table yields a table with zero W&X regions and
+/// `!vma::mixed(&vmas)`.
+// Bound: an empty table and one fresh mapping, 4 KiB aligned inside 4
+// windows of 64 KiB, with any of the four protection bits. It does not
+// cover a table that already has regions. Kani cannot do that here: with
+// one region and symbolic addresses, vma::insert alone (carve and
+// Vec::insert move a symbolic number of regions) sent the solver past 4 GiB
+// in 20 s, with or without the mixed check, and 110 rounds of plain
+// addresses were stopped at 4 GiB after 492 s. The plain tests
+// proof_vma_wx_and_non_mixed_non_jit_complete_bfs and
+// proof_vma_wx_with_jit_complete_state_space_bfs in tests/vma_wx_proofs.rs
+// walk the tables with regions through the same shipped functions.
 #[kani::proof]
 #[kani::unwind(6)]
-fn kani_vma_fresh_mapping_preserves_wx_and_non_mixed() {
+fn kani_vma_fresh_mapping_into_empty_table_preserves_wx_and_non_mixed() {
     const PAGE: u64 = 4096;
     const BASE: u64 = 0x10_0000;
     const LIMIT: u64 = 0x14_0000; // 4 x 64 KiB windows
 
     let mut vmas = alloc::vec::Vec::new();
-    let has_a: bool = kani::any();
-    if has_a {
-        let s: u64 = kani::any();
-        let e: u64 = kani::any();
-        let p: u32 = kani::any();
-        kani::assume(s >= BASE && s < e && e <= LIMIT && s % PAGE == 0 && e % PAGE == 0);
-        kani::assume((p & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC));
-        kani::assume((p & !(PROT_READ | PROT_WRITE | PROT_EXEC | PROT_JIT)) == 0);
-        vmas.push(Vma { start: s, end: e, prot: p });
-    }
-    kani::assume(!vma::mixed(&vmas));
+    assert!(!vma::mixed(&vmas));
 
     let start: u64 = kani::any();
     let end: u64 = kani::any();
@@ -638,6 +791,7 @@ fn kani_vma_fresh_mapping_preserves_wx_and_non_mixed() {
 
     if !vma::refuses(&vmas, start, end, prot, true) {
         vma::insert(&mut vmas, start, end, prot);
+        assert_eq!(vmas.len(), 1);
         for v in &vmas {
             assert!((v.prot & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC));
         }
@@ -647,33 +801,45 @@ fn kani_vma_fresh_mapping_preserves_wx_and_non_mixed() {
     }
 }
 
-/// Inductive W^X & non-mixed preservation across `mprotect` (`Space::protect`
-/// semantics: `jit_only` promotion + `vma::refuses(..., false)` + piece updates):
-/// Starting from ANY valid non-mixed W^X VMA table (up to 2 4KiB-aligned regions
-/// inside user space), ANY accepted `mprotect` preserves both W^X and
-/// `!vma::mixed(&vmas)` — proving `PROT_JIT` cannot be stripped to mix a window.
+/// What `mprotect` may do (`Space::protect`: `jit_only` promotion, then
+/// `vma::refuses(..., false)`): an accepted change is never writable and
+/// executable at once, and one that is not JIT adds execute to no region
+/// that lacks it and gives it to no JIT region.
+// Bound: up to 2 regions, sorted and disjoint, 4 KiB aligned inside 3
+// windows of 64 KiB, none writable and executable, and any range there.
+// This proves the decision only. The table after the change (the pieces
+// put back by vma::insert and vma::merge, then no W&X region and
+// !vma::mixed) is not covered: the harness that did that was stopped at
+// 4 GiB after 200 s, for the reason given above
+// kani_vma_fresh_mapping_into_empty_table_preserves_wx_and_non_mixed. The
+// plain tests proof_vma_mprotect_cannot_strip_jit_to_mix_window and the two
+// walks in tests/vma_wx_proofs.rs cover it through the shipped functions.
 #[kani::proof]
-#[kani::unwind(8)]
-fn kani_vma_mprotect_preserves_wx_and_non_mixed() {
+#[kani::unwind(5)]
+fn kani_vma_mprotect_never_adds_exec_or_wx() {
     const PAGE: u64 = 4096;
     const BASE: u64 = 0x10_0000;
     const LIMIT: u64 = 0x13_0000; // 3 x 64 KiB windows
 
-    let mut vmas = alloc::vec::Vec::new();
     let n: usize = kani::any();
     kani::assume(n <= 2);
+    let mut all = [Vma { start: 0, end: 0, prot: 0 }; 2];
     let mut prev = BASE;
-    for _ in 0..n {
+    let mut k = 0;
+    while k < 2 {
         let s: u64 = kani::any();
         let e: u64 = kani::any();
         let p: u32 = kani::any();
-        kani::assume(s >= prev && s < e && e <= LIMIT && s % PAGE == 0 && e % PAGE == 0);
-        kani::assume((p & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC));
-        kani::assume((p & !(PROT_READ | PROT_WRITE | PROT_EXEC | PROT_JIT)) == 0);
-        vmas.push(Vma { start: s, end: e, prot: p });
+        if k < n {
+            kani::assume(s >= prev && s < e && e <= LIMIT && s % PAGE == 0 && e % PAGE == 0);
+            kani::assume((p & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC));
+            kani::assume((p & !(PROT_READ | PROT_WRITE | PROT_EXEC | PROT_JIT)) == 0);
+        }
+        all[k] = Vma { start: s, end: e, prot: p };
         prev = e;
+        k += 1;
     }
-    kani::assume(!vma::mixed(&vmas));
+    let vmas = &all[..n];
 
     let start: u64 = kani::any();
     let end: u64 = kani::any();
@@ -681,23 +847,26 @@ fn kani_vma_mprotect_preserves_wx_and_non_mixed() {
     kani::assume(start >= BASE && start < end && end <= LIMIT && start % PAGE == 0 && end % PAGE == 0);
     kani::assume((raw_prot & !(PROT_READ | PROT_WRITE | PROT_EXEC)) == 0);
 
-    let prot = if vma::jit_only(&vmas, start, end) { raw_prot | PROT_JIT } else { raw_prot };
-    let mut pieces = alloc::vec::Vec::new();
-    for v in vmas.iter() {
-        if v.end > start && v.start < end {
-            pieces.push(Vma { start: v.start.max(start), end: v.end.min(end), prot });
+    let jit = vma::jit_only(vmas, start, end);
+    let prot = if jit { raw_prot | PROT_JIT } else { raw_prot };
+    let accepted = !vma::refuses(vmas, start, end, prot, false);
+
+    if accepted {
+        assert!((prot & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC));
+        let mut k = 0;
+        while k < n {
+            let v = &all[k];
+            if v.end > start && v.start < end {
+                // Execute is kept, never added, and never given to a JIT
+                // region under a change that is not JIT.
+                if !jit && prot & PROT_EXEC != 0 {
+                    assert!(v.prot & PROT_EXEC != 0 && v.prot & PROT_JIT == 0);
+                }
+            }
+            k += 1;
         }
     }
-    if !pieces.is_empty() && !vma::refuses(&vmas, start, end, prot, false) {
-        for piece in pieces {
-            vma::insert(&mut vmas, piece.start, piece.end, piece.prot);
-        }
-        vma::merge(&mut vmas);
-        for v in &vmas {
-            assert!((v.prot & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC));
-        }
-        assert!(!vma::mixed(&vmas));
-        kani::cover!(prot & PROT_JIT != 0);
-        kani::cover!(prot & PROT_JIT == 0);
-    }
+    kani::cover!(accepted && jit);
+    kani::cover!(accepted && !jit && prot & PROT_EXEC != 0 && n == 2);
+    kani::cover!(!accepted && prot & PROT_EXEC != 0 && prot & PROT_WRITE == 0);
 }

@@ -211,6 +211,16 @@ sys.exit(os.environ.get("FAIL") in mine)
     def test_a_listing_that_does_not_add_up_runs_everything_at_once(self):
         self.assertEqual(self.run_fake(3, ODD="1")[2], [["mod::a", "mod::b", "c", "d", "e"]])
 
+    def test_cases_for_later_are_left_out_and_must_exist_then(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe, ran = Path(tmp) / "fake", Path(tmp) / "ran"
+            exe.write_text(self.FAKE)
+            exe.chmod(0o755)
+            self.assertTrue(runner.split_run(str(exe), 2, 1, env={"RAN": str(ran)}, later=("c",))[0])
+            self.assertEqual(sorted(sum((line.split()[1:] for line in ran.read_text().splitlines()), [])), ["d", "e", "mod::a", "mod::b"])
+            self.assertTrue(runner.run_cases(str(exe), ["c"], 1, env={"RAN": str(ran)})[0])
+            self.assertFalse(runner.run_cases(str(exe), ["c"], 1, env={"RAN": str(ran), "LOSE": "c"})[0], "renamed or gone")
+
     def test_a_failed_or_missing_case_fails(self):
         self.assertFalse(self.run_fake(3, FAIL="d")[0])
         ok, out, _ = self.run_fake(3, LOSE="d")

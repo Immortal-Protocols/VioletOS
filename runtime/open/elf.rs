@@ -250,7 +250,12 @@ impl Plan {
     /// Whether two segments share a 4 KiB page with different protections
     /// (code with data): refused, since a page has one protection.
     pub fn mixed_pages(&self) -> bool {
-        let pages = |s: &Seg| (s.vaddr >> 12, (s.vaddr.saturating_add(s.memsz).saturating_add(0xfff)) >> 12);
+        // The end rounded up in pages, not in bytes: a segment that ends in
+        // the last page of the 64-bit space has that page too.
+        let pages = |s: &Seg| {
+            let end = s.vaddr.saturating_add(s.memsz);
+            (s.vaddr >> 12, (end >> 12) + Va::from(end & 0xfff != 0))
+        };
         self.segs.iter().enumerate().any(|(i, a)| {
             self.segs[i + 1..].iter().any(|b| {
                 let ((a0, a1), (b0, b1)) = (pages(a), pages(b));

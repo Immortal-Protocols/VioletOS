@@ -96,6 +96,12 @@ class Rebuild(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "manifest"):
                     self.run_verify()
 
+    def test_unknown_builder_fingerprint_is_rejected(self):
+        unknown = "ab" * 32
+        with patch.dict(self.info, {"builder_sha256": unknown}):
+            with self.assertRaisesRegex(ValueError, "Unknown builder fingerprint"):
+                self.run_verify()
+
     def test_registry_dependencies_require_a_lock(self):
         with patch.object(sys, "path", sys.path.copy()):
             builder = runpy.run_path(str(b.ROOT / "tools/store-builder/compile_app.py"))
@@ -183,6 +189,85 @@ class Rebuild(unittest.TestCase):
         for path in (link, "repo-tag/src/../bad", "repo-tag/.cargo/config", "repo-tag/build.rs"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 b.sources(archive(path))
+
+
+PINNED = "d70fef080c37ed86c663ce88ce95757db06ad6dccfd2e8ced1ccc4a6468cee57"
+PINNED_COMMIT = "0cd699c44a58c5103eedddcee420a3dea326e9f5"
+DAYPRESS = "1ce826553d35f87f137c03fe6d145c1d9369e36224caf701428da2f880643a98"
+DAYPRESS_COMMIT = "c799856cd5b61744a4cf84bc8981c823924bb3e3"
+
+
+def _have_commit(commit):
+    return subprocess.run(["git", "-C", str(b.ROOT), "cat-file", "-e", f"{commit}^{{commit}}"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def _shallow():
+    return subprocess.check_output(["git", "-C", str(b.ROOT), "rev-parse", "--is-shallow-repository"],
+                                   text=True).strip() == "true"
+
+
+class Allowlist(unittest.TestCase):
+    def test_production_allowlist_maps_known_fingerprints(self):
+        builders = b.load_builders()
+        self.assertEqual(builders[PINNED], PINNED_COMMIT)
+        self.assertEqual(builders[DAYPRESS], DAYPRESS_COMMIT)
+        self.assertEqual(set(builders), {PINNED, DAYPRESS})
+
+    def test_unknown_and_invalid_fingerprints_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Unknown builder fingerprint"):
+            b.resolve_builder("ab" * 32)
+        with self.assertRaisesRegex(ValueError, "Invalid builder fingerprint"):
+            b.resolve_builder("not-a-fingerprint")
+        self.assertIn("Unknown builder fingerprint", b.mismatch_reason("ab" * 32, PINNED))
+
+    def test_resolve_returns_only_the_allowlisted_commit(self):
+        with patch.object(b, "ensure_commit") as ensure, patch.object(b, "require_ancestor") as ancestor, \
+                patch.object(b, "fingerprint_at", return_value=PINNED) as hashed:
+            self.assertEqual(b.resolve_builder(PINNED), PINNED_COMMIT)
+            ensure.assert_called_once_with(PINNED_COMMIT, b.ROOT)
+            ancestor.assert_called_once()
+            hashed.assert_called_once_with(PINNED_COMMIT, b.ROOT)
+
+    def test_allowlist_rejects_non_ancestors_and_fingerprint_mismatches(self):
+        with patch.object(b, "ensure_commit"), \
+                patch.object(b, "require_ancestor", side_effect=ValueError("not an ancestor of reviewed main")):
+            with self.assertRaisesRegex(ValueError, "ancestor"):
+                b.resolve_builder(PINNED)
+        with patch.object(b, "ensure_commit"), patch.object(b, "require_ancestor"), \
+                patch.object(b, "fingerprint_at", return_value="cd" * 32):
+            with self.assertRaisesRegex(ValueError, "fingerprint"):
+                b.resolve_builder(PINNED)
+
+    def test_malformed_allowlist_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "builders.json").write_text(json.dumps(dict(schema=1, builders=[])))
+            with self.assertRaisesRegex(ValueError, "Invalid builder allowlist"):
+                b.load_builders(path)
+            (path / "builders.json").write_text(json.dumps(dict(schema=1, builders=[
+                dict(commit=PINNED_COMMIT, builder_sha256=PINNED, note="no")])))
+            with self.assertRaisesRegex(ValueError, "Invalid builder allowlist row"):
+                b.load_builders(path)
+            (path / "builders.json").write_text(json.dumps(dict(schema=1, builders=[
+                dict(commit=PINNED_COMMIT, builder_sha256=PINNED),
+                dict(commit=DAYPRESS_COMMIT, builder_sha256=PINNED)])))
+            with self.assertRaisesRegex(ValueError, "Duplicate builder fingerprint"):
+                b.load_builders(path)
+
+    def test_matching_checkout_explains_which_revision_to_use(self):
+        with patch.object(b, "resolve_builder", return_value=DAYPRESS_COMMIT):
+            reason = b.mismatch_reason(DAYPRESS, PINNED)
+        self.assertIn(DAYPRESS_COMMIT, reason)
+        self.assertIn("allowlisted revision", reason)
+
+    @unittest.skipUnless(not _shallow() and _have_commit(PINNED_COMMIT) and _have_commit(DAYPRESS_COMMIT),
+                         "Need full git history for the allowlisted builder commits")
+    def test_allowlisted_revisions_match_recorded_fingerprints(self):
+        self.assertEqual(b.resolve_builder(PINNED), PINNED_COMMIT)
+        self.assertEqual(b.resolve_builder(DAYPRESS), DAYPRESS_COMMIT)
+        self.assertEqual(b.fingerprint_at(PINNED_COMMIT), PINNED)
+        self.assertEqual(b.fingerprint_at(DAYPRESS_COMMIT), DAYPRESS)
 
 
 if __name__ == "__main__":

@@ -1,29 +1,126 @@
 # Formal Verification of VioletOS Pure-Rust Enforcement Boundaries
 
-This document describes the formal verification suite in `tests/formal/` targeting VioletOS's **actual shipped** pure-Rust security-enforcement modules—imported directly via `#[path = "..."]` in `tests/formal/src/lib.rs` with zero copied or simplified models:
+`tests/formal/` is a Cargo crate of proofs over shipped Rust. Every proof names the shipped file by `#[path = "..."]`. Nothing is copied, except where a file says so and says why.
 
-1. **`system/compositor/scene.rs`** — Trusted UI band (`BAND_H = 72` in `system/compositor/trusted.rs`, parameterized over arbitrary `band: u32`), lock-screen / passcode-pad / permission-prompt `cover` isolation, damage-list closure, and touch-routing confidentiality.
-2. **`system/procmgr/frames.rs`** — Process-manager physical frame ledger: strict single-owner partitioning across app address spaces, `SHARED` / `ORPHAN` / `SEALED` / `SEALED_ORPHAN` isolation, 12-bit mapping refcount non-overflow/non-underflow, use-after-free prevention, and `shared`/`sealed` accounting.
-3. **`runtime/open/vma.rs`** (enforced by `system/procmgr/procmgr.rs`) — W^X hardware backstop (`vma::hardware`), VMA W^X transition rules (`vma::refuses`, `vma::insert`, `vma::carve`, `vma::merge`, `vma::jit_only`), and 64 KiB code-window non-mixing (`vma::mixed`).
+It began with three modules: `system/compositor/scene.rs`, `system/procmgr/frames.rs` and `runtime/open/vma.rs`. Their theorems are [further down](#summary-of-proved-properties). On December 31, 2026 it grew to cover the Open Runtime's parsers and rule modules, for the nine guarantees of [open-runtime-provable.md](open-runtime-provable.md). What those proofs found is in [tests/formal/KNOWN-FAILURES.md](../tests/formal/KNOWN-FAILURES.md).
 
----
+## What the crate holds
 
-## Verification Methods & Tooling Honesty
+There are two kinds of proof, over the same shipped files.
 
-Tooling checked on the verification host (macOS arm64):
-- **Installed:** `rustc 1.100.1`, `cargo 1.100.1` (`/Users/bigdaddy/Documents/Codex/2026-11-23/ok-x20/work/host-tools/cargo/bin`).
-- **Not installed on this host:** `cargo-kani` / `kani`, `z3`, `cbmc`, `cvc5`, `miri`, Homebrew.
+- **Kani harnesses** (`#[kani::proof]`, in `tests/formal/src/`). Kani checks a harness for every value of its inputs, up to the bound the harness states.
+- **Plain tests** (`#[test]`, in `tests/formal/tests/`). These walk every state of a small machine, or every input of a small domain, or compare the shipped function with a second one written from the specification. They need only Cargo.
 
-To provide **real mathematical guarantees runnable today** while staying 100% ready for symbolic CBMC/SMT checking via Kani, `tests/formal/` ships two complementary layers over the exact same shipped source files:
+The counts are taken from the files as they stand. A number in brackets is how many of them are marked as known failures.
 
-| Layer | Location | What Was Executed on This Host | Proof Strength |
-| :--- | :--- | :--- | :--- |
-| **Exhaustive finite-domain proofs & unbounded-depth BFS state-space model checks** | `tests/formal/tests/{scene_proofs,frames_proofs,vma_wx_proofs}.rs` | **Executed and passing** (`cargo test` & `cargo test --release`, 14/14 passed, 0 warnings) | **Deterministic & complete** over exact finite domains, equivalence-class partitions, and 100% of reachable states of the finite bisimulation quotients (arbitrary path depth, zero randomness). |
-| **Symbolic bit-vector bounded model checking (`#[cfg(kani)] #[kani::proof]`)** | `tests/formal/src/kani_proofs.rs` (15 harnesses) | **Not executed by CBMC on this host** (Kani not installed); **type-checked cleanly (`-D warnings`)** against `scene.rs`, `frames.rs`, and `vma.rs` | Ready for `cargo kani --manifest-path tests/formal/Cargo.toml` on any Kani-equipped host; uses full symbolic `u32`/`i32`/`u64`/`bool` inputs and `kani::cover!` non-vacuity checks. |
+| Proof file (`src/`) | Shipped code | Kani harnesses | Plain test file (`tests/`) | Plain tests |
+| --- | --- | ---: | --- | ---: |
+| `kani_proofs.rs` | `scene.rs`, `frames.rs`, `vma.rs` | 15 | `scene_proofs.rs`, `frames_proofs.rs`, `vma_wx_proofs.rs` | 6, 3, 5 |
+| `kani_sockaddr.rs` | `runtime/open/sockaddr.rs` | 7 | none: Kani covers the whole input | |
+| `kani_cmsg.rs` | `runtime/open/cmsg.rs` | 15 | `open_cmsg.rs` | 6 |
+| `kani_shm_ring.rs` | `runtime/open/shm_ring.rs` | 10 | `open_shm_ring.rs` | 6 |
+| `kani_decode.rs` | `runtime/open/decode.rs` | 30 (2) | `open_decode.rs` | 15 (2) |
+| `kani_elf.rs` | `runtime/open/elf.rs` | 16 | `open_elf.rs` | 15 |
+| `kani_inflate.rs` | `runtime/open/inflate.rs` | 12 | `open_inflate.rs` | 16 |
+| `kani_bundle.rs` | `runtime/open/bundle.rs`, and `bundle_sealed.rs` in the plain tests only | 5 | `open_bundle.rs` | 19 |
+| `rules_commands.rs` | `runtime/open/sysui.rs` (`Command::parse`, `may`), `policy.rs` `sys_cap_of` | 5 | `open_commands.rs` | 17 |
+| `rules_services.rs` | `runtime/open/services.rs` | 9 (1) | `open_services.rs` | 13 (1) |
+| `rules_paths.rs` | `runtime/open/manifest.rs`, `paths.rs`, `policy.rs`, `fs.rs` `normalize`, the Sentinel's `decide.rs` | 2 | `open_paths.rs` | 16 (2) |
+| `rules_channels.rs` | `runtime/open/channels.rs`, `loopback.rs`, `signal.rs` | 12 (3) | `open_channels.rs` | 10 (2) |
+| `rules_states.rs` | `runtime/open/mic_policy.rs`, `sysui.rs` (`Consent`, `SystemAsk`), `lock.rs`, and `Pass`, `Ui` and `Taps` of `system/compositor/trusted.rs` | 6 | `open_states.rs` | 16 |
+| `rules_limits.rs` | `runtime/open/limits.rs`, `tmpquota.rs`, `signal.rs`, with `fs.rs` and `fileops.rs` under the quota walk | 7 | `open_limits.rs` | 22 (2) |
+| **Total** | | **151 (6)** | | **185 (9)** |
+
+Cargo reports 205 plain tests, not 185: `open_decode.rs` and `open_bundle.rs` include `decode.rs` and `bundle.rs` by `#[path]`, so the 16 and 4 unit tests of those two shipped files run too.
+
+What each area covers, and for which guarantee:
+
+- **Parsers and decoders (G4, and the bundle half of G8).** No panic, overflow or read out of bounds for bytes an app supplies, and for most of them that the answer equals a specification written apart from the code.
+  - `sockaddr`: every input of 0 to 32 bytes, both socket families.
+  - `cmsg`: every control buffer of 0 to 24 bytes, and the descriptor values for fixed sizes.
+  - `shm_ring`: every cursor value. Ring contents are free on rings up to 16 bytes and zero at the real sizes.
+  - `decode`: every decoder is total on slices up to 32 bytes (12 and 8 for two small records), and the layouts it writes.
+  - `elf`: the plans for images of 64, 84, 116, 120, 140, 176 and 202 bytes and every length below the header. `check` is in the plain tests only.
+  - `inflate`: gzip files of up to 24 bytes with stored blocks, and that a file of stored blocks is accepted by `gunzip` exactly when its trailer records the length of its bytes, and by `gunzip_checked` exactly when it records the length and the CRC-32. (`gunzip_checked` is called for a package handed to an install with no verified hash. A stored package at boot and the boot image go through `gunzip`.) Huffman blocks are in the plain tests only: every body of 0 to 3 bytes (50.6 million runs) against a second decoder written from RFC 1951, which also says where a table is over-subscribed and must be refused.
+  - `bundle`: the header, `chunk_of` and the guard of `check_chunk`. The index walk and all of `bundle_sealed.rs` are in the plain tests only.
+- **Commands (G2).** `may` for every listed verb against every installed caller and the plain image app, and that an unlisted verb is refused. Kani takes fixed command words with a free caller.
+- **Service calls (G2).** The table of `services.rs` against a plain scan of it, the slot numbers against `supervisor.c`, and that a refusal is an error.
+- **Paths (G1, G8).** No owner gets a token over another owner's `/data` name, no path leaves its root by `..`, a repeated slash or a trailing dot, and no app changes a program file. `Runtime`, `App` and `Store` are stand-ins written in `rules_paths.rs`: the rule files are shipped, the values handed to them are the test's.
+- **Channels (G1).** What each gate of `channels.rs` asks. The two loopback gates allow a crossing only with the receiver's manifest entry. `kill` and `wait4` are judged on a model of four processes written in the proof file.
+- **State machines (G5, G6, G7).** Every state and event of `Consent` and `SystemAsk`, the lock and passcode machine `Pass` against a model of Storage's key block, every sequence of `Ui` events up to a depth, and the single-step rules of the microphone, the power key and the tap timer.
+- **Limits and cleanup (G3, G9).** `limits::take` against the table, the order of the steps that end an app, and the `/tmp` quota walked over the shipped `Quota` and `Fs`. Some of the tests are scans of `syscall.rs` and `sockets.rs` as text, because those files do not build here.
+
+What could not be proved, by shipped file, is the last section of [KNOWN-FAILURES.md](../tests/formal/KNOWN-FAILURES.md).
+
+## How to run
+
+```bash
+# Plain tests. Cargo alone.
+cargo test --manifest-path tests/formal/Cargo.toml
+cargo test --manifest-path tests/formal/Cargo.toml --test open_limits   # one file
+
+# Kani proofs, checked against the marks in the sources. Needs cargo-kani.
+tests/formal/run.sh            # all
+tests/formal/run.sh parsers    # src/kani_*.rs
+tests/formal/run.sh rules      # src/rules_*.rs
+KANI_JOBS=3 tests/formal/run.sh rules   # three proofs at a time (default 1)
+```
+
+`run.sh` takes the harness names from the sources, runs them, and compares. A harness passes, unless the line above its `#[kani::proof]` says `// KNOWN FAILURE`, and then it must fail. It exits with an error for a failure that is not marked, for a marked harness that passes, and when Kani ran a different number of proofs than the sources hold. `KANI_TARGET_DIR` sets the build folder.
+
+`make test-unit` runs the plain tests too, with `cargo test --release --tests` (`tools/run_unit_tests.py`). CI runs `make test-unit`. The Kani proofs are not in any workflow yet.
+
+What was run, on a Mac with Kani 0.68.0 and Rust 1.91.1 on December 31, 2026:
+
+- Each Kani harness was run on its own by the session that wrote its file, through a wrapper that stops the solver at 4 GiB, and gave the outcome its mark states. The files were tidied after those runs: class words were added to the marks, and a few harnesses were removed or merged. The one harness written in that tidy, `kani_channels_exec_inherit_refuses_another_owner`, was run and fails as marked. Then `run.sh all` was run over the whole crate, three proofs at a time with the same 4 GiB stop: 144 harnesses, 128 pass and 16 fail as marked. Two harnesses that had passed only before the stop existed (`kani_limits_pending_queue_never_passes_max`, `kani_shm_ring_write_wide_ring_is_memory_safe`) were made smaller first; each states its new bound.
+- Every plain test file passes in a debug build as the files stand: 204 tests, about 3 minutes, of which `open_inflate` takes 78 s, `open_bundle` 37 s and `open_states` 22 s.
+- In a release build, which is what `make test-unit` uses, the twelve new files take about 25 s and all pass but one test. `sealed_widen_does_not_overflow` in `open_bundle.rs` expected the overflow panic of a debug build, and a release build wraps, so the test did not panic and failed. The third pull request settled it: `widen` no longer overflows, and the test states that in both builds.
+
+## Known failures
+
+A proof that fails on shipped code is kept. It states what the guarantee needs, so it passes on the day the code is fixed.
+
+- A Kani harness expected to fail has the line `// KNOWN FAILURE: CLASS: text` between the harness before it and its `#[kani::proof]`.
+- A plain test expected to fail has the same line and `#[should_panic(expected = "...")]`. The two in `open_decode.rs` have no `expected` text: each is a single assert, and `itimerval_is_the_aarch32_record_only` pins the values.
+- CLASS is FAULT, GAP, GLUE or LATENT, defined in `tests/formal/src/lib.rs`. Only FAULT is a bug an app can reach. A place where shipped code differs from Linux on purpose has no mark: its proof states what the code does and passes (`KNOWN-FAILURES.md`, "Differences from Linux kept on purpose").
+- Where a failure would hide a later change, a second test that passes pins today's answer exactly (for example `itimerval_is_the_aarch32_record_only`). The ones that pinned what `may` alone permitted are gone with their rows: `moved_conditions_answer_as_the_arms_did` now holds `may` to the answers the Sentinel's check and the arms gave.
+- When a fix lands, remove the mark and the `should_panic`. `run.sh` reports a marked harness that passes.
+
+The list, with a counterexample and a line of shipped code for each, is [tests/formal/KNOWN-FAILURES.md](../tests/formal/KNOWN-FAILURES.md).
+
+## Bounds
+
+Kani is bounded. Each harness states its own bound in a comment above it, and says what the bound leaves out. There is no bound for the crate as a whole. The ones that matter most:
+
+- **Memory.** Every run had 4 GiB for the solver. A harness that passed it was made smaller, not given more. Vectors whose length depends on a free value, and the string searchers of `core::str`, are what passed it.
+- **Input sizes.** 32 bytes for `sockaddr` and the decoders, 24 for `cmsg` and gzip, 16 for ring contents, the listed lengths for ELF images. That longer inputs behave the same is an argument from the code, not a proof.
+- **Time values.** The two `put_timespec` round trips are proved for times below 2^40 ns, about 18 minutes. Larger times are enumerated in `open_decode.rs`.
+- **Names and processes.** Owner names are up to 4 ASCII bytes in the channel harnesses, and the process table has 4 entries.
+- **Word size.** Kani and the plain tests ran with a 64-bit `usize`. The 32-bit runtime is not modelled.
+- **Walks.** The `Ui` walk stops at a depth. The `Pass` walk tells states apart by their public fields and a shadow of the last two codes typed. The `/tmp` walks are a few steps deep with small rooms.
+- **Models.** Three things are written in a proof file and are not shipped code, each stated there: the stand-in `Runtime`, `App` and `Store` of `rules_paths.rs`, the four-process world of `rules_channels.rs` with its fork and exec rule, and the order of calls of `rename` in `open_limits.rs`.
+
+## The first run of the 15 earlier harnesses
+
+The 15 harnesses of `kani_proofs.rs` had only been type-checked before. They ran for the first time on December 31, 2026. None failed on shipped code. 8 passed as written, in 2 to 8 s each. The other 7 sent the solver past 4 GiB, all for one cause: a `Vec` whose length or position depends on a free value (`Vec::resize` in `frames.rs` `claim` and `share_as`, `carve` and `Vec::insert` in `vma.rs`). Those 7 were made smaller until they passed, each in under 50 s. This is what was given up:
+
+| Harness | As it was | As it is | Given up |
+| --- | --- | --- | --- |
+| `kani_scene_damage_add_preserves_band_lower_bound` | Checked after each of three adds | Checked once, after the third | Nothing: an add may be empty, so the lists after one and two adds are among those checked. The collapse of a full list of 8 was never in it and is in the plain test |
+| `kani_frames_strict_ownership_partitioning` | Free `lo` up to 4, `hi` up to 8, 8 pages | 60 rounds of plain `lo` up to 2, `hi` up to 4, 4 pages, with free owners. The ledger is grown first by owner 1 | The larger grid, and a free owner's first claim past the ledger's length |
+| `kani_frames_shared_and_sealed_isolation` | A free page number | Pages 0 to 5, each as a plain number on a fresh ledger. Owner and sealed stay free | Only that the page is no longer one free value |
+| `kani_frames_bounded_sequence_accounting_and_uaf` | 5 free operations on 3 pages | The same, with the ledger grown to 3 entries first and the page chosen as a plain number at each step | An operation on a page past the ledger's length |
+| `kani_vma_refuses_wx_and_fresh_exec` | A `Vec` of free length, five calls to `refuses` | Up to 3 sorted regions in an array, one call | The other four calls |
+| `kani_vma_fresh_mapping_into_empty_table_preserves_wx_and_non_mixed` | Named `kani_vma_fresh_mapping_preserves_wx_and_non_mixed`: a mapping into a table with a region | An empty table only | Every table that holds a region |
+| `kani_vma_mprotect_never_adds_exec_or_wx` | Named `kani_vma_mprotect_preserves_wx_and_non_mixed`: the table after `insert` and `merge` has no W^X page and no mixed window | The decision only: an accepted `mprotect` is never W^X, and one that is not JIT touches only regions that already had `PROT_EXEC` | The table after the change |
+
+So for `vma.rs`, the step "a change to a table that holds regions keeps W^X and keeps windows unmixed" no longer rests on Kani. It rests on the two complete state walks in `tests/vma_wx_proofs.rs` (Theorems 3.2 and 3.3), which pass. The review added a cover statement to `kani_frames_strict_ownership_partitioning` to show that a free owner's claim is sometimes accepted.
 
 ---
 
 ## Summary of Proved Properties
+
+These are the theorems of the three first modules. Each names its plain test and, after the slash, its Kani harness. The plain tests are the stronger half: they are complete over their domains, and the Kani harnesses are bounded as the table above says.
 
 ### 1. Compositor (`system/compositor/scene.rs`)
 
@@ -78,7 +175,7 @@ To provide **real mathematical guarantees runnable today** while staying 100% re
 - **Theorem 3.2 — Non-JIT W^X and 64 KiB Non-Mixing (`proof_vma_wx_and_non_mixed_non_jit_complete_bfs`):**
   - *Checked:* Complete unbounded-depth BFS over a 2-window (128 KiB), 4-slice VMA domain seeded from empty and static-ELF layouts (**825 reachable states, 140,250 transitions** across `mmap`, `mprotect`, and `munmap`).
   - *Proved:* Zero reachable VMAs or 4 KiB hardware pages ever hold `PROT_WRITE | PROT_EXEC`; non-JIT `mmap` never creates `PROT_EXEC`; non-JIT `mprotect` never adds `PROT_EXEC` to any non-exec byte; `!vma::mixed(&vmas)` holds in **100%** of reachable non-JIT states.
-- **Theorem 3.3 — JIT-Capable W^X and Unconditional 64 KiB Non-Mixing (`proof_vma_wx_with_jit_complete_state_space_bfs`, `proof_vma_mprotect_cannot_strip_jit_to_mix_window` / `kani_vma_mprotect_preserves_wx_and_non_mixed`):**
+- **Theorem 3.3 — JIT-Capable W^X and Unconditional 64 KiB Non-Mixing (`proof_vma_wx_with_jit_complete_state_space_bfs`, `proof_vma_mprotect_cannot_strip_jit_to_mix_window`; by Kani the decision only, `kani_vma_mprotect_never_adds_exec_or_wx`):**
   - *Checked:* Complete unbounded-depth BFS with `PROT_JIT` enabled across all 16 `mmap` flag combos, all 8 `mprotect` combos (with `Space::protect`'s `jit_only` promotion), and `munmap` (**5,913 reachable states, 1,478,250 transitions**).
   - *Proved:*
     1. **Strict 4 KiB W^X holds unconditionally** across all 5,913 reachable states and 1,478,250 transitions—no VMA and no 4 KiB hardware page ever has simultaneous `PROT_WRITE` and `PROT_EXEC`.
@@ -101,7 +198,7 @@ Both bugs below were discovered automatically by our formal verification suite o
 
 - **Original bug on `origin/main`:** Calling `mprotect(PROT_READ | PROT_EXEC)` over an existing `PROT_JIT | PROT_EXEC` region when `vma::jit_only(...)` returned `false` (e.g., straddling into an adjacent unmapped window or after partially unmapping the JIT window) caused `Space::protect` to omit `PROT_JIT`, and `vma::refuses` permitted it because its loop only checked `v.prot & PROT_EXEC == 0`. That stripped `PROT_JIT` from the executable half while leaving `PROT_JIT | PROT_WRITE` in the same 64 KiB window, breaking `!vma::mixed(&vmas)` (1,344 transitions and 2,736 reachable mixed states in the 2-window BFS).
 - **Fix applied (`runtime/open/vma.rs:267`):** Changed `if v.prot & PROT_EXEC == 0` to `if v.prot & PROT_EXEC == 0 || v.prot & PROT_JIT != 0` in the non-JIT `PROT_EXEC` branch of `vma::refuses`. Legitimate JIT `mprotect` transitions (`jit_only == true`) take the `if prot & PROT_JIT != 0` branch and remain completely unchanged.
-- **Formal proof after fix:** `proof_vma_wx_with_jit_complete_state_space_bfs` (**5,913 reachable states, 1,478,250 transitions, `mixed_window_transitions == 0`**), `proof_vma_mprotect_cannot_strip_jit_to_mix_window`, and `kani_vma_mprotect_preserves_wx_and_non_mixed`.
+- **Formal proof after fix:** `proof_vma_wx_with_jit_complete_state_space_bfs` (**5,913 reachable states, 1,478,250 transitions, `mixed_window_transitions == 0`**), and `proof_vma_mprotect_cannot_strip_jit_to_mix_window`. (The Kani harness that checked the table after the change, `kani_vma_mprotect_preserves_wx_and_non_mixed`, was too large to run and is now `kani_vma_mprotect_never_adds_exec_or_wx`, which checks the decision only.)
 
 ### Documented Boundary Notes (Not Bugs in Production)
 
@@ -110,17 +207,11 @@ Both bugs below were discovered automatically by our formal verification suite o
 
 ---
 
-## How to Run
+## Other host tests of the same modules
+
+The commands for this crate are under [How to run](#how-to-run). The compositor, the frame ledger and `vma.rs` also have host unit tests of their own:
 
 ```bash
-# 1. Run all deterministic exhaustive proofs & complete state-space BFS model checks
-cargo test --manifest-path tests/formal/Cargo.toml
-cargo test --release --manifest-path tests/formal/Cargo.toml -- --nocapture
-
-# 2. Run symbolic Kani proofs (requires cargo-kani installed)
-cargo kani --manifest-path tests/formal/Cargo.toml
-
-# 3. Verify existing VioletOS compositor & procmgr/frames/vma host unit tests
 rustc --edition=2021 --test -O system/compositor/tests/host.rs -o build/tests/display/host && build/tests/display/host
 rustc --edition=2021 --test -O runtime/open/tests/tcb_host.rs -o build/tests/tcbsplit/tcb_host && build/tests/tcbsplit/tcb_host
 rustc --edition=2021 --test -O runtime/open/tests/memprot_host.rs -o build/tests/memprot/host && build/tests/memprot/host

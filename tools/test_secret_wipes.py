@@ -58,8 +58,6 @@ HOLDERS = {
     # The start of a session, before there is a secret.
     "services/radio/tls.c": ["memset(&memory, 0, sizeof memory)"],
     "targets/moto-g-pure/supplicant.c": [],
-    # An outgoing frame, and the MIC field of one received.
-    "targets/moto-g-pure/ap_wpa.c": ["memset(f, 0, sizeof(f))", "memset(k + 77, 0, 16)"],
 }
 PLAIN = re.compile(r"[\w.:\[\]]+\.fill\(0(?:u8|u32)?\)|memset\([^,;]+, *0, *(?:[^();]|\([^()]*\))+\)")
 

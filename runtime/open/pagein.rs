@@ -265,17 +265,18 @@ pub fn kept() -> (usize, usize, u64) {
 }
 
 /// Sector span of `len` bytes at `off` of a bundle file: (first sector,
-/// sectors, bytes to skip in the first, bytes wanted).
-fn span(b: &super::super::fs::BundleBacking, off: u64, len: usize) -> (u32, u32, usize, usize) {
+/// sectors, bytes to skip in the first, bytes wanted). None: no place in a
+/// bundle is that far (the sum does not fit), so nothing is read.
+fn span(b: &super::super::fs::BundleBacking, off: u64, len: usize) -> Option<(u32, u32, usize, usize)> {
     let file_len = u64::from(b.len);
     let want = if off >= file_len { 0 } else { (file_len - off).min(len as u64) as usize };
-    let abs = u64::from(b.offset) + off;
+    let abs = u64::from(b.offset).checked_add(off)?;
     // A chunked bundle is read in whole chunks, each checked (`land`).
     if let Some((a, z)) = super::super::bundle::sealed::widen(b.first_sector, abs, want as u64) {
-        return (b.first_sector + (a / 512) as u32, ((z - a) / 512) as u32, (abs - a) as usize, want);
+        return Some((b.first_sector + (a / 512) as u32, ((z - a) / 512) as u32, (abs - a) as usize, want));
     }
     let skip = (abs % 512) as usize;
-    (b.first_sector + (abs / 512) as u32, (skip + want).div_ceil(512) as u32, skip, want)
+    Some((b.first_sector + (abs / 512) as u32, (skip + want).div_ceil(512) as u32, skip, want))
 }
 
 /// At most `len` bytes at `off` of a bundle file, read now (the phone:
@@ -287,7 +288,7 @@ pub fn read_now(b: &super::super::fs::BundleBacking, off: u64, len: usize) -> Op
 /// The same over the host's `Sectors`.
 #[cfg(not(target_os = "none"))]
 pub fn read_now(b: &super::super::fs::BundleBacking, off: u64, len: usize) -> Option<Vec<u8>> {
-    let (first, sectors, skip, want) = span(b, off, len);
+    let (first, sectors, skip, want) = span(b, off, len)?;
     let mut out = Vec::new();
     let mut at = 0;
     while at < sectors {
@@ -339,7 +340,7 @@ pub fn wait_for(o: &Rc<FileObj>, n: u64, c0: u64, c1: u64, w: Waiter) -> bool {
         z += 1;
     }
     // One request's sectors: drop pages at the far side from the fault.
-    let fits = |a: u64, z: u64| span(&b, a * page, ((z - a) * page) as usize).1 <= WINDOW_SECTORS;
+    let fits = |a: u64, z: u64| span(&b, a * page, ((z - a) * page) as usize).is_some_and(|s| s.1 <= WINDOW_SECTORS);
     while !fits(a, z) {
         if z - 1 > n {
             z -= 1;
@@ -349,7 +350,7 @@ pub fn wait_for(o: &Rc<FileObj>, n: u64, c0: u64, c1: u64, w: Waiter) -> bool {
             return false;
         }
     }
-    let (sector, sectors, skip, want) = span(&b, a * page, ((z - a) * page) as usize);
+    let Some((sector, sectors, skip, want)) = span(&b, a * page, ((z - a) * page) as usize) else { return false };
     p.jobs.push(Job { object: o.clone(), first: a, count: z - a, sector, sectors, skip, want, sent: false, waiters: alloc::vec![w] });
     start();
     true

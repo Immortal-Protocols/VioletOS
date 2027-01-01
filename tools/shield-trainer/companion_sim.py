@@ -99,9 +99,6 @@ class Companion:
             if host == "sentinel.violet":
                 c.sendall(b"\x05\x00\x00\x01" + bytes(6))
                 return self.sentinel(c)
-            if host == "time.violet":
-                c.sendall(b"\x05\x00\x00\x01" + bytes(6) + struct.pack(">I", int(time.time())))
-                return c.close()
             target = f"{host.lower()}:{port}"
             with self.lock:
                 flow = {"target": target, "started": time.time(), "up": 0, "down": 0, "sock": c, "flagged": False}

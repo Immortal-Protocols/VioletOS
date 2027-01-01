@@ -1994,6 +1994,12 @@ int fg_cell_ipa_init_default(uintptr_t handoff_va)
     struct FgIpaConfig cfg;
     (void)handoff_va;
 #ifdef FOGONA_RADIO
+    /* The loader confines the IPA's three SMMU streams (loader/ipa_smmu.h).
+     * Without that record the IPA stays off: nothing here touches it. */
+    if (!fg_ipa_smmu_confined((const volatile struct FgIpaSmmuHandoff *)
+                              ((handoff_va ? handoff_va : (uintptr_t)FG_WLAN_HANDOFF) +
+                               FG_IPA_SMMU_HANDOFF_OFFSET)))
+        return FG_IPA_INIT_UNCONFINED;
     memset(&cfg, 0, sizeof(cfg));
     cfg.ipa_mmio = (uintptr_t)FG_IPA_BASE_PA;
     cfg.gsi_mmio = (uintptr_t)FG_IPA_GSI_PA;

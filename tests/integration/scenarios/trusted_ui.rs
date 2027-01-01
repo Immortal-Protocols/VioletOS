@@ -80,19 +80,30 @@ fn an_app_may_not_give_the_systems_sys_commands() {
     assert_eq!(w.app(settings).sys("passcode set"), "error not allowed");
 }
 
+/// A line with no word in it is no command: it has one answer, whoever writes it (device.rs `system`).
+#[test]
+fn a_line_with_no_word_is_no_command() {
+    let mut w = phone();
+    let (home, settings) = (w.open_app("home"), w.open_app("settings"));
+    for line in ["", "  ", "\t\n"] {
+        assert_eq!(w.rt.system(home, line), crate::open::sysui::NO_WORD, "{line:?}");
+        assert_eq!(w.rt.system(settings, line), "error unknown command\n", "{line:?}");
+    }
+}
+
 #[test]
 fn only_trusted_settings_in_front_can_request_problem_details() {
     let mut w = phone();
     let settings = w.open_app("settings");
     for action in ["incident details", "incident clear"] {
-        assert!(w.rt.ui_may(settings, action).is_ok());
+        assert!(w.rt.ui_may_line(settings, action).is_ok());
         w.front(None);
-        assert!(w.rt.ui_may(settings, action).is_err());
+        assert!(w.rt.ui_may_line(settings, action).is_err());
         w.front(Some(settings));
     }
     assert_eq!(w.app(settings).sys("passcode set"), "ok");
     w.settle();
-    assert!(w.rt.ui_may(settings, "incident details").is_err());
+    assert!(w.rt.ui_may_line(settings, "incident details").is_err());
 }
 
 #[test]
@@ -380,4 +391,74 @@ fn night_light_preferences_survive_reboot() {
     assert_eq!(w.app(settings).sys("get fp.nightAdaptive"), "1");
     assert_eq!(w.app(settings).sys("get fp.nightWhen"), "21:45-07:30");
     assert_eq!(w.app(settings).sys("get fp.nightPause"), "1");
+}
+
+/// sysui.rs `Consent` keeps a cache of 32 answers. Full, it gives up its oldest grant for a new answer, so an app that was told
+/// no is not forgotten while a grant is held. Full of denials, it asks the next app as it asks any, and gives up its oldest
+/// denial: no app is refused with no prompt. The grants book keeps that denial (`policy::a_denial_consent_no_longer_holds_is_still_the_grants_books`).
+#[test]
+fn a_full_list_of_answers_gives_up_a_grant_first_and_refuses_nobody_unasked() {
+    use crate::open::sysui::{Cap, Consent, Decision};
+    let mut c = Consent::default();
+    assert_eq!(c.request(1, "first", Cap::MIC, true, false), Decision::Prompt);
+    c.answer(false);
+    for n in 0..40u32 {
+        assert_eq!(c.request(100 + n, &format!("app{n}"), Cap::CAMERA, true, false), Decision::Prompt, "app{n}");
+        c.answer(true);
+        assert_eq!(c.decided("first", Cap::MIC), Some(false), "after app{n}");
+        assert_eq!(c.request(1, "first", Cap::MIC, true, false), Decision::Deny, "after app{n}");
+        assert!(c.prompt.is_none());
+    }
+    // The 31 newest grants are held beside it; the older ones made room.
+    assert_eq!((c.decided("app8", Cap::CAMERA), c.decided("app9", Cap::CAMERA), c.decided("app39", Cap::CAMERA)), (None, Some(true), Some(true)));
+    // 31 more denials: each takes the place of a grant.
+    for n in 0..31u32 {
+        assert_eq!(c.request(200 + n, &format!("no{n}"), Cap::MIC, true, false), Decision::Prompt, "no{n}");
+        c.answer(false);
+    }
+    // 32 denials. The next app is asked all the same, and its answer takes the place of the oldest denial alone.
+    assert_eq!(c.request(300, "late", Cap::MIC, true, false), Decision::Prompt);
+    assert_eq!(c.decided("first", Cap::MIC), Some(false), "nothing goes before the answer");
+    c.answer(false);
+    assert_eq!((c.decided("late", Cap::MIC), c.decided("first", Cap::MIC)), (Some(false), None));
+    assert!((0..31u32).all(|n| c.decided(&format!("no{n}"), Cap::MIC) == Some(false)));
+}
+
+/// The trusted UI's own state (system/compositor/trusted.rs `Ui`), with nothing of Display's server around it. A prompt put up
+/// in place of another is not armed by the arming of the first, and a touch under the sheet for a screen capture answers no
+/// prompt beneath it. Display's server did both for it before, and still does.
+#[test]
+fn a_prompt_counts_no_touch_before_it_is_armed_itself_nor_under_the_capture_sheet() {
+    use crate::open::sysui::trusted::{self, Ask, Ui, ALLOW, CAP_CAMERA, CAP_MIC, QUIET_NS};
+    let [x, y, width, height] = trusted::prompt_rect(ALLOW);
+    let (x, y) = ((x + width / 2) as i32, (y + height / 2) as i32);
+    let tap = |ui: &mut Ui, at: u64| {
+        ui.touch(x, y, true, at);
+        ui.touch(x, y, false, at + 1_000_000);
+    };
+    const T0: u64 = 1_000_000_000_000;
+
+    let mut ui = Ui::new();
+    assert!(ui.ask(Ask::new(5, CAP_MIC, b"compass", true)));
+    ui.arm(T0, false);
+    assert!(ui.withdraw(5));
+    assert!(ui.ask(Ask::new(6, CAP_CAMERA, b"lens", true)));
+    tap(&mut ui, T0 + QUIET_NS);
+    assert_eq!(ui.answer, None, "the second prompt was answered on the first one's arming");
+    ui.arm(T0 + 2 * QUIET_NS, false);
+    tap(&mut ui, T0 + 3 * QUIET_NS);
+    assert_eq!(ui.answer, Some((6, true)), "armed itself, it is answered");
+
+    let mut ui = Ui::new();
+    assert!(ui.ask(Ask::new(5, CAP_MIC, b"compass", true)));
+    ui.snapshot_prompt = true;
+    ui.arm(T0, false);
+    tap(&mut ui, T0 + QUIET_NS);
+    assert_eq!(ui.answer, None, "answered beneath the sheet");
+    assert!(ui.prompt.is_some());
+    // The sheet gone, its arming is not the prompt's either way: Display arms the prompt anew.
+    ui.snapshot_prompt = false;
+    ui.arm(T0 + 2 * QUIET_NS, false);
+    tap(&mut ui, T0 + 3 * QUIET_NS);
+    assert_eq!(ui.answer, Some((5, true)));
 }

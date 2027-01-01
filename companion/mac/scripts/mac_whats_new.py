@@ -147,7 +147,7 @@ Correct any validation_errors while rechecking the draft. Shorten long lines wit
 
 def generate(version: str, build: str, date: str, source: str, baseline: dict,
              *, provider: str = 'auto', repo: pathlib.Path = REPO) -> dict:
-    commits = git('log', '--format=%H %s%n%b', f"{baseline['source_commit']}..{source}", '--', 'companion/mac', 'companion/ios/App/Socks5Server.swift', repo=repo)
+    commits = git('log', '--format=%H %s%n%b', f"{baseline['source_commit']}..{source}", '--', 'companion/mac', repo=repo)
     if len(commits) > 60000:
         raise ValueError('Mac release history exceeds prompt limit. Review the verified baseline or use a reviewed override.')
     draft, check = prompts(version, date, commits, baseline, source)

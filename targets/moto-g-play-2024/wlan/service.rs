@@ -81,7 +81,7 @@ extern "C" {
     );
     fn cell_netif_apply_config(cfg: *const CellBearerCfg) -> i32;
     fn cell_netif_close();
-    fn cell_netif_sync_route(wifi_online: i32, wifi_hosting: i32) -> i32;
+    fn cell_netif_sync_route(wifi_online: i32) -> i32;
     fn cell_netif_poll();
     fn cell_netif_is_online() -> i32;
     fn cell_netif_is_default() -> i32;
@@ -410,7 +410,7 @@ impl Radio {
             unsafe {
                 if cell_netif_is_online() != 0 {
                     cell_netif_close();
-                    cell_netif_sync_route(0, 0);
+                    cell_netif_sync_route(0);
                 }
             }
         }
@@ -424,7 +424,7 @@ impl Radio {
         self.draining = true;
         unsafe {
             station_net_close();
-            cell_netif_sync_route(0, 0);
+            cell_netif_sync_route(0);
             let cell_up = (self.available && cell_netif_is_online() != 0) as u32;
             open_sockets_poll(SOCKETS, cell_up);
             fg_radio_stage(if self.available { 2 } else { 1 });
@@ -442,7 +442,7 @@ impl Radio {
             if have_st && meter::stop_if_full(st.enabled == 1) {
                 fg_cell_set_enabled(0);
                 cell_netif_close();
-                cell_netif_sync_route((self.connected != 0 && station_net_has_address() != 0) as i32, 0);
+                cell_netif_sync_route((self.connected != 0 && station_net_has_address() != 0) as i32);
                 return;
             }
             if !self.available || (have_st && st.state == 6) {
@@ -461,7 +461,7 @@ impl Radio {
                 cell_netif_poll();
             }
             let wifi_up = (self.connected != 0 && station_net_has_address() != 0) as i32;
-            cell_netif_sync_route(wifi_up, 0);
+            cell_netif_sync_route(wifi_up);
         }
     }
 
@@ -788,7 +788,7 @@ impl Radio {
                             self.key = Some(profile.key);
                             self.publish_signal();
                             unsafe {
-                                cell_netif_sync_route(1, 0);
+                                cell_netif_sync_route(1);
                                 fg_wifi_event(7, 0);
                                 fg_radio_stage(6);
                             }
