@@ -84,16 +84,19 @@ pub fn put_timeval32(ns: u64) -> [u8; 8] {
     b
 }
 
-/// struct itimerval (two 32-bit timevals, 16 bytes): the interval and the
-/// time until the first expiry, in nanoseconds. Microseconds past 999,999
-/// count as 999,999.
+/// struct itimerval of an AArch32 app (two 32-bit timevals, 16 bytes): the
+/// interval and the time until the first expiry, in nanoseconds.
+/// Microseconds past 999,999 count as 999,999. An AArch64 app's record
+/// (four 64-bit fields) never comes here: ../arch/enter64.rs answers its
+/// getitimer and setitimer ENOSYS.
 #[inline]
 pub fn itimerval(b: &[u8]) -> Option<(u64, u64)> {
     let w = |k: usize| word(b, k).map(u64::from);
     Some((w(0)? * NS + w(1)?.min(999_999) * 1000, w(2)? * NS + w(3)?.min(999_999) * 1000))
 }
 
-/// struct itimerval for an interval and a time left, in nanoseconds.
+/// struct itimerval of an AArch32 app for an interval and a time left, in
+/// nanoseconds.
 #[inline]
 pub fn put_itimerval(every: u64, left: u64) -> [u8; 16] {
     let mut b = [0u8; 16];
@@ -172,7 +175,8 @@ pub fn one_core(mask: &[u8]) -> Option<u32> {
 }
 
 /// struct stat64 as the stat calls answer it: one link, 4 KiB blocks, the
-/// three times all `mtime`.
+/// three times all `mtime`. The count of 512-byte blocks is rounded up and
+/// does not wrap, so it covers any size.
 #[inline]
 pub fn put_stat(inode: u64, mode: u32, size: u64, mtime: u32) -> [u8; 104] {
     let mut b = [0u8; 104];
@@ -182,7 +186,7 @@ pub fn put_stat(inode: u64, mode: u32, size: u64, mtime: u32) -> [u8; 104] {
     b[20..24].copy_from_slice(&1u32.to_le_bytes());
     b[48..56].copy_from_slice(&size.to_le_bytes());
     b[56..60].copy_from_slice(&4096u32.to_le_bytes());
-    b[64..72].copy_from_slice(&(size.wrapping_add(511) / 512).to_le_bytes());
+    b[64..72].copy_from_slice(&(size / 512 + u64::from(size % 512 != 0)).to_le_bytes());
     for at in [72usize, 80, 88] {
         b[at..at + 4].copy_from_slice(&mtime.to_le_bytes());
     }
@@ -388,10 +392,15 @@ mod tests {
             assert_eq!(b[at + 4..at + 8], [0; 4]);
         }
         assert_eq!(b[96..104], 0x1_0000_0007u64.to_le_bytes());
-        // An empty file has no blocks; the largest size wraps and does not panic.
+        // An empty file has no blocks, and one byte has one.
         assert_eq!(put_stat(0, 0, 0, 0)[64..72], [0; 8]);
+        assert_eq!(put_stat(0, 0, 1, 0)[64..72], 1u64.to_le_bytes());
+        assert_eq!(put_stat(0, 0, 512, 0)[64..72], 1u64.to_le_bytes());
+        // The largest sizes are covered too: the count does not wrap.
         let b = put_stat(u64::MAX, u32::MAX, u64::MAX, u32::MAX);
         assert_eq!(b[48..56], [0xff; 8]);
-        assert_eq!(b[64..72], (510u64 / 512).to_le_bytes());
+        assert_eq!(b[64..72], (1u64 << 55).to_le_bytes());
+        assert_eq!(put_stat(0, 0, u64::MAX - 511, 0)[64..72], ((1u64 << 55) - 1).to_le_bytes());
+        assert_eq!(put_stat(0, 0, u64::MAX - 510, 0)[64..72], (1u64 << 55).to_le_bytes());
     }
 }
