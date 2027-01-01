@@ -501,6 +501,42 @@ If the loader cannot confine all three streams, it undoes everything it wrote an
 
 Any fault on `0x141` or `0x142`, or on `0x140` outside its two windows, names a missing range. The supervisor maps context banks 4 to 47 read-only for this.
 
+### Device DMA confinement
+
+ABL uses UFS and USB before the loader runs, so it leaves an SMMU route for both. Just before seL4 starts, when the loader is done with UFS, it takes over both routes ([dma_smmu.h](loader/dma_smmu.h)). It points the stream at a Stage-1 bank of its own that maps only the device's DMA windows ([dma_windows.h](dma_windows.h)), 1:1, read/write and never executable.
+
+| Stream | Device | Windows | Evidence |
+| --- | --- | --- | --- |
+| `0x100` | UFS (`ufshc@4804000`) | descriptors and one block at `0xc5008000`, 8 KiB; runs at `0xc5100000`, 64 KiB | [ufs.rs](ufs.rs) `DMA_PA` and `RUN_PA` are the only addresses Storage gives the controller (`test_dma_smmu.c` checks the source). The loader's own UFS reads finish before the switch. |
+| `0x120` | USB (`dwc3@4e00000`) | event, endpoint 0 and 4 host scratch pages at `0xc5900000`, 24 KiB; install data at `0xc5910000`, 64 KiB | The supervisor's DWC3 driver uses these fixed pages (it used to allocate them from RAM, where the loader could not know them). `fg_pa_evt`, `fg_pa_ep0`, `fg_scratch` and `fg_install_pa` are the only addresses it gives the controller (`test_dma_smmu.c` checks the source). |
+
+The camera's front end (TFE0, stream `0x400`) is never used by ABL. `fogona_camera_map` gives it its own bank in daily builds. The bank maps IOVA `0x20000000` to 10 MiB of Camera's 12 MiB DMA region at `0xf0400000` ([camera_dma.rs](camera_dma.rs)), in 2 MiB blocks, read/write and never executable. Ten MiB is the largest frame, the front sensor's 4080 × 2448 bytes, rounded up to whole blocks; `camera.rs` fails to build if a frame would not fit.
+
+If the map fails, the loader stops the boot (`loader: FATAL camera DMA not confined`), as it does for UFS and USB. The camera's other streams (`0x800`, `0x820`, `0x840` and `0x860`–`0x880` in the device tree) are not used and have no entry.
+
+- **One matching entry with mask 0:** the loader rewrites its S2CR only, one write, so the stream is never unmatched.
+- **No matching entry:** the loader adds one, writing S2CR before SMR.
+- **An entry that also matches other streams, or several matching entries:** the loader does not change a route that belongs to more than this device, so the boot stops (below).
+- **Any other failure:** the route is set to fault, so the device cannot reach memory.
+
+There is no fallback: for any status but confined, the loader logs it and stops the boot (`loader: FATAL device DMA not confined`, then a reset). A `fastboot boot` trial then returns to the installed slot, and a counted trial falls back.
+
+After a `fastboot boot`, ABL's USB controller may still be writing events until the supervisor resets it. Those writes now fault, and the first one can be the address that `dma_far_usb` shows.
+
+The loader log reports each stream's status (`FgDmaSmmuStatus`), the entry it used, and the S2CR that ABL had left (`ufs: SMMU was`).
+
+`fogona-host status` reads every route back from the SMMU. The supervisor maps GR0 and context banks 3 to 47 read-only for this; the logic is in [smmu_route.h](smmu_route.h).
+
+- `dma_ufs`, `dma_usb`, `dma_cam` hold `route << 60 | shared << 59 | bank << 48 | entry << 40 | FSR`. The route values are:
+  - 1: confined to our table
+  - 2: another table
+  - 3: a bank that is off
+  - 4: bypass
+  - 5: fault
+  - 0: unmatched
+- `dma_far_*` is present only while that stream's FSR is nonzero, and holds the first faulting address.
+- `smmu_bypass` is the number of entries that still let a device reach memory untranslated, shifted left 48 bits. Below that come the number it cannot read and the first such SMR.
+
 ### Kernel console freeze
 
 The kernel in every image is now built without a console

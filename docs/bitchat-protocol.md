@@ -29,7 +29,7 @@ This summary is what [apps/open/bitchat](../apps/open/bitchat/README.md) impleme
 | n | payload. If compressed: a 2-byte original size, then raw DEFLATE |
 | 64 | Ed25519 signature, if flagged |
 
-- **Types used here:** 0x01 announce, 0x02 public message, 0x03 leave, 0x20 fragment. The app ignores 0x10/0x11 (Noise), 0x21 (sync) and the rest.
+- **Types used here:** 0x01 announce, 0x02 public message, 0x03 leave, 0x10 Noise handshake, 0x11 Noise encrypted, 0x20 fragment. The app ignores 0x21 (sync) and the rest.
 - **Signature.** Ed25519 over the packet encoded with TTL 0, no signature and the sync-response flag cleared, then padded.
 - **Padding.** PKCS#7-style up to the smallest of 256, 512, 1024 or 2048 bytes that holds `length + 16`, but only when the padding fits in one byte. On the wire only Noise packets are padded.
 - **Announce payload.** TLVs of type, one-byte length and value:
@@ -50,10 +50,12 @@ This summary is what [apps/open/bitchat](../apps/open/bitchat/README.md) impleme
 - **Compression.** iOS compresses payloads of 100 bytes or more with under 90% distinct bytes, using Apple's raw DEFLATE. It verifies a signature by re-encoding the packet, so a signed payload that it would compress has to be compressed exactly as Apple's encoder does it. VioletOS sends messages under 100 bytes instead.
 - **Relaying** (not done by VioletOS): TTL − 1, jittered, never for your own packets, sync requests or TTL ≤ 1.
 
-## Private messages (not implemented)
+## Private messages
 
-- `Noise_XX_25519_ChaChaPoly_SHA256`, with an empty prologue and empty handshake payloads, in type 0x10 packets sent to the peer.
-- Transport messages are type 0x11, built as:
-  - a 4-byte big-endian nonce counter
-  - then ChaCha20-Poly1305
-  - the plaintext is a 1-byte payload type (0x01 private message, TLV of ID and text), then the data
+Read again on January 1, 2027, from iOS `0de3a36` (`Noise/NoiseProtocol.swift`, `NoiseSession.swift`, `NoiseSessionManager.swift`, `Services/BLE/BLENoisePacketHandler.swift`, `Protocols/Packets.swift`, `docs/wire-format-test-vectors.json`) and Android `2d29e45` (`noise/NoiseSession.kt`). [noise.rs](../apps/open/bitchat/src/noise.rs) implements it.
+
+- **Handshake:** `Noise_XX_25519_ChaChaPoly_SHA256`, an empty prologue, empty payloads (32, 96 and 64 bytes). Each message is the whole payload of a type 0x10 packet to the peer (recipient set, TTL 7, no signature, padded). The static key must hash to the sender's peer ID.
+- **Crossed handshakes:** the lower peer ID keeps its initiator role and ignores the other's first message; the higher gives its own up and answers. A first message (32 bytes) on an established session starts a new one.
+- **Transport:** type 0x11 packets to the peer, unsigned and padded. The payload is the sender's nonce as 4 big-endian bytes, then ChaCha20-Poly1305 with the Noise nonce (4 zero bytes, the counter as 8 little-endian bytes) and no associated data. Receivers use the nonce carried and keep a 1024-message replay window.
+- **Plaintext:** a 1-byte type, then data. 0x01 private message: TLVs `00` message ID, `01` text (one-byte lengths; at most 255 bytes of text over Bluetooth). 0x02 read receipt and 0x03 delivered: the message ID. 0x06 to 0x23 are groups, voice, files, peer state and other features VioletOS ignores.
+- **Peer ID rotation** is specified upstream (`docs/PEER-ID-ROTATION.md`) but is a draft neither app ships: announces still carry the stable peer ID, nickname and keys in the clear.

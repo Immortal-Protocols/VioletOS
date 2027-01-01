@@ -53,6 +53,7 @@ pub enum Action {
     VpnOpen,
     VpnStop,
     UnpairAgent,
+    GameTrust(Option<String>),
     Sound,
     Audio(usize, usize),
     Brightness(u8),
@@ -201,6 +202,17 @@ const PAGES: [Page; 22] = [
     Page::Power,
 ];
 
+fn game_action(st: &Status) -> Option<(bool, Act)> {
+    if st.game_trust == "on" { return Some((true, Act::GameTrust(None))); }
+    let token = st.game_trust.strip_prefix("offer ")?;
+    (token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| (false, Act::GameTrust(Some(token.into()))))
+}
+
+fn game_message(token: &str) -> String {
+    format!("Allow games signed by this Mac to run GPU commands. Only trust a Mac you control. Key ID {}", &token[..12])
+}
+
 /// What a touch on a row or a field does.
 #[derive(Clone, PartialEq, Debug)]
 enum Act {
@@ -224,6 +236,7 @@ enum Act {
     VpnOpen,
     VpnStop,
     AskUnpairAgent,
+    GameTrust(Option<String>),
     TryAgent,
     /// Hand the search that found nothing to the agent: "Add a setting: …".
     Ask,
@@ -613,11 +626,16 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         Page::Agent => {
             let trial = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
             let mac = if st.agent_paired {
-                vec![
+                let mut rows = vec![
                     (Row::new(if trial { "Open Violet Agent" } else { "Your Mac" }).caption("Paired"), Act::OpenAgent, Lamp::On),
                     (Row::new("Relay").value(st.relay_at.clone()), Act::None, Lamp::None),
                     (Row::new("Unpair Mac").icon("close"), Act::AskUnpairAgent, Lamp::None),
-                ]
+                ];
+                if let Some((on, action)) = game_action(st) {
+                    rows.insert(1, (Row::new("Mac developer games").value(if on { "On" } else { "Off" }),
+                        action, Lamp::None));
+                }
+                rows
             } else {
                 vec![
                     (Row::new(if trial { "ChatGPT or your Mac" } else { "Pair with your Mac" }).icon("qr").trail(Trail::Chevron), Act::OpenAgent, Lamp::None),
@@ -3112,6 +3130,13 @@ impl Menu {
             Act::VpnOpen => Some(Action::VpnOpen),
             Act::VpnStop => {
                 self.dialog = Some((Dialog::new("Disconnect WireGuard?", "New network traffic will use the ordinary internet route.", "Disconnect", Tone::Fault), Action::VpnStop));
+                None
+            }
+            Act::GameTrust(None) => Some(Action::GameTrust(None)),
+            Act::GameTrust(Some(token)) => {
+                self.dialog = Some((Dialog::new(
+                    "Trust games from this Mac?", game_message(&token), "Trust", Tone::Fault,
+                ), Action::GameTrust(Some(token))));
                 None
             }
             Act::AskUnpairAgent => {

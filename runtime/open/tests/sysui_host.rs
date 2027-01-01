@@ -1432,3 +1432,22 @@ fn a_new_passcode_is_argon2id_and_one_needing_more_memory_says_so() {
     drive(&mut r, 0, &mut w);
     assert!(w.pin.is_none() && r.note == "CANNOT SAVE - TRY AGAIN");
 }
+
+#[test]
+fn paired_game_keys_separate_offers_from_local_approval() {
+    let settings = Caller { front: true, system: true, settings: true, own: own("settings"), ..Default::default() };
+    let agent = Caller { front: true, system: true, own: own("agent"), ..Default::default() };
+    let can = |who: Caller, action| may("game-trust", Some(action), &who).is_ok();
+    assert!(can(agent, "offer") && can(agent, "forget"));
+    assert!(!can(settings, "offer") && !can(Caller { usb: true, ..agent }, "offer"));
+    for verb in ["allow", "off"] {
+        assert!(can(settings, verb));
+        for caller in [
+            agent, Caller { front: true, ..Default::default() },
+            Caller { locked: true, ..settings }, Caller { covered: true, ..settings },
+            Caller { front: false, ..settings }, Caller { usb: true, ..settings },
+        ] {
+            assert!(!can(caller, verb));
+        }
+    }
+}

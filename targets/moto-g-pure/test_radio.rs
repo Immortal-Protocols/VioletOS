@@ -192,6 +192,8 @@ fn identifies_wpa2_personal_access_point_on_channel_161() {
     assert!(!r.aps[0].wpa2_psk_ccmp);
 }
 
+mod sha256;
+mod address;
 #[path = "test_radio_bus.rs"]
 mod radio_io;
 mod wlan_axi;
@@ -199,8 +201,9 @@ mod wmt;
 
 #[test]
 fn register_level_scan_and_dma_timeout_paths() {
-    // Fault 6: the chip reports no address and the supervisor has the
-    // serial's hash: the address is made from it (the model checks it).
+    // Faults 5 and 6: the chip reports no address (6: and Storage has
+    // written the address key). Whatever the chip says, the firmware is
+    // given the network's own address (address.rs), or this boot's.
     for fault in 0..7 {
         radio_io::reset();
         radio_io::wr(0x09011208, 0x10001870);
@@ -210,12 +213,12 @@ fn register_level_scan_and_dma_timeout_paths() {
             m.no_ack = fault == 3;
             m.wrong_seq = fault == 4;
             m.invalid_mac = fault == 5 || fault == 6;
-            m.station_seed = (fault == 6).then_some(0x1234_5678_9abc_def1);
+            m.address_key = (fault == 6).then_some([7; 32]);
         });
         let mut axi = wlan_axi::Axi::new();
         let mut results = passive_scan::Results::default();
         let (p, n) = entry(3);
-        let rc = axi.scan(&FACTORY[p..p + n], &mut results, |_| {});
+        let rc = axi.scan(&FACTORY[p..p + n], b"home", &mut results, |_| {});
         assert_eq!(
             rc,
             [Ok(()), Err(35), Err(41), Err(42), Err(37), Ok(()), Ok(())][fault]
@@ -225,15 +228,15 @@ fn register_level_scan_and_dma_timeout_paths() {
             assert_eq!(results.channels, 32); // 2.4 GHz 1-11 and 5 GHz with DFS (passive_scan.rs)
             radio_io::with(|m| assert_eq!(m.ciphertext, FACTORY[p..p + 13968]));
         }
+        if rc.is_ok() {
+            let want = if fault == 6 { address::for_network(&[7; 32], b"home") } else { [0xfe, 1, 2, 3, 4, 5] };
+            radio_io::with(|m| assert_eq!(m.activated, Some(want), "fault {fault}"));
+            // Never the chip's own address.
+            assert_ne!(axi.station, [2, 17, 34, 51, 68, 85]);
+        }
         assert!(axi.shutdown());
         assert_eq!(radio_io::rd(0x09011208) & 5, 0);
     }
-    // The same serial gives the same address at every boot, locally
-    // administered and unicast.
-    let a = wlan_axi::stable_address(0x1234_5678_9abc_def1);
-    assert_eq!(a, wlan_axi::stable_address(0x1234_5678_9abc_def1));
-    assert_eq!(a, [0xf2, 0xde, 0xbc, 0x9a, 0x78, 0x56]);
-    assert_eq!(a[0] & 3, 2);
 }
 
 #[test]
@@ -251,7 +254,7 @@ fn associates_only_on_selected_channel_with_confirmed_aid() {
         let mut axi = wlan_axi::Axi::new();
         let mut scan = passive_scan::Results::default();
         let (p, n) = entry(3);
-        axi.scan(&FACTORY[p..p + n], &mut scan, |_| {}).unwrap();
+        axi.scan(&FACTORY[p..p + n], b"test", &mut scan, |_| {}).unwrap();
         let mut ap = passive_scan::AccessPoint::default();
         ap.bssid = [2, 5, 6, 7, 8, 9];
         ap.channel = 161;

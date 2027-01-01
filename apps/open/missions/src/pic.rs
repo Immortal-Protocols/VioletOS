@@ -199,7 +199,22 @@ static FACE_PIXELS_BIG: &[u8] = include_bytes!("faces96.rgb");
 
 /// Builder `i`'s own picture, `side` pixels square, from `pixels`.
 fn own(pixels: &[u8], i: usize, side: usize) -> Vec<u32> {
-    pixels[i * side * side * 3..(i + 1) * side * side * 3].chunks(3).map(|c| violet::canvas::PICTURE | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32).collect()
+    colours(&pixels[i * side * side * 3..(i + 1) * side * side * 3], side).chunks(3).map(|c| violet::canvas::PICTURE | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32).collect()
+}
+
+/// A picture's RGB from its file, where each byte is the difference from what its neighbours to the left
+/// and above suggest (make_faces.py): the two files pack a third smaller than as plain pixels.
+fn colours(file: &[u8], side: usize) -> Vec<u8> {
+    let row = side * 3;
+    let mut out = vec![0u8; file.len()];
+    for i in 0..file.len() {
+        let (first, top) = (i % row < 3, i < row);
+        let left = if first { 0 } else { out[i - 3] as i32 };
+        let up = if top { 0 } else { out[i - row] as i32 };
+        let corner = if first || top { 0 } else { out[i - row - 3] as i32 };
+        out[i] = file[i].wrapping_add((left + up - corner).clamp(left.min(up), left.max(up)) as u8);
+    }
+    out
 }
 
 /// `pic` (`side` pixels square) in a circle as wide at (x, y) (logical; `border-radius: 50%`).
@@ -331,5 +346,13 @@ mod tests {
     #[test]
     fn hues_are_the_designs() {
         assert_eq!(hsl(120.0, 1.0, 0.5), 0xFF00FF00);
+    }
+
+    #[test]
+    fn portraits_come_out_as_they_were_drawn() {
+        for (file, side, pixels) in [(FACE_PIXELS, SIDE, 0xb9a1_112c_1aff_2facu64), (FACE_PIXELS_BIG, BIG, 0xe892_b9a6_a82c_d349)] {
+            let all = file.chunks(side * side * 3).flat_map(|one| colours(one, side));
+            assert_eq!(all.fold(0xcbf2_9ce4_8422_2325, |h: u64, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)), pixels);
+        }
     }
 }

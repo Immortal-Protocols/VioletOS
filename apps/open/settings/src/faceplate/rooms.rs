@@ -570,6 +570,11 @@ impl Rooms {
                 let _ = fp::ask_agent(&format!("Build {name} for this phone"));
                 None
             }
+            Act::GameTrust(None) => Some(Action::GameTrust(None)),
+            Act::GameTrust(Some(token)) => {
+                self.ask("Trust games from this Mac?", &super::game_message(&token), "Trust", Action::GameTrust(Some(token)));
+                None
+            }
             Act::AskUnpairAgent => {
                 self.ask("Unpair this Mac?", "This removes the Mac connection. You can pair again in Settings.", "Unpair", Action::UnpairAgent);
                 None
