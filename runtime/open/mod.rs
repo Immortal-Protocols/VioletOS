@@ -615,6 +615,10 @@ fn key_settle() {
     unsafe { KEY_ANSWER = Some(p) };
 }
 
+/// Measurement images: a launch from `warm_tick` (Home's cache behind it).
+#[cfg(measure_rt)]
+static WARMING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Runtime 0, or an image that runs one runtime (measure.rs).
 #[allow(dead_code)]
 fn measure_primary() -> bool {
@@ -1003,7 +1007,12 @@ impl Runtime {
             entries.contains(p) && !running.iter().any(|r| r == p) && !self.warm_failed.contains(p) && !gpu::has_failed(&p["/apps/".len()..])
         });
         let Some(path) = next else { return };
-        match self.launch(&path, &[], None) {
+        #[cfg(measure_rt)]
+        WARMING.store(true, core::sync::atomic::Ordering::Relaxed);
+        let launched = self.launch(&path, &[], None);
+        #[cfg(measure_rt)]
+        WARMING.store(false, core::sync::atomic::Ordering::Relaxed);
+        match launched {
             Ok(i) => {
                 if let Some(app) = self.apps[i].as_mut() {
                     app.warm = true;
@@ -1147,7 +1156,9 @@ impl Runtime {
                 if let Some(j) = memory::claim() {
                     return (j < limit && self.apps[j].is_none()).then_some(j);
                 }
-                if !self.reclaim_for_slot(caller) {
+                // Warming an app behind Home never closes another for its slot:
+                // with the slots shared, that closes and warms for ever.
+                if WARMING.load(core::sync::atomic::Ordering::Relaxed) || !self.reclaim_for_slot(caller) {
                     return None;
                 }
             }
