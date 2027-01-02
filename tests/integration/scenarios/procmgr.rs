@@ -2165,3 +2165,19 @@ fn a_prepared_surface_is_reused_only_by_the_runtime_that_sees_it() {
     let pool = &phone.borrow().server.surface_pool;
     assert!(pool.iter().all(|(c, pages)| pages.iter().all(|p| HW.with(|h| h.borrow().runtime_view.contains(&(*c, *p))))));
 }
+
+#[test]
+fn only_the_system_and_jit_runtimes_make_jit_memory() {
+    use crate::open::vma::PROT_JIT;
+    let phone = manager(PAGES);
+    let (start, end) = (0x4000_0000u64, 0x4010_0000u64);
+    for (c, j) in [(0usize, 0usize), (1, 1), (2, 2)] {
+        assert_eq!(ask_as(&phone, c, proto::NEW, j, 0, &[]).op, 0);
+    }
+    // OPEN_APP's JIT region is refused, whatever else it may do with its slot.
+    assert_eq!(ask_as(&phone, 1, proto::ADD, 1, PROT_READ | PROT_WRITE | PROT_JIT, &[start, end]).op as i32, -13);
+    assert_eq!(ask_as(&phone, 1, proto::ADD, 1, PROT_READ | PROT_WRITE, &[start, end]).op, 0);
+    // The system runtime keeps it until apps move out, and OPEN_JIT has it.
+    assert_eq!(ask_as(&phone, 0, proto::ADD, 0, PROT_READ | PROT_WRITE | PROT_JIT, &[start, end]).op, 0);
+    assert_eq!(ask_as(&phone, 2, proto::ADD, 2, PROT_READ | PROT_WRITE | PROT_JIT, &[start, end]).op, 0);
+}

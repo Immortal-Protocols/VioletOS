@@ -27,89 +27,14 @@ mod files;
 #[path = "../../services/net/proto.rs"]
 mod net;
 
-/// What a runtime is trusted with. One bit each: a row of `TABLE` names a set.
-/// Bit 8 is kept for OPEN_AGENT, should the Agent get a runtime of its own
-/// (docs/open-runtime-split.md, Decision 5): no row names it yet.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Tier {
-    Sys = 1,
-    App = 2,
-    Jit = 4,
-}
-
-/// The badges the supervisor gives each runtime's endpoint capabilities
-/// (supervisor.c OPEN_RUNTIME_BADGE is the system's). On Display the
-/// runtime's component number is its badge, so there the others are new
-/// numbers above every component's. 12 and 34 are kept for OPEN_AGENT.
-pub const BADGE_SYS: u32 = 9;
-pub const BADGE_APP: u32 = 10;
-pub const BADGE_JIT: u32 = 11;
-pub const DISPLAY_BADGE_SYS: u32 = 24;
-pub const DISPLAY_BADGE_APP: u32 = 32;
-pub const DISPLAY_BADGE_JIT: u32 = 33;
-
-impl Tier {
-    /// The runtime that holds `badge` on `s`'s endpoint, if a runtime does.
-    /// On Runtime's endpoint 10 to 14 are the older catalog apps' badges, so
-    /// there only the system runtime has one.
-    pub const fn of_badge(s: Service, badge: u32) -> Option<Tier> {
-        match (s, badge) {
-            (Service::Runtime, BADGE_SYS) => Some(Tier::Sys),
-            (Service::Runtime, _) => None,
-            (Service::Display, DISPLAY_BADGE_SYS) => Some(Tier::Sys),
-            (Service::Display, DISPLAY_BADGE_APP) => Some(Tier::App),
-            (Service::Display, DISPLAY_BADGE_JIT) => Some(Tier::Jit),
-            (Service::Display, _) => None,
-            (_, BADGE_SYS) => Some(Tier::Sys),
-            (_, BADGE_APP) => Some(Tier::App),
-            (_, BADGE_JIT) => Some(Tier::Jit),
-            _ => None,
-        }
-    }
-}
+// Tier, Service and the badges: in a file of their own, which a service
+// with no heap (Display) includes alone.
+include!("tiers.rs");
 /// This runtime's tier. There is one runtime today, and it is the system's.
 pub const TIER: Tier = Tier::Sys;
 
-/// The processes the runtime calls.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Service {
-    /// Runtime, the broker: power, sound, radio, Storage's lane.
-    Runtime,
-    Display,
-    /// The process manager: every app's memory.
-    Procmgr,
-    Sentinel,
-    Gpu,
-    /// The file bridge: /data (AArch64).
-    Files,
-    /// The net bridge: sockets (AArch64).
-    Net,
-    /// The Bluetooth service (AArch64).
-    Bluetooth,
-}
-impl Service {
-    /// The endpoint's slot in this process's CSpace (supervisor.c OPEN_SLOT_*).
-    pub const fn slot(self) -> u32 {
-        match self {
-            Service::Runtime => 2,
-            Service::Display => 14,
-            Service::Procmgr => 18,
-            Service::Sentinel => 9,
-            Service::Gpu => 28,
-            Service::Files => 27,
-            Service::Net => 17,
-            Service::Bluetooth => 19,
-        }
-    }
-}
-#[cfg(target_os = "none")]
-const _: () = assert!(
-    Service::Runtime.slot() == super::sys::SLOT_RUNTIME
-        && Service::Display.slot() == super::sys::SLOT_DISPLAY
-        && Service::Gpu.slot() == super::sys::SLOT_GPU
-);
+// (mod.rs checks these against the runtime's sys.rs: the services that read
+// this file through contract.rs have no sys.rs.)
 
 /// One operation of one service. `code` is the request's `op`. `sel` is its
 /// `key` where the service tells requests apart by it (Runtime, Display and
@@ -142,6 +67,7 @@ impl Op {
 }
 
 /// An operation and the tiers that may send it (`Tier` bits).
+#[derive(Clone, Copy)]
 pub struct Row {
     pub op: Op,
     pub tiers: u8,
@@ -444,6 +370,69 @@ pub const fn allows(t: Tier, op: Op) -> bool {
     matches!(t, Tier::Sys) || listed(t, op)
 }
 
+// What a service links: its own rows of TABLE, picked out when it is
+// compiled, not the whole table (about 4 KiB in each service otherwise).
+const fn count(s: Service) -> usize {
+    let (mut i, mut n) = (0, 0);
+    while i < TABLE.len() {
+        if TABLE[i].op.service as u8 == s as u8 {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+const fn rows_of<const N: usize>(s: Service) -> [Row; N] {
+    let mut out = [Row { op: Op { service: s, code: 0, sel: 0 }, tiers: 0 }; N];
+    let (mut i, mut n) = (0, 0);
+    while i < TABLE.len() {
+        if TABLE[i].op.service as u8 == s as u8 {
+            out[n] = TABLE[i];
+            n += 1;
+        }
+        i += 1;
+    }
+    out
+}
+const RUNTIME_ROWS: [Row; count(Service::Runtime)] = rows_of(Service::Runtime);
+const DISPLAY_ROWS: [Row; count(Service::Display)] = rows_of(Service::Display);
+const PROCMGR_ROWS: [Row; count(Service::Procmgr)] = rows_of(Service::Procmgr);
+const SENTINEL_ROWS: [Row; count(Service::Sentinel)] = rows_of(Service::Sentinel);
+const GPU_ROWS: [Row; count(Service::Gpu)] = rows_of(Service::Gpu);
+const FILES_ROWS: [Row; count(Service::Files)] = rows_of(Service::Files);
+const NET_ROWS: [Row; count(Service::Net)] = rows_of(Service::Net);
+const BLUETOOTH_ROWS: [Row; count(Service::Bluetooth)] = rows_of(Service::Bluetooth);
+/// Service `s`'s rows of TABLE, in table order.
+#[inline(always)]
+pub const fn rows(s: Service) -> &'static [Row] {
+    match s {
+        Service::Runtime => &RUNTIME_ROWS,
+        Service::Display => &DISPLAY_ROWS,
+        Service::Procmgr => &PROCMGR_ROWS,
+        Service::Sentinel => &SENTINEL_ROWS,
+        Service::Gpu => &GPU_ROWS,
+        Service::Files => &FILES_ROWS,
+        Service::Net => &NET_ROWS,
+        Service::Bluetooth => &BLUETOOTH_ROWS,
+    }
+}
+/// `allows`, over `op`'s service's rows alone: the same answer.
+#[inline(always)]
+const fn allows_here(t: Tier, op: Op) -> bool {
+    if matches!(t, Tier::Sys) {
+        return true;
+    }
+    let r = rows(op.service);
+    let mut i = 0;
+    while i < r.len() {
+        if r[i].op.same(op) && r[i].tiers & t as u8 != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Whether a service answers `m` from the holder of `badge` on its endpoint:
 /// a runtime's badge, and an operation its tier may send. What any other
 /// badge sends is for the service's own rules (its other clients), not this.
@@ -451,7 +440,7 @@ pub const fn allows(t: Tier, op: Op) -> bool {
 #[inline(always)]
 pub const fn admits(s: Service, badge: u32, m: &Message) -> bool {
     match Tier::of_badge(s, badge) {
-        Some(t) => allows(t, Op::of(s, m)),
+        Some(t) => allows_here(t, Op::of(s, m)),
         None => false,
     }
 }
@@ -459,8 +448,22 @@ pub const fn admits(s: Service, badge: u32, m: &Message) -> bool {
 #[inline(always)]
 pub const fn admits_question(badge: u32, frame_op: u8) -> bool {
     match Tier::of_badge(Service::Sentinel, badge) {
-        Some(t) => allows(t, Op::sentinel(frame_op)),
+        Some(t) => allows_here(t, Op::sentinel(frame_op)),
         None => false,
+    }
+}
+
+/// A service's first look at a request, before anything in it: the
+/// runtime to serve it for, or the answer for a caller that is no runtime
+/// or asks what its runtime may not. A refusal is answered, never dropped,
+/// so a caller is not left blocked (docs/open-runtime-split.md). A service
+/// with other clients (Display's Runtime and Bluetooth badges) looks at
+/// those before it asks here.
+#[inline(always)]
+pub fn gate(s: Service, badge: u32, m: &Message) -> Result<Tier, Message> {
+    match Tier::of_badge(s, badge) {
+        Some(t) if allows_here(t, Op::of(s, m)) => Ok(t),
+        _ => Err(refused(s)),
     }
 }
 
@@ -590,6 +593,39 @@ mod tests {
         assert!(Op::of(Service::Procmgr, &Message::new(procmgr::FAULT, 3, 0)).same(Op { service: Service::Procmgr, code: procmgr::FAULT, sel: 0 }));
         assert!(listed(Tier::Sys, Op::of(Service::Sentinel, &Message::new(EXECUTE, sentinel::REQ_MAGIC, 1))));
         assert!(listed(Tier::Sys, Op::sentinel(sentinel::OP_SCORE)));
+    }
+
+    #[test]
+    fn a_services_rows_are_its_rows_of_the_table_and_answer_the_same() {
+        let all = [Service::Runtime, Service::Display, Service::Procmgr, Service::Sentinel, Service::Gpu, Service::Files, Service::Net, Service::Bluetooth];
+        let mut total = 0;
+        for s in all {
+            let mut mine = TABLE.iter().filter(|r| r.op.service == s);
+            for a in rows(s) {
+                let b = mine.next().expect("as many rows");
+                assert!(a.op.same(b.op) && a.tiers == b.tiers);
+            }
+            assert!(mine.next().is_none());
+            total += rows(s).len();
+            for r in TABLE {
+                for d in [0u32, 1] {
+                    let op = Op { service: s, code: r.op.code.wrapping_add(d), sel: r.op.sel };
+                    for t in [Tier::Sys, Tier::App, Tier::Jit] {
+                        assert_eq!(allows_here(t, op), allows(t, op));
+                    }
+                }
+            }
+        }
+        assert_eq!(total, TABLE.len());
+    }
+
+    #[test]
+    fn the_gate_answers_every_refusal() {
+        assert!(matches!(gate(Service::Files, 9, &Message::new(files::SECTORS, 0, 0)), Ok(Tier::Sys)));
+        assert!(matches!(gate(Service::Files, 10, &Message::new(files::OPEN, 0, 0)), Ok(Tier::App)));
+        assert_eq!(gate(Service::Files, 10, &Message::new(files::SECTORS, 0, 0)).err().map(|m| m.op as i32), Some(errno::EACCES));
+        assert_eq!(gate(Service::Net, 0x100, &Message::new(net::OPEN, 0, 0)).err().map(|m| m.op as i32), Some(errno::EACCES));
+        assert_eq!(gate(Service::Display, 32, &Message::new(EXECUTE, SCREEN_LOCK, 0)).err().map(|m| m.op), Some(DENIED));
     }
 
     #[test]

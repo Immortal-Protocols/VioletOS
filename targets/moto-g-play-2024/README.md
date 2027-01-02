@@ -510,6 +510,10 @@ ABL uses UFS and USB before the loader runs, so it leaves an SMMU route for both
 | `0x100` | UFS (`ufshc@4804000`) | descriptors and one block at `0xc5008000`, 8 KiB; runs at `0xc5100000`, 64 KiB | [ufs.rs](ufs.rs) `DMA_PA` and `RUN_PA` are the only addresses Storage gives the controller (`test_dma_smmu.c` checks the source). The loader's own UFS reads finish before the switch. |
 | `0x120` | USB (`dwc3@4e00000`) | event, endpoint 0 and 4 host scratch pages at `0xc5900000`, 24 KiB; install data at `0xc5910000`, 64 KiB | The supervisor's DWC3 driver uses these fixed pages (it used to allocate them from RAM, where the loader could not know them). `fg_pa_evt`, `fg_pa_ep0`, `fg_scratch` and `fg_install_pa` are the only addresses it gives the controller (`test_dma_smmu.c` checks the source). |
 
+The camera's front end (TFE0, stream `0x400`) is never used by ABL. `fogona_camera_map` gives it its own bank in daily builds. The bank maps IOVA `0x20000000` to 10 MiB of Camera's 12 MiB DMA region at `0xf0400000` ([camera_dma.rs](camera_dma.rs)), in 2 MiB blocks, read/write and never executable. Ten MiB is the largest frame, the front sensor's 4080 × 2448 bytes, rounded up to whole blocks; `camera.rs` fails to build if a frame would not fit.
+
+If the map fails, the loader stops the boot (`loader: FATAL camera DMA not confined`), as it does for UFS and USB. The camera's other streams (`0x800`, `0x820`, `0x840` and `0x860`–`0x880` in the device tree) are not used and have no entry.
+
 - **One matching entry with mask 0:** the loader rewrites its S2CR only, one write, so the stream is never unmatched.
 - **No matching entry:** the loader adds one, writing S2CR before SMR.
 - **An entry that also matches other streams, or several matching entries:** the loader does not change a route that belongs to more than this device, so the boot stops (below).

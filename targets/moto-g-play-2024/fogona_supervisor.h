@@ -1099,7 +1099,7 @@ static unsigned fg_report_dma(unsigned char *dst, unsigned p, unsigned cap) {
   static const struct { const char *key, *far; unsigned sid; unsigned long long l1; } streams[] = {
     {"dma_ufs      ", "dma_far_ufs  ", FG_DMA_SID_UFS, FG_DMA_UFS_L1_PA},
     {"dma_usb      ", "dma_far_usb  ", FG_DMA_SID_USB, FG_DMA_USB_L1_PA},
-    {"dma_cam      ", "dma_far_cam  ", FG_DMA_SID_CAM, 0xc6904000ull},
+    {"dma_cam      ", "dma_far_cam  ", FG_DMA_SID_CAM, FG_DMA_CAM_L1_PA},
   };
   if (!fg_smmu_gr0_mapped) return p;
   const struct FgSmmuView view = {0, fg_smmu_gr0_read, fg_smmu_cb_read};
@@ -2518,9 +2518,9 @@ static volatile unsigned long long fg_boot_start;
 unsigned fogona_resting(void) { return fg_cpu_rest; }
 unsigned fogona_usb_wait_ms(void) { return VIOLET_FOGONA_TIMEOUT_SEC > 0 ? FG_USB_IDLE_MS : fg_usb_wait(fg_cpu_rest); }
 
-void fogona_usb_tick(unsigned badge) {
+void fogona_usb_tick(tk_mask badge) {
   fg_tk_ticks++;
-  for (unsigned bits = badge & ((1u << TK_CLIENTS) - 1u); bits; bits &= bits - 1u) fg_tk_kicks[__builtin_ctz(bits)]++;
+  for (tk_mask bits = badge & (((tk_mask)1 << TK_CLIENTS) - 1u); bits; bits &= bits - 1u) fg_tk_kicks[__builtin_ctzll(bits)]++;
   fogona_thermal_guard();
   if (fg_log_mapped && !(fg_tk_ticks & 31u)) {
     fg_trace->tk = fg_tk_ticks;

@@ -7,6 +7,7 @@ void live_usb_poll(void);
 #include "ce_rx.h"
 #include "htt_rx_observation.h"
 #include "scan_request.h"
+#include "station_address.h"
 #include "qmi_cellular.h"
 #ifdef FOGONA_RADIO
 extern int fg_cell_ipa_init_default(uintptr_t handoff_va);
@@ -981,7 +982,11 @@ static unsigned station_watchdog;
 #endif
 static unsigned htt_bank_sent, htt_aggregation_sent, wmi_aps;
 static uint8_t wmi_bssid[64][6];
-static uint8_t wmi_mac[6];
+/* The station interface's address (station_address.h), the factory's as the
+ * firmware reports it (for Bluetooth alone: bt.rs `address`), and the one
+ * Radio chose for the next interface (fg_driver_address). */
+static uint8_t wmi_mac[6], wmi_factory[6], wmi_wanted[6];
+static unsigned wmi_wanted_set;
 static unsigned ce_read_index[12];
 
 static int wlan_ce_config_tx(unsigned index)
@@ -1169,11 +1174,8 @@ static void wlan_wmi_passive_scan(void (*log_value)(const char *, unsigned long)
             words[count++]=40u<<8;
         }
     } else if (wmi_scan_stage==2) {
-        words[0]=0x5001;
-        words[1]=(0x56u<<16)|20;
-        words[3]=2;
-        for (unsigned i=0;i<6;++i) words[5+i/4]|=(unsigned)wmi_mac[i]<<((i%4)*8);
-        count=7;
+        if (wmi_wanted_set) for (unsigned i=0;i<6;++i) wmi_mac[i]=wmi_wanted[i];
+        count=fg_vdev_create(words, wmi_mac);
     } else {
         count=fg_scan_start_fields(words, wmi_scan_id, WMI_SCAN_REQUESTOR, count_channels,
                                    wlan_passive_dwell_ms());
@@ -1373,12 +1375,14 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
                 log_value("wlan WMI: init status ",status);
                 if (!status && wmi_init_sent && !wmi_scan_stage) {
                     unsigned any=0;
-                    for (unsigned j=0;j<6;++j) any|=(wmi_mac[j]=p[i+24+j]);
-                    if (!any || (wmi_mac[0]&1)) {
-                        unsigned long stamp=read_counter();
-                        wmi_mac[0]=2;
-                        for (unsigned j=1;j<6;++j) wmi_mac[j]=(stamp>>(8*(j-1)));
-                    }
+                    for (unsigned j=0;j<6;++j) any|=(wmi_factory[j]=p[i+24+j]);
+                    if (!any || (wmi_factory[0]&1)) for (unsigned j=0;j<6;++j) wmi_factory[j]=0;
+                    /* Never the factory's address for Wi-Fi: it is the same on
+                       every network. Radio's choice, or until it makes one a
+                       locally administered one from the counter. */
+                    unsigned long stamp=read_counter();
+                    wmi_mac[0]=2;
+                    for (unsigned j=1;j<6;++j) wmi_mac[j]=(stamp>>(8*(j-1)));
                     wmi_scan_stage=1;
                     wmi_scan_due=read_counter()+read_cntfrq()/4;
                 }
@@ -1388,6 +1392,9 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
             // The stopped-event payload is a single little-endian vdev_id.
             if (message == 0x5002 && tag == 41 && size >= 4 && stop_pending && !wlan_dma_load32(p + i))
                 station_stopped = 1;
+            // The interface is gone (station_address.h): make it again.
+            if (message == FG_VDEV_DELETE_RESP && station_stage == JOIN_WAIT_DELETE)
+                station_stage = JOIN_CREATE;
 #endif
             if (message==0x5001 && tag==40 && size>=16 && station_stage==JOIN_WAIT_VDEV) {
                 unsigned status=wlan_dma_load32(p+i+12);
@@ -3111,7 +3118,7 @@ int fg_driver_join(const uint8_t pmk[32], unsigned open)
     for (unsigned i = 0; i < 32; ++i) station_secret[i] = pmk[i];
     station_open = open;
     secret_ready = station_selected = 1;
-    station_stage = JOIN_VDEV;
+    station_stage = wmi_wanted_set && fg_vdev_readdress(wlan_vdev_created, wmi_mac, wmi_wanted) ? JOIN_READDRESS : JOIN_VDEV;
     return 1;
 }
 
@@ -3221,8 +3228,24 @@ int radio_l2_recv(uint8_t *out, size_t capacity)
     return length;
 }
 
+/* The factory's address, for the Bluetooth controller's (bt.rs): zero if
+ * the firmware gave none. */
 void fg_driver_mac(uint8_t mac[6])
 {
+    for (unsigned i = 0; i < 6; ++i) mac[i] = wmi_factory[i];
+}
+
+/* The station interface's address now (for lwIP). */
+void fg_driver_station_mac(uint8_t mac[6])
+{
     for (unsigned i = 0; i < 6; ++i) mac[i] = wmi_mac[i];
+}
+
+/* The address for the next interface Radio makes (address.rs): the first
+ * one, or the one a join whose address differs makes again. */
+void fg_driver_address(const uint8_t mac[6])
+{
+    for (unsigned i = 0; i < 6; ++i) wmi_wanted[i] = mac[i];
+    wmi_wanted_set = 1;
 }
 #endif

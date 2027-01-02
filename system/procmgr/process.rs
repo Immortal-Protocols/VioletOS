@@ -54,15 +54,21 @@ use proto::*;
 use sys::{Object, PAGE, PAGE_OBJECT, POOL_BITS, POOL_PAGES};
 
 pub const HEAP_PAGES: usize = sys::HEAP_PAGES;
-/// The Open Runtime's badge on this endpoint (supervisor.c OPEN_RUNTIME_BADGE).
-const OPEN_RUNTIME: u32 = 9;
-/// The client (server.rs `Client`) a badge is: the first Open Runtime is 0,
-/// the only one the supervisor makes today (sys.rs CLIENTS).
-fn client(badge: u32) -> Option<server::Client> {
-    match badge {
-        OPEN_RUNTIME => Some(server::SYSTEM),
-        _ => None,
-    }
+/// The badge contract (docs/open-runtime-split.md): which runtime holds a
+/// badge and what it may ask here.
+#[path = "../../runtime/open/contract.rs"]
+mod contract;
+use contract::{Service, Tier};
+/// The client (server.rs `Client`) each runtime is. Only the system's has a
+/// window and slots in sys.rs yet (CLIENTS), so another runtime's request,
+/// were one minted a badge, is refused until the supervisor gives it one.
+fn client(t: Tier) -> Option<server::Client> {
+    let c = match t {
+        Tier::Sys => server::SYSTEM,
+        Tier::App => 1,
+        Tier::Jit => 2,
+    };
+    (c < sys::CLIENTS).then_some(c)
 }
 /// 512 KiB of kernel objects per app (the slices the Open Runtime made before);
 /// 4 MiB on the 64-bit handset, whose apps may map up to about 2 GiB (an
@@ -221,7 +227,19 @@ pub fn run() -> ! {
     let mut image_va = 0usize;
     loop {
         let (badge, m) = Message::receive(sys::SLOT_SERVER);
-        let Some(c) = client(badge) else { continue };
+        // Before anything in the request: a runtime's badge, and an operation
+        // its runtime may ask. Refusals are answered, never dropped.
+        let c = match contract::gate(Service::Procmgr, badge, &m).map(client) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                answer(Err(syscall::EACCES)).reply();
+                continue;
+            }
+            Err(no) => {
+                no.reply();
+                continue;
+            }
+        };
         let reply = match (m.op, server.as_mut()) {
             // Setting up the pool and the image is the system runtime's.
             (BOOT | IMAGE | SEAL, _) if c != server::SYSTEM => answer(Err(EINVAL)),

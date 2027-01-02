@@ -1556,7 +1556,7 @@ class FogonaExtractor:
             mask = eval_c_expr(args[2], merged)
             ok = (
                 1 <= pid < total
-                and pid < merged.get("TK_CLIENTS", 27)
+                and pid < merged.get("TK_PROCESS_CLIENTS", 27)
                 and not ((mask >> pid) & 1)
                 and pid in self.present_procs
             )
@@ -3487,7 +3487,7 @@ class FogonaExtractor:
         total = self.env["TOTAL"]
         excluded = (1 << self.env["OPEN_RT"]) | (1 << self.env["SENTINEL"]) | (1 << self.env["PROCMGR"])
         for pid in range(1, total):
-            if pid < self.env.get("TK_CLIENTS", 27) and not ((excluded >> pid) & 1) and pid in self.present_procs:
+            if pid < self.env.get("TK_PROCESS_CLIENTS", 27) and not ((excluded >> pid) & 1) and pid in self.present_procs:
                 self._run_tk_attach(pid, None)
         if self.gpu_timer_note is not None:
             config = re.sub(r"\s+", "", self.sources_pp["timekeeper_thread.h"])
@@ -3557,6 +3557,7 @@ class FogonaExtractor:
                         ctx = (
                             "storage_sentinel_key" if "STORAGE_SENTINEL_KEY" in btxt
                             else "storage_bt_key" if "STORAGE_BT_KEY" in btxt
+                            else "storage_wifi_key" if "STORAGE_WIFI_KEY" in btxt
                             else "storage_ready"
                         )
                 self._exec_stmt(st, li, lc, lt, lr, lrow, context_tag=ctx)
@@ -3729,7 +3730,7 @@ class FogonaExtractor:
                     category="timekeeper_bound",
                     subject="SUPERVISOR",
                     summary=(
-                        f"timekeeper_thread.h enforces id < TK_CLIENTS ({self.env.get('TK_CLIENTS', 27)}); "
+                        f"timekeeper_thread.h serves process ids below TK_PROCESS_CLIENTS ({self.env.get('TK_PROCESS_CLIENTS', 27)}); "
                         "the timer slot is normally the task id. GPU uses the reserved Sentinel slot "
                         "when attached, and FINGERPRINT the USB Diagnostics slot (Fogona has no such "
                         "process). PROCMGR, NET and FILES have no timer slot."

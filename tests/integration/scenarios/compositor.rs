@@ -568,3 +568,25 @@ fn the_panel_goes_off_after_the_black_frame_and_on_at_the_wake() {
     w.settle();
     display::with(|_, b| assert_eq!(b.panel.iter().map(|p| p.0).collect::<Vec<_>>(), [false, true]));
 }
+
+/// Display takes a runtime's requests by the badge contract
+/// (runtime/open/services.rs `gate`): the system runtime's badge (24) as
+/// before; OPEN_APP's and OPEN_JIT's (32, 33) are refused, the lock and the
+/// other system rows always and even their own rows while Display keeps no
+/// surfaces apart for them; any other badge is refused. Each is answered.
+#[test]
+fn display_serves_the_system_runtime_and_refuses_the_others_by_badge() {
+    let mut w = phone();
+    set_passcode(&mut w, "2580");
+    let ask = |badge: u32, key: u32| display::with(|d, b| d.call(b, badge, Message::new(EXECUTE, key, 0)));
+    for badge in [32, 33, 34, 9, 0x100, 0] {
+        for key in [SCREEN_LOCK, SCREEN_SHOW, SCREEN_TOUCH, SCREEN_BRIGHTNESS, SCREEN_SHARE, SCREEN_PASSCODE] {
+            assert_eq!(ask(badge, key).op, DENIED, "badge {badge} key {key:#x}");
+        }
+    }
+    // None of that locked the phone; the system runtime's lock does.
+    let locked = || display::with(|d, _| d.ui.pass.locked);
+    assert!(!locked(), "another badge locked the phone");
+    let r = ask(display::server::OPEN, SCREEN_LOCK);
+    assert!(r.op != DENIED && r.arg == 1 && locked(), "the system runtime's lock: op {:#x} arg {}", r.op, r.arg);
+}
