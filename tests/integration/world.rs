@@ -89,7 +89,7 @@ impl Image {
         self
     }
     /// The image as the phone gets it: a cpio "newc" archive.
-    fn cpio(&self) -> &'static [u8] {
+    pub(crate) fn cpio(&self) -> &'static [u8] {
         let mut out = Vec::new();
         let mut files = self.files.clone();
         files.push(("apps/.manifests".to_string(), self.manifests.clone().into_bytes()));

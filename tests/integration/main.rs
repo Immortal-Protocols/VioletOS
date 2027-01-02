@@ -60,6 +60,10 @@ pub mod display;
 #[path = "../../system/supervisor/m4u.rs"]
 pub mod m4u;
 pub mod kernel;
+// The whole Open Runtime as the phone builds it, over the fake kernel.
+extern crate open_runtime;
+#[macro_use]
+pub mod glue;
 /// The network bridge (component 28) and the Open Runtime's side of it.
 pub mod netbridge;
 /// The Bluetooth service (component 23) and the Open Runtime's side of it.

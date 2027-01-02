@@ -115,7 +115,7 @@ impl Kernel {
 }
 
 pub fn page_va(index: u32) -> usize {
-    pool_base() + (index as usize) * PAGE
+    super::sys::fixed(pool_base() + (index as usize) * PAGE, PAGE)
 }
 
 impl Pool {

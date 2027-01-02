@@ -778,7 +778,7 @@ pub fn entropy_collect(drbg: &mut super::entropy::Drbg) -> bool {
 /// The runtime's generator, seeded if `entropy_collect` could.
 pub fn entropy_boot() -> super::entropy::Drbg {
     let mut drbg = super::entropy::Drbg::new(super::sentinel::sha256);
-    if let Some(mut seed) = unsafe { hwseed::take(hwseed::OPEN) } {
+    if let Some(mut seed) = unsafe { hwseed::take(fixed(hwseed::OPEN as usize, 36) as *mut u32) } {
         drbg.mix_hardware(&seed);
         hwseed::wipe(&mut seed);
     }

@@ -37,6 +37,12 @@ fn round(n: usize) -> usize {
 impl Heap {
     /// Hand the heap a region it owns from now on.
     pub unsafe fn add(&self, start: usize, len: usize) {
+        // (A host's memory is its own allocator's: nothing to hand over.)
+        #[cfg(not(target_os = "none"))]
+        if true {
+            let _ = (start, len);
+            return;
+        }
         let start = round(start);
         let block = start as *mut Free;
         (*block).size = len & !(ALIGN - 1);

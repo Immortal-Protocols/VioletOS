@@ -40,6 +40,22 @@ VIOLET_SYSTEM_VERSION=4 VIOLET_PACKAGE_KEYS_RS="$abs_out/fixtures/package_keys.r
   HOST_RUSTC="$RUSTC" "$PYTHON" tools/run_unit_tests.py --cas-rustc "$out/libviolet_verify.rlib" -- \
   --edition=2021 -O --crate-type=rlib --crate-name violet_verify system/package-manager/verify.rs \
   -L "$out" -l static=packagecrypto  # its own link to BearSSL, so a linker that minds the order (GNU ld) finds it after the rlib
+# The whole Open Runtime as the image builds it, as a library (glue/runtime.rs):
+# not a test build, in its AArch64 form on every host. An x86 host is told it
+# is that form too, so its `cfg(target_arch = "aarch64")` arms are the ones
+# built (rustc allows the flag as a lint; nothing of the standard library is
+# rebuilt by it). The font is the empty one the type-check uses.
+printf 'const ALPHABET:&[u8]=b"";\nconst GLYPHS:&[[u8;5]]=&[];\n' > "$out/glyphs.rs.new"
+cmp -s "$out/glyphs.rs.new" "$out/glyphs.rs" 2>/dev/null || mv "$out/glyphs.rs.new" "$out/glyphs.rs"
+form=()
+case "$("$RUSTC" -vV | sed -n 's/^host: //p')" in
+  aarch64-*) ;;
+  *) form=(--cfg 'target_arch="aarch64"' -A explicit_builtin_cfgs_in_flags) ;;
+esac
+VIOLET_GLYPHS_RS="$abs_out/glyphs.rs" \
+  HOST_RUSTC="$RUSTC" "$PYTHON" tools/run_unit_tests.py --cas-rustc "$out/libopen_runtime.rlib" -- \
+  --edition=2021 -O --crate-type=rlib --crate-name open_runtime --cfg runtime_host ${form[@]+"${form[@]}"} \
+  tests/integration/glue/runtime.rs
 cfgs=()
 for c in ${INTEGRATION_CFG:-}; do cfgs+=(--cfg "$c"); done
 build() {
@@ -49,7 +65,8 @@ build() {
     HOST_RUSTC="$RUSTC" "$PYTHON" tools/run_unit_tests.py --cas-rustc "$dest" -- \
     --edition=2021 --test -O ${cfgs[@]+"${cfgs[@]}"} "$@" tests/integration/main.rs -L "$out" \
     -l static=packagecrypto -l static=btcrypto -l static=wifitls -l static=watchdoggate \
-    -l static=fogonausb --extern violet_verify="$out/libviolet_verify.rlib"
+    -l static=fogonausb --extern violet_verify="$out/libviolet_verify.rlib" \
+    --extern open_runtime="$out/libopen_runtime.rlib"
 }
 build "$out/integration" &
 small=$!
