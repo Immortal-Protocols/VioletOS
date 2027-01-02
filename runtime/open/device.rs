@@ -4610,10 +4610,12 @@ impl Runtime {
                     return Err("invalid app details");
                 }
                 let refresh = self.refresh_candidate(i, name);
+                // The download is where the caller wrote it: its own /tmp.
+                let tmp = super::paths::own_tmp(self.owner_of(i));
                 let changed = if replace {
-                    self.store.update_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now)?
+                    self.store.update_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, &tmp, now)?
                 } else {
-                    self.store.add_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now)?
+                    self.store.add_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, &tmp, now)?
                 };
                 if changed {
                     self.finish_paired_app_change(i, name, refresh);

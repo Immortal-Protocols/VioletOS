@@ -196,6 +196,12 @@ pub const ENOENT: i32 = -2;
 pub const EACCES: i32 = -13;
 pub const EROFS: i32 = -30;
 
+/// Where each app's own /tmp is kept: what app OWNER calls /tmp is the
+/// folder /tmp/.own/OWNER, and /tmp/NAME there is /tmp/.own/OWNER/NAME
+/// (the runtime's paths.rs `place` turns one into the other). The reserved
+/// dot names stay where they are, for the image apps that share them.
+pub const OWN_TMP: &str = "/tmp/.own";
+
 /// The Agent's staging file for installs (appstore.rs): system apps only.
 pub const STAGED: &str = "/apps/.agent-install";
 

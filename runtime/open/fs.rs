@@ -221,7 +221,8 @@ impl Fs {
             moved: PathSet::new(),
             dirs: PathSet::new(),
         };
-        for d in ["/", "/apps", "/bin", "/lib", "/tmp", "/data", "/dev", "/dev/dri", "/dev/violet", "/proc", "/proc/self", "/proc/self/fd", "/proc/self/task"] {
+        // ("/tmp/.own": each app's own /tmp is a folder in it, the Sentinel's `OWN_TMP`.)
+        for d in ["/", "/apps", "/bin", "/lib", "/tmp", "/tmp/.own", "/data", "/dev", "/dev/dri", "/dev/violet", "/proc", "/proc/self", "/proc/self/fd", "/proc/self/task"] {
             fs.dirs.insert(String::from(d));
         }
         fs.add_archive(image, |_| true);
@@ -475,6 +476,19 @@ impl Fs {
         }
         self.hide(path);
         Ok(())
+    }
+    /// The /tmp folder `dir` and everything in it is gone (an ended app's
+    /// own /tmp, mod.rs `reap`). Nothing of /tmp is remembered as hidden.
+    pub fn remove_tmp_tree(&mut self, dir: &str) {
+        if !dir.starts_with("/tmp/") {
+            return;
+        }
+        let inside = |p: &String| p.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        let gone: Vec<String> = self.layer.keys().chain(self.dirs.iter()).filter(|p| inside(p)).cloned().collect();
+        for p in gone {
+            self.layer.remove(&p);
+            self.dirs.remove(&p);
+        }
     }
     /// Where an open file named `path` is after `from` was renamed to `to`:
     /// the new name for `from` itself or anything under it (a directory),

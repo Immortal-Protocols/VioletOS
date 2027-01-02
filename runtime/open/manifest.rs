@@ -226,10 +226,11 @@ impl Runtime {
     /// rule is to read.
     fn asker(&self, i: usize, path: &str) -> Result<(&str, Profile), i32> {
         let Some(app) = self.apps[i].as_ref() else { return Err(policy::EACCES) };
-        // Only /data's shared files, /tmp's reserved names, the staging file
+        // Only /data's shared files, /tmp's reserved names (an app's own
+        // /tmp, `OWN_TMP`, is not one), the staging file
         // and another app's program files (which the image's Home, Settings
         // and Agent read) depend on the manifest.
-        let needs = path.starts_with("/data/") || path.starts_with("/tmp/.") || path == policy::STAGED || other_folder(&app.owner, path).is_some();
+        let needs = path.starts_with("/data/") || path.starts_with("/tmp/.") && !path.starts_with("/tmp/.own/") || path == policy::STAGED || other_folder(&app.owner, path).is_some();
         Ok((&app.owner, if needs { self.profile(i) } else { Profile::minimal(Origin::Other) }))
     }
 

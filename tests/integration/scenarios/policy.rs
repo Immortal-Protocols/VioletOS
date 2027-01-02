@@ -106,11 +106,12 @@ fn an_o_creat_open_does_not_tell_whether_a_hidden_file_exists() {
 #[test]
 fn a_checked_path_is_given_only_where_the_rule_allows() {
     let (w, probe) = phone();
-    for path in ["/data/probe", "/data/probe.state", "/tmp/scratch"] {
+    // (/tmp/.own/probe is what the app calls /tmp: paths.rs `resolve_for`.)
+    for path in ["/data/probe", "/data/probe.state", "/tmp/.own/probe/scratch"] {
         assert_eq!(w.rt.see(probe, path).map(|s| s.as_str()), Ok(path));
         assert_eq!(w.rt.change(probe, path).map(|s| s.as_str()), Ok(path));
     }
-    for path in ["/data/victim", "/data/victim.keys", "/data/networks", "/tmp/.ota-chunk"] {
+    for path in ["/data/victim", "/data/victim.keys", "/data/networks", "/tmp/.ota-chunk", "/tmp/scratch", "/tmp/.own/victim/scratch", "/tmp/.own"] {
         assert_eq!(w.rt.see(probe, path).map(|s| s.as_str()), Err(ENOENT), "{path}");
         assert!(HIDDEN.contains(&w.rt.change(probe, path).map(|s| s.as_str()).unwrap_err()), "{path}");
     }
@@ -129,11 +130,22 @@ fn listing_data_shows_only_the_apps_own_names() {
     assert_eq!(listed, ["probe", "probe.state"]);
 }
 
+/// Decision 5b: the same /tmp name in two apps is two files, and neither
+/// app finds the other's by any name.
 #[test]
-fn tmp_is_shared_but_its_dot_names_are_not() {
+fn each_app_has_its_own_tmp_and_its_dot_names_are_for_the_apps_named() {
     let (mut w, probe) = phone();
+    let victim = w.open_app("victim");
+    assert_eq!(w.app(victim).write_file("/tmp/draft", b"theirs"), Ok(()));
     let mut p = w.app(probe);
-    assert_eq!(p.write_file("/tmp/probe-scratch", b"x"), Ok(()));
+    assert_eq!(p.read_file("/tmp/draft"), Err(ENOENT));
+    assert_eq!(p.write_file("/tmp/draft", b"mine"), Ok(()));
+    assert_eq!(p.listdir("/tmp").unwrap(), ["draft"]);
+    for path in ["/tmp/.own/victim/draft", "/tmp/.own/probe/draft", "/tmp/.own", "/tmp/../tmp/.own/victim/draft"] {
+        assert_eq!(p.read_file(path), Err(ENOENT), "{path}");
+    }
+    assert_eq!(w.app(victim).read_file("/tmp/draft").as_deref(), Ok(&b"theirs"[..]));
+    let mut p = w.app(probe);
     for path in ["/tmp/.ota-chunk", "/tmp/.locomo.make"] {
         assert_eq!(p.write_file(path, b"x"), Err(ENOENT), "write {path}");
         assert_eq!(p.read_file(path), Err(ENOENT), "read {path}");
@@ -141,6 +153,26 @@ fn tmp_is_shared_but_its_dot_names_are_not() {
     // The image apps whose manifests name them do reach them.
     let settings = w.open_app("settings");
     assert_eq!(w.app(settings).write_file("/tmp/.ota-chunk", b"piece"), Ok(()));
+}
+
+/// Decision 6a: an app's /tmp and the quota's charge for it go when its
+/// last process ends. What another app keeps stays.
+#[test]
+fn an_apps_tmp_ends_with_its_last_process() {
+    let (mut w, probe) = phone();
+    let victim = w.open_app("victim");
+    assert_eq!(w.app(victim).write_file("/tmp/kept", b"theirs"), Ok(()));
+    let mut p = w.app(probe);
+    assert_eq!(p.mkdir("/tmp/work"), Ok(0));
+    assert_eq!(p.write_file("/tmp/work/a", b"mine"), Ok(()));
+    assert!(w.rt.fs.stat("/tmp/.own/probe/work/a").is_some());
+    w.rt.end(probe, 0);
+    assert!(w.rt.fs.list("/tmp/.own").iter().all(|(n, _)| n != "probe"), "{:?}", w.rt.fs.list("/tmp/.own"));
+    assert!(w.rt.fs.stat("/tmp/.own/probe/work/a").is_none());
+    assert_eq!(w.app(victim).read_file("/tmp/kept").as_deref(), Ok(&b"theirs"[..]));
+    // Opened again it starts with an empty /tmp.
+    let probe = w.open_app("probe");
+    assert_eq!(w.app(probe).listdir("/tmp").unwrap(), Vec::<String>::new());
 }
 
 /// /tmp is memory of the Open Runtime's own, which serves every app.
@@ -270,14 +302,14 @@ fn the_tmp_limit_counts_the_step_a_large_file_grows_by() {
     assert_eq!(p.ftruncate(fd, 65536, false), Ok(0));
     // One byte past 64 KiB would reserve 1 MiB more (vma.rs `grown`): refused, where it was granted before.
     assert_eq!(p.ftruncate(fd, 65537, false), Err(EDQUOT));
-    assert_eq!(w.rt.fs.stat("/tmp/x").map(|s| s.size), Some(65536));
-    let held = |w: &World| ["/tmp/big", "/tmp/beside", "/tmp/x"].iter().map(|f| w.rt.fs.held(f)).sum::<usize>();
+    assert_eq!(w.rt.fs.stat("/tmp/.own/probe/x").map(|s| s.size), Some(65536));
+    let held = |w: &World| ["big", "beside", "x"].iter().map(|f| w.rt.fs.held(&format!("/tmp/.own/probe/{f}"))).sum::<usize>();
     assert!(held(&w) <= crate::open::tmpquota::BYTES, "{}", held(&w));
     // With the step's room it is granted, and what is held is still within the limit.
     let mut p = w.app(hog);
     assert_eq!(p.truncate("/tmp/beside", 0), Ok(0));
     assert_eq!(p.ftruncate(fd, 65537, false), Ok(0));
-    assert_eq!(w.rt.fs.held("/tmp/x"), 65536 + (1 << 20));
+    assert_eq!(w.rt.fs.held("/tmp/.own/probe/x"), 65536 + (1 << 20));
     assert!(held(&w) <= crate::open::tmpquota::BYTES);
 }
 

@@ -372,11 +372,26 @@ impl Runtime {
                 _ => return Err(ENOTDIR),
             }
         };
-        // The passcode record is the runtime's alone (trusted_ui.rs).
-        super::paths::resolve(&base, &path, |p| {
+        // The passcode record is the runtime's alone (trusted_ui.rs), and
+        // /tmp is the app's own (paths.rs `resolve_for`).
+        let owner = &self.apps[i].as_ref().unwrap().owner;
+        let kept = super::paths::resolve_for(owner, &base, &path, |p| {
             trace_path(p);
             super::trusted_ui::private_path(p)
-        })
+        })?;
+        self.own_tmp_made(i, &kept);
+        Ok(kept)
+    }
+    /// The folder that is app `i`'s /tmp is there before anything is
+    /// looked up or made in it. It is the runtime's, charged to nobody.
+    #[inline]
+    fn own_tmp_made(&mut self, i: usize, kept: &str) {
+        if kept.starts_with(super::paths::OWN_TMP) {
+            let dir = super::paths::own_tmp(&self.apps[i].as_ref().unwrap().owner);
+            if !self.fs.local().is_dir(&dir) {
+                let _ = self.fs.local_mut().mkdir(&dir);
+            }
+        }
     }
     fn timespec(&mut self, i: usize, ptr: Va, time64: bool) -> Option<u64> {
         let b = self.rd(i, ptr, if time64 { 12 } else { 8 })?;
@@ -996,7 +1011,8 @@ impl Runtime {
             }
             217 | 141 => self.getdents(i, a[0] as i32, v[1], a[2]),
             183 => {
-                let mut cwd = self.apps[i].as_ref().unwrap().cwd.clone().into_bytes();
+                let app = self.apps[i].as_ref().unwrap();
+                let mut cwd = super::paths::shown(&app.owner, &app.cwd).into_owned().into_bytes();
                 cwd.push(0);
                 if cwd.len() > a[1] as usize {
                     return Done(ERANGE);
@@ -1094,7 +1110,8 @@ impl Runtime {
                 let (dirfd, ptr, buf, len) = if n == 85 { (AT_FDCWD, v[0], v[1], a[2]) } else { (a[0] as i32, v[1], v[2], a[3]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
                 if p == "/proc/self/exe" {
-                    let exe = self.apps[i].as_ref().unwrap().path.clone();
+                    let app = self.apps[i].as_ref().unwrap();
+                    let exe = super::paths::shown(&app.owner, &app.path).into_owned();
                     let bytes = &exe.as_bytes()[..exe.len().min(len as usize)];
                     let count = bytes.len() as i32;
                     return Done(if self.wr(i, buf, bytes) { count } else { EFAULT });
@@ -4520,11 +4537,13 @@ impl Runtime {
         if program != path {
             // The interpreter is a path the caller names too: the same
             // checks as any (a refused or private one is not there).
-            let named = super::paths::resolve(&self.apps[i].as_ref().unwrap().cwd, &program, |p| {
+            let app = self.apps[i].as_ref().unwrap();
+            let named = super::paths::resolve_for(&app.owner, &app.cwd, &program, |p| {
                 args[0] = String::from(p);
                 super::trusted_ui::private_path(p)
             });
             program = match named { Ok(p) => p.into_string(), Err(e) => return Done(e) };
+            self.own_tmp_made(i, &program);
             if let Err(e) = self.see(i, &program) {
                 return Done(e);
             }
@@ -4671,6 +4690,8 @@ impl Runtime {
                 app.diagnostic = diagnostic(loaded.text);
                 (app.name, app.path, app.digest, app.new_hash, app.owner, app.exit_code) = (name, path, digest, new_hash, owner, None);
                 self.apps[i] = Some(app);
+                // The app it was may have no process left now.
+                self.own_tmp_ends(&from_owner);
                 self.exec_start(i, pid, loaded, blocked, pending, &program);
             }
             Err(e) => {

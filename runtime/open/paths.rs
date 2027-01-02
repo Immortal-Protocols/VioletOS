@@ -79,6 +79,71 @@ pub(super) fn resolve(base: &str, named: &str, private: impl FnOnce(&str) -> boo
     Ok(Resolved(path))
 }
 
+/// Each app has a /tmp of its own (decision 5b): what app `owner` calls
+/// /tmp is the folder `OWN_TMP`/owner, so the same name in two apps is two
+/// files. The reserved dot names (/tmp/.NAME, which image apps share by
+/// their manifests) are the same file for every app. These three
+/// functions are the whole of that: `resolve_for` for a path an app names,
+/// `shown` for a path it is told, `own_tmp` for the folder.
+pub use policy::OWN_TMP;
+
+/// The folder that is /tmp for app `owner`.
+pub fn own_tmp(owner: &str) -> String {
+    let mut dir = String::with_capacity(OWN_TMP.len() + 1 + owner.len());
+    dir.push_str(OWN_TMP);
+    dir.push('/');
+    dir.push_str(owner);
+    dir
+}
+
+/// What is left of `kept` inside the folder that is `owner`'s /tmp: ""
+/// for the folder, "/NAME..." for what is in it, None for any other path.
+#[inline]
+fn in_own_tmp<'a>(owner: &str, kept: &'a str) -> Option<&'a str> {
+    let rest = kept.strip_prefix(OWN_TMP)?.strip_prefix('/')?.strip_prefix(owner)?;
+    (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+}
+
+/// A path as the runtime keeps it (an open file's, the working
+/// directory's), as app `owner` is to see it: its own /tmp is "/tmp".
+/// Every other path is itself, and nothing is copied for it.
+#[inline]
+pub fn shown<'a>(owner: &str, kept: &'a str) -> alloc::borrow::Cow<'a, str> {
+    match in_own_tmp(owner, kept) {
+        None => alloc::borrow::Cow::Borrowed(kept),
+        Some(rest) => {
+            let mut s = String::with_capacity(4 + rest.len());
+            s.push_str("/tmp");
+            s.push_str(rest);
+            alloc::borrow::Cow::Owned(s)
+        }
+    }
+}
+
+/// `resolve`, for app `owner`: `base` is a path as the runtime keeps it,
+/// and so is the answer. The app's words are followed in the names it
+/// sees (".." from its /tmp is "/"), and then /tmp and a name in it that
+/// is not a reserved dot name become the app's own. `OWN_TMP` itself is
+/// not a name an app can say: it is not there (ENOENT).
+#[inline]
+pub(super) fn resolve_for(owner: &str, base: &str, named: &str, private: impl FnOnce(&str) -> bool) -> Result<Resolved, i32> {
+    let seen = resolve(&shown(owner, base), named, private)?;
+    let Some(rest) = seen.0.strip_prefix("/tmp") else { return Ok(seen) };
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return Ok(seen); // /tmpfoo
+    }
+    let first = rest.get(1..).unwrap_or("").split('/').next().unwrap_or("");
+    if first == &OWN_TMP[5..] {
+        return Err(ENOENT);
+    }
+    if first.starts_with('.') {
+        return Ok(seen);
+    }
+    let mut kept = own_tmp(owner);
+    kept.push_str(rest);
+    Ok(Resolved(kept))
+}
+
 /// A path the app may read.
 #[derive(Clone, Copy)]
 pub struct Seen<'a>(&'a str);

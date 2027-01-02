@@ -102,7 +102,10 @@ pub mod nr {
     pub const CLOSE: u64 = 57;
     pub const READ: u64 = 63;
     pub const WRITE: u64 = 64;
+    pub const GETCWD: u64 = 17;
     pub const FCNTL: u64 = 25;
+    pub const CHDIR: u64 = 49;
+    pub const EXIT_GROUP: u64 = 94;
     pub const KILL: u64 = 129;
     pub const EXECVE: u64 = 221;
     pub const GETPID: u64 = 172;
@@ -381,4 +384,36 @@ crate::own_process!(execve_into_another_app_keeps_only_0_1_and_2, {
     for std in 0..3 {
         assert!(p.holds(home, std), "{std}");
     }
+});
+
+// Decisions 5b and 6a, in the shipped open, chdir, getcwd and exit: an
+// app's /tmp is its own, is called /tmp, and ends with its last process.
+crate::own_process!(an_app_has_its_own_tmp_until_it_ends, {
+    const O_CREAT_WRONLY: u64 = 0o101;
+    let mut p = Phone::boot(Image::new().app("notes", "").app("spy", ""));
+    for _ in 0..4 {
+        p.pass();
+    }
+    let (notes, spy) = (p.start("/apps/notes"), p.start("/apps/spy"));
+    assert!(p.open(notes, "/tmp/draft", O_CREAT_WRONLY) >= 0, "{}", p.log());
+    assert!(p.open(notes, "/tmp/draft", 0) >= 0);
+    for path in ["/tmp/draft", "/tmp/.own/notes/draft", "/tmp/.own", "/tmp/../tmp/.own/notes/draft"] {
+        assert_eq!(p.open(spy, path, 0), ENOENT, "{path}");
+    }
+    // The same name is another file for the other app.
+    assert!(p.open(spy, "/tmp/draft", O_CREAT_WRONLY) >= 0);
+    assert!(p.rt.fs.local().stat("/tmp/.own/notes/draft").is_some() && p.rt.fs.local().stat("/tmp/.own/spy/draft").is_some());
+    // Its working directory there is called /tmp, and ".." leaves it for "/".
+    let at = p.scratch(notes);
+    p.poke(notes, at, b"/tmp\0");
+    assert_eq!(p.call(notes, nr::CHDIR, [at, 0, 0, 0, 0, 0]), Some(0));
+    assert_eq!(p.call(notes, nr::GETCWD, [at, 64, 0, 0, 0, 0]), Some(5));
+    assert_eq!(p.peek(notes, at, 5), b"/tmp\0");
+    assert!(p.open(notes, "draft", 0) >= 0);
+    assert!(p.open(notes, "../apps/notes", 0) >= 0, "{}", p.log());
+    // It ends: its /tmp goes, the other app's stays.
+    assert_eq!(p.call(notes, nr::EXIT_GROUP, [0; 6]), None);
+    assert!(p.rt.apps[notes].is_none(), "{}", p.log());
+    assert!(p.rt.fs.local().stat("/tmp/.own/notes/draft").is_none() && !p.rt.fs.local().is_dir("/tmp/.own/notes"));
+    assert!(p.rt.fs.local().stat("/tmp/.own/spy/draft").is_some());
 });

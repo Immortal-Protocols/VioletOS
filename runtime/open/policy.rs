@@ -45,7 +45,7 @@ use wire as common;
 #[allow(unused_imports)]
 pub use wire::{declared_caps, MANIFEST_MAX, envelope, image_manifest, owns_data, shared_by_image, split_manifest};
 #[allow(unused_imports)]
-pub use wire::{AccessMode, Action, AppId, Cap, Decision, Origin, CAPS, CONSENT, EACCES, ENOENT, EROFS, PRIVILEGED, STAGED};
+pub use wire::{AccessMode, Action, AppId, Cap, Decision, Origin, CAPS, CONSENT, EACCES, ENOENT, EROFS, OWN_TMP, PRIVILEGED, STAGED};
 use wire::*;
 
 /// The kernel edge: the endpoint the supervisor put in this process's CSpace
