@@ -558,7 +558,7 @@ impl Ask {
                     let goes = self.down > 6.0 && (self.down > PULLED || speed > THROWN);
                     // (from where the hand left it, at the hand's speed)
                     let h = self.height() + st::POP_IN;
-                    self.rise = Motion::at(1.0 - self.down / h);
+                    self.rise = Motion::at(self.rise.value - self.down / h);
                     self.down = 0.0;
                     self.rise.to(if goes { 0.0 } else { 1.0 }, -speed / h);
                     if goes {

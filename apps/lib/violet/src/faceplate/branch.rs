@@ -388,21 +388,24 @@ impl Part {
         // (its own shapes run into each other: one that is that much farther than the nearest of them still bends it)
         let own = self.forms.iter().map(|f| f.of(x, y, EVERY)).fold(f32::MAX, f32::min);
         let all = own - half > reach + self.soft / 6.0;
+        let limit = own + 2.0 * half + self.soft + 1.0;
         for (at, f) in out.0.iter_mut().zip(&self.forms) {
-            *at = if all { FAR } else { f.within(x, y, half, own + 2.0 * half + self.soft + 1.0) };
+            *at = if all { FAR } else { f.within(x, y, half, limit) };
         }
+        out.2 = !all && self.forms.iter().skip(out.0.len()).any(|f| f.within(x, y, half, limit) != FAR);
         if let Some((root, k)) = &self.root {
             out.1 = root.within(x, y, half, reach + k);
         }
         out
     }
 }
-/// What of a part matters in a cell: of each of its shapes, and of what is left at its root.
+/// What of a part matters in a cell: of each of its shapes, of what is left at its root,
+/// and whether any form beyond the first three is within reach.
 #[derive(Clone, Copy)]
-struct Pieces([Those; 3], Those);
+struct Pieces([Those; 3], Those, bool);
 impl Default for Pieces {
     fn default() -> Self {
-        Pieces([EVERY; 3], EVERY)
+        Pieces([EVERY; 3], EVERY, false)
     }
 }
 
@@ -655,7 +658,7 @@ impl Liquid {
                 let mut before = body;
                 for (i, p) in self.parts.iter().enumerate() {
                     let pieces = p.within(mx, my, AROUND, before.min(after[i + 1]) + AROUND + soft(p));
-                    if pieces.0.iter().take(p.forms.len()).any(|s| *s != FAR) || p.root.is_some() && pieces.1 != FAR {
+                    if pieces.0.iter().take(p.forms.len()).any(|s| *s != FAR) || pieces.2 || p.root.is_some() && pieces.1 != FAR {
                         some.push((i, pieces));
                     }
                     before = before.min(far[i]);
