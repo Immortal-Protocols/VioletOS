@@ -83,6 +83,20 @@ impl rt::btremote::Link for BtWire {
     }
 }
 
+/// AArch64 Linux's numbers for the calls the tests here make.
+pub mod nr {
+    pub const OPENAT: u64 = 56;
+    pub const CLOSE: u64 = 57;
+    pub const READ: u64 = 63;
+    pub const WRITE: u64 = 64;
+    pub const KILL: u64 = 129;
+    pub const GETPID: u64 = 172;
+    pub const MMAP: u64 = 222;
+}
+pub const AT_FDCWD: u64 = -100i64 as u64;
+pub const ENOENT: i64 = -2;
+pub const EPERM: i64 = -1;
+
 /// Pool pages of a host phone: 64 MiB.
 const POOL_PAGES: usize = kernel::pool::MOST;
 
@@ -174,6 +188,34 @@ impl Phone {
         self.pass();
         sel4(|s| s.replies.pop()).map(|r| r[0] as i64)
     }
+    /// Start the program at `path`, as a tap on Home does (mod.rs `launch`).
+    pub fn start(&mut self, path: &str) -> usize {
+        self.rt.launch(path, &[], None).unwrap_or_else(|e| panic!("{path} starts: {e}\n{}", self.log()))
+    }
+    /// A page of the app's own memory for a test's arguments: its mmap.
+    pub fn scratch(&mut self, i: usize) -> u64 {
+        const MAP_PRIVATE_ANON: u64 = 0x22;
+        let va = self.call(i, nr::MMAP, [0, 4096, 3, MAP_PRIVATE_ANON, u64::MAX, 0]).expect("mmap answers");
+        assert!(va > 0, "mmap: {va}");
+        va as u64
+    }
+    /// Bytes into and out of the app's memory, as the process manager has it.
+    pub fn poke(&mut self, i: usize, va: u64, data: &[u8]) {
+        let app = self.rt.apps[i].as_mut().expect("the app runs");
+        assert!(app.space.write(&mut self.rt.k, &mut self.rt.pool, va as _, data), "app memory at {va:#x}");
+    }
+    pub fn peek(&mut self, i: usize, va: u64, len: usize) -> Vec<u8> {
+        let mut out = vec![0; len];
+        let app = self.rt.apps[i].as_mut().expect("the app runs");
+        assert!(app.space.read(&mut self.rt.k, &mut self.rt.pool, va as _, &mut out), "app memory at {va:#x}");
+        out
+    }
+    /// openat(AT_FDCWD, path, flags): the descriptor, or the error.
+    pub fn open(&mut self, i: usize, path: &str, flags: u64) -> i64 {
+        let at = self.scratch(i);
+        self.poke(i, at, format!("{path}\0").as_bytes());
+        self.call(i, nr::OPENAT, [AT_FDCWD, at, flags, 0, 0, 0]).expect("openat answers")
+    }
     /// A fault for the runtime's endpoint: served on the next pass.
     pub fn fault(&mut self, f: Fault) {
         sel4(|s| s.faults.push_back(f));
@@ -193,4 +235,19 @@ crate::own_process!(the_shipped_runtime_boots_on_a_host, {
     // Home's getpid (AArch64 call 172), through the shipped dispatch.
     let home = p.rt.home.expect("Home runs");
     assert_eq!(p.call(home, 172, [0; 6]), Some(100));
+});
+
+// Decision 5a, in the shipped open: an app reads its own program and no
+// other app's; the image's Home reads every one.
+crate::own_process!(an_app_opens_its_own_program_and_no_other_apps, {
+    let mut p = Phone::boot(Image::new().app("notes", "").app("spy", ""));
+    for _ in 0..4 {
+        p.pass();
+    }
+    let spy = p.start("/apps/spy");
+    assert!(p.open(spy, "/apps/spy", 0) >= 0, "its own program\n{}", p.log());
+    assert_eq!(p.open(spy, "/apps/notes", 0), ENOENT);
+    assert_eq!(p.open(spy, "/apps/home", 0), ENOENT);
+    let home = p.rt.home.expect("Home runs");
+    assert!(p.open(home, "/apps/notes", 0) >= 0, "Home reads every app's program\n{}", p.log());
 });
