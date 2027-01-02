@@ -356,7 +356,21 @@ Emulator only, `main` at 9829d072, `python3 tools/loop_bench.py --build --runs 3
 | Slowest pass | 1,594 µs |
 | `fork` under load | 33 to 36 ms (1,950 ms the first time) |
 
-No phone baseline exists. `loop_bench.py --moto` drives the Moto G Pure's tool only; the Moto G Play's host tool has no way to push and run the load app. A phone baseline needs that added, a measurement image, and a boot of a phone, which waits on its owner's word. Stages 1 and 2 add no work at run time by design (types and a mask on a path that already asks), so the emulator figures are the check for them; the phone figures matter from stage 3.
+**On a phone (taken in stage 1).** A Moto G Play, started in RAM with `fastboot boot` (nothing written), a lightweight developer image with the load app and the loop meter, `python3 tools/loop_bench.py --gplay LOCATION --runs 6`. The phone had its owner's apps installed and Wi-Fi joining. Each figure is the median of six runs over two starts of `main` (ca686e83). Kept in `build/bench/loop-gplay-*.json` (not in git).
+
+| Measure | `main` | Stage 1 |
+| --- | --- | --- |
+| Round trips a second under load | 5,930 (5,782 to 5,999) | 5,887 (5,816 to 5,952) |
+| Round trip, median and 99th percentile | 1,140 µs, 1,571 µs | 1,145 µs, 1,565 µs |
+| Probe, median and 99th percentile | 204 µs, 343 µs | 205 µs, 344 µs |
+| Events a second | 55,800 | 55,516 |
+| Serving one event | 8 µs, and 9 µs of other work | the same |
+| Requests to the process manager | 2.4 an event, 2 µs each | the same |
+| `fork` under load | 2 ms | 2 ms |
+
+One run differs from the next by 2 to 3 percent, so stage 1 and `main` are not told apart by this. The emulator is not a stand-in for the phone here: it is three times faster and did not show what follows.
+
+**What the phone found in stage 1.** The first form of the typed request read 3 to 4 percent lower (5,716 round trips a second), on every run. The runtime is built for size (`opt-level=z`), where a struct copy is a call to `memcpy` and a small function is not inlined unless told. A request to the process manager, 2.4 of them an event, had gained a rebuild of its message, a call of its own for the link, a slot lookup and two compares that were calls. Now a `Call` holds its message whole, a service's number is its slot, the link is inlined and the copy loop compares one word. Rule for the later stages: on the serve loop's path a new type must cost no copy and no call, and the disassembly of `open.elf` says whether it does; measure each stage on the phone before its PR.
 
 ## How this fits the runtime split
 

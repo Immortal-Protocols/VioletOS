@@ -24,6 +24,17 @@ no camera for. The result goes to
 build/bench/loop-NAME.json, and a summary to standard output. This is a
 measurement, not a test: QEMU's timings are the Mac's, not the phone's, so
 compare runs with each other, never with the handset.
+
+--gplay runs it on a Moto G Play that is already running a measurement image
+(the load app is in the image, not pushed):
+
+    VIOLET_RELEASE=0 VIOLET_LOOP_METER=1 VIOLET_OPEN_EXTRA_APPS=$PWD/targets/qemu/bench-apps \\
+        python3 targets/moto-g-play-2024/build.py --lightweight --out build/sel4/fogona-bench
+    fastboot -s SERIAL boot build/sel4/fogona-bench/boot.img     # in RAM: nothing is written
+    python3 tools/loop_bench.py --gplay 0x03110000 --tap 530,260 --runs 6 --label NAME
+
+It needs USB access on and the phone unlocked. One run differs from the next
+by about 2 percent on the phone: compare medians of six.
 """
 
 from pathlib import Path
@@ -160,6 +171,36 @@ def moto_once(port):
     raise SystemExit("the load did not finish on the phone: " + "\n".join(lines[-5:]))
 
 
+def gplay_once(location, tap_at):
+    """The load on a Moto G Play (USB location `location`, as `fogona-host list` names it)
+    that runs an image with the load app: a tap on its Home tile starts it, and its lines
+    are read from the Open Runtime's log at the end of `fogona-host status`."""
+    import time
+    tool = [os.environ.get("FOGONA_HOST") or str(ROOT / "build/sel4/fogona/fogona-host"), "--location", location]
+    if not Path(tool[0]).exists():
+        raise SystemExit(f"no {tool[0]}: build it (targets/moto-g-play-2024/README.md) or name one in FOGONA_HOST")
+    def log():
+        got = subprocess.run(tool + ["status"], capture_output=True, text=True, errors="replace")
+        if got.returncode != 0:
+            raise SystemExit(got.stderr.strip() or "the phone did not answer (fogona-host status)")
+        return [l for l in got.stdout.splitlines() if "load: " in l]
+    # A run before this one left its lines in the log: only new ones count.
+    old = set(log())
+    x, y = tap_at
+    for down in ("1", "0"):
+        subprocess.run(tool + ["touch", str(x), str(y), down], check=True, capture_output=True)
+        time.sleep(.15)
+    lines, deadline = [], time.monotonic() + 300
+    while time.monotonic() < deadline:
+        for line in log():
+            if line not in lines and line not in old:
+                lines.append(line)
+        if any("load: done" in l for l in lines):
+            return parse(lines)
+        time.sleep(1.5)
+    raise SystemExit("the load did not finish on the phone (is the tap on its tile?): " + "\n".join(lines[-5:]))
+
+
 def boot_once():
     with TemporaryDirectory() as tmp:
         viewer = Path(tmp) / "input.py"
@@ -194,13 +235,24 @@ def main():
     ap.add_argument("--label", default="latest")
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument("--moto", metavar="PORT", help="run on the handset at this USB port instead of QEMU")
+    ap.add_argument("--gplay", metavar="LOCATION", help="run on the Moto G Play at this USB location (fogona-host list) instead of QEMU")
+    ap.add_argument("--tap", metavar="X,Y", default="530,260", help="with --gplay: where the Loop Load tile is on Home, in screen pixels (fogona-host screenshot shows it at half size)")
     a = ap.parse_args()
     if a.build:
         env = dict(os.environ, VIOLET_OPEN_EXTRA_APPS=str(APPS), VIOLET_LOOP_METER="1",
                    # Room in QEMU's 1 MiB catalog for the meter: QEMU has no camera.
                    VIOLET_CATALOG_SKIP="camera")
         subprocess.run(["make", "qemu-image"], cwd=ROOT, env=env, check=True)
-    runs = [moto_once(a.moto) if a.moto else boot_once() for _ in range(a.runs)]
+    if a.gplay:
+        import time
+        tap_at = tuple(int(v) for v in a.tap.split(","))
+        runs = []
+        for n in range(a.runs):
+            # Home is back a moment after a run ends.
+            time.sleep(20 if n else 0)
+            runs.append(gplay_once(a.gplay, tap_at))
+    else:
+        runs = [moto_once(a.moto) if a.moto else boot_once() for _ in range(a.runs)]
     result = {"label": a.label, "summary": summary(runs), "idle": runs[0]["idle"], "runs": runs}
     # The fork window: the fork itself, the child's end, and the worst the probe and a pass saw.
     stalls = [dict(r.get("stall", {}), probe_max_us=r["windows"][-1]["probe_max_us"], slowest_pass_us=r["windows"][-1].get("loop_slowest_pass_us"),
