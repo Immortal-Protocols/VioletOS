@@ -1,0 +1,483 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1680 1765" width="1680" height="1765">
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+    <marker id="arr-err" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f85149" />
+    </marker>
+  </defs>
+
+  <!-- Opaque Dark-Layered Backdrop (Crisp on GitHub Light & Dark Modes) -->
+  <rect x="0" y="0" width="1680" height="1765" rx="14" fill="#0d1017" />
+
+  <!-- Title Header -->
+  <rect x="16" y="14" width="1648" height="58" rx="10" fill="#161b26" stroke="#2d3446" stroke-width="1.5" />
+  <rect x="30" y="26" width="194" height="22" rx="11" fill="#f85149" fill-opacity="0.18" stroke="#f85149" stroke-width="1" />
+  <text x="127" y="41" font-size="12" font-weight="700" text-anchor="middle" fill="#f85149">DIAGRAM 1 · CURRENT STATE</text>
+  <text x="238" y="42" font-size="17" font-weight="700" fill="#f0f6fc">VioletOS Today — Architecture, Security Holes, Privacy Leaks &amp; Policy Scorecard</text>
+  <text x="30" y="63" font-size="12" fill="#9aa4b2">Targets: Moto G Play 2024 (fogona) &amp; Moto G Pure (ellis)  ·  Policies Met: 1 / 28 Full · 6 Partial · 21 Violated</text>
+  <text x="1648" y="63" font-size="12" text-anchor="end" fill="#9aa4b2">✓ Satisfied   ◐ Partial   ✗ Violated   ┄▶ Bypass / Escalation</text>
+
+  <!-- Column Headers -->
+  <text x="24" y="92" font-size="12" font-weight="700" fill="#8b949e" letter-spacing="1">SYSTEM ARCHITECTURE &amp; VERIFIED VULNERABILITIES</text>
+  <text x="1346" y="92" font-size="12" font-weight="700" fill="#f0f6fc" letter-spacing="1">HIGH-LEVEL SECURITY POLICIES (TODAY)</text>
+
+  <!-- ========================================================= -->
+  <!-- LAYER 1: EXTERNAL, NETWORK & COMPANION (y: 102..334, h=232) -->
+  <!-- ========================================================= -->
+  <rect x="16" y="102" width="1302" height="232" rx="12" fill="#131722" stroke="#2d3446" stroke-width="1.5" />
+  <text x="32" y="126" font-size="13" font-weight="700" fill="#f0f6fc">LAYER 1 · EXTERNAL WORLD, NETWORKS, RELAYS &amp; COMPANIONS</text>
+  <text x="1300" y="126" font-size="12" text-anchor="end" fill="#d29922">Untrusted RF, Cleartext Links, Metadata &amp; Remote RCE Vectors</text>
+
+  <!-- 1A -->
+  <rect x="32" y="140" width="244" height="178" rx="8" fill="#1a2030" stroke="#d29922" stroke-width="2" />
+  <text x="44" y="161" font-size="13" font-weight="700" fill="#f0f6fc">Internet, DNS &amp; Cloud</text>
+  <text x="266" y="161" font-size="12" font-weight="700" text-anchor="end" fill="#d29922">PRIV</text>
+  <text x="44" y="184" font-size="12" fill="#c9d1d9">• Plaintext UDP DNS (no DoH/DoT)</text>
+  <text x="44" y="204" font-size="12" fill="#c9d1d9">• Store apps unsigned (GitHub)</text>
+  <text x="44" y="224" font-size="12" fill="#c9d1d9">• Cloud LLMs see prompts/photos</text>
+  <text x="44" y="244" font-size="12" fill="#c9d1d9">• STUN pings Google + Cloudflare</text>
+  <text x="44" y="264" font-size="12" fill="#c9d1d9">• BitChat pings google.com/204</text>
+  <text x="44" y="286" font-size="12" fill="#f85149">• VIOLET_FAKE_HTTP in prod http.rs</text>
+  <text x="44" y="306" font-size="12" fill="#d29922">• TLS accepts UnexpectedEof EOF</text>
+
+  <!-- 1B -->
+  <rect x="290" y="140" width="236" height="178" rx="8" fill="#1a2030" stroke="#d29922" stroke-width="2" />
+  <text x="302" y="161" font-size="13" font-weight="700" fill="#f0f6fc">Chariot Relay</text>
+  <text x="516" y="161" font-size="12" font-weight="700" text-anchor="end" fill="#d29922">MED-HI</text>
+  <text x="302" y="184" font-size="12" fill="#c9d1d9">• Static 32-hex rooms, NO auth</text>
+  <text x="302" y="204" font-size="12" fill="#c9d1d9">• Room ID allows peer eviction</text>
+  <text x="302" y="224" font-size="12" fill="#c9d1d9">• Links phone ↔ Mac IPs forever</text>
+  <text x="302" y="244" font-size="12" fill="#c9d1d9">• Sees voice timing &amp; packet size</text>
+  <text x="302" y="264" font-size="12" fill="#c9d1d9">• No IP rate limit (16M Redis)</text>
+  <text x="302" y="286" font-size="12" fill="#d29922">• Plaintext http:// &amp; ws:// QR ok</text>
+  <text x="302" y="306" font-size="12" fill="#3fb950">✓ Inner ChaCha20-Poly1305 E2EE</text>
+
+  <!-- 1C -->
+  <rect x="540" y="140" width="252" height="178" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <text x="552" y="161" font-size="13" font-weight="700" fill="#f0f6fc">Paired Mac Companion</text>
+  <text x="782" y="161" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">CRIT</text>
+  <text x="552" y="184" font-size="12" fill="#f85149">• auto_apps=true → silent RCE</text>
+  <text x="552" y="204" font-size="12" fill="#f85149">• Codex/Claude approval:"never"</text>
+  <text x="552" y="224" font-size="12" fill="#c9d1d9">• Auto-searches public GitHub</text>
+  <text x="552" y="244" font-size="12" fill="#d29922">• Synthetic gesture taps unlocked</text>
+  <text x="552" y="264" font-size="12" fill="#d29922">• Unscrubbed Shield logs on Mac</text>
+  <text x="552" y="286" font-size="12" fill="#f85149">• VioletGlass via 127.0.0.1:7842</text>
+  <text x="552" y="306" font-size="12" fill="#c9d1d9">• Cloud backends see prompts/voice</text>
+
+  <!-- 1D -->
+  <rect x="806" y="140" width="248" height="178" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <text x="818" y="161" font-size="13" font-weight="700" fill="#f0f6fc">iOS Phone Internet</text>
+  <text x="1044" y="161" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">CRIT</text>
+  <text x="818" y="184" font-size="12" fill="#f85149">• OPEN AP: VioletRelayOpen-</text>
+  <text x="818" y="204" font-size="12" fill="#f85149">  (contradicts docs/cellular.md)</text>
+  <text x="818" y="224" font-size="12" fill="#f85149">• Cleartext 32-bit SOCKS5 pwd +</text>
+  <text x="818" y="244" font-size="12" fill="#f85149">  hardcoded "violet-dev" fallback</text>
+  <text x="818" y="264" font-size="12" fill="#f85149">• Spoofable time.violet → TLS MITM</text>
+  <text x="818" y="286" font-size="12" fill="#d29922">• Bonjour all-ifaces, no limit</text>
+  <text x="818" y="306" font-size="12" fill="#d29922">• Logs hosts privacy:.public iOS</text>
+
+  <!-- 1E -->
+  <rect x="1068" y="140" width="236" height="178" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <text x="1080" y="161" font-size="13" font-weight="700" fill="#f0f6fc">USB Cable / Host</text>
+  <text x="1294" y="161" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">HIGH</text>
+  <text x="1080" y="184" font-size="12" fill="#f85149">• Zero host auth; survives reboot</text>
+  <text x="1080" y="204" font-size="12" fill="#f85149">• 0x5e/0x70 reboots LOCKED phone</text>
+  <text x="1080" y="224" font-size="12" fill="#f85149">  into Fastboot (even w/ USB OFF)</text>
+  <text x="1080" y="244" font-size="12" fill="#f85149">• Non-CAP_USB prompts tappable</text>
+  <text x="1080" y="264" font-size="12" fill="#f85149">  (FG_USB_TOUCHES dead code)</text>
+  <text x="1080" y="286" font-size="12" fill="#d29922">• 0x5d locked; EP1 OUT ungated</text>
+  <text x="1080" y="306" font-size="12" fill="#d29922">• Unauth USB_SETUP .publish-key</text>
+
+  <!-- LAYER 1 POLICY COLUMN -->
+  <rect x="1346" y="102" width="318" height="232" rx="12" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <rect x="1346" y="102" width="318" height="30" rx="10" fill="#f85149" fill-opacity="0.16" />
+  <text x="1360" y="122" font-size="12" font-weight="700" fill="#f0f6fc">L1 POLICIES</text>
+  <text x="1650" y="122" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">0/5 FULL · 1 PARTIAL</text>
+  <text x="1360" y="152" font-size="12" font-weight="700" fill="#d29922">◐ Encrypted &amp; auth external links</text>
+  <text x="1376" y="168" font-size="12" fill="#9aa4b2">Agent E2EE ✓; open AP, DNS, time ✗</text>
+  <text x="1360" y="192" font-size="12" font-weight="700" fill="#f85149">✗ No silent remote code execution</text>
+  <text x="1376" y="208" font-size="12" fill="#9aa4b2">auto_apps=true &amp; unsigned Store</text>
+  <text x="1360" y="232" font-size="12" font-weight="700" fill="#f85149">✗ Authenticated, prompt-safe USB</text>
+  <text x="1376" y="248" font-size="12" fill="#9aa4b2">No host auth; 0x5e; prompts exposed</text>
+  <text x="1360" y="272" font-size="12" font-weight="700" fill="#f85149">✗ Minimized network metadata</text>
+  <text x="1376" y="288" font-size="12" fill="#9aa4b2">Static rooms, STUN, Google 204, DNS</text>
+  <text x="1360" y="312" font-size="12" font-weight="700" fill="#f85149">✗ Strict TLS integrity (no hooks)</text>
+  <text x="1376" y="327" font-size="12" fill="#9aa4b2">VIOLET_FAKE_HTTP + EOF truncation</text>
+
+  <!-- ========================================================= -->
+  <!-- LAYER 2: OPEN APPS (y: 354..554, h=200) -->
+  <!-- ========================================================= -->
+  <rect x="16" y="354" width="1302" height="200" rx="12" fill="#131722" stroke="#2d3446" stroke-width="1.5" />
+  <text x="32" y="378" font-size="13" font-weight="700" fill="#f0f6fc">LAYER 2 · OPEN APPS (UNTRUSTED &amp; PRIVILEGED APPS SHARE ONE RUNTIME &amp; ONE TRUST BOUNDARY)</text>
+  <text x="1300" y="378" font-size="12" text-anchor="end" fill="#f85149">App-to-App Escalation Paths Active Today</text>
+
+  <rect x="32" y="392" width="248" height="146" rx="8" fill="#1a2030" stroke="#d29922" stroke-width="2" />
+  <text x="44" y="413" font-size="13" font-weight="700" fill="#f0f6fc">Ladybird Browser</text>
+  <text x="270" y="413" font-size="12" font-weight="700" text-anchor="end" fill="#d29922">HIGH</text>
+  <text x="44" y="436" font-size="12" fill="#f85149">• Single process + unsafe C FFmpeg</text>
+  <text x="44" y="456" font-size="12" fill="#f85149">• Silent HTTPS→HTTP on TLS error</text>
+  <text x="44" y="476" font-size="12" fill="#d29922">• HTTPS→HTTP redirects allowed</text>
+  <text x="44" y="496" font-size="12" fill="#d29922">• HTTPS SSRF bypass (no priv-IP)</text>
+  <text x="44" y="516" font-size="12" fill="#d29922">• Exempt from Shield Enforce</text>
+
+  <rect x="294" y="392" width="248" height="146" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <text x="306" y="413" font-size="13" font-weight="700" fill="#f0f6fc">Store &amp; Agent-Built Apps</text>
+  <text x="532" y="413" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">CRIT</text>
+  <text x="306" y="436" font-size="12" fill="#f85149">• Zero-cap writes set agent.cmd</text>
+  <text x="306" y="456" font-size="12" fill="#f85149">• Any net app hits :7842 Glass</text>
+  <text x="306" y="476" font-size="12" fill="#d29922">• Cap::Net auto-allowed (false)</text>
+  <text x="306" y="496" font-size="12" fill="#d29922">• serve:lan / apps skip Sentinel</text>
+  <text x="306" y="516" font-size="12" fill="#d29922">• Unbounded /tmp → OOM crash</text>
+
+  <rect x="556" y="392" width="236" height="146" rx="8" fill="#1a2030" stroke="#d29922" stroke-width="2" />
+  <text x="568" y="413" font-size="13" font-weight="700" fill="#f0f6fc">BitChat (BLE Mesh)</text>
+  <text x="782" y="413" font-size="12" font-weight="700" text-anchor="end" fill="#d29922">PRIV</text>
+  <text x="568" y="436" font-size="12" fill="#f85149">• Noise E2EE unimplemented</text>
+  <text x="568" y="456" font-size="12" fill="#d29922">• BLE SMP encryption refused</text>
+  <text x="568" y="476" font-size="12" fill="#d29922">• Static keys + "VioletOS" beacon</text>
+  <text x="568" y="496" font-size="12" fill="#d29922">• Clock poison + frag DoS</text>
+  <text x="568" y="516" font-size="12" fill="#d29922">• Raw HCI_Reset + Google 204</text>
+
+  <rect x="806" y="392" width="250" height="146" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <text x="818" y="413" font-size="13" font-weight="700" fill="#f0f6fc">Violet Agent (Cap::System)</text>
+  <text x="1046" y="413" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">CRIT</text>
+  <text x="818" y="436" font-size="12" fill="#f85149">• Polls world-writable agent.cmd</text>
+  <text x="818" y="456" font-size="12" fill="#f85149">  → silent mic / offer_accept!</text>
+  <text x="818" y="476" font-size="12" fill="#f85149">• Unauth 127.0.0.1:7842 proxy</text>
+  <text x="818" y="496" font-size="12" fill="#d29922">• Mic stays live locked (ASLEEP)</text>
+  <text x="818" y="516" font-size="12" fill="#d29922">• Ed25519 key plain in /data/agent</text>
+
+  <rect x="1070" y="392" width="234" height="146" rx="8" fill="#1a2030" stroke="#d29922" stroke-width="2" />
+  <text x="1082" y="413" font-size="13" font-weight="700" fill="#f0f6fc">Settings / Home / Store</text>
+  <text x="1294" y="413" font-size="12" font-weight="700" text-anchor="end" fill="#d29922">MED</text>
+  <text x="1082" y="436" font-size="12" fill="#f85149">• set fp.unlock 1 needs no PIN</text>
+  <text x="1082" y="456" font-size="12" fill="#d29922">• Wi-Fi SAE/PEAP/EAP keys plain</text>
+  <text x="1082" y="476" font-size="12" fill="#d29922">  in /data/networks &amp; certs</text>
+  <text x="1082" y="496" font-size="12" fill="#d29922">• WireGuard key plain in /data</text>
+  <text x="1082" y="516" font-size="12" fill="#9aa4b2">• Shares badge w/ Ladybird!</text>
+
+  <!-- Attack arc Store App -> Agent -->
+  <path d="M 542 440 C 626 364, 728 364, 804 440" fill="none" stroke="#f85149" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arr-err)" />
+  <rect x="604" y="362" width="138" height="20" rx="4" fill="#1a2030" stroke="#f85149" stroke-width="1" />
+  <text x="673" y="376" font-size="12" font-weight="700" text-anchor="middle" fill="#f85149">agent.cmd / :7842</text>
+
+  <!-- LAYER 2 POLICY COLUMN -->
+  <rect x="1346" y="354" width="318" height="200" rx="12" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <rect x="1346" y="354" width="318" height="30" rx="10" fill="#f85149" fill-opacity="0.16" />
+  <text x="1360" y="374" font-size="12" font-weight="700" fill="#f0f6fc">L2 POLICIES</text>
+  <text x="1650" y="374" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">0/5 FULL · 0 PARTIAL</text>
+  <text x="1360" y="404" font-size="12" font-weight="700" fill="#f85149">✗ Untrusted apps isolated from system</text>
+  <text x="1376" y="420" font-size="12" fill="#9aa4b2">set agent.cmd &amp; :7842 hijack Agent</text>
+  <text x="1360" y="442" font-size="12" font-weight="700" fill="#f85149">✗ Explicit consent for net &amp; servers</text>
+  <text x="1376" y="458" font-size="12" fill="#9aa4b2">ask_internet=false; serve: bypasses</text>
+  <text x="1360" y="480" font-size="12" font-weight="700" fill="#f85149">✗ Browser media &amp; transport safety</text>
+  <text x="1376" y="496" font-size="12" fill="#9aa4b2">Single-proc FFmpeg, SSL strip, SSRF</text>
+  <text x="1360" y="518" font-size="12" font-weight="700" fill="#f85149">✗ Encrypted, private BitChat mesh</text>
+  <text x="1360" y="540" font-size="12" font-weight="700" fill="#f85149">✗ Long-term secrets in StorageVault</text>
+
+  <!-- ========================================================= -->
+  <!-- LAYER 3: MONOLITHIC OPEN RUNTIME (y: 574..774, h=200) -->
+  <!-- ========================================================= -->
+  <rect x="16" y="574" width="1302" height="200" rx="12" fill="#1a2030" stroke="#f85149" stroke-width="3" />
+  <rect x="16" y="574" width="1302" height="32" rx="10" fill="#f85149" fill-opacity="0.18" />
+  <text x="32" y="595" font-size="14" font-weight="700" fill="#f85149">LAYER 3 · MONOLITHIC OPEN RUNTIME (runtime/open/ · ~70,970 LOC · SINGLE seL4 BADGE: OPEN_APPS)</text>
+  <text x="1300" y="595" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">SINGLE POINT OF FAILURE · NO ASLR · -fno-stack-protector</text>
+
+  <rect x="32" y="618" width="300" height="140" rx="8" fill="#131722" stroke="#2d3446" />
+  <text x="44" y="638" font-size="12" font-weight="700" fill="#f0f6fc">Syscalls &amp; /dev/violet/sys</text>
+  <text x="44" y="660" font-size="12" fill="#f85149">• Default-allow sysui::may &amp; sys_cap</text>
+  <text x="44" y="680" font-size="12" fill="#f85149">• set * open to any foreground app</text>
+  <text x="44" y="700" font-size="12" fill="#d29922">• wifi scan/list open (location leak)</text>
+  <text x="44" y="720" font-size="12" fill="#d29922">• wakelock/lock/camera flip/recon open</text>
+  <text x="44" y="740" font-size="12" fill="#9aa4b2">• Untrusted ELF/VBDL1/AF_UNIX parsing</text>
+
+  <rect x="346" y="618" width="304" height="140" rx="8" fill="#131722" stroke="#2d3446" />
+  <text x="358" y="638" font-size="12" font-weight="700" fill="#f0f6fc">Policy, /tmp &amp; Shield (In-Process)</text>
+  <text x="358" y="660" font-size="12" fill="#f85149">• Overrides Sentinel Cap::Net Ask→Allow</text>
+  <text x="358" y="680" font-size="12" fill="#d29922">• World-writable /tmp, 0 quota (OOM)</text>
+  <text x="358" y="700" font-size="12" fill="#d29922">• Shield VSP1 unwired (build dev key)</text>
+  <text x="358" y="720" font-size="12" fill="#d29922">• Shield last_seq RAM-only (replay)</text>
+  <text x="358" y="740" font-size="12" fill="#9aa4b2">• Foreground &amp; Image apps Shield-exempt</text>
+
+  <rect x="664" y="618" width="310" height="140" rx="8" fill="#131722" stroke="#2d3446" />
+  <text x="676" y="638" font-size="12" font-weight="700" fill="#f0f6fc">Entropy &amp; Direct Hardware Pages</text>
+  <text x="676" y="660" font-size="12" fill="#f85149">• Timer-jitter-only DRBG (cntvct_el0)</text>
+  <text x="676" y="680" font-size="12" fill="#f85149">  seeds Storage disk keys + getrandom!</text>
+  <text x="676" y="700" font-size="12" fill="#d29922">• Maps 29 Audio/Mic PCM pages RW</text>
+  <text x="676" y="720" font-size="12" fill="#d29922">• Maps 4 MiB Camera + FP_CMD_PAGE</text>
+  <text x="676" y="740" font-size="12" fill="#d29922">• Supplies Display pin_salt &amp; kek_salt</text>
+
+  <rect x="988" y="618" width="314" height="140" rx="8" fill="#131722" stroke="#2d3446" />
+  <text x="1000" y="638" font-size="12" font-weight="700" fill="#f0f6fc">Blind-Trust Broker Over Siblings</text>
+  <text x="1000" y="660" font-size="12" fill="#f85149">• Sends owner="" to File Bridge</text>
+  <text x="1000" y="680" font-size="12" fill="#f85149">• Forges OP_RECORD to Sentinel</text>
+  <text x="1000" y="700" font-size="12" fill="#f85149">• Sends SNAPSHOT_BEGIN_GRANTED</text>
+  <text x="1000" y="720" font-size="12" fill="#f85149">• Calls POKE_CODE on any app via procmgr</text>
+  <text x="1000" y="740" font-size="12" fill="#9aa4b2">• Kani router.rs treats 71K LOC as 1 ID</text>
+
+  <!-- LAYER 3 POLICY COLUMN -->
+  <rect x="1346" y="574" width="318" height="200" rx="12" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <rect x="1346" y="574" width="318" height="30" rx="10" fill="#f85149" fill-opacity="0.16" />
+  <text x="1360" y="594" font-size="12" font-weight="700" fill="#f0f6fc">L3 POLICIES</text>
+  <text x="1650" y="594" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">0/5 FULL · 1 PARTIAL</text>
+  <text x="1360" y="624" font-size="12" font-weight="700" fill="#f85149">✗ Privilege separation across tiers</text>
+  <text x="1376" y="640" font-size="12" fill="#9aa4b2">1 monolith (71 KLOC), 1 seL4 badge</text>
+  <text x="1360" y="662" font-size="12" font-weight="700" fill="#f85149">✗ Default-deny /dev/violet/sys</text>
+  <text x="1376" y="678" font-size="12" fill="#9aa4b2">sysui::may &amp; sys_cap default-allow</text>
+  <text x="1360" y="700" font-size="12" font-weight="700" fill="#f85149">✗ Bounded per-app /tmp quotas</text>
+  <text x="1360" y="722" font-size="12" font-weight="700" fill="#f85149">✗ Hardware-seeded CSPRNG</text>
+  <text x="1360" y="744" font-size="12" font-weight="700" fill="#d29922">◐ Formally verified policy &amp; parsers</text>
+  <text x="1376" y="760" font-size="12" fill="#9aa4b2">vma.rs W^X ✓; policy/parsers ✗</text>
+
+  <!-- ========================================================= -->
+  <!-- LAYER 4: SIBLING SYSTEM SERVICES (y: 802..1190, h=388) -->
+  <!-- ========================================================= -->
+  <rect x="16" y="802" width="1302" height="388" rx="12" fill="#131722" stroke="#2d3446" stroke-width="1.5" />
+  <text x="32" y="826" font-size="13" font-weight="700" fill="#f0f6fc">LAYER 4 · SEPARATE seL4 SYSTEM SERVICES (FAULT-CONTAINED, NOT PRIVILEGE-SEPARATED FROM OPEN RUNTIME)</text>
+  <text x="1300" y="826" font-size="12" text-anchor="end" fill="#8b949e">Static VAs · No ASLR · C Glue -fno-stack-protector</text>
+
+  <!-- Row 1 -->
+  <rect x="32" y="840" width="304" height="162" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <text x="44" y="861" font-size="13" font-weight="700" fill="#f0f6fc">Display / Compositor</text>
+  <text x="326" y="861" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">CRIT</text>
+  <text x="44" y="882" font-size="12" fill="#3fb950">✓ Proved scene.rs band &amp; touch</text>
+  <text x="44" y="902" font-size="12" fill="#f85149">• Blindly trusts SNAPSHOT_BEGIN_GRANTED</text>
+  <text x="44" y="920" font-size="12" fill="#f85149">  → silent full-screen scanout capture</text>
+  <text x="44" y="940" font-size="12" fill="#f85149">• usb_private_now() leaks all non-CAP_USB</text>
+  <text x="44" y="958" font-size="12" fill="#f85149">  prompts over USB (contradicts docs!)</text>
+  <text x="44" y="978" font-size="12" fill="#d29922">• Trusts prompt text, kek_salt &amp; SCREEN_FP</text>
+  <text x="44" y="994" font-size="12" fill="#d29922">• Bio unlock is pure UI boolean flip</text>
+
+  <rect x="350" y="840" width="306" height="162" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <text x="362" y="861" font-size="13" font-weight="700" fill="#f0f6fc">Sentinel (Policy &amp; Seal)</text>
+  <text x="646" y="861" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">CRIT</text>
+  <text x="362" y="882" font-size="12" fill="#f85149">• FOGONA: Public hardcoded master key</text>
+  <text x="362" y="900" font-size="12" fill="#f85149">  SHA256("violetos-fogona-dev-root-key")</text>
+  <text x="362" y="918" font-size="12" fill="#f85149">  baked into ALL VIOLET_RELEASE=1!</text>
+  <text x="362" y="938" font-size="12" fill="#d29922">• ELLIS: SEAL_SECRET compiled in boot.img</text>
+  <text x="362" y="958" font-size="12" fill="#f85149">• Pure oracle: OP_RECORD needs no proof</text>
+  <text x="362" y="978" font-size="12" fill="#d29922">• .grants rollbackable across reboots</text>
+  <text x="362" y="994" font-size="12" fill="#9aa4b2">• Sealer buffers not zeroized on drop</text>
+
+  <rect x="670" y="840" width="306" height="162" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <text x="682" y="861" font-size="13" font-weight="700" fill="#f0f6fc">Process Manager (procmgr)</text>
+  <text x="966" y="861" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">CRIT</text>
+  <text x="682" y="882" font-size="12" fill="#3fb950">✓ Proved frames.rs &amp; vma.rs W^X</text>
+  <text x="682" y="902" font-size="12" fill="#3fb950">✓ 47-bit AArch64 ASLR for apps</text>
+  <text x="682" y="922" font-size="12" fill="#f85149">• Exposes ADD_CODE / POKE_CODE to</text>
+  <text x="682" y="940" font-size="12" fill="#f85149">  Open Runtime (incl. pinned() pages!)</text>
+  <text x="682" y="960" font-size="12" fill="#f85149">• Unchecked SHM_READ/WRITE/MAP</text>
+  <text x="682" y="978" font-size="12" fill="#d29922">• No PROT_NONE stack guard VMA</text>
+  <text x="682" y="994" font-size="12" fill="#9aa4b2">• All apps run with AT_UID/EUID = 0</text>
+
+  <rect x="990" y="840" width="312" height="162" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <text x="1002" y="861" font-size="13" font-weight="700" fill="#f0f6fc">File Bridge &amp; Net Bridge</text>
+  <text x="1292" y="861" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">CRIT</text>
+  <text x="1002" y="882" font-size="12" fill="#f85149">• Files: owner=="" → full /data R/W</text>
+  <text x="1002" y="902" font-size="12" fill="#f85149">• Files: RELAY calls VAULT_UNWRAP</text>
+  <text x="1002" y="922" font-size="12" fill="#f85149">• Files: SECTORS overwrites /apps</text>
+  <text x="1002" y="942" font-size="12" fill="#d29922">• Files: Trusts owner/origin/manifest</text>
+  <text x="1002" y="962" font-size="12" fill="#d29922">• Net: Trusts m.key owner string</text>
+  <text x="1002" y="980" font-size="12" fill="#d29922">• Net: owner==0 gets VPN_STOP</text>
+  <text x="1002" y="994" font-size="12" fill="#9aa4b2">• Single OPEN_APPS badge for all</text>
+
+  <!-- Row 2 -->
+  <rect x="32" y="1016" width="304" height="162" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <text x="44" y="1037" font-size="13" font-weight="700" fill="#f0f6fc">Storage (XTS-AES-256)</text>
+  <text x="326" y="1037" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">HIGH</text>
+  <text x="44" y="1058" font-size="12" fill="#f85149">• seal_mount Reanchored bug accepts</text>
+  <text x="44" y="1076" font-size="12" fill="#f85149">  &amp; re-seals tampered VioletFS meta</text>
+  <text x="44" y="1096" font-size="12" fill="#f85149">• Root key plaintext ROOT_SECTOR;</text>
+  <text x="44" y="1114" font-size="12" fill="#f85149">  legacy Fogona uses public dev key</text>
+  <text x="44" y="1134" font-size="12" fill="#d29922">• PBKDF2 (~1s) → GPU PIN crack</text>
+  <text x="44" y="1152" font-size="12" fill="#d29922">• Zero RPMB; unauth XTS file data</text>
+  <text x="44" y="1170" font-size="12" fill="#d29922">• Volume stays open while locked</text>
+
+  <rect x="350" y="1016" width="306" height="162" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <text x="362" y="1037" font-size="13" font-weight="700" fill="#f0f6fc">Fingerprint (Fogona)</text>
+  <text x="646" y="1037" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">CRIT</text>
+  <text x="362" y="1058" font-size="12" fill="#f85149">• Hardcoded Gatekeeper pwd "violet"</text>
+  <text x="362" y="1076" font-size="12" fill="#f85149">  (uid=9999) mints TZ HATs freely</text>
+  <text x="362" y="1096" font-size="12" fill="#f85149">• Zero passcode/lock check on enroll</text>
+  <text x="362" y="1114" font-size="12" fill="#f85149">  (contradicts docs/biometrics.md!)</text>
+  <text x="362" y="1134" font-size="12" fill="#f85149">• 14 badged seL4_CapSMC w/ ZERO PA</text>
+  <text x="362" y="1152" font-size="12" fill="#f85149">  bounds (SHMBRIDGE TZ DMA!)</text>
+  <text x="362" y="1170" font-size="12" fill="#d29922">• Hardcoded time 1_764_600_000</text>
+
+  <rect x="670" y="1016" width="306" height="162" rx="8" fill="#1a2030" stroke="#d29922" stroke-width="2" />
+  <text x="682" y="1037" font-size="13" font-weight="700" fill="#f0f6fc">Radio (Wi-Fi/VPN) &amp; Bluetooth</text>
+  <text x="966" y="1037" font-size="12" font-weight="700" text-anchor="end" fill="#d29922">HIGH</text>
+  <text x="682" y="1058" font-size="12" fill="#d29922">• ZERO Wi-Fi MAC randomization</text>
+  <text x="682" y="1076" font-size="12" fill="#d29922">• BearSSL 0.6: SHA-1 &amp; CBC-SHA1</text>
+  <text x="682" y="1094" font-size="12" fill="#d29922">• WPA3 transition downgrade</text>
+  <text x="682" y="1112" font-size="12" fill="#f85149">• Hardware TRNG trapped here only!</text>
+  <text x="682" y="1130" font-size="12" fill="#d29922">• BT: jitter RNG, RootKey bond seal,</text>
+  <text x="682" y="1148" font-size="12" fill="#d29922">  RAM-only GENERATION, static MAC</text>
+  <text x="682" y="1170" font-size="12" fill="#3fb950">✓ Strong WireGuard kill switch &amp; SC</text>
+
+  <rect x="990" y="1016" width="312" height="162" rx="8" fill="#1a2030" stroke="#3fb950" stroke-width="2" />
+  <text x="1002" y="1037" font-size="13" font-weight="700" fill="#f0f6fc">GPU Service &amp; Runtime Router</text>
+  <text x="1292" y="1037" font-size="12" font-weight="700" text-anchor="end" fill="#3fb950">STRONG*</text>
+  <text x="1002" y="1058" font-size="12" fill="#3fb950">✓ GPU: per-client SMMU CB0 + signed</text>
+  <text x="1002" y="1076" font-size="12" fill="#3fb950">  Vulkan; raw PM4 compiled out</text>
+  <text x="1002" y="1096" font-size="12" fill="#d29922">• GPU register protection disabled</text>
+  <text x="1002" y="1114" font-size="12" fill="#d29922">• 3D passes share CB0; no expiry</text>
+  <text x="1002" y="1134" font-size="12" fill="#3fb950">✓ Kani proves 839-LOC router.rs</text>
+  <text x="1002" y="1152" font-size="12" fill="#d29922">• Router trusts Open Runtime LOCKED</text>
+  <text x="1002" y="1170" font-size="12" fill="#d29922">• OTA Key ID 3 hash only 32-bit</text>
+
+  <!-- LAYER 4 POLICY COLUMN -->
+  <rect x="1346" y="802" width="318" height="388" rx="12" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <rect x="1346" y="802" width="318" height="30" rx="10" fill="#f85149" fill-opacity="0.16" />
+  <text x="1360" y="822" font-size="12" font-weight="700" fill="#f0f6fc">L4 POLICIES</text>
+  <text x="1650" y="822" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">0/5 FULL · 2 PARTIAL</text>
+
+  <text x="1360" y="858" font-size="12" font-weight="700" fill="#f85149">✗ Services enforce caller badge &amp; grants</text>
+  <text x="1376" y="876" font-size="12" fill="#9aa4b2">Blindly trust Open Runtime owner=="",</text>
+  <text x="1376" y="892" font-size="12" fill="#9aa4b2">OP_RECORD, POKE_CODE &amp; snapshot</text>
+
+  <text x="1360" y="924" font-size="12" font-weight="700" fill="#d29922">◐ Trusted UI &amp; passcode unspoofable</text>
+  <text x="1376" y="942" font-size="12" fill="#9aa4b2">scene.rs band/touch proved ✓; USB</text>
+  <text x="1376" y="958" font-size="12" fill="#9aa4b2">prompts &amp; SNAPSHOT_BEGIN_GRANTED ✗</text>
+
+  <text x="1360" y="990" font-size="12" font-weight="700" fill="#f85149">✗ Per-device tamper-evident storage</text>
+  <text x="1376" y="1008" font-size="12" fill="#9aa4b2">Public dev VRK, Reanchored metadata</text>
+  <text x="1376" y="1024" font-size="12" fill="#9aa4b2">bug, PBKDF2, zero RPMB, unauth XTS</text>
+
+  <text x="1360" y="1056" font-size="12" font-weight="700" fill="#f85149">✗ Passcode-gated biometrics &amp; TEE</text>
+  <text x="1376" y="1074" font-size="12" fill="#9aa4b2">Hardcoded "violet", no lock check,</text>
+  <text x="1376" y="1090" font-size="12" fill="#9aa4b2">14 unrestricted TZ SMC caps</text>
+
+  <text x="1360" y="1122" font-size="12" font-weight="700" fill="#d29922">◐ RF privacy &amp; modern radio crypto</text>
+  <text x="1376" y="1140" font-size="12" fill="#9aa4b2">WireGuard kill switch &amp; LE SC ✓;</text>
+  <text x="1376" y="1156" font-size="12" fill="#9aa4b2">static MAC, BearSSL SHA-1, BT key ✗</text>
+
+  <!-- ========================================================= -->
+  <!-- LAYER 5: seL4 KERNEL & SUPERVISOR (y: 1216..1400, h=184) -->
+  <!-- ========================================================= -->
+  <rect x="16" y="1216" width="1302" height="184" rx="12" fill="#1a2030" stroke="#f85149" stroke-width="2.5" />
+  <rect x="16" y="1216" width="1302" height="30" rx="10" fill="#f85149" fill-opacity="0.14" />
+  <text x="32" y="1236" font-size="13" font-weight="700" fill="#f0f6fc">LAYER 5 · seL4 17.0.0 KERNEL (EL1) &amp; SUPERVISOR ROOT TASK</text>
+  <text x="1300" y="1236" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">UNVERIFIED KERNEL · FOGONA BYPASSES delta.py</text>
+
+  <rect x="32" y="1258" width="406" height="128" rx="8" fill="#131722" stroke="#f85149" stroke-width="1.5" />
+  <text x="44" y="1278" font-size="12" font-weight="700" fill="#f85149">CRITICAL: Fogona KernelPrinting=ON in Release</text>
+  <text x="44" y="1298" font-size="12" fill="#c9d1d9">• ANY untrusted open app calls svc #1 (-9)</text>
+  <text x="44" y="1316" font-size="12" fill="#f85149">• Byte 0x04 → EL1 PSCI SYSTEM_RESET (reboot)</text>
+  <text x="44" y="1334" font-size="12" fill="#f85149">• Byte 0x06 → disables cntp_ctl_el0=0</text>
+  <text x="44" y="1352" font-size="12" fill="#f85149">  (breaks supervisor timekeeper + leaks GIC)</text>
+  <text x="44" y="1372" font-size="12" class="mono" fill="#8b949e">targets/moto-g-play-2024/violet-pstore.c:89-118</text>
+
+  <rect x="452" y="1258" width="414" height="128" rx="8" fill="#131722" stroke="#d29922" stroke-width="1.5" />
+  <text x="464" y="1278" font-size="12" font-weight="700" fill="#d29922">Fogona Kernel Governance &amp; SMC Gap</text>
+  <text x="464" y="1298" font-size="12" fill="#c9d1d9">• Fogona build.py skips kernel/sel4/delta.py</text>
+  <text x="464" y="1316" font-size="12" fill="#f85149">• KernelAllowSMCCalls=ON (no x1..x7 checks)</text>
+  <text x="464" y="1334" font-size="12" fill="#d29922">• handleDoubleFault() calls halt() (SoC reset)</text>
+  <text x="464" y="1352" font-size="12" fill="#9aa4b2">• No seL4 proofs apply (SMP, clang, patches)</text>
+  <text x="464" y="1372" font-size="12" fill="#3fb950">✓ Ellis/QEMU enforce delta.json + fixed SMCs</text>
+
+  <rect x="880" y="1258" width="422" height="128" rx="8" fill="#131722" stroke="#3fb950" stroke-width="1.5" />
+  <text x="892" y="1278" font-size="12" font-weight="700" fill="#3fb950">Supervisor &amp; CapDL Proof Layer (What Works)</text>
+  <text x="892" y="1298" font-size="12" fill="#3fb950">✓ cap_verify proves 6 theorems (A–E) on Fogona</text>
+  <text x="892" y="1316" font-size="12" fill="#3fb950">✓ Exclusive MMIO ownership &amp; scanout isolation</text>
+  <text x="892" y="1334" font-size="12" fill="#3fb950">✓ No seL4_CapRights_Grant across Open boundary</text>
+  <text x="892" y="1352" font-size="12" fill="#d29922">• CPU-MMU only: blind to DMA &amp; hardcoded keys</text>
+  <text x="892" y="1372" font-size="12" fill="#d29922">• Maps single OPEN_APPS badge &amp; static dev VRK</text>
+
+  <!-- LAYER 5 POLICY COLUMN -->
+  <rect x="1346" y="1216" width="318" height="184" rx="12" fill="#1a2030" stroke="#d29922" stroke-width="2" />
+  <rect x="1346" y="1216" width="318" height="30" rx="10" fill="#d29922" fill-opacity="0.16" />
+  <text x="1360" y="1236" font-size="12" font-weight="700" fill="#f0f6fc">L5 POLICIES</text>
+  <text x="1650" y="1236" font-size="12" font-weight="700" text-anchor="end" fill="#d29922">1/4 FULL · 1 PARTIAL</text>
+  <text x="1360" y="1266" font-size="12" font-weight="700" fill="#f85149">✗ No EL0→EL1 debug/reset syscalls</text>
+  <text x="1376" y="1282" font-size="12" fill="#9aa4b2">Fogona KernelPrinting=ON in release</text>
+  <text x="1360" y="1306" font-size="12" font-weight="700" fill="#d29922">◐ Audited kernel delta &amp; SMC bounds</text>
+  <text x="1376" y="1322" font-size="12" fill="#9aa4b2">Ellis/QEMU ✓; Fogona skips delta.py ✗</text>
+  <text x="1360" y="1346" font-size="12" font-weight="700" fill="#3fb950">✓ Static capability graph verified</text>
+  <text x="1376" y="1362" font-size="12" fill="#9aa4b2">cap_verify Theorems A–E pass</text>
+  <text x="1360" y="1386" font-size="12" font-weight="700" fill="#f85149">✗ Hardened service builds (canaries)</text>
+
+  <!-- ========================================================= -->
+  <!-- LAYER 6: BOOT CHAIN, HARDWARE DMA & SILICON (y: 1428..1642, h=214) -->
+  <!-- ========================================================= -->
+  <rect x="16" y="1428" width="1302" height="214" rx="12" fill="#131722" stroke="#f85149" stroke-width="2" />
+  <text x="32" y="1452" font-size="13" font-weight="700" fill="#f0f6fc">LAYER 6 · BOOT CHAIN, HARDWARE DMA, TRUSTZONE &amp; FLASH STORAGE</text>
+  <text x="1300" y="1452" font-size="12" text-anchor="end" fill="#f85149">Physical Access = Game Over · Unisolated DMA Bypasses seL4</text>
+
+  <rect x="32" y="1466" width="406" height="160" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <text x="44" y="1487" font-size="13" font-weight="700" fill="#f0f6fc">Unlocked Bootloader &amp; EL1 Loader</text>
+  <text x="44" y="1508" font-size="12" fill="#f85149">• UNLOCKED on BOTH Fogona &amp; Ellis (no AVB)</text>
+  <text x="44" y="1526" font-size="12" fill="#f85149">• Fogona loader has NO VBM1 signature check</text>
+  <text x="44" y="1544" font-size="12" fill="#f85149">• allow_any_signed_modem=True in RELEASE=1</text>
+  <text x="44" y="1562" font-size="12" fill="#d29922">• wlanmdsp.mbn &amp; UFS ipa_fws unhashed</text>
+  <text x="44" y="1580" font-size="12" fill="#d29922">• 1,677 LOC freestanding C ufs_fw.c parses</text>
+  <text x="44" y="1598" font-size="12" fill="#d29922">  GPT/ext4/ELF at EL1 before seL4 starts</text>
+  <text x="44" y="1616" font-size="12" fill="#f85149">• Copies public dev VRK1 to 0xc5013000</text>
+
+  <rect x="452" y="1466" width="414" height="160" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <text x="464" y="1487" font-size="13" font-weight="700" fill="#f0f6fc">Unisolated DMA &amp; Closed Vendor Blobs</text>
+  <text x="464" y="1508" font-size="12" fill="#f85149">• Fogona ipa_smmu_wlan (0x141) &amp; uc (0x142)</text>
+  <text x="464" y="1526" font-size="12" fill="#f85149">  set S2CR = 1&lt;&lt;16 (FULL SMMU BYPASS!)</text>
+  <text x="464" y="1544" font-size="12" fill="#f85149">• Fogona USB DWC3, UFS, Camera unisolated</text>
+  <text x="464" y="1562" font-size="12" fill="#f85149">• Ellis: NO Wi-Fi/eMMC/USB/Camera IOMMU</text>
+  <text x="464" y="1580" font-size="12" fill="#d29922">• Closed Qualcomm/MTK Modem, ADSP, WLAN,</text>
+  <text x="464" y="1598" font-size="12" fill="#d29922">  IPA, QSEE/Kinibi TEE, Adreno FW blobs</text>
+  <text x="464" y="1616" font-size="12" fill="#3fb950">✓ Fogona GPU CB0, Display CB3, IPA AP confined</text>
+
+  <rect x="880" y="1466" width="422" height="160" rx="8" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <text x="892" y="1487" font-size="13" font-weight="700" fill="#f0f6fc">UFS / eMMC Flash &amp; Missing Hardware RoT</text>
+  <text x="892" y="1508" font-size="12" fill="#f85149">• Plaintext ROOT_SECTOR (1112–1113) on flash</text>
+  <text x="892" y="1526" font-size="12" fill="#f85149">• Zero TEE key binding for Storage (despite</text>
+  <text x="892" y="1544" font-size="12" fill="#f85149">  keymaster64 + LID_RPMB working on Fogona!)</text>
+  <text x="892" y="1562" font-size="12" fill="#d29922">• Sectors 8–9 restore resets PIN retries</text>
+  <text x="892" y="1580" font-size="12" fill="#d29922">• Full-disk / VFL1 rollback undetected</text>
+  <text x="892" y="1598" font-size="12" fill="#d29922">• Migration erase wipes only first 1 MiB</text>
+  <text x="892" y="1616" font-size="12" fill="#d29922">• Unlink leaves ciphertext blocks on flash</text>
+
+  <!-- LAYER 6 POLICY COLUMN -->
+  <rect x="1346" y="1428" width="318" height="214" rx="12" fill="#1a2030" stroke="#f85149" stroke-width="2" />
+  <rect x="1346" y="1428" width="318" height="30" rx="10" fill="#f85149" fill-opacity="0.16" />
+  <text x="1360" y="1448" font-size="12" font-weight="700" fill="#f0f6fc">L6 POLICIES</text>
+  <text x="1650" y="1448" font-size="12" font-weight="700" text-anchor="end" fill="#f85149">0/4 FULL · 1 PARTIAL</text>
+  <text x="1360" y="1482" font-size="12" font-weight="700" fill="#f85149">✗ Locked verified boot to owner key</text>
+  <text x="1376" y="1498" font-size="12" fill="#9aa4b2">Unlocked on both handsets; no VBM1</text>
+  <text x="1360" y="1524" font-size="12" font-weight="700" fill="#f85149">✗ Strict firmware pinning &amp; safe loader</text>
+  <text x="1376" y="1540" font-size="12" fill="#9aa4b2">allow_any_signed_modem=True</text>
+  <text x="1360" y="1566" font-size="12" font-weight="700" fill="#d29922">◐ Hardware DMA confined by SMMU</text>
+  <text x="1376" y="1582" font-size="12" fill="#9aa4b2">GPU/Display/IPA-AP ✓; WLAN/USB/UFS ✗</text>
+  <text x="1360" y="1608" font-size="12" font-weight="700" fill="#f85149">✗ Hardware-bound RoT &amp; anti-rollback</text>
+  <text x="1376" y="1624" font-size="12" fill="#9aa4b2">Plaintext ROOT_SECTOR, zero RPMB</text>
+
+  <!-- ========================================================= -->
+  <!-- CROSS-LAYER ATTACK / BYPASS ARROWS -->
+  <!-- ========================================================= -->
+  <path d="M 32 496 C 6 740, 6 1080, 30 1296" fill="none" stroke="#f85149" stroke-width="2.5" stroke-dasharray="6,4" marker-end="url(#arr-err)" />
+  <rect x="8" y="778" width="136" height="20" rx="4" fill="#1a2030" stroke="#f85149" stroke-width="1" />
+  <text x="76" y="792" font-size="12" font-weight="700" text-anchor="middle" fill="#f85149">svc #1 0x04/0x06</text>
+
+  <line x1="184" y1="774" x2="184" y2="838" stroke="#f85149" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arr-err)" />
+  <line x1="504" y1="774" x2="504" y2="838" stroke="#f85149" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arr-err)" />
+  <line x1="824" y1="774" x2="824" y2="838" stroke="#f85149" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arr-err)" />
+  <line x1="1146" y1="774" x2="1146" y2="838" stroke="#f85149" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arr-err)" />
+
+  <path d="M 658 1466 L 658 1402" fill="none" stroke="#f85149" stroke-width="2.5" stroke-dasharray="6,4" marker-end="url(#arr-err)" />
+  <rect x="550" y="1404" width="218" height="20" rx="4" fill="#1a2030" stroke="#f85149" stroke-width="1" />
+  <text x="659" y="1418" font-size="12" font-weight="700" text-anchor="middle" fill="#f85149">Unisolated DMA bypasses seL4</text>
+
+  <!-- USB -> Fastboot bypass in gutter -->
+  <path d="M 1304 268 C 1332 620, 1332 1220, 1304 1516" fill="none" stroke="#f85149" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arr-err)" />
+
+  <line x1="700" y1="318" x2="900" y2="390" stroke="#f85149" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arr-err)" />
+  <rect x="748" y="334" width="128" height="19" rx="4" fill="#1a2030" stroke="#f85149" stroke-width="1" />
+  <text x="812" y="348" font-size="12" font-weight="700" text-anchor="middle" fill="#f85149">auto_apps RCE</text>
+
+  <!-- Bottom Summary Strip -->
+  <rect x="16" y="1660" width="1648" height="90" rx="10" fill="#161b26" stroke="#2d3446" stroke-width="1.5" />
+  <text x="32" y="1684" font-size="13" font-weight="700" fill="#f0f6fc">KEY TAKEAWAY — CURRENT POLICY SCORECARD: 1 / 28 SATISFIED · 6 PARTIAL · 21 VIOLATED</text>
+  <text x="32" y="1706" font-size="12" fill="#c9d1d9">1. Remote web/app exploit → escapes via agent.cmd / :7842 / Open Runtime bug → owns all /data, mic, camera, scanout, and paired Mac.</text>
+  <text x="32" y="1726" font-size="12" fill="#c9d1d9">2. Physical access + cable → 0x5e Fastboot reboot → unlocked bootloader + plaintext ROOT_SECTOR + PBKDF2 → PIN cracked on GPU in minutes.</text>
+  <text x="32" y="1744" font-size="12" fill="#9aa4b2">3. Only Layer 5's static CPU-MMU capability graph (cap_verify Theorems A–E) is fully satisfied today — and DMA bypasses + hardcoded keys route around it.</text>
+</svg>
