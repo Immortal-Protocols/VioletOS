@@ -1,0 +1,274 @@
+diff --git a/art/compiler/Android.mk b/art/compiler/Android.mk
+index 89e77bb5..85caf20f 100644
+--- a/art/compiler/Android.mk
++++ b/art/compiler/Android.mk
+@@ -79,7 +79,8 @@ libart-compiler-defaults_x86_64_CODEGEN_SRCS     =  \
+         utils/x86_64/assembler_x86_64.cc \
+         utils/x86_64/jni_macro_assembler_x86_64.cc \
+         utils/x86_64/managed_register_x86_64.cc \
+-        $(libart-compiler-defaults_x86_CODEGEN_SRCS)
++        $(libart-compiler-defaults_x86_CODEGEN_SRCS) \
++        $(libart-compiler-defaults_arm64_CODEGEN_SRCS)
+ define cpp-define-generator-asm-support_GENERATED_SOURCES
+ include art/build/Android.common_build.mk
+ GENERATED_SRC_DIR = $(call local-generated-sources-dir)
+@@ -177,6 +178,7 @@ libart-compiler-defaults_GENERATED_SOURCES =  \
+ include art/build/Android.common_build.mk
+ # link libart-compiler shared library
+ libart-compiler_arm_CODEGEN_HOST_LDLIBS = -lvixl
++libart-compiler_x86_64_CODEGEN_HOST_LDLIBS = -lvixl
+ libart-compiler_arm64_CODEGEN_HOST_LDLIBS =  \
+         -lvixl \
+         $(libart-compiler_arm_CODEGEN_HOST_LDLIBS)
+@@ -214,6 +216,7 @@ include $(BUILD_HOST_SHARED_LIBRARY)
+ 
+ # link libart-compiler static library
+ libart-compiler_arm_CODEGEN_HOST_LDLIBS = -lvixl
++libart-compiler_x86_64_CODEGEN_HOST_LDLIBS = -lvixl
+ libart-compiler_arm64_CODEGEN_HOST_LDLIBS =  \
+         -lvixl \
+         $(libart-compiler_arm_CODEGEN_HOST_LDLIBS)
+diff --git a/art/compiler/optimizing/code_generator_arm64.cc b/art/compiler/optimizing/code_generator_arm64.cc
+index 444252cc..0f3c0bbe 100644
+--- a/art/compiler/optimizing/code_generator_arm64.cc
++++ b/art/compiler/optimizing/code_generator_arm64.cc
+@@ -2277,7 +2277,8 @@ void InstructionCodeGeneratorARM64::VisitMultiplyAccumulate(HMultiplyAccumulate*
+     MacroAssembler* masm = down_cast<CodeGeneratorARM64*>(codegen_)->GetVIXLAssembler();
+     vixl::aarch64::Instruction* prev =
+         masm->GetCursorAddress<vixl::aarch64::Instruction*>() - kInstructionSize;
+-    if (prev->IsLoadOrStore()) {
++    // (A method can begin with one: there is nothing before the buffer to read.)
++    if (masm->GetCursorOffset() != 0 && prev->IsLoadOrStore()) {
+       // Make sure we emit only exactly one nop.
+       ExactAssemblyScope scope(masm, kInstructionSize, CodeBufferCheckScope::kExactSize);
+       __ nop();
+diff --git a/art/dex2oat/Android.mk b/art/dex2oat/Android.mk
+index 89139dd0..6d57afc3 100644
+--- a/art/dex2oat/Android.mk
++++ b/art/dex2oat/Android.mk
+@@ -27,7 +27,8 @@ libart-dex2oat-defaults_x86_CODEGEN_SRCS     =  \
+         linker/x86/relative_patcher_x86_base.cc
+ libart-dex2oat-defaults_x86_64_CODEGEN_SRCS     =  \
+         linker/x86_64/relative_patcher_x86_64.cc \
+-        $(libart-dex2oat-defaults_x86_CODEGEN_SRCS)
++        $(libart-dex2oat-defaults_x86_CODEGEN_SRCS) \
++        $(libart-dex2oat-defaults_arm64_CODEGEN_SRCS)
+ define cpp-define-generator-asm-support_GENERATED_SOURCES
+ include art/build/Android.common_build.mk
+ GENERATED_SRC_DIR = $(call local-generated-sources-dir)
+diff --git a/art/dex2oat/linker/image_writer.cc b/art/dex2oat/linker/image_writer.cc
+index 9626e212..fa98d9a9 100644
+--- a/art/dex2oat/linker/image_writer.cc
++++ b/art/dex2oat/linker/image_writer.cc
+@@ -1265,7 +1265,7 @@ ImageWriter::BinSlot ImageWriter::GetImageBinSlot(mirror::Object* object) const
+ 
+ bool ImageWriter::AllocMemory() {
+   for (ImageInfo& image_info : image_infos_) {
+-    const size_t length = RoundUp(image_info.CreateImageSections().first, kPageSize);
++    const size_t length = RoundUp(image_info.CreateImageSections().first, kOatSegmentAlign);
+ 
+     std::string error_msg;
+     image_info.image_ = MemMap::MapAnonymous("image writer image",
+@@ -2519,7 +2519,7 @@ void ImageWriter::CalculateNewObjectOffsets() {
+   for (ImageInfo& image_info : image_infos_) {
+     image_info.image_begin_ = global_image_begin_ + image_offset;
+     image_info.image_offset_ = image_offset;
+-    image_info.image_size_ = RoundUp(image_info.CreateImageSections().first, kPageSize);
++    image_info.image_size_ = RoundUp(image_info.CreateImageSections().first, kOatSegmentAlign);
+     // There should be no gaps until the next image.
+     image_offset += image_info.image_size_;
+   }
+@@ -2665,7 +2665,7 @@ void ImageWriter::CreateHeader(size_t oat_index) {
+       const uint8_t* end = last_info.oat_file_begin_ + last_info.oat_loaded_size_;
+       DCHECK_ALIGNED(image_info.image_begin_, kPageSize);
+       image_reservation_size =
+-          dchecked_integral_cast<uint32_t>(RoundUp(end - image_info.image_begin_, kPageSize));
++          dchecked_integral_cast<uint32_t>(RoundUp(end - image_info.image_begin_, kOatSegmentAlign));
+       component_count = image_infos_.size();
+     } else {
+       image_reservation_size = 0u;
+@@ -2675,7 +2675,8 @@ void ImageWriter::CreateHeader(size_t oat_index) {
+ 
+   // Create the image sections.
+   auto section_info_pair = image_info.CreateImageSections();
+-  const size_t image_end = section_info_pair.first;
++  // Padded, so that the runtime, which packs images by kPageSize, finds what follows aligned.
++  const size_t image_end = RoundUp(section_info_pair.first, kOatSegmentAlign);
+   std::vector<ImageSection>& sections = section_info_pair.second;
+ 
+   // Finally bitmap section.
+diff --git a/art/dex2oat/linker/oat_writer.cc b/art/dex2oat/linker/oat_writer.cc
+index 6b238833..b6f9de88 100644
+--- a/art/dex2oat/linker/oat_writer.cc
++++ b/art/dex2oat/linker/oat_writer.cc
+@@ -773,7 +773,7 @@ void OatWriter::PrepareLayout(MultiOatRelativePatcher* relative_patcher) {
+     offset = InitDataBimgRelRoLayout(offset);
+   }
+   oat_size_ = offset;  // .bss does not count towards oat_size_.
+-  bss_start_ = (bss_size_ != 0u) ? RoundUp(oat_size_, kPageSize) : 0u;
++  bss_start_ = (bss_size_ != 0u) ? RoundUp(oat_size_, kOatSegmentAlign) : 0u;
+ 
+   CHECK_EQ(dex_files_->size(), oat_dex_files_.size());
+ 
+@@ -2185,7 +2185,7 @@ size_t OatWriter::InitOatCode(size_t offset) {
+   // calculate the offsets within OatHeader to executable code
+   size_t old_offset = offset;
+   // required to be on a new page boundary
+-  offset = RoundUp(offset, kPageSize);
++  offset = RoundUp(offset, kOatSegmentAlign);
+   oat_header_->SetExecutableOffset(offset);
+   size_executable_offset_alignment_ = offset - old_offset;
+   if (GetCompilerOptions().IsBootImage() && primary_oat_file_) {
+@@ -2293,7 +2293,7 @@ size_t OatWriter::InitDataBimgRelRoLayout(size_t offset) {
+     return offset;
+   }
+ 
+-  data_bimg_rel_ro_start_ = RoundUp(offset, kPageSize);
++  data_bimg_rel_ro_start_ = RoundUp(offset, kOatSegmentAlign);
+ 
+   for (auto& entry : data_bimg_rel_ro_entries_) {
+     size_t& entry_offset = entry.second;
+@@ -2712,7 +2712,7 @@ bool OatWriter::WriteDataBimgRelRo(OutputStream* out) {
+   // Record the padding before the .data.bimg.rel.ro section.
+   // Do not write anything, this zero-filled part was skipped (Seek()) when starting the section.
+   size_t code_end = GetOatHeader().GetExecutableOffset() + code_size_;
+-  DCHECK_EQ(RoundUp(code_end, kPageSize), relative_offset);
++  DCHECK_EQ(RoundUp(code_end, kOatSegmentAlign), relative_offset);
+   size_t padding_size = relative_offset - code_end;
+   DCHECK_EQ(size_data_bimg_rel_ro_alignment_, 0u);
+   size_data_bimg_rel_ro_alignment_ = padding_size;
+diff --git a/art/libartbase/base/globals.h b/art/libartbase/base/globals.h
+index 97eae635..868f6ae4 100644
+--- a/art/libartbase/base/globals.h
++++ b/art/libartbase/base/globals.h
+@@ -37,6 +37,9 @@ static constexpr size_t kStackAlignment = 16;
+ // System page size. We check this against sysconf(_SC_PAGE_SIZE) at runtime, but use a simple
+ // compile-time constant so the compiler can generate better code.
+ static constexpr int kPageSize = 4096;
++// What a boot image's and an oat file's segments are aligned to: code shares no
++// 64 KiB window with anything else (VioletOS maps nothing else beside code).
++static constexpr int kOatSegmentAlign = 65536;
+ 
+ // Clion, clang analyzer, etc can falsely believe that "if (kIsDebugBuild)" always
+ // returns the same value. By wrapping into a call to another constexpr function, we force it
+diff --git a/art/libelffile/elf/elf_builder.h b/art/libelffile/elf/elf_builder.h
+index b4e9c66b..400601cf 100644
+--- a/art/libelffile/elf/elf_builder.h
++++ b/art/libelffile/elf/elf_builder.h
+@@ -203,7 +203,7 @@ class ElfBuilder final {
+         std::vector<Section*>& sections = owner_->sections_;
+         Elf_Word last = sections.empty() ? PF_R : sections.back()->phdr_flags_;
+         if (phdr_flags_ != last) {
+-          header_.sh_addralign = kPageSize;  // Page-align if R/W/X flags changed.
++          header_.sh_addralign = kOatSegmentAlign;  // Page-align if R/W/X flags changed.
+         }
+         sections.push_back(this);
+         section_index_ = sections.size();  // First ELF section has index 1.
+@@ -451,16 +451,16 @@ class ElfBuilder final {
+   ElfBuilder(InstructionSet isa, OutputStream* output)
+       : isa_(isa),
+         stream_(output),
+-        rodata_(this, ".rodata", SHT_PROGBITS, SHF_ALLOC, nullptr, 0, kPageSize, 0),
+-        text_(this, ".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, nullptr, 0, kPageSize, 0),
++        rodata_(this, ".rodata", SHT_PROGBITS, SHF_ALLOC, nullptr, 0, kOatSegmentAlign, 0),
++        text_(this, ".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, nullptr, 0, kOatSegmentAlign, 0),
+         data_bimg_rel_ro_(
+-            this, ".data.bimg.rel.ro", SHT_PROGBITS, SHF_ALLOC, nullptr, 0, kPageSize, 0),
+-        bss_(this, ".bss", SHT_NOBITS, SHF_ALLOC, nullptr, 0, kPageSize, 0),
+-        dex_(this, ".dex", SHT_NOBITS, SHF_ALLOC, nullptr, 0, kPageSize, 0),
+-        dynstr_(this, ".dynstr", SHF_ALLOC, kPageSize),
++            this, ".data.bimg.rel.ro", SHT_PROGBITS, SHF_ALLOC, nullptr, 0, kOatSegmentAlign, 0),
++        bss_(this, ".bss", SHT_NOBITS, SHF_ALLOC, nullptr, 0, kOatSegmentAlign, 0),
++        dex_(this, ".dex", SHT_NOBITS, SHF_ALLOC, nullptr, 0, kOatSegmentAlign, 0),
++        dynstr_(this, ".dynstr", SHF_ALLOC, kOatSegmentAlign),
+         dynsym_(this, ".dynsym", SHT_DYNSYM, SHF_ALLOC, &dynstr_),
+         hash_(this, ".hash", SHT_HASH, SHF_ALLOC, &dynsym_, 0, sizeof(Elf_Word), sizeof(Elf_Word)),
+-        dynamic_(this, ".dynamic", SHT_DYNAMIC, SHF_ALLOC, &dynstr_, 0, kPageSize, sizeof(Elf_Dyn)),
++        dynamic_(this, ".dynamic", SHT_DYNAMIC, SHF_ALLOC, &dynstr_, 0, kOatSegmentAlign, sizeof(Elf_Dyn)),
+         strtab_(this, ".strtab", 0, 1),
+         symtab_(this, ".symtab", SHT_SYMTAB, 0, &strtab_),
+         debug_frame_(this, ".debug_frame", SHT_PROGBITS, 0, nullptr, 0, sizeof(Elf_Addr), 0),
+@@ -531,7 +531,7 @@ class ElfBuilder final {
+ 
+     // Note: loaded_size_ == 0 for tests that don't write .rodata, .text, .bss,
+     // .dynstr, dynsym, .hash and .dynamic. These tests should not read loaded_size_.
+-    CHECK(loaded_size_ == 0 || loaded_size_ == RoundUp(virtual_address_, kPageSize))
++    CHECK(loaded_size_ == 0 || loaded_size_ == RoundUp(virtual_address_, kOatSegmentAlign) + kOatSegmentAlign)
+         << loaded_size_ << " " << virtual_address_;
+ 
+     // Write section names and finish the section headers.
+@@ -606,7 +606,7 @@ class ElfBuilder final {
+         section->section_index_ = 0;
+       } else {
+         if (section->header_.sh_type != SHT_NOBITS) {
+-          DCHECK_LE(section->header_.sh_offset, end + kPageSize) << "Large gap between sections";
++          DCHECK_LE(section->header_.sh_offset, end + kOatSegmentAlign) << "Large gap between sections";
+           end = std::max<off_t>(end, section->header_.sh_offset + section->header_.sh_size);
+         }
+         non_debug_sections.push_back(section);
+@@ -758,7 +758,7 @@ class ElfBuilder final {
+     dynamic_.Add(&dyns, sizeof(dyns));
+     dynamic_.AllocateVirtualMemory(dynamic_.GetCacheSize());
+ 
+-    loaded_size_ = RoundUp(virtual_address_, kPageSize);
++    loaded_size_ = RoundUp(virtual_address_, kOatSegmentAlign) + kOatSegmentAlign;
+   }
+ 
+   void WriteDynamicSection() {
+@@ -873,7 +873,7 @@ class ElfBuilder final {
+       load.p_flags   = PF_R;
+       load.p_offset  = load.p_vaddr = load.p_paddr = 0;
+       load.p_filesz  = load.p_memsz = sizeof(Elf_Ehdr) + sizeof(Elf_Phdr) * kMaxProgramHeaders;
+-      load.p_align   = kPageSize;
++      load.p_align   = kOatSegmentAlign;
+       phdrs.push_back(load);
+     }
+     // Create program headers for sections.
+@@ -903,11 +903,27 @@ class ElfBuilder final {
+           prev.p_memsz  = size;
+         } else {
+           // If we are adding new load, it must be aligned.
+-          CHECK_EQ(shdr.sh_addralign, (Elf_Word)kPageSize);
++          CHECK_EQ(shdr.sh_addralign, (Elf_Word)kOatSegmentAlign);
+           phdrs.push_back(load);
+         }
+       }
+     }
++    // Code fills its last window, too: what follows it in the file begins at the next one.
++    for (Elf_Phdr& load : phdrs) {
++      if (load.p_type == PT_LOAD && (load.p_flags & PF_X) != 0) {
++        load.p_filesz = load.p_memsz = RoundUp(load.p_memsz, kOatSegmentAlign);
++      }
++    }
++    // The runtime packs what it loads by kPageSize, so an empty window ends the file
++    // where the next one may begin. (Not the rest of the last one: a loader that maps
++    // whole windows would lay it over .dynamic.) PrepareDynamicSection counts it.
++    if (phdrs.back().p_type == PT_LOAD) {
++      Elf_Phdr pad = phdrs.back();
++      pad.p_vaddr = pad.p_paddr = RoundUp(pad.p_vaddr + pad.p_memsz, kOatSegmentAlign);
++      pad.p_offset = pad.p_filesz = 0;
++      pad.p_memsz = kOatSegmentAlign;
++      phdrs.push_back(pad);
++    }
+     for (auto* section : sections_) {
+       const Elf_Shdr& shdr = section->header_;
+       if ((shdr.sh_flags & SHF_ALLOC) != 0 && shdr.sh_size != 0) {
+diff --git a/system/core/liblog/fake_log_device.c b/system/core/liblog/fake_log_device.c
+index 14ba5a2d..ddb7a08c 100644
+--- a/system/core/liblog/fake_log_device.c
++++ b/system/core/liblog/fake_log_device.c
+@@ -1,3 +1,4 @@
++#include <stdbool.h>
+ /*
+  * Copyright (C) 2008 The Android Open Source Project
+  *
+@@ -355,7 +356,8 @@ static bool should_colorize() {
+     if (cached)
+         return should_colorize;
+ 
+-    if (char *liblog_color = getenv("LIBLOG_COLOR")) {
++    char *liblog_color = getenv("LIBLOG_COLOR");
++    if (liblog_color) {
+         if (!strcmp(liblog_color, "always")) {
+             should_colorize = true;
+         } else if (!strcmp(liblog_color, "never")) {

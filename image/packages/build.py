@@ -644,6 +644,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "fp_service"] if name == "display" and fingerprint_backend is not None else []),
             *(["--cfg", "fogona_gpu"] if gpu_backend is not None and name == "display" else []),
             *(["--cfg", "sha2_instructions"] if target=="fogona" and name == "open" else []),
+            # The AArch64 emulator runs as a Cortex-A53 or the Mac's own CPU (tools/run.py,
+            # BundledEmulator.swift): both have the AES instructions, like the phones.
+            *(["--cfg", "emulator_aes"] if target == "qemu" and arch == "aarch64" and name == "storage" else []),
             *(["--cfg", "motion_slow"] if name == "open" and env_snapshot.get("VIOLET_MOTION_SLOW") == "1" else []),
             *(["--cfg", "qemu_board"] if target=="qemu" and name in ("open", "display") else []),
             *(["--cfg", "qemu_vaud"] if target == "qemu" and arch == "aarch64" and name == "audio" else []),

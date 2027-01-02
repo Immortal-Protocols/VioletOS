@@ -77,6 +77,16 @@ pub fn family_on(app: usize, cores: u32, big_first: bool) -> u32 {
     1
 }
 
+/// When the serve loop, done at `now` with a pass begun at `began`, looks
+/// again for an answer another service works on: `least` from now, or four
+/// times as long as the pass took. The loop runs above the services that
+/// make the answer. Looking `least` after a pass *began*, a pass longer than
+/// that never slept, and each 64 KiB page-in took three times as long.
+pub fn look_again(began: u64, now: u64, least: u64) -> u64 {
+    now + (4 * now.saturating_sub(began)).clamp(least, LOOK_MOST_NS)
+}
+const LOOK_MOST_NS: u64 = 4_000_000;
+
 /// How long the serve loop may run without a pause before it lets the
 /// services' priority run once (4 ms: half a frame).
 pub const RELIEF_NS: u64 = 4_000_000;
@@ -155,6 +165,14 @@ mod tests {
         }
         // More cores than MAX are not used.
         assert!(background(7, 64) < MAX);
+    }
+
+    #[test]
+    fn looking_for_an_answer_leaves_time_to_make_it() {
+        let t = 5_000_000_000;
+        assert_eq!(look_again(t, t + 20_000, 200_000), t + 220_000, "a quick pass: the least wait");
+        assert_eq!(look_again(t, t + 300_000, 200_000), t + 1_500_000, "a slow one: four times its length");
+        assert_eq!(look_again(t, t + 90_000_000, 200_000), t + 94_000_000, "never longer than 4 ms");
     }
 
     #[test]
