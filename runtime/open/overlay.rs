@@ -1022,7 +1022,6 @@ impl State {
     }
 }
 
-#[cfg(target_os = "none")]
 mod runtime_impl {
     use super::*;
     use super::super::{sentinel, sys, trusted_ui, update, MAX_APPS};

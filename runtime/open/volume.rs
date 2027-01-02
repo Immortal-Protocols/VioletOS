@@ -4,11 +4,11 @@
 //! module that includes this one (data.rs on AArch32, which reaches Storage
 //! through Runtime and the window itself; datalink.rs on AArch64, which asks
 //! the file bridge to) names `Storage` (a writeback `Port`), `app_call`
-//! (Runtime's APPSTORE request), `settle` and `WINDOW` (where sectors are).
+//! (Runtime's APPSTORE request), `settle` and `window_at()` (where sectors are).
 use super::writeback;
 use super::writeback::proto::{KeyInfo, Req, APPS_CHECK, APPS_SEAL, DISK_INFO, ENTROPY, UNLOCK};
 use super::writeback::Port;
-use super::{app_call, settle, Storage, WINDOW};
+use super::{app_call, settle, window_at, Storage};
 use crate::log;
 use crate::protocol::*;
 use alloc::vec::Vec;
@@ -30,7 +30,7 @@ impl super::super::appstore::Medium for AppWindow {
             if app_call(GET, first + at, n).op != OK {
                 return false;
             }
-            let bytes = unsafe { core::slice::from_raw_parts(WINDOW, n as usize * 512) };
+            let bytes = unsafe { core::slice::from_raw_parts(window_at(), n as usize * 512) };
             out.extend_from_slice(bytes);
             at += n;
         }
@@ -42,8 +42,8 @@ impl super::super::appstore::Medium for AppWindow {
         for (k, chunk) in data.chunks(APP_WINDOW_SECTORS as usize * 512).enumerate() {
             let n = ((chunk.len() + 511) / 512) as u32;
             unsafe {
-                core::ptr::copy_nonoverlapping(chunk.as_ptr(), WINDOW, chunk.len());
-                core::ptr::write_bytes(WINDOW.add(chunk.len()), 0, n as usize * 512 - chunk.len());
+                core::ptr::copy_nonoverlapping(chunk.as_ptr(), window_at(), chunk.len());
+                core::ptr::write_bytes(window_at().add(chunk.len()), 0, n as usize * 512 - chunk.len());
             }
             let at = first + k as u32 * APP_WINDOW_SECTORS;
             let r = app_call(EXECUTE, at, n);

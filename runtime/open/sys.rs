@@ -693,13 +693,27 @@ pub fn yield_now() {
 }
 
 /// The generic timer, which user mode may read directly.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
 pub fn counter() -> u64 {
     super::arch::counter()
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
 pub fn counter_hz() -> u64 {
     super::arch::counter_frequency().max(1)
+}
+// On a host the test's kernel keeps the time (tests/integration/glue).
+#[cfg(not(target_os = "none"))]
+extern "C" {
+    fn open_host_counter() -> u64;
+    fn open_host_counter_hz() -> u64;
+}
+#[cfg(not(target_os = "none"))]
+pub fn counter() -> u64 {
+    unsafe { open_host_counter() }
+}
+#[cfg(not(target_os = "none"))]
+pub fn counter_hz() -> u64 {
+    unsafe { open_host_counter_hz() }.max(1)
 }
 #[cfg(target_arch = "arm")]
 pub fn counter() -> u64 {

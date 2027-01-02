@@ -484,7 +484,6 @@ pub mod btlink {
     /// tick, with /data/.bluetooth as the bond store, and a HID device's
     /// input for the app on screen, never under system UI (the lock screen,
     /// the passcode pad, a prompt): there it is dropped.
-    #[cfg(target_os = "none")]
     pub fn tick(rt: &mut super::super::Runtime) {
         use super::super::{abi, sys, trusted_ui, vfs};
         // /data is the file bridge's on AArch64 (vfs.rs): `with` and
