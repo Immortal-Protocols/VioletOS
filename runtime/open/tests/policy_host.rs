@@ -388,10 +388,23 @@ fn image_trees_are_read_only() {
     assert_eq!(path_rule("x", &none, STAGED, true), Err(ENOENT));
     assert_eq!(path_rule("x", &none, STAGED, false), Err(ENOENT));
     assert_eq!(path_rule("x", &installed("caps: system"), STAGED, true), Err(ENOENT));
-    // /tmp is shared and writable; /tmp itself is not removable.
-    assert_eq!(path_rule("x", &none, "/tmp/scratch", true), Ok(()));
-    assert_eq!(path_rule("x", &none, "/tmp/sub/dir", true), Ok(()));
+    // An app's own /tmp (the folder the runtime makes of "/tmp", paths.rs
+    // `resolve_for`) is writable by it and not there for another; the
+    // folder itself and /tmp are not removable; no plain name is shared.
+    assert_eq!(path_rule("x", &none, "/tmp/.own/x/scratch", true), Ok(()));
+    assert_eq!(path_rule("x", &none, "/tmp/.own/x/sub/dir", true), Ok(()));
+    assert_eq!(path_rule("x", &none, "/tmp/.own/x", false), Ok(()));
+    assert_eq!(path_rule("x", &none, "/tmp/.own/x", true), Err(EACCES));
     assert_eq!(path_rule("x", &none, "/tmp", true), Err(EACCES));
+    for (owner, profile) in [("y", &none), ("xy", &none), ("agent", &agent), ("", &none)] {
+        for path in ["/tmp/.own/x/scratch", "/tmp/.own/x"] {
+            assert_eq!(path_rule(owner, profile, path, false), Err(ENOENT), "{owner} reads {path}");
+            assert_eq!(path_rule(owner, profile, path, true), Err(ENOENT), "{owner} writes {path}");
+        }
+    }
+    for path in ["/tmp/scratch", "/tmp/sub/dir", "/tmp/.own", "/tmp/.own/"] {
+        assert!(path_rule("x", &none, path, false).is_err() && path_rule("agent", &agent, path, true).is_err(), "{path}");
+    }
 }
 
 /// Each application of the image has every power its manifest names. (25 Dec: the agent named nine /tmp files, eight were

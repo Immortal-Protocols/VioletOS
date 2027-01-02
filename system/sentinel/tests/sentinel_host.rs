@@ -34,9 +34,9 @@ const INSTALLED: &str = "caps: net mic camera audio-out bluetooth hci wifi-admin
 const SETTINGS: &str = "caps: wifi-admin system audio-out\ndata: networks relay\ntmp: .ota-chunk\n";
 const CAPS: [Cap; 9] = [Cap::Net, Cap::AudioOut, Cap::Mic, Cap::Bluetooth, Cap::Camera, Cap::Hci, Cap::WifiAdmin, Cap::System, Cap::InstallApps];
 const ORIGINS: [Origin; 3] = [Origin::Image, Origin::Installed, Origin::Other];
-const PATHS: [&str; 26] = [
+const PATHS: [&str; 29] = [
     "/", "/apps", "/apps/notes/main.py", "/apps/maps", "/apps/violet-sdk/lib/x", "/apps/.home", "/apps/.manifests", "/apps/.agent-install", "/bin/python3", "/lib/libc.so", "/etc/hosts", "/data", "/data/notes", "/data/notes/a.txt",
-    "/data/notes.db", "/data/other/secret", "/data/.grants", "/data/.settings", "/data/networks", "/data/relay", "/tmp", "/tmp/x", "/tmp/.ota-chunk", "/tmp/.locomo.1",
+    "/data/notes.db", "/data/other/secret", "/data/.grants", "/data/.settings", "/data/networks", "/data/relay", "/tmp", "/tmp/x", "/tmp/.ota-chunk", "/tmp/.locomo.1", "/tmp/.own", "/tmp/.own/notes/x", "/tmp/.own/other/x",
     "/dev/violet/mic", "/proc/self/maps",
 ];
 
