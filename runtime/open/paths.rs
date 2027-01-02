@@ -87,8 +87,8 @@ pub struct Seen<'a>(&'a str);
 /// it. Err is the errno to answer with. The answer goes by way of the list
 /// of channels (channels.rs `file`).
 #[inline]
-pub fn see<'a>(owner: &str, profile: &Profile, path: &'a str) -> Result<Seen<'a>, i32> {
-    super::channels::file(policy::path_rule(owner, profile, path, false)).map(|_| Seen(path))
+pub fn see<'a>(owner: &str, profile: &Profile, path: &'a str, shared: bool) -> Result<Seen<'a>, i32> {
+    super::channels::file(policy::path_rule_in(owner, profile, path, false, shared)).map(|_| Seen(path))
 }
 
 /// `path` to change, if the rule lets `owner`, running under `profile`,

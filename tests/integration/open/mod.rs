@@ -255,10 +255,16 @@ pub struct Store {
     pub kept: Option<Entry>,
     /// Original VBDL1 archive bytes for each mounted bundle, by app name.
     pub bundle_archives: Vec<(String, Vec<u8>)>,
+    /// The packages this phone's image pins and shares with every app
+    /// (appstore.rs `shared_package`: there the image's pins say).
+    pub shared: Vec<String>,
 }
 /// appstore.rs's answers of these names. The shipped ones, with the numbers
 /// of the directories, are runtime/open/tests/appstore_reconcile_host.rs's.
 impl Store {
+    pub fn shared_package(&self, name: &str) -> bool {
+        self.shared.iter().any(|s| s == name)
+    }
     pub fn entry_for_owner(&self, owner: &str) -> Option<&Entry> {
         self.entries.iter().find(|e| e.name == owner && !e.package)
     }

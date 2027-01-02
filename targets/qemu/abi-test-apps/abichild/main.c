@@ -1,5 +1,7 @@
-/* Started by the other ABI test programs (no icon): it reports its argv,
- * environment and descriptors, and exits with a status they check. */
+/* Another app's program, with no icon: the other ABI test programs try to
+ * run and open it and are told it is not there (an app reads only its own
+ * program files). Were it started, it would say so here and the tests
+ * that expect a refusal would fail. */
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>

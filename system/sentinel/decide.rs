@@ -265,7 +265,28 @@ pub fn exec_crosses(caller: &str, core: bool, path: &str) -> bool {
 /// whether they exist cannot be told (an O_CREAT open is a read when the
 /// file is there and a write when it is not). Other refused writes are
 /// EACCES, or EROFS for the image's trees (/apps, /bin, /lib, /etc, the root).
+/// Another app's program files look missing too (`path_rule_in`); this is
+/// the rule for a path in no shared package.
 pub fn path_rule(owner: &str, profile: &Profile, path: &str, write: bool) -> Result<(), i32> {
+    path_rule_in(owner, profile, path, write, false)
+}
+
+/// The image's Home, Settings and Agent: they show, size and build every app.
+fn core_app(owner: &str, profile: &Profile) -> bool {
+    profile.origin == Origin::Image && matches!(owner, "home" | "settings" | "agent")
+}
+
+/// `path_rule`, with what only the runtime knows about the path: `shared`,
+/// that it is inside a package this image pins by hash and shares with
+/// every app (appstore.rs `shared_package`). No manifest can say so.
+///
+/// Program files: an app reads its own folder /apps/OWNER, the two
+/// catalogues (/apps/.home, /apps/.manifests), the system's shared parts
+/// (/bin, /lib, /etc) and a shared package. Every other app's folder looks
+/// missing (ENOENT), so a public app reads no other app's code, and a
+/// listing of /apps shows it only itself and what is shared (manifest.rs
+/// `visible`). The image's Home, Settings and Agent read them all.
+pub fn path_rule_in(owner: &str, profile: &Profile, path: &str, write: bool, shared: bool) -> Result<(), i32> {
     let refuse = |rofs: bool| Err(if !write { ENOENT } else if rofs { EROFS } else { EACCES });
     if !path.starts_with('/') || (path.len() > 1 && path[1..].split('/').any(|p| p.is_empty() || p == "." || p == "..")) {
         return refuse(false);
@@ -309,5 +330,11 @@ pub fn path_rule(owner: &str, profile: &Profile, path: &str, write: bool) -> Res
     if under("/proc").is_some() {
         return if write { refuse(false) } else { Ok(()) };
     }
-    if write { refuse(true) } else { Ok(()) }
+    if write {
+        return refuse(true);
+    }
+    match app_folder(path) {
+        Some(name) if !(name == owner || shared || matches!(path, "/apps/.home" | "/apps/.manifests") || core_app(owner, profile)) => Err(ENOENT),
+        _ => Ok(()),
+    }
 }

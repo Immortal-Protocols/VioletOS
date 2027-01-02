@@ -50,7 +50,9 @@ fn an_app_cannot_change_another_apps_program_by_any_door() {
     assert_eq!(t.open("/apps/home", O_RDWR), Err(EACCES));
     assert_eq!(t.open("/apps/home", O_RDONLY | O_TRUNC), Err(EACCES), "a truncating read-only open");
     assert_eq!(t.open("/apps/home", O_WRONLY | O_CREAT | O_TRUNC), Err(EACCES));
-    let fd = t.open("/apps/home", O_RDONLY).expect("reading a program is allowed");
+    // Another app's program is not there to read (the Sentinel's path rule, decision 5a); its own is.
+    assert_eq!(t.open("/apps/home", O_RDONLY), Err(ENOENT));
+    let fd = t.open("/apps/themes", O_RDONLY).expect("reading its own program is allowed");
     assert_eq!(t.write(fd, b"defaced"), Err(EBADF), "a write through a read-only descriptor");
     assert_eq!(t.ftruncate(fd, 0, false), Err(EBADF), "ftruncate through a read-only descriptor");
     assert_eq!(t.ftruncate(fd, 0, true), Err(EBADF), "ftruncate64 through a read-only descriptor");

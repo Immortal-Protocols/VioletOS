@@ -314,7 +314,11 @@ fn the_images_trees_are_read_only() {
     assert!(READ_ONLY.contains(&p.unlink("/apps/.manifests").unwrap_err()), "remove the manifests");
     assert!(READ_ONLY.contains(&p.mkdir("/bin/x").unwrap_err()));
     assert!(READ_ONLY.contains(&p.write_file("/x", b"x").unwrap_err()));
-    assert!(p.read_file("/apps/home").is_ok(), "programs can be read");
+    // Decision 5a: an app reads its own program and the catalogues; another app's program is not there for it.
+    assert!(p.read_file("/apps/probe").is_ok(), "its own program can be read");
+    assert!(p.read_file("/apps/.manifests").is_ok(), "the catalogue can be read: {:?} {:?}", p.read_file("/apps/.manifests").err(), p.read_file("/apps/.home").err());
+    assert_eq!(p.read_file("/apps/home").err(), Some(ENOENT), "another app's program looks missing");
+    assert_eq!(p.stat("/apps/settings").err(), Some(ENOENT));
     assert!(w.rt.fs.contents("/apps/home").is_some_and(|d| d.starts_with(b"\x7fELF")), "Home is as shipped");
 }
 

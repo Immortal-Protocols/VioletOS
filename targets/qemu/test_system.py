@@ -349,10 +349,11 @@ CHECKS = {
     ],
     "cproc": [
         "cproc: fork 1 exit 22, parent kept 1 10",
-        "abichild: exec ok, parent 1",
+        "cproc child: exec ok, parent 1",
         "cproc: fork+exec status 7",
         "cproc: spawn 0 said 'env spawned cloexec closed' status 3",
         "cproc: missing program ENOENT",
+        "cproc: another app's program ENOENT, open ENOENT, access ENOENT",
         "cproc: vfork status 5",
         "cproc: killed child signal 15",
         "cproc: child may not signal its parent 1",
@@ -392,6 +393,7 @@ CHECKS = {
         "rsig: child exit Some(4)",
         'rsig: child said "child piped"',
         "rsig: missing program refused true",
+        "rsig: another app's program refused true",
         "rsig done",
     ],
     "goabi": [
@@ -489,7 +491,7 @@ def main():
     abi = [p.name for p in sorted((ROOT / "targets/qemu/abi-test-apps").iterdir()) if (p / "app.txt").exists()]
     present = [a for a in abi if f"apps/{a}" in files and a in on_home]
     if "apps/abichild" not in files:
-        fail("the image lacks /apps/abichild, which the process tests start (is the musl sysroot built?)")
+        fail("the image lacks /apps/abichild, which the process tests are refused (is the musl sysroot built?)")
     if "cdyn" in present and "lib/ld-musl-armhf.so.1" not in files:
         fail("cdyn is in the image without /lib/ld-musl-armhf.so.1 (build it with VIOLET_OPEN_LDSO=1)")
     for name in sorted(set(abi) - set(present)):

@@ -24,9 +24,12 @@
 //! the ephemeral range in rotation (above lwIP's own local ports, lwipopts.h).
 //!
 //! Between apps: a connection or datagram reaches only a socket of the same
-//! app, unless the receiving app's manifest says `serve: apps` (`serve_words`);
-//! `serve: lan` lets a socket on the wildcard take connections and datagrams
-//! from the network. A connection offered or bytes sent to an app recently
+//! app, unless the receiving app is the system's own (`Standing::System`)
+//! and its manifest says `serve: apps` (`serve_words`, `Serves`). An
+//! installed app's `serve: apps` and `serve: ladybird` open nothing: two
+//! public apps get no socket between them that nobody was asked about.
+//! `serve: lan` lets any app's socket on the wildcard take connections and
+//! datagrams from the network. A connection offered or bytes sent to an app recently
 //! keep it running (`wakes`: the lifecycle would freeze a server in the
 //! background, and its clients would hang). Pure: tested on the host (make test-unit).
 use alloc::collections::VecDeque;
@@ -95,17 +98,55 @@ pub fn serve_words(manifest: &str) -> u8 {
     m
 }
 
+/// Whose program a receiving app is, for what its `serve:` words may open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Standing {
+    /// The boot image's own file, or a support package the image pins by
+    /// its hash (appstore.rs `selected_support`).
+    System,
+    /// Anything else: an app from the Store, over USB or built by the
+    /// Agent, and a program that runs under no manifest.
+    Public,
+}
+
+/// What a receiving app serves. Made only by `Serves::of`, so the gates
+/// (channels.rs) never see a manifest's words without the app's standing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Serves(u8);
+impl Serves {
+    /// Nothing: an app's own sockets only.
+    pub const NONE: Serves = Serves(0);
+    /// `words`: the manifest's `serve_words`. Only the system's own apps
+    /// serve other apps or the browser; the network word is any app's.
+    #[inline]
+    pub const fn of(words: u8, standing: Standing) -> Serves {
+        Serves(match standing {
+            Standing::System => words & (SERVE_LAN | SERVE_APPS | SERVE_LADYBIRD),
+            Standing::Public => words & SERVE_LAN,
+        })
+    }
+    pub const fn lan(self) -> bool {
+        self.0 & SERVE_LAN != 0
+    }
+    pub const fn apps(self) -> bool {
+        self.0 & SERVE_APPS != 0
+    }
+    pub const fn ladybird(self) -> bool {
+        self.0 & SERVE_LADYBIRD != 0
+    }
+}
+
 /// May a connection or datagram from one app reach a socket of another?
-/// `same`: the same app; `serves`: the receiving app's `serve_words`.
-pub fn may_reach(same: bool, serves: u8) -> bool {
-    same || serves & SERVE_APPS != 0
+/// `same`: the same app; `serves`: what the receiving app serves.
+pub fn may_reach(same: bool, serves: Serves) -> bool {
+    same || serves.apps()
 }
 
 /// The model listener is reached only through the consent-checked device
 /// channel, which supplies the caller identity. Ordinary app TCP uses this rule.
 /// `ladybird`: the connecting app is the browser (`ladybird` below).
-pub fn may_reach_tcp(same: bool, serves: u8, port: u16, ladybird: bool) -> bool {
-    port != AGENT_PORT && (may_reach(same, serves) || ladybird && serves & SERVE_LADYBIRD != 0)
+pub fn may_reach_tcp(same: bool, serves: Serves, port: u16, ladybird: bool) -> bool {
+    port != AGENT_PORT && (may_reach(same, serves) || ladybird && serves.ladybird())
 }
 
 /// Ladybird's repository on GitHub, whose name the App Store keeps for it (store/names.json).
@@ -544,10 +585,20 @@ mod tests {
         assert_eq!(serve_words("serve: everything\n# serve: apps\nserves: apps\n"), 0);
         assert_eq!(serve_words(" serve : apps"), SERVE_APPS);
         // Another app's socket only by its own manifest's leave.
-        assert!(may_reach(true, 0));
-        assert!(!may_reach(false, 0));
-        assert!(!may_reach(false, SERVE_LAN));
-        assert!(may_reach(false, SERVE_APPS));
+        let system = |w| Serves::of(w, Standing::System);
+        assert!(may_reach(true, Serves::NONE));
+        assert!(!may_reach(false, Serves::NONE));
+        assert!(!may_reach(false, system(SERVE_LAN)));
+        assert!(may_reach(false, system(SERVE_APPS)));
+        // An installed app's words open nothing between apps, and keep the network.
+        for w in 0..8u8 {
+            let public = Serves::of(w, Standing::Public);
+            assert!(!may_reach(false, public) && !public.ladybird());
+            assert_eq!(public.lan(), w & SERVE_LAN != 0);
+            for port in [80u16, 8080, AUTH_PORT] {
+                assert!(!may_reach_tcp(false, public, port, true) && !may_reach_tcp(false, public, port, false));
+            }
+        }
     }
 
     #[test]

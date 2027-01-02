@@ -362,8 +362,24 @@ fn image_trees_are_read_only() {
     }
     assert_eq!(path_rule("x", &none, "/apps/home", true), Err(EROFS));
     assert_eq!(path_rule("x", &none, "/proc/self/exe", false), Ok(()));
-    for path in ["/apps/home", "/apps/.home", "/bin/python3", "/lib/python3.12/os.py", "/etc/resolv.conf", "/", "/apps"] {
+    for path in ["/apps/x", "/apps/x/main.py", "/apps/.home", "/apps/.manifests", "/bin/python3", "/lib/python3.12/os.py", "/etc/resolv.conf", "/", "/apps"] {
         assert_eq!(path_rule("x", &none, path, false), Ok(()), "{path}");
+    }
+    // Another app's program files look missing, whatever a manifest says,
+    // unless the runtime says the package is shared. The image's Home,
+    // Settings and Agent read them all; an installed app of such a name does not.
+    let greedy = installed("caps: net system wifi-admin\ndata: home settings\n");
+    for path in ["/apps/home", "/apps/settings/libexec/helper", "/apps/notes/main.py", "/apps/violet-sdk/lib/libviolet.a"] {
+        for p in [&none, &greedy, &image("caps: net system")] {
+            assert_eq!(path_rule("x", p, path, false), Err(ENOENT), "{path}");
+            assert_eq!(path_rule_in("x", p, path, false, true), Ok(()), "{path}, shared");
+            assert_eq!(path_rule_in("x", p, path, true, true), Err(EROFS), "{path}, shared, to write");
+        }
+        for core in ["home", "settings", "agent"] {
+            assert_eq!(path_rule(core, &home, path, false), Ok(()), "{core} {path}");
+            let own = path.strip_prefix("/apps/").is_some_and(|r| r.split('/').next() == Some(core));
+            assert_eq!(path_rule(core, &greedy, path, false).is_ok(), own, "an installed {core} {path}");
+        }
     }
     // The Agent's staging file: only an image app with the system power.
     let agent = image("caps: net mic system");

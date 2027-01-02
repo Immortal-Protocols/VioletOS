@@ -14,7 +14,9 @@
 //! its statement as a Kani harness in src/rules_channels.rs.
 
 use violetos_formal::rules_channels::channels::{self, Channel, Core, Party, Permit};
-use violetos_formal::rules_channels::loopback::{self, AGENT_PORT, SERVE_APPS, SERVE_LADYBIRD};
+use violetos_formal::rules_channels::loopback::{self, Serves, Standing, AGENT_PORT, SERVE_APPS, SERVE_LADYBIRD};
+
+const STANDINGS: [Standing; 2] = [Standing::System, Standing::Public];
 use violetos_formal::rules_channels::signal::{self, Child, SIGCHLD};
 
 /// Owner names, the empty one among them (an app that is not there), and
@@ -27,19 +29,22 @@ fn party(owner: &str, pid: u32) -> Party<'_> {
 
 // ---- the rule of each gate, as the code has it ----
 
-/// Every port, every `serves` byte, both `ladybird` values, same owner and
-/// not: 134 million calls of the shipped gate.
+/// Every port, every byte of manifest words under both standings, both
+/// `ladybird` values, same owner and not: 268 million calls of the shipped
+/// gate. An installed app's words open nothing to another app (decision 3).
 #[test]
 fn loopback_stream_rule_for_every_port_and_serves_byte() {
     for (from, to) in [("notes", "notes"), ("notes", "music"), ("", ""), ("", "music")] {
         let same = from == to;
-        for serves in 0..=u8::MAX {
-            let declared_apps = serves & SERVE_APPS != 0;
+        for (words, standing) in (0..=u8::MAX).flat_map(|w| STANDINGS.map(|s| (w, s))) {
+            let serves = Serves::of(words, standing);
+            let system = standing == Standing::System;
+            let declared_apps = system && words & SERVE_APPS != 0;
             for ladybird in [false, true] {
-                let declared = declared_apps || (ladybird && serves & SERVE_LADYBIRD != 0);
+                let declared = declared_apps || (system && ladybird && words & SERVE_LADYBIRD != 0);
                 for port in 0..=u16::MAX {
                     let permit = channels::loopback_stream(party(from, 7), party(to, 8), serves, port, ladybird).is_some();
-                    assert_eq!(permit, port != AGENT_PORT && (same || declared), "{from} {to} {serves} {port} {ladybird}");
+                    assert_eq!(permit, port != AGENT_PORT && (same || declared), "{from} {to} {serves:?} {port} {ladybird}");
                     assert_eq!(permit, loopback::may_reach_tcp(same, serves, port, ladybird));
                 }
             }
@@ -53,16 +58,18 @@ fn loopback_stream_rule_for_every_port_and_serves_byte() {
 fn loopback_gates_compare_whole_owner_names() {
     for from in OWNERS {
         for to in OWNERS {
-            for serves in 0..=u8::MAX {
+            for (words, standing) in (0..=u8::MAX).flat_map(|w| STANDINGS.map(|s| (w, s))) {
+                let serves = Serves::of(words, standing);
+                let system = standing == Standing::System;
                 for (p, q) in [(0, 0), (7, 7), (7, 8), (u32::MAX, 1)] {
                     let datagram = channels::loopback_datagram(party(from, p), party(to, q), serves).is_some();
-                    assert_eq!(datagram, from == to || serves & SERVE_APPS != 0, "{from} {to} {serves}");
+                    assert_eq!(datagram, from == to || (system && words & SERVE_APPS != 0), "{from} {to} {serves:?}");
                     for ladybird in [false, true] {
                         let stream = channels::loopback_stream(party(from, p), party(to, q), serves, 8080, ladybird).is_some();
-                        assert_eq!(stream, from == to || serves & SERVE_APPS != 0 || (ladybird && serves & SERVE_LADYBIRD != 0), "{from} {to} {serves} {ladybird}");
+                        assert_eq!(stream, from == to || (system && (words & SERVE_APPS != 0 || (ladybird && words & SERVE_LADYBIRD != 0))), "{from} {to} {serves:?} {ladybird}");
                         // G1: across owners only as the receiver's manifest says.
                         if stream && from != to {
-                            assert!(serves & (SERVE_APPS | SERVE_LADYBIRD) != 0);
+                            assert!(system && words & (SERVE_APPS | SERVE_LADYBIRD) != 0);
                         }
                     }
                 }

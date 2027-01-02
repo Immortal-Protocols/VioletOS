@@ -34,8 +34,8 @@ const INSTALLED: &str = "caps: net mic camera audio-out bluetooth hci wifi-admin
 const SETTINGS: &str = "caps: wifi-admin system audio-out\ndata: networks relay\ntmp: .ota-chunk\n";
 const CAPS: [Cap; 9] = [Cap::Net, Cap::AudioOut, Cap::Mic, Cap::Bluetooth, Cap::Camera, Cap::Hci, Cap::WifiAdmin, Cap::System, Cap::InstallApps];
 const ORIGINS: [Origin; 3] = [Origin::Image, Origin::Installed, Origin::Other];
-const PATHS: [&str; 22] = [
-    "/", "/apps", "/apps/notes/main.py", "/apps/.agent-install", "/bin/python3", "/lib/libc.so", "/etc/hosts", "/data", "/data/notes", "/data/notes/a.txt",
+const PATHS: [&str; 26] = [
+    "/", "/apps", "/apps/notes/main.py", "/apps/maps", "/apps/violet-sdk/lib/x", "/apps/.home", "/apps/.manifests", "/apps/.agent-install", "/bin/python3", "/lib/libc.so", "/etc/hosts", "/data", "/data/notes", "/data/notes/a.txt",
     "/data/notes.db", "/data/other/secret", "/data/.grants", "/data/.settings", "/data/networks", "/data/relay", "/tmp", "/tmp/x", "/tmp/.ota-chunk", "/tmp/.locomo.1",
     "/dev/violet/mic", "/proc/self/maps",
 ];
@@ -143,7 +143,9 @@ fn well_summed_nonsense_is_refused_not_obeyed() {
     bad(&mut e, wire::OP_ASK, 0, 0, &[b"home", b"caps: \xc3"]);
     bad(&mut e, wire::OP_ASK, 0, 0, &[&[b'a'; wire::OWNER_MAX + 1], b"caps: net"]);
     bad(&mut e, wire::OP_ASK, 0, 0, &[b"home", &[b' '; wire::MANIFEST_MAX + 1]]);
-    bad(&mut e, wire::OP_PATH, 0, 2, &[b"home", b"", b"/tmp/x"]);
+    // 1 is to write and 2 that the path is in a shared package: any other bit is nonsense.
+    bad(&mut e, wire::OP_PATH, 0, 4, &[b"home", b"", b"/tmp/x"]);
+    bad(&mut e, wire::OP_PATH, 0, 0x81, &[b"home", b"", b"/tmp/x"]);
     bad(&mut e, wire::OP_PATH, 0, 0, &[b"home", b""]);
     bad(&mut e, wire::OP_PATH, 0, 0, &[b"home", b"", &[b'/'; wire::PATH_MAX + 1]]);
     bad(&mut e, wire::OP_EXEC, 2, 0, &[b"notes", b"/apps/other/x"]);
@@ -247,6 +249,10 @@ fn the_stub_answers_exactly_what_the_sentinel_decides() {
                 for path in PATHS {
                     for write in [false, true] {
                         assert_eq!(policy::path_rule(owner, &stub, path, write), decide::path_rule(owner, &real, path, write), "{:?} {:?} {} {} {}", manifest, origin, owner, path, write);
+                        // The shared-package flag crosses the wire as the runtime gave it.
+                        for shared in [false, true] {
+                            assert_eq!(policy::path_rule_in(owner, &stub, path, write, shared), decide::path_rule_in(owner, &real, path, write, shared), "{:?} {:?} {} {} {} {}", manifest, origin, owner, path, write, shared);
+                        }
                     }
                 }
             }

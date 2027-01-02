@@ -514,6 +514,12 @@ fn restore_protection(m: &mut dyn Medium, entries: &mut [Entry], tagged: bool, s
     true
 }
 
+/// The support packages whose files every app may read (the Sentinel's
+/// `path_rule_in`): the SDK a native build links against. The others
+/// (native-tools, agent-zoey, os-inputs, violet-auth) are read by
+/// themselves and the Agent only.
+pub const SHARED_PACKAGES: &[&str] = &["violet-sdk"];
+
 pub type SupportRow = (&'static str, &'static str, [u8;32], &'static [[u8;32]]);
 fn image_support() -> &'static [SupportRow] {
     #[cfg(agent_support)] { crate::agent_support::ROWS }
@@ -532,6 +538,18 @@ impl Store {
     /// as the canonical mount. An arbitrary similar package name grants no alias.
     pub fn entry_for_owner(&self, owner: &str) -> Option<&Entry> {
         self.entry_for_owner_with(owner, image_support())
+    }
+    /// Is /apps/`name` a package every app may read: one of `SHARED_PACKAGES`
+    /// that this image pins, with the pinned version installed? An app of
+    /// that name from anywhere else is not.
+    pub fn shared_package(&self, name: &str) -> bool {
+        SHARED_PACKAGES.contains(&name) && image_support().iter().find(|r| r.0 == name).is_some_and(|row| self.selected_support(row).is_some())
+    }
+    /// Is `owner` a support package of this image: one whose entry
+    /// (`entry_for_owner`) is chosen by the image's pin of its hash, never
+    /// by its name alone?
+    pub fn pinned_support(&self, owner: &str) -> bool {
+        image_support().iter().any(|r| r.0 == owner)
     }
     pub(crate) fn entry_for_owner_with(&self, owner: &str, rows: &[SupportRow]) -> Option<&Entry> {
         if let Some(row) = rows.iter().find(|r| r.0 == owner) {
