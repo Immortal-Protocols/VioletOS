@@ -1,10 +1,15 @@
 //! The connection to the relay: a WebSocket client (ws:// or wss:// with
 //! rustls) on its own thread that reconnects by itself, with waits growing
 //! from 1 to 30 seconds, until the app drops its sender.
+//!
+//! A pair with a room key meets in a signed room (docs/agent-protocol.md#signed-rooms):
+//! the link answers the relay's challenge before it counts as connected, and
+//! while alone it moves between the places `place` names. A relay without
+//! signed rooms (404) gets the fixed room until the link next loses it.
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SendError, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -217,6 +222,159 @@ fn dec_queued(queued: &AtomicUsize, n: usize) {
             Err(observed) => cur = observed,
         }
     }
+}
+
+// ---- Signed rooms (RelayRooms in companion/mac/VioletAgent/Secure.swift, which must agree)
+
+pub const DAY: u64 = 86_400;
+/// Near midnight (UTC) both days are tried, for clocks that differ by up to this.
+const SKEW: u64 = 120;
+/// Alone in one of several places to try, the link moves on after this (plus up to 10 s at random).
+const DWELL: Duration = Duration::from_secs(15);
+/// A signed room's challenge is answered, and the relay's word that we are in comes, within this.
+const AUTH_WAIT: Duration = Duration::from_secs(10);
+
+/// Where the link may meet its peer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Place {
+    /// A fixed room (pairing, or a pair without a room key): anyone who knows its name may join it.
+    Fixed([u8; 16]),
+    /// A signed room, with the seed that signs the challenge to join it.
+    Signed { seed: [u8; 32], room: [u8; 16] },
+}
+impl Place {
+    fn room(&self) -> &[u8; 16] {
+        match self {
+            Place::Fixed(r) | Place::Signed { room: r, .. } => r,
+        }
+    }
+    fn signed(&self) -> bool {
+        matches!(self, Place::Signed { .. })
+    }
+    fn version(&self) -> &'static str {
+        if self.signed() { "v2" } else { "v1" }
+    }
+}
+
+/// The pair's room key, once both hold it, and whether they have met in a signed room.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RoomKey {
+    pub key: Option<[u8; 32]>,
+    pub verified: bool,
+}
+
+/// The places to try now, in turn: today's signed room, the neighbouring day's near midnight,
+/// and the fixed room until the pair has met in a signed one (it would show the pair's lasting
+/// name to the relay whenever the other is away). A relay without signed rooms, or a pair
+/// without a key, gets the fixed room alone.
+pub fn candidates(legacy: &[u8; 16], k: RoomKey, now: u64, signed_ok: bool) -> Vec<Place> {
+    let Some(key) = k.key.filter(|_| signed_ok) else { return vec![Place::Fixed(*legacy)] };
+    let (epoch, off) = (now / DAY, now % DAY);
+    let mut days = vec![epoch];
+    if off < SKEW && epoch > 0 {
+        days.push(epoch - 1);
+    }
+    if off >= DAY - SKEW {
+        days.push(epoch + 1);
+    }
+    let mut out: Vec<Place> = days
+        .into_iter()
+        .map(|e| {
+            let seed = crate::secure::relay_seed(&key, e);
+            Place::Signed { seed, room: crate::secure::signed_room(&seed) }
+        })
+        .collect();
+    if !k.verified {
+        out.push(Place::Fixed(*legacy));
+    }
+    out
+}
+
+/// The place for attempt `turn`, and how long to wait there alone before the next (None: stay).
+pub fn place(legacy: &[u8; 16], k: RoomKey, now: u64, turn: usize, jitter: Duration, signed_ok: bool) -> (Place, Option<Duration>) {
+    let c = candidates(legacy, k, now, signed_ok);
+    let p = c[turn % c.len()].clone();
+    if c.len() > 1 {
+        return (p, Some(DWELL + jitter));
+    }
+    // Alone in today's room: until the neighbouring day is worth a try.
+    let stay = p.signed().then(|| Duration::from_secs(DAY - SKEW - now % DAY));
+    (p, stay)
+}
+
+/// What the link and the app share about where the pair meets.
+#[derive(Clone)]
+pub struct Rooms {
+    legacy: [u8; 16],
+    key: Arc<Mutex<RoomKey>>,
+    /// The present connection is in a signed room (and signed in).
+    signed_now: Arc<AtomicBool>,
+}
+impl Rooms {
+    pub fn fixed(room: [u8; 16]) -> Rooms {
+        Rooms::new(room, RoomKey::default())
+    }
+    pub fn new(legacy: [u8; 16], key: RoomKey) -> Rooms {
+        Rooms { legacy, key: Arc::new(Mutex::new(key)), signed_now: Arc::new(AtomicBool::new(false)) }
+    }
+    /// Used from the next connection on.
+    pub fn set(&self, key: RoomKey) {
+        *self.key.lock().unwrap() = key;
+    }
+    pub fn key(&self) -> RoomKey {
+        *self.key.lock().unwrap()
+    }
+    pub fn in_signed_room(&self) -> bool {
+        self.signed_now.load(Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    pub fn set_in_signed_room(&self, yes: bool) {
+        self.signed_now.store(yes, Ordering::Relaxed);
+    }
+    fn candidates(&self, signed_ok: bool) -> Vec<Place> {
+        candidates(&self.legacy, self.key(), unix_now(), signed_ok)
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Which place, and which attempt: what one connection is for.
+struct Attempt<'a> {
+    place: Place,
+    turn: usize,
+    signed_ok: bool,
+    rooms: &'a Rooms,
+}
+impl Attempt<'_> {
+    /// When a connection left alone here moves on (None: it stays).
+    fn alone_until(&self) -> Option<Instant> {
+        let jitter = Duration::from_millis(u64::from(u16::from_le_bytes(crate::secure::random::<2>())) % 10_000);
+        let (_, dwell) = place(&self.rooms.legacy, self.rooms.key(), unix_now(), self.turn, jitter, self.signed_ok);
+        dwell.map(|d| Instant::now() + d)
+    }
+    /// Whether the place is still one to be in (the day changes, the key arrives).
+    fn still_here(&self) -> bool {
+        self.rooms.candidates(self.signed_ok).contains(&self.place)
+    }
+}
+
+/// Leaving for the next place, not a lost relay: no backoff and no word to the app.
+const MOVING: &str = "moving on";
+/// The relay answered 404 to a signed room: it is from before them.
+const NO_SIGNED: &str = "the relay has no signed rooms";
+
+fn moving() -> io::Error {
+    io::Error::other(MOVING)
+}
+
+/// The nonce in a relay's `{"challenge":HEX}`.
+fn challenge(text: &[u8]) -> Option<[u8; 32]> {
+    let t = std::str::from_utf8(text).ok()?;
+    let at = t.find("\"challenge\"")? + 11;
+    let hex = t[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    crate::secure::unhex(hex.get(..64)?)?.try_into().ok()
 }
 
 pub enum Net {
@@ -435,15 +593,30 @@ impl Frames {
 /// A relay that says nothing, or takes nothing, for this long is gone.
 const QUIET: Duration = Duration::from_secs(60);
 
-/// One connection, until it fails or the app hangs up (Ok).
-fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> io::Result<()> {
-    let mut s = connect(url, path)?;
+/// One connection, until it fails, moves on (`MOVING`) or the app hangs up (Ok).
+fn session(url: &str, at: &Attempt, role: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> io::Result<()> {
+    let path = format!("/{}/pipe/{}?role={role}", at.place.version(), crate::secure::hex(at.place.room()));
+    let mut s = match connect(url, &path) {
+        Err(e) if at.place.signed() && e.to_string().starts_with(REFUSED) && e.to_string().contains(" 404") => {
+            return Err(io::Error::other(NO_SIGNED));
+        }
+        r => r?,
+    };
     // Reads give up at once to look at the outbox; a write waits for a slow relay. (VioletOS
     // ignores write timeouts and always waits; other hosts would drop the link at 10 ms.)
     set_timeouts(&s, Duration::from_millis(10), QUIET);
-    if events.send(Net::Connected).is_err() {
-        return Ok(());
+    // A signed room counts once the relay has checked our answer to its challenge.
+    let mut joined = !at.place.signed();
+    let sign_in_by = Instant::now() + AUTH_WAIT;
+    at.rooms.signed_now.store(false, Ordering::Relaxed);
+    let mut alone = None;
+    if joined {
+        if events.send(Net::Connected).is_err() {
+            return Ok(());
+        }
+        alone = at.alone_until();
     }
+    let mut peer_here = false;
     let mut frames = Frames::default();
     let mut buf = vec![0u8; 32 << 10];
     let (mut pinged, mut heard) = (Instant::now(), Instant::now());
@@ -454,9 +627,47 @@ fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> 
                 heard = Instant::now();
                 frames.buf.extend_from_slice(&buf[..n]);
                 while let Some((op, data)) = frames.next() {
+                    if !joined {
+                        match (op, &at.place) {
+                            (1, Place::Signed { seed, room }) => {
+                                if let Some(nonce) = challenge(&data) {
+                                    let answer = format!("{{{}}}", crate::secure::join_answer(seed, &nonce, room, role));
+                                    s.write_all(&frame(1, answer.as_bytes()))?;
+                                    s.flush()?;
+                                } else if data.windows(6).any(|w| w == b"\"auth\"") {
+                                    joined = true;
+                                    at.rooms.signed_now.store(true, Ordering::Relaxed);
+                                    if events.send(Net::Connected).is_err() {
+                                        return Ok(());
+                                    }
+                                    alone = at.alone_until();
+                                }
+                            }
+                            (8, _) => return Err(io::Error::other("the relay refused to sign us in")),
+                            (9, _) => s.write_all(&frame(10, &data))?,
+                            _ => {}
+                        }
+                        continue;
+                    }
                     let e = match op {
-                        1 if data.windows(4).any(|w| w == b"\"up\"") => Net::PeerUp,
-                        1 if data.windows(6).any(|w| w == b"\"down\"") => Net::PeerDown,
+                        1 if data.windows(4).any(|w| w == b"\"up\"") => {
+                            peer_here = true;
+                            alone = None;
+                            Net::PeerUp
+                        }
+                        1 if data.windows(6).any(|w| w == b"\"down\"") => {
+                            peer_here = false;
+                            if events.send(Net::PeerDown).is_err() {
+                                return Ok(());
+                            }
+                            // A day gone by, or the key learned meanwhile: the peer comes back elsewhere.
+                            if !at.still_here() {
+                                let _ = s.write_all(&frame(8, &[]));
+                                return Err(moving());
+                            }
+                            alone = at.alone_until();
+                            continue;
+                        }
                         2 => Net::Message(data),
                         8 => return Err(io::Error::other("relay closed the connection")),
                         9 => {
@@ -472,6 +683,18 @@ fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> 
             }
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
             Err(e) => return Err(e),
+        }
+        if !joined {
+            // Nothing else goes up before the answer: the relay takes the first message for it.
+            if Instant::now() > sign_in_by {
+                return Err(io::Error::other("the relay did not sign us in"));
+            }
+            continue;
+        }
+        if !peer_here && alone.is_some_and(|t| Instant::now() >= t) {
+            let _ = s.write_all(&frame(8, &[]));
+            let _ = s.flush();
+            return Err(moving());
         }
         let mut wrote = false;
         let mut drained = 0usize;
@@ -635,19 +858,39 @@ const BATCH: Duration = Duration::from_millis(20);
 /// The relay over plain HTTP, for proxies that refuse WebSockets (a Chariot's):
 /// messages go up in POSTs, one at a time with what queued meanwhile, and come down in GETs the relay
 /// holds for up to 8 seconds, on a thread of their own.
-fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> io::Result<()> {
+fn poll_session(url: &str, at: &Attempt, role: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> io::Result<()> {
     let id = crate::secure::hex(&crate::secure::random::<8>());
-    let send_path = format!("/v1/send/{room}?role={role}&id={id}");
-    let recv_path = format!("/v1/recv/{room}?role={role}&id={id}");
+    let (version, room) = (at.place.version(), crate::secure::hex(at.place.room()));
+    let send_path = format!("/{version}/send/{room}?role={role}&id={id}");
+    let recv_path = format!("/{version}/recv/{room}?role={role}&id={id}");
     let mut up: Option<KeptConn> = None;
+    at.rooms.signed_now.store(false, Ordering::Relaxed);
+    if let Place::Signed { seed, room: raw } = &at.place {
+        // A challenge, signed and brought back with this connection's id.
+        let nonce = match http(&mut up, url, Duration::from_secs(15), "GET", "/v2/challenge", &[])? {
+            (404, _) => return Err(io::Error::other(NO_SIGNED)),
+            (200, body) => std::str::from_utf8(&body).ok().and_then(|t| crate::secure::unhex(t.trim())).and_then(|n| <[u8; 32]>::try_from(n).ok()),
+            _ => None,
+        }
+        .ok_or_else(|| io::Error::other("no challenge from the relay"))?;
+        let answer = format!(r#"{{"nonce":"{}",{}}}"#, crate::secure::hex(&nonce), crate::secure::join_answer(seed, &nonce, raw, role));
+        match http(&mut up, url, Duration::from_secs(15), "POST", &format!("/v2/join/{room}?role={role}&id={id}"), answer.as_bytes())? {
+            (200, _) => at.rooms.signed_now.store(true, Ordering::Relaxed),
+            (code, _) => return Err(io::Error::other(format!("the relay refused to sign us in ({code})"))),
+        }
+    }
     http(&mut up, url, Duration::from_secs(15), "POST", &send_path, &[])?;
     if events.send(Net::Connected).is_err() {
         return Ok(());
     }
     let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let failure = Arc::new(std::sync::Mutex::new(None::<String>));
+    // The peer is here; it left (to see whether this place is still the one).
+    let (peer_here, left) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let mut alone = at.alone_until();
     {
         let (url, events, alive, failure) = (url.to_string(), events.clone(), alive.clone(), failure.clone());
+        let (peer_here, left) = (peer_here.clone(), left.clone());
         std::thread::spawn(move || {
             let mut down: Option<KeptConn> = None;
             let mut misses = 0;
@@ -657,12 +900,20 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
                         misses = 0;
                         for (op, m) in poll_frames(&data) {
                             let e = match op {
-                                1 if m.windows(4).any(|w| w == b"\"up\"") => Net::PeerUp,
-                                1 if m.windows(6).any(|w| w == b"\"down\"") => Net::PeerDown,
+                                1 if m.windows(4).any(|w| w == b"\"up\"") => {
+                                    peer_here.store(true, Ordering::Relaxed);
+                                    Net::PeerUp
+                                }
+                                1 if m.windows(6).any(|w| w == b"\"down\"") => {
+                                    peer_here.store(false, Ordering::Relaxed);
+                                    left.store(true, Ordering::Relaxed);
+                                    Net::PeerDown
+                                }
                                 2 if !m.is_empty() => Net::Message(m),
                                 _ => continue,
                             };
-                            if events.send(e).is_err() {
+                            // Moved on meanwhile: what this place says is no longer news.
+                            if !alive.load(Ordering::Relaxed) || events.send(e).is_err() {
                                 alive.store(false, std::sync::atomic::Ordering::Relaxed);
                                 return;
                             }
@@ -695,6 +946,17 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
         if !alive.load(std::sync::atomic::Ordering::Relaxed) {
             let why = failure.lock().unwrap().take().unwrap_or_else(|| "relay lost".into());
             break Err(io::Error::other(why));
+        }
+        if peer_here.load(Ordering::Relaxed) {
+            alone = None;
+        } else if left.swap(false, Ordering::Relaxed) {
+            if !at.still_here() {
+                break Err(moving());
+            }
+            alone = at.alone_until();
+        }
+        if !peer_here.load(Ordering::Relaxed) && alone.is_some_and(|t| Instant::now() >= t) {
+            break Err(moving());
         }
         let first = match outgoing.recv_timeout(Duration::from_millis(200)) {
             Ok(RecvItem::Nudge) => continue,
@@ -753,29 +1015,42 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
     result
 }
 
-/// Keep a connection to `url` for `room` as `role` until the returned sender is dropped.
-pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net>) -> Outbox {
+/// Keep a connection to `url` for `rooms` as `role` until the returned sender is dropped.
+pub fn spawn(url: String, rooms: Rooms, role: &'static str, events: Sender<Net>) -> Outbox {
     let queue = Queue::new();
     let rx = OutboxRx { queue: Arc::clone(&queue) };
     std::thread::spawn(move || {
-        let path = format!("/v1/pipe/{}?role={role}", crate::secure::hex(&room));
         let mut wait = Duration::from_secs(1);
         let mut polling = false;
+        let (mut turn, mut signed_ok) = (0usize, true);
         loop {
             let started = Instant::now();
+            let (place, _) = place(&rooms.legacy, rooms.key(), unix_now(), turn, Duration::ZERO, signed_ok);
+            let at = Attempt { place, turn, signed_ok, rooms: &rooms };
             let r = if polling {
-                poll_session(&url, &crate::secure::hex(&room), role, &events, &rx)
+                poll_session(&url, &at, role, &events, &rx)
             } else {
-                session(&url, &path, &events, &rx)
+                session(&url, &at, role, &events, &rx)
             };
             let net_down = match r {
                 Ok(()) => return,
+                Err(e) if e.to_string() == MOVING => {
+                    turn += 1;
+                    continue;
+                }
+                Err(e) if e.to_string() == NO_SIGNED => {
+                    println!("agent: {NO_SIGNED}; using the pair's fixed room");
+                    (turn, signed_ok) = (0, false);
+                    continue;
+                }
                 Err(e) if !polling && e.to_string().starts_with(REFUSED) => {
                     println!("agent: the relay refuses WebSockets; polling over HTTP");
                     polling = true;
                     continue;
                 }
                 Err(e) => {
+                    // Try signed rooms again: the relay may have been updated meanwhile.
+                    (turn, signed_ok) = (0, true);
                     let down = e.raw_os_error() == Some(101) || e.kind() == io::ErrorKind::NetworkUnreachable;
                     if events.send(Net::Lost(e.to_string())).is_err() {
                         return;
@@ -829,7 +1104,7 @@ mod tests {
         let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", relay.local_addr().unwrap());
         let (tx, rx) = std::sync::mpsc::channel();
-        let _out = spawn(url, [7u8; 16], "phone", tx);
+        let _out = spawn(url, Rooms::fixed([7u8; 16]), "phone", tx);
         let mut paths = Vec::new();
         for _ in 0..2 {
             let (mut c, _) = relay.accept().unwrap();
@@ -857,7 +1132,7 @@ mod tests {
     fn a_burst_outlasts_a_relay_that_is_slow_to_read() {
         let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let out = spawn(format!("http://{}", relay.local_addr().unwrap()), [7u8; 16], "phone", tx);
+        let out = spawn(format!("http://{}", relay.local_addr().unwrap()), Rooms::fixed([7u8; 16]), "phone", tx);
         let (mut c, _) = relay.accept().unwrap();
         let mut head = Vec::new();
         let mut b = [0u8; 1];
@@ -951,7 +1226,7 @@ mod live {
     fn poll_holds_up() {
         let Ok(url) = std::env::var("VIOLET_RELAY_TEST") else { return };
         let (tx, rx) = std::sync::mpsc::channel();
-        let out = super::spawn(url, [7u8; 16], "phone", tx);
+        let out = super::spawn(url, super::Rooms::fixed([7u8; 16]), "phone", tx);
         let start = std::time::Instant::now();
         let mut lost = 0;
         while start.elapsed() < std::time::Duration::from_secs(150) {
@@ -969,5 +1244,128 @@ mod live {
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
         assert_eq!(lost, 0);
+    }
+}
+
+#[cfg(test)]
+mod signed_rooms {
+    use super::*;
+
+    const MIDDAY: u64 = 20454 * DAY + 43_200;
+    const LEGACY: [u8; 16] = [1; 16];
+    const KEY: [u8; 32] = [0x5a; 32];
+
+    fn today(e: u64) -> Place {
+        let seed = crate::secure::relay_seed(&KEY, e);
+        Place::Signed { seed, room: crate::secure::signed_room(&seed) }
+    }
+
+    /// The same schedule as SignedRoomsHost.swift checks on the Mac.
+    #[test]
+    fn where_a_link_looks_and_when_it_moves_on() {
+        let none = RoomKey::default();
+        assert_eq!(candidates(&LEGACY, none, MIDDAY, true), [Place::Fixed(LEGACY)]);
+        assert_eq!(place(&LEGACY, none, MIDDAY, 3, Duration::ZERO, true).1, None, "no key: stays, as before signed rooms");
+        let fresh = RoomKey { key: Some(KEY), verified: false };
+        assert_eq!(candidates(&LEGACY, fresh, MIDDAY, true), [today(20454), Place::Fixed(LEGACY)]);
+        assert_eq!(place(&LEGACY, fresh, MIDDAY, 1, Duration::ZERO, true).0, Place::Fixed(LEGACY));
+        assert_eq!(place(&LEGACY, fresh, MIDDAY, 0, Duration::from_secs(4), true).1, Some(Duration::from_secs(19)));
+        let met = RoomKey { key: Some(KEY), verified: true };
+        assert_eq!(candidates(&LEGACY, met, MIDDAY, true), [today(20454)]);
+        assert_eq!(place(&LEGACY, met, MIDDAY, 5, Duration::ZERO, true).1, Some(Duration::from_secs(43_200 - 120)));
+        assert_eq!(candidates(&LEGACY, met, 20455 * DAY - 60, true), [today(20454), today(20455)]);
+        assert_eq!(candidates(&LEGACY, met, 20455 * DAY + 60, true), [today(20455), today(20454)]);
+        assert_eq!(candidates(&LEGACY, met, MIDDAY, false), [Place::Fixed(LEGACY)], "a relay from before signed rooms");
+    }
+
+    #[test]
+    fn challenges_parse() {
+        let n = format!(r#"{{"challenge": "{}"}}"#, "ab".repeat(32));
+        assert_eq!(challenge(n.as_bytes()), Some([0xab; 32]));
+        assert_eq!(challenge(br#"{"challenge":"ab"}"#), None);
+        assert_eq!(challenge(br#"{"peer":"up"}"#), None);
+    }
+
+    /// tools/chariot-relay/relay.py on a port of its choosing.
+    struct PyRelay(std::process::Child, u16);
+    impl PyRelay {
+        fn start(args: &[&str]) -> Option<PyRelay> {
+            use std::io::BufRead;
+            let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tools/chariot-relay/relay.py");
+            let mut child = std::process::Command::new("python3")
+                .args([script, "--host", "127.0.0.1", "--port", "0"])
+                .args(args)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .ok()?;
+            let mut lines = std::io::BufReader::new(child.stdout.take()?).lines();
+            let port = lines.find_map(|l| l.ok()?.split("relay on 127.0.0.1:").nth(1)?.trim().parse().ok())?;
+            std::thread::spawn(move || lines.for_each(drop));
+            Some(PyRelay(child, port))
+        }
+    }
+    impl Drop for PyRelay {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn until(rx: &std::sync::mpsc::Receiver<Net>, what: &str, want: impl Fn(&Net) -> bool) {
+        let end = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < end {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(e) if want(&e) => return,
+                Ok(Net::Lost(why)) => println!("lost: {why}"),
+                _ => {}
+            }
+        }
+        panic!("no {what} within 15 s");
+    }
+
+    /// The real link against relay.py, by WebSocket and by polling: both ends sign in and meet.
+    #[test]
+    fn a_pair_meets_in_a_signed_room() {
+        for args in [&[][..], &["--poll-only"]] {
+            let Some(relay) = PyRelay::start(args) else {
+                println!("SKIPPED: no python3");
+                return;
+            };
+            let url = format!("http://127.0.0.1:{}", relay.1);
+            let rooms = Rooms::new(LEGACY, RoomKey { key: Some(crate::secure::random()), verified: true });
+            let (ptx, prx) = std::sync::mpsc::channel();
+            let (mtx, mrx) = std::sync::mpsc::channel();
+            let phone = spawn(url.clone(), rooms.clone(), "phone", ptx);
+            let mac_rooms = Rooms::new(LEGACY, rooms.key());
+            let _mac = spawn(url, mac_rooms.clone(), "mac", mtx);
+            until(&prx, "peer up (phone)", |e| matches!(e, Net::PeerUp));
+            until(&mrx, "peer up (Mac)", |e| matches!(e, Net::PeerUp));
+            assert!(rooms.in_signed_room() && mac_rooms.in_signed_room(), "{args:?}");
+            phone.send(b"sealed".to_vec()).unwrap();
+            until(&mrx, "the message", |e| matches!(e, Net::Message(m) if m == b"sealed"));
+        }
+    }
+
+    /// A relay from before signed rooms answers 404: the link goes to the fixed room.
+    #[test]
+    fn an_old_relay_gets_the_fixed_room() {
+        let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", relay.local_addr().unwrap());
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let _out = spawn(url, Rooms::new(LEGACY, RoomKey { key: Some(KEY), verified: true }), "phone", tx);
+        let mut paths = Vec::new();
+        for _ in 0..2 {
+            let (mut c, _) = relay.accept().unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                assert_eq!(c.read(&mut b).unwrap(), 1);
+                head.push(b[0]);
+            }
+            paths.push(String::from_utf8(head).unwrap().split(' ').nth(1).unwrap().to_string());
+            c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        }
+        assert!(paths[0].starts_with("/v2/pipe/"), "{paths:?}");
+        assert_eq!(paths[1], format!("/v1/pipe/{}?role=phone", crate::secure::hex(&LEGACY)));
     }
 }

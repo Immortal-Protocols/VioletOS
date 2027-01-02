@@ -13,6 +13,8 @@ tools/chariot-relay/deploy.sh violet-chariot              # on a Chariot agent
 
 The phone and Mac default to `https://relay.chariots.sh` for new pairings. A pairing code carries its relay URL, and both clients keep that URL for reconnects.
 
+Rooms under `/v1` are fixed names; rooms under `/v2` are [signed](../../docs/agent-protocol.md#signed-rooms): named after an Ed25519 key, joined only by answering the relay's challenge with it ([signed.rs](src/signed.rs), and `proof_ok` in relay.py). Keep `/v1`: pairing uses it, and so does every phone and Mac from before signed rooms. `/health` counts `legacy` and `signed` joins, so it shows when the old clients have gone.
+
 ## How the service works
 
 An instance holds only its own sockets. Everything about a room is in Redis and changes only in the Lua scripts in [src](src) ([rooms.lua](src/rooms.lua) lists the keys), each of which runs as one step whichever instance calls it.
@@ -26,7 +28,7 @@ An instance holds only its own sockets. Everything about a room is in Redis and 
 
 ## Test
 
-`make test-unit` runs the tests, except in the short CI selection. [tests/instances.rs](tests/instances.rs) starts two relays on one Redis and puts the phone and the Mac on different ones; it needs a `redis-server` 7 on `PATH`, in `REDIS_SERVER` or built in `build/redis/src`, and is skipped without. Run alone:
+`make test-unit` runs the tests, except in the short CI selection; [test_relay.py](test_relay.py) covers relay.py's signed rooms and its Ed25519 code (RFC 8032 vector, and the room names every client derives). [tests/instances.rs](tests/instances.rs) starts two relays on one Redis and puts the phone and the Mac on different ones; it needs a `redis-server` 7 on `PATH`, in `REDIS_SERVER` or built in `build/redis/src`, and is skipped without. Run alone:
 
 ```sh
 RELAY_TESTS_NEED_REDIS=1 cargo test --manifest-path tools/chariot-relay/Cargo.toml --target-dir build/tests/relay

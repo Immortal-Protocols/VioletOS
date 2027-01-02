@@ -4306,6 +4306,12 @@ final class AgentModel: ObservableObject {
             log(s)
         case .direct(let addr):
             directPath = addr
+        case .rooms(let key, let verified):
+            // The signed-room key is kept with the pairing, in the Keychain with the rest of it.
+            updateProfile {
+                $0.roomKey = key.hex
+                $0.roomsVerified = verified ? true : nil
+            }
         case .dictationAudio(let id, let pcm):
             handsetDictation.append(id, pcm: pcm)
         case .mic(let pcm):

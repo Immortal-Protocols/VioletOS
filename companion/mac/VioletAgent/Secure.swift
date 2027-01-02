@@ -295,3 +295,97 @@ struct Invitation {
         fromMac = item("o") == "m"
     }
 }
+
+// MARK: signed rooms (docs/agent-protocol.md#signed-rooms)
+//
+// Once a phone and this Mac share a room key (the phone sends it inside the session), they meet in
+// a signed room on the relay instead of their fixed one. Its name is a hash of an Ed25519 key derived
+// from the room key and the day, so it changes every day, and only a holder of the room key can sign
+// the relay's challenge to join it. Mirrors `secure::relay_seed`, `link::place` on the phone, and
+// tools/chariot-relay/signed.rs.
+
+enum SignedRooms {
+    static let day: UInt64 = 86_400
+    /// Near midnight (UTC) both days are tried, for clocks that differ by up to this.
+    static let skew: UInt64 = 120
+    /// Alone in one of several places to try, a link moves on after this (plus up to 10 s at random).
+    static let dwell: TimeInterval = 15
+
+    static func seed(key: Data, epoch: UInt64) -> Data {
+        var m = Data("chariot relay seed v2".utf8)
+        withUnsafeBytes(of: epoch.bigEndian) { m.append(contentsOf: $0) }
+        return Data(HMAC<SHA256>.authenticationCode(for: m, using: SymmetricKey(data: key)))
+    }
+
+    static func publicKey(seed: Data) -> Data {
+        ((try? Curve25519.Signing.PrivateKey(rawRepresentation: seed))?.publicKey.rawRepresentation) ?? Data()
+    }
+
+    static func room(seed: Data) -> Data {
+        sha256(Data("chariot room v2".utf8), publicKey(seed: seed)).prefix(16)
+    }
+
+    /// The answer to the relay's challenge: `{"key": HEX, "sig": HEX}` (plus `nonce` for a polling join).
+    static func answer(seed: Data, nonce: Data, room: Data, role: String) -> [String: String] {
+        guard let k = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed) else { return [:] }
+        var m = Data("chariot join v2".utf8)
+        m.append(nonce)
+        m.append(room)
+        m.append(contentsOf: Array(role.utf8.prefix(1)))
+        let sig = (try? k.signature(for: m)) ?? Data()
+        return ["key": k.publicKey.rawRepresentation.hex, "sig": sig.hex]
+    }
+}
+
+/// Where a link may meet its peer on the relay.
+enum RelayPlace: Equatable {
+    /// A fixed room (pairing, or a pair without a room key): anyone who knows its name may join it.
+    case fixed(Data)
+    /// A signed room, with the seed that signs the challenge to join it.
+    case signed(seed: Data, room: Data)
+
+    var room: Data {
+        switch self {
+        case .fixed(let r): return r
+        case .signed(_, let r): return r
+        }
+    }
+    var isSigned: Bool { if case .signed = self { return true } else { return false } }
+}
+
+/// What a link knows to find its peer: the fixed room, and the pair's room key once both hold it.
+struct RelayRooms: Equatable {
+    var legacy: Data
+    var key: Data?
+    /// They have met in a signed room: the fixed one is not tried again (it would show the pair's
+    /// lasting name to the relay whenever the other is away).
+    var verified = false
+
+    /// The places to try now, in turn: today's signed room, the neighbouring day's near midnight,
+    /// and the fixed room until the pair has met in a signed one. A relay without signed rooms
+    /// (`signedOK` false) and a pair without a key use the fixed room alone.
+    func candidates(now: UInt64, signedOK: Bool = true) -> [RelayPlace] {
+        guard let key, key.count == 32, signedOK else { return [.fixed(legacy)] }
+        let (epoch, off) = (now / SignedRooms.day, now % SignedRooms.day)
+        var days = [epoch]
+        if off < SignedRooms.skew, epoch > 0 { days.append(epoch - 1) }
+        if off >= SignedRooms.day - SignedRooms.skew { days.append(epoch + 1) }
+        var out = days.map { e -> RelayPlace in
+            let s = SignedRooms.seed(key: key, epoch: e)
+            return .signed(seed: s, room: SignedRooms.room(seed: s))
+        }
+        if !verified { out.append(.fixed(legacy)) }
+        return out
+    }
+
+    /// The place for attempt `turn`, and how long to wait there alone before the next (nil: stay).
+    /// `jitter` (0 to 10 s) keeps two ends that alternate from keeping in step.
+    func place(now: UInt64, turn: Int, jitter: TimeInterval = 0, signedOK: Bool = true) -> (RelayPlace, TimeInterval?) {
+        let c = candidates(now: now, signedOK: signedOK)
+        let p = c[turn % c.count]
+        if c.count > 1 { return (p, SignedRooms.dwell + jitter) }
+        guard p.isSigned else { return (p, nil) }
+        // Alone in today's room: until the neighbouring day is worth a try.
+        return (p, TimeInterval(SignedRooms.day - SignedRooms.skew - now % SignedRooms.day))
+    }
+}

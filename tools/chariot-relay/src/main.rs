@@ -10,7 +10,11 @@
 //!
 //! Without Redis, for one Mac or a test, use relay.py: the same protocol with
 //! its rooms in memory.
+//!
+//! Rooms under /v1 are fixed names anyone who knows one may join (pairing, and
+//! clients from before signed rooms). Rooms under /v2 are signed (signed.rs).
 mod rooms;
+mod signed;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
@@ -52,6 +56,8 @@ const UPLOAD: Duration = Duration::from_secs(30);
 const UPLOAD_WAIT: Duration = Duration::from_secs(3);
 /// Delivered bytes are taken off the backlog in steps of this.
 const STEP: usize = 64 << 10;
+/// A signed room's challenge must be answered within this.
+const AUTH: Duration = Duration::from_secs(10);
 
 pub fn log(line: &str) {
     println!("{line}");
@@ -78,6 +84,12 @@ fn place(room: &str, query: &HashMap<String, String>) -> Option<Who> {
     hex(room, 32..=32).then(|| Who { room: room.into(), role, conn: String::new() })
 }
 
+/// The same place in a signed room: its name in Redis starts with "2", apart from the fixed room of that name.
+fn signed(mut who: Who) -> Who {
+    who.room.insert(0, '2');
+    who
+}
+
 /// A polling client: its id names the connection.
 fn poller(room: &str, query: &HashMap<String, String>) -> Option<Who> {
     let mut who = place(room, query)?;
@@ -93,10 +105,13 @@ fn note(who: &Who, what: &str) {
 async fn health(Shared(app): Relay) -> Response {
     let (ok, stats) = (app.rooms.ready(), &app.rooms.stats);
     let body = format!(
-        r#"{{"ok": {ok}, "instance": "{}", "sockets": {}, "connections": {}, "forwarded": {}, "bytes": {}}}"#,
+        r#"{{"ok": {ok}, "instance": "{}", "sockets": {}, "connections": {}, "legacy": {}, "signed": {}, "refused": {}, "forwarded": {}, "bytes": {}}}"#,
         app.rooms.instance,
         app.sockets.load(Relaxed),
         stats.connections.load(Relaxed),
+        stats.legacy.load(Relaxed),
+        stats.signed.load(Relaxed),
+        stats.refused.load(Relaxed),
         stats.forwarded.load(Relaxed),
         stats.bytes.load(Relaxed),
     );
@@ -113,23 +128,43 @@ async fn pipe(
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let Some(who) = place(&room, &query) else { return StatusCode::NOT_FOUND.into_response() };
+    upgraded(app, who, false, upgrade)
+}
+
+/// A WebSocket for a signed room: it answers a challenge before it takes its place.
+async fn signed_pipe(
+    Shared(app): Relay,
+    Path(room): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    let Some(who) = place(&room, &query).map(signed) else { return StatusCode::NOT_FOUND.into_response() };
+    upgraded(app, who, true, upgrade)
+}
+
+fn upgraded(app: Arc<App>, who: Who, challenge: bool, upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>) -> Response {
     match upgrade {
         // Accepted even while Redis is away: older clients take an HTTP error here
         // for a proxy that refuses WebSockets, and poll from then on.
         // Small buffers: most sockets idle, and the default takes 128 KiB each.
         Ok(up) => up.read_buffer_size(8 << 10).max_message_size(MAX_MESSAGE).max_frame_size(MAX_MESSAGE).on_upgrade(move |socket| async move {
             app.sockets.fetch_add(1, Relaxed);
-            serve_socket(&app, socket, who).await;
+            serve_socket(&app, socket, who, challenge).await;
             app.sockets.fetch_sub(1, Relaxed);
         }),
         Err(e) => e.into_response(),
     }
 }
 
-async fn serve_socket(app: &Arc<App>, socket: WebSocket, mut who: Who) {
+async fn serve_socket(app: &Arc<App>, socket: WebSocket, mut who: Who, challenge: bool) {
     let (mut sink, stream) = socket.split();
     let mut stream = stream.peekable();
     let accepted = Instant::now();
+    if challenge && !answered(&mut sink, &mut stream, &who).await {
+        app.rooms.stats.refused.fetch_add(1, Relaxed);
+        note(&who, "refused: no valid answer to the challenge");
+        return close(&mut sink, close_code::POLICY).await;
+    }
     // Redis is often back in seconds; the client keeps its socket meanwhile.
     let back = async {
         while !app.rooms.ready() {
@@ -154,7 +189,13 @@ async fn serve_socket(app: &Arc<App>, socket: WebSocket, mut who: Who) {
     };
     who.conn = seat.name.clone();
     match app.rooms.join(&who).await {
-        Ok((_, old)) => note(&who, if old.is_some() { "connected (replacing)" } else { "connected" }),
+        Ok((_, old)) => {
+            note(&who, if old.is_some() { "connected (replacing)" } else { "connected" });
+            if challenge && sink.send(Message::Text(r#"{"auth":"ok"}"#.into())).await.is_err() {
+                let _ = app.rooms.leave(&who).await;
+                return;
+            }
+        }
         Err(e) => {
             note(&who, &format!("cannot join: {e}"));
             // It may have joined all the same.
@@ -173,6 +214,24 @@ async fn serve_socket(app: &Arc<App>, socket: WebSocket, mut who: Who) {
     let left = app.rooms.leave(&who).await;
     note(&who, if left.is_ok() { "gone" } else { "gone (Redis is away)" });
     close(&mut sink, code).await;
+}
+
+/// Sends a signed room's challenge and checks the answer: the first text message, within `AUTH`.
+async fn answered(sink: &mut SplitSink<WebSocket, Message>, stream: &mut Peekable<SplitStream<WebSocket>>, who: &Who) -> bool {
+    let mut nonce = [0u8; 32];
+    getrandom::fill(&mut nonce).expect("the system's random numbers");
+    let challenge = format!(r#"{{"challenge":"{}"}}"#, signed::hex(&nonce));
+    if sink.send(Message::Text(challenge.into())).await.is_err() {
+        return false;
+    }
+    let until = Instant::now() + AUTH;
+    loop {
+        match tokio::time::timeout_at(until, stream.next()).await {
+            Ok(Some(Ok(Message::Text(reply)))) => return signed::proof_ok(&who.room[1..], who.role, &nonce, &reply),
+            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+            _ => return false,
+        }
+    }
 }
 
 /// Closes a socket that never joined, but not right after its upgrade: Google's
@@ -314,6 +373,62 @@ async fn send(
     body: Body,
 ) -> Response {
     let Some(who) = poller(&room, &query) else { return StatusCode::NOT_FOUND.into_response() };
+    send_as(&app, &who, &headers, body).await
+}
+
+async fn signed_send(
+    Shared(app): Relay,
+    Path(room): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let Some(who) = poller(&room, &query).map(signed) else { return StatusCode::NOT_FOUND.into_response() };
+    if let Err(status) = signed_poll(&app, &who).await {
+        return status.into_response();
+    }
+    send_as(&app, &who, &headers, body).await
+}
+
+/// A polling client of a signed room must have signed in, with its id.
+async fn signed_poll(app: &App, who: &Who) -> Result<(), StatusCode> {
+    match app.rooms.signed_in(who).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(StatusCode::UNAUTHORIZED),
+        Err(_) => Err(AWAY),
+    }
+}
+
+/// A challenge for a polling client of a signed room, to sign and bring to `join`.
+async fn challenge(Shared(app): Relay) -> Response {
+    match app.rooms.challenge().await {
+        Ok(nonce) => ([(header::CONTENT_TYPE, "text/plain"), (header::CACHE_CONTROL, "no-store")], signed::hex(&nonce)).into_response(),
+        Err(_) => AWAY.into_response(),
+    }
+}
+
+/// A polling client of a signed room answers its challenge (`{"nonce", "key", "sig"}`): its id may poll there.
+async fn join(Shared(app): Relay, Path(room): Path<String>, Query(query): Query<HashMap<String, String>>, body: Body) -> Response {
+    let Some(who) = poller(&room, &query).map(signed) else { return StatusCode::NOT_FOUND.into_response() };
+    let Ok(Ok(body)) = timeout(UPLOAD, to_bytes(body, 4096)).await else { return StatusCode::BAD_REQUEST.into_response() };
+    let reply = String::from_utf8_lossy(&body);
+    let Some(nonce) = signed::field(&reply, "nonce").and_then(signed::unhex::<32>) else { return StatusCode::UNAUTHORIZED.into_response() };
+    // Spent before it is checked: a wrong answer costs the challenge too.
+    match app.rooms.spend(&nonce).await {
+        Ok(true) if signed::proof_ok(&room, who.role, &nonce, &reply) => match app.rooms.sign_in(&who).await {
+            Ok(()) => octets(Vec::new()),
+            Err(_) => AWAY.into_response(),
+        },
+        Ok(_) => {
+            app.rooms.stats.refused.fetch_add(1, Relaxed);
+            note(&who, "refused: no valid answer to the challenge");
+            StatusCode::UNAUTHORIZED.into_response()
+        }
+        Err(_) => AWAY.into_response(),
+    }
+}
+
+async fn send_as(app: &App, who: &Who, headers: &HeaderMap, body: Body) -> Response {
     let length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
     if length.is_some_and(|n: usize| n > MAX_UPLOAD) {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
@@ -323,7 +438,7 @@ async fn send(
         Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
-    match upload(&app, &who, &body).await {
+    match upload(app, who, &body).await {
         Ok(()) => octets(Vec::new()),
         Err(status) => status.into_response(),
     }
@@ -352,7 +467,19 @@ async fn upload(app: &App, who: &Who, body: &[u8]) -> Result<(), StatusCode> {
 
 async fn recv(Shared(app): Relay, Path(room): Path<String>, Query(query): Query<HashMap<String, String>>) -> Response {
     let Some(who) = poller(&room, &query) else { return StatusCode::NOT_FOUND.into_response() };
-    match download(&app, &who).await {
+    recv_as(&app, &who).await
+}
+
+async fn signed_recv(Shared(app): Relay, Path(room): Path<String>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let Some(who) = poller(&room, &query).map(signed) else { return StatusCode::NOT_FOUND.into_response() };
+    if let Err(status) = signed_poll(&app, &who).await {
+        return status.into_response();
+    }
+    recv_as(&app, &who).await
+}
+
+async fn recv_as(app: &App, who: &Who) -> Response {
+    match download(app, who).await {
         Ok(data) => octets(data),
         Err(status) => status.into_response(),
     }
@@ -407,6 +534,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/pipe/{room}", any(pipe))
         .route("/v1/send/{room}", post(send))
         .route("/v1/recv/{room}", get(recv))
+        .route("/v2/pipe/{room}", any(signed_pipe))
+        .route("/v2/challenge", get(challenge))
+        .route("/v2/join/{room}", post(join))
+        .route("/v2/send/{room}", post(signed_send))
+        .route("/v2/recv/{room}", get(signed_recv))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     log(&format!("Violet Agent relay {} on {}", app.rooms.instance, listener.local_addr()?));

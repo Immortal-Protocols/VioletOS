@@ -102,6 +102,17 @@ enum Msg {
     GlassCancel(String),
 }
 
+/// How far the pair's signed-room key got (docs/agent-protocol.md#signed-rooms).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RoomStage {
+    /// Sent to the Mac, not yet acknowledged: the fixed room only.
+    Offered,
+    /// The Mac has it: signed rooms, and the fixed room until they meet in one.
+    Shared,
+    /// They met in a signed room: signed rooms only.
+    Verified,
+}
+
 /// What the phone remembers: its identity and the Mac it trusts.
 #[derive(Clone)]
 struct Saved {
@@ -118,6 +129,8 @@ struct Saved {
     name: String,
     /// The relay the paired Mac named in the code it showed (else our own).
     relay: Option<String>,
+    /// The signed-room key this phone made for the paired Mac, and how far it got.
+    rooms: Option<([u8; 32], RoomStage)>,
 }
 
 impl Saved {
@@ -137,6 +150,16 @@ impl Saved {
             peer_name: get("peer_name ").unwrap_or_default(),
             name: get("name ").filter(|n| !n.is_empty()).unwrap_or_else(|| "Violet".into()),
             relay: get("relay ").filter(|r| r.contains("://")),
+            rooms: get("rooms ").and_then(|v| {
+                let (key, stage) = v.split_once(' ')?;
+                let stage = match stage {
+                    "offered" => RoomStage::Offered,
+                    "shared" => RoomStage::Shared,
+                    "verified" => RoomStage::Verified,
+                    _ => return None,
+                };
+                Some((secure::unhex(key)?.try_into().ok()?, stage))
+            }),
         };
         let legacy_relay = s.relay.as_deref() == Some(LEGACY_RELAY);
         if legacy_relay {
@@ -221,6 +244,14 @@ impl Saved {
             if let Some(r) = &self.relay {
                 t += &format!("relay {}\n", r.replace('\n', ""));
             }
+            if let Some((key, stage)) = self.rooms {
+                let stage = match stage {
+                    RoomStage::Offered => "offered",
+                    RoomStage::Shared => "shared",
+                    RoomStage::Verified => "verified",
+                };
+                t += &format!("rooms {} {stage}\n", secure::hex(&key));
+            }
         }
         let next = format!("{path}.next");
         std::fs::write(&next, t)?;
@@ -235,6 +266,7 @@ impl Saved {
         cleared.pairing = None;
         cleared.peer_name.clear();
         cleared.relay = None;
+        cleared.rooms = None;
         cleared.save_to(path)?;
         *self = cleared;
         Ok(())
@@ -361,7 +393,12 @@ struct Agent {
     /// The link's generation: events from an older link are ignored.
     generation: u32,
     link: Option<link::Outbox>,
+    /// The fixed room: it also binds each HELLO and session key (a signed room's name changes daily).
     room: [u8; 16],
+    /// Where the link meets the Mac, shared with it: the fixed room, and signed rooms once the Mac has our key.
+    rooms: link::Rooms,
+    /// The Mac's hello offers signed rooms.
+    mac_rooms: bool,
     /// Unpaired: the secret in the QR code.
     secret: Option<[u8; 32]>,
     offer: Option<Offer>,
@@ -486,7 +523,7 @@ pub(crate) fn test_agent() -> Agent {
         auto_apps: false,
         speech_origin_mac: false,
         me: Identity::from_seed(seed),
-        saved: Saved { seed, seed_kept: true, peer: None, pairing: None, peer_name: String::new(), name: "Violet".into(), relay: None },
+        saved: Saved { seed, seed_kept: true, peer: None, pairing: None, peer_name: String::new(), name: "Violet".into(), relay: None, rooms: None },
         relay: RELAY.into(),
         relay_set: false,
         using: RELAY.into(),
@@ -505,6 +542,8 @@ pub(crate) fn test_agent() -> Agent {
         generation: 0,
         link: None,
         room: [0; 16],
+        rooms: link::Rooms::fixed([0; 16]),
+        mac_rooms: false,
         secret: Some([3; 32]),
         offer: None,
         session: None,
@@ -623,6 +662,7 @@ impl Agent {
                 self.invitation = None;
                 self.secret = None;
                 self.room = secure::session_room(&self.me.public(), &mac);
+                self.rooms = link::Rooms::new(self.room, self.room_key());
                 self.status = format!("Looking for {}…", self.mac_name());
                 if let Some(r) = self.saved.relay.clone().filter(|r| !self.relay_set || r == LOCAL_RELAY) {
                     self.using = r;
@@ -632,6 +672,7 @@ impl Agent {
                 // The Mac showed the code: its secret opens the room, on its relay.
                 self.secret = Some(inv.secret);
                 self.room = secure::pairing_room(&inv.secret);
+                self.rooms = link::Rooms::fixed(self.room);
                 self.status = format!("Pairing with {}…", inv.name);
                 if !self.relay_set || inv.relay == LOCAL_RELAY {
                     self.using = inv.relay.clone();
@@ -641,6 +682,7 @@ impl Agent {
                 let s = secure::random::<32>();
                 self.secret = Some(s);
                 self.room = secure::pairing_room(&s);
+                self.rooms = link::Rooms::fixed(self.room);
                 self.status = "Scan this code with Violet Agent on your Mac".into();
                 // For tests and USB setups that pair without a camera.
                 println!("agent: pairing code {}", self.pairing_url());
@@ -656,7 +698,8 @@ impl Agent {
                 }
             }
         });
-        self.link = Some(link::spawn(self.using.clone(), self.room, "phone", tx));
+        self.mac_rooms = false;
+        self.link = Some(link::spawn(self.using.clone(), self.rooms.clone(), "phone", tx));
         self.update_mic();
         self.sync_wakelock();
         self.dirty = true;
@@ -957,7 +1000,60 @@ impl Agent {
             missed.into_iter().for_each(|m| self.relay_send(m));
         }
         self.met_again();
+        self.met_in_signed_room();
         self.status = self.connected();
+    }
+
+    /// The link's view of the saved room key: none until the Mac has acknowledged it.
+    fn room_key(&self) -> link::RoomKey {
+        match self.saved.rooms {
+            Some((key, RoomStage::Shared)) => link::RoomKey { key: Some(key), verified: false },
+            Some((key, RoomStage::Verified)) => link::RoomKey { key: Some(key), verified: true },
+            _ => link::RoomKey::default(),
+        }
+    }
+
+    /// A session with the Mac in a signed room: the fixed room is not tried again.
+    fn met_in_signed_room(&mut self) {
+        if let Some((key, RoomStage::Shared)) = self.saved.rooms {
+            if self.rooms.in_signed_room() {
+                println!("agent: met the Mac in a signed room");
+                self.saved.rooms = Some((key, RoomStage::Verified));
+                self.saved.save();
+                self.rooms.set(self.room_key());
+            }
+        }
+    }
+
+    /// Give a Mac that offers signed rooms our room key, until it says it has it. A key it
+    /// already has goes again from the fixed room: the Mac may have lost it.
+    fn offer_room_key(&mut self) {
+        if !self.mac_rooms || self.saved.peer.is_none() || self.rooms.in_signed_room() {
+            return;
+        }
+        let key = match self.saved.rooms {
+            Some((_, RoomStage::Verified)) => return,
+            Some((key, _)) => key,
+            None => {
+                let key = secure::random();
+                self.saved.rooms = Some((key, RoomStage::Offered));
+                self.saved.save();
+                key
+            }
+        };
+        self.send_json(json!({"t": "rooms", "key": secure::hex(&key)}));
+    }
+
+    /// The Mac has our room key: signed rooms from the next connection on.
+    fn on_rooms(&mut self, v: &Value) {
+        let Some((key, RoomStage::Offered)) = self.saved.rooms else { return };
+        if v["ok"] != true || v["key"].as_str() != Some(secure::hex(&key).as_str()) {
+            return;
+        }
+        println!("agent: the Mac has the room key; signed rooms from the next connection on");
+        self.saved.rooms = Some((key, RoomStage::Shared));
+        self.saved.save();
+        self.rooms.set(self.room_key());
     }
 
     /// The Mac did not come back in time, or is back without its half of the session.
@@ -1012,6 +1108,7 @@ impl Agent {
             println!("agent: paired with a new Mac{}", if local { " (local companion)" } else if scanned.is_some() { " (its code, read by the camera)" } else { "" });
             self.saved.peer = Some(h.ed);
             self.saved.pairing = Some(secure::random());
+            self.saved.rooms = None; // a new pairing, a new room key
             self.saved.peer_name = scanned.as_ref().map(|i| i.name.clone()).unwrap_or_default();
             self.saved.relay = scanned.map(|i| i.relay).filter(|r| *r != self.relay);
             if !self.saved.seed_kept {
@@ -1032,6 +1129,7 @@ impl Agent {
         let _ = violet::sys("app-api disconnect");
         self.session = Some(session);
         self.met_again();
+        self.met_in_signed_room();
         self.resumes = false; // until its hello says so
         self.voice_ack = true;
         self.awaiting_voice = None;
@@ -1307,8 +1405,11 @@ impl Agent {
             "got" => {
                 if let (Some(s), Some(n)) = (self.session.as_mut(), v["n"].as_u64()) { s.confirmed(n); }
             }
+            "rooms" => self.on_rooms(&v),
             "hello" => {
                 self.resumes = v["resume"] == true;
+                self.mac_rooms = v["rooms"].as_u64().is_some_and(|n| n >= 2);
+                self.offer_room_key();
                 if let (false, Some(s)) = (self.resumes, self.session.as_mut()) { s.keep_nothing(); }
                 self.voice_ack = v["voice_ack"] == true;
                 if !self.voice_ack && self.awaiting_voice.take().is_some() { self.update_mic(); }
@@ -3251,6 +3352,8 @@ fn main() {
         generation: 0,
         link: None,
         room: [0; 16],
+        rooms: link::Rooms::fixed([0; 16]),
+        mac_rooms: false,
         secret: None,
         offer: None,
         session: None,
@@ -4546,6 +4649,58 @@ pub(crate) mod tests {
         let messages = drain_json(&rx, &mut mac_session);
         assert!(messages.iter().any(|m| m["t"] == "hello" && m["listening"] == false));
         assert!(!messages.iter().any(|m| m["t"] == "mic" && m["listening"] == true));
+    }
+
+    /// docs/agent-protocol.md#signed-rooms: the phone's room key goes to a Mac that offers signed
+    /// rooms, counts once the Mac says it has it, and is verified by a session in a signed room.
+    #[test]
+    fn the_room_key_goes_to_a_mac_that_offers_signed_rooms() {
+        use super::{RoomStage, Saved};
+        let (mut a, rx, mut mac_s, ..) = connected_agent();
+        a.peer_up = true;
+        let mut hello = |a: &mut Agent, mac_s: &mut secure::Session, rooms: Option<u64>| {
+            let mut h = json!({"t": "hello", "resume": true});
+            if let Some(n) = rooms {
+                h["rooms"] = json!(n);
+            }
+            a.on_net(link::Net::Message(mac_s.seal(&[&[0x10], h.to_string().as_bytes()].concat())));
+            drain_json(&rx, mac_s).into_iter().filter(|m| m["t"] == "rooms").collect::<Vec<_>>()
+        };
+        // A Mac from before signed rooms: nothing changes.
+        assert!(hello(&mut a, &mut mac_s, None).is_empty() && a.saved.rooms.is_none());
+        // One that offers them gets a new key, in the session.
+        let sent = hello(&mut a, &mut mac_s, Some(2));
+        let Some((key, RoomStage::Offered)) = a.saved.rooms else { panic!("no key kept") };
+        assert_eq!(sent, [json!({"t": "rooms", "key": secure::hex(&key)})]);
+        assert_eq!(a.rooms.key(), link::RoomKey::default(), "not used before the Mac has it");
+        // The same key again with the next hello, until it answers for that key.
+        assert_eq!(hello(&mut a, &mut mac_s, Some(2)), sent);
+        let ack = |a: &mut Agent, mac_s: &mut secure::Session, k: &[u8; 32]| {
+            let m = json!({"t": "rooms", "ok": true, "key": secure::hex(k)});
+            a.on_net(link::Net::Message(mac_s.seal(&[&[0x10], m.to_string().as_bytes()].concat())));
+        };
+        ack(&mut a, &mut mac_s, &[1; 32]);
+        assert!(matches!(a.saved.rooms, Some((_, RoomStage::Offered))), "an answer for another key");
+        ack(&mut a, &mut mac_s, &key);
+        assert_eq!(a.saved.rooms, Some((key, RoomStage::Shared)));
+        assert_eq!(a.rooms.key(), link::RoomKey { key: Some(key), verified: false });
+        // Met again in the fixed room: the Mac may have lost it, so it goes again.
+        assert_eq!(hello(&mut a, &mut mac_s, Some(2)), sent);
+        // A session in a signed room: from now on, signed rooms only.
+        a.rooms.set_in_signed_room(true);
+        a.met_in_signed_room();
+        assert_eq!(a.saved.rooms, Some((key, RoomStage::Verified)));
+        assert_eq!(a.rooms.key(), link::RoomKey { key: Some(key), verified: true });
+        assert!(hello(&mut a, &mut mac_s, Some(2)).is_empty());
+        // Kept across restarts, and forgotten with the pairing.
+        let path = std::env::temp_dir().join(format!("agent-rooms-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+        a.saved.pairing = Some([4; 16]);
+        a.saved.write_to(path, false).unwrap();
+        assert_eq!(Saved::load_from(path).rooms, Some((key, RoomStage::Verified)));
+        a.saved.forget_peer_to(path).unwrap();
+        assert_eq!(Saved::load_from(path).rooms, None);
+        let _ = std::fs::remove_file(path);
     }
 
     /// In a conversation with a Mac that can resume, through the relay.

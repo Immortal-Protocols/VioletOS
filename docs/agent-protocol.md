@@ -4,15 +4,35 @@ The phone's agent ([apps/open/agent](../apps/open/agent)) and the Mac companion 
 
 ## Relay
 
-`GET /v1/pipe/ROOM?role=phone|mac` with a WebSocket upgrade (RFC 6455), over HTTPS on a Chariot or plain HTTP on a local network. `ROOM` is 32 hex digits. A room holds one connection per role; a newer connection for a role replaces the older one.
+`GET /v1/pipe/ROOM?role=phone|mac` (a fixed room) or `/v2/pipe/ROOM?role=…` (a [signed room](#signed-rooms)) with a WebSocket upgrade (RFC 6455), over HTTPS on a Chariot or plain HTTP on a local network. `ROOM` is 32 hex digits. A room holds one connection per role; a newer connection for a role replaces the older one.
 
 - Binary messages are forwarded to the other role as they are, or dropped if it is not connected.
 - The relay sends a text message `{"peer":"up"}` to both sides when the second one connects, and `{"peer":"down"}` to the one left when the other goes.
 - Both sides ping every 20 s; the relay closes a connection silent for 60 s.
-- `GET /health` answers `ok` and counts connections and forwarded messages.
+- `GET /health` answers `ok` and counts connections (`legacy` in fixed rooms, `signed` in signed rooms, `refused` without a valid answer) and forwarded messages.
 - The service may run as many instances ([how](../tools/chariot-relay/README.md#how-the-service-works)); the two ends of a room, and the requests of a polling client, need not reach the same one. A polling client whose `ID` was replaced by a newer connection is answered 410.
 
 **Plain HTTP.** A Chariot's proxy refuses WebSocket upgrades (403) and ends any request after about 12 s, so both ends fall back to polling when the upgrade is refused: `POST /v1/send/ROOM?role=R&id=ID` carries messages up and `GET /v1/recv/ROOM?role=R&id=ID` brings them down, held by the relay for up to 8 s. Each message in a body is a kind byte (1 text, 2 binary), a 4-byte big-endian length and the bytes. `ID` is random per connection: a new one is a new connection (and a `peer up`), and one that stops polling for 45 s is gone. One upload is out at a time on each end, carrying what queued meanwhile (the phone waits 20 ms more for company); both ends simply ask again after a 5xx from the proxy.
+
+### Signed rooms
+
+A fixed room (`/v1`) can be joined by anyone who learns its name, and a newer connection takes a role from an older one, so a name seen in a log lets a stranger push the phone or the Mac out of its room; and the pair's session room never changes, so its name follows a phone from network to network. A **signed room** (`/v2`) fixes both. Pairing rooms stay fixed: they are used once.
+
+**The room key.** After a session starts with a Mac whose `hello` says `"rooms": 2`, the phone sends a fresh random 32-byte key inside the session, `{"t":"rooms","key":HEX}`, until the Mac answers `{"t":"rooms","ok":true,"key":HEX}`. Both keep it with the pairing (the phone in `/data/agent`, the Mac in the Keychain) and forget it when either unpairs. The relay never sees it.
+
+**The name.** For day `e` (Unix time ÷ 86400, UTC):
+
+```
+seed_e = HMAC-SHA256(room key, "chariot relay seed v2" || e as 8 bytes, big-endian)
+key_e  = the Ed25519 public key of seed_e
+room_e = hex(SHA-256("chariot room v2" || key_e)[0..16])
+```
+
+**Joining.** `GET /v2/pipe/ROOM?role=R` upgrades as before, then the relay sends `{"challenge":HEX32}` and the client answers, as its first text message within 10 s, `{"key":HEX(key_e),"sig":HEX}`, an Ed25519 signature by `seed_e` of `"chariot join v2" || nonce (32 bytes) || room (16 bytes) || the role's first letter`. The relay checks that the name is the hash of that key and the signature, answers `{"auth":"ok"}` and seats the connection; anything else is closed with 1008. The name is the commitment, so the relay keeps no keys and any instance checks any join. Polling clients take a challenge with `GET /v2/challenge` (good once, for 60 s, on any instance), bring it back with `POST /v2/join/ROOM?role=R&id=ID` and the body `{"nonce","key","sig"}`, and then use `/v2/send` and `/v2/recv` with that `ID`, which is answered 401 before it signed in or after 120 s without a request. A `/v1` room and a `/v2` room of the same name are different rooms.
+
+**Where each end looks.** Both ends compute the same list of places and, while alone, try them in turn: today's signed room; near midnight (within 120 s either side) the neighbouring day's as well, for clocks that differ; and the fixed room until the two have once met in a signed room. With more than one place an end moves on after 15 s alone plus up to 10 s at random, so two ends that alternate do not stay out of step. Once they have met in a signed room, only that is tried, and an end left alone moves over to the new day's room at midnight. A relay that answers 404 to `/v2` (one from before signed rooms) gets the fixed room until the connection is lost. So a pair meets in its fixed room while either end is from before this change, moves to signed rooms once both have the key, and never returns to the fixed room once it met there; an end downgraded after that needs to pair again.
+
+What it does not hide: the relay still sees each connection's address, and each HELLO's Ed25519 identity keys pass through it in the clear, so whoever runs the relay can still link a pair's sessions. Signed rooms keep strangers from taking a pair's place and keep a room's name, in logs or Redis, from following a phone for more than a day.
 
 ## Identities and pairing
 
