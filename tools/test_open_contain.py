@@ -199,6 +199,10 @@ for n, line in enumerate(sup.splitlines(), 1):
 # health loop nor taken for a stall (supervisor.c stalled, storage_call).
 stall_body = body(sup, "static unsigned stalled(")
 check("lane == STORAGE && !storage_serving()" in stall_body, "supervisor.c: stalled() takes a Storage that is still starting for a stall")
+# A loopback connection waits on a listener only through the function that
+# takes a gate's permit (channels.rs `offer`).
+socks = code(source("runtime/open/sockets.rs"))
+check(".offer(" not in socks, "sockets.rs: a connection is offered to a listener without channels::offer and its permit")
 if failures:
     print("\n".join("FAIL " + f for f in failures))
     sys.exit(1)

@@ -3017,8 +3017,9 @@ impl Runtime {
         }
     }
     /// Whether `ancestor` may signal `pid`: it is `pid` or `pid` descends
-    /// from it, and they are one app unless `ancestor` is a core app.
-    fn descends(&self, pid: u32, ancestor: u32) -> bool {
+    /// from it, and they are one app unless `ancestor` is a core app. The
+    /// permit is for one signal to `pid`.
+    fn descends(&self, pid: u32, ancestor: u32) -> Option<super::channels::Permit> {
         let mut chain = Vec::new();
         let mut p = pid;
         for _ in 0..super::MAX_APPS * 2 {
@@ -3030,7 +3031,7 @@ impl Runtime {
         }
         let owner = |p: u32| self.find_pid(p).map_or("", |(i, _)| self.owner_of(i));
         let (from, to) = (super::channels::Party { owner: owner(ancestor), pid: ancestor }, super::channels::Party { owner: owner(pid), pid });
-        super::channels::signal(from, self.core_of(ancestor), to, &chain).is_some()
+        super::channels::signal(from, self.core_of(ancestor), to, &chain)
     }
     /// The pid whose socket quota app `i` uses (slots.rs): the first
     /// ancestor still running, so a process tree shares one app's share.
@@ -3045,7 +3046,7 @@ impl Runtime {
     /// the process ends it now unless every candidate thread blocks it; one
     /// that is ignored is dropped. A thread waiting in sigtimedwait for it
     /// takes it; one blocked in a call is interrupted at once.
-    pub fn raise(&mut self, i: usize, slot: Option<usize>, info: Info) {
+    pub fn raise(&mut self, _: super::channels::Cause, i: usize, slot: Option<usize>, info: Info) {
         // A held app (Shield-frozen, lifecycle-parked) keeps its signals
         // pending, SIGKILL apart: nothing of it runs or ends until it is released.
         let held = info.signo != signal::SIGKILL && self.held(i);
@@ -3179,7 +3180,7 @@ impl Runtime {
             }
             for (k, app) in self.apps.iter().enumerate() {
                 if let Some(app) = app {
-                    if k != i && self.descends(app.pid, me) {
+                    if k != i && self.descends(app.pid, me).is_some() {
                         targets.push((k, None));
                     }
                 }
@@ -3189,8 +3190,13 @@ impl Runtime {
             return Done(ESRCH);
         }
         let pid_of = |rt: &Runtime, (k, s): (usize, Option<usize>)| rt.ident(k, s).0;
-        if targets.iter().any(|&t| !self.descends(pid_of(self, t), me)) {
-            return Done(EPERM);
+        // One permit for each target, or no signal at all.
+        let mut permits = Vec::with_capacity(targets.len());
+        for &t in &targets {
+            match self.descends(pid_of(self, t), me) {
+                Some(p) => permits.push(p),
+                None => return Done(EPERM),
+            }
         }
         if let Some(info) = info {
             // Only the kernel sends codes of zero and up, except to oneself.
@@ -3203,8 +3209,8 @@ impl Runtime {
         }
         let code = if tid.is_some() { signal::SI_TKILL } else { signal::SI_USER };
         let info = info.unwrap_or(Info { signo: sig, code, a: me, b: 0, c: 0 });
-        for (k, s) in targets {
-            self.raise(k, s, Info { signo: sig, ..info });
+        for ((k, s), permit) in targets.into_iter().zip(permits) {
+            self.raise(super::channels::Cause::App(permit), k, s, Info { signo: sig, ..info });
         }
         if self.apps[i].as_ref().map_or(true, |a| !a.threads.iter().any(|t| t.alive)) {
             return Gone;
@@ -3534,7 +3540,7 @@ impl Runtime {
             for t in fired {
                 let slot = self.apps[i].as_ref().and_then(|a| a.threads.iter().position(|th| th.alive && t.tid != 0 && th.tid == t.tid));
                 let code = if t.id == signal::ITIMER { 0x80 } else { signal::SI_TIMER };
-                self.raise(i, slot, Info { signo: t.sig, code, a: t.id, b: t.overrun, c: t.value });
+                self.raise(super::channels::Cause::Runtime, i, slot, Info { signo: t.sig, code, a: t.id, b: t.overrun, c: t.value });
             }
         }
         let preempt = drained && async_signals();
@@ -4254,7 +4260,7 @@ impl Runtime {
         }
         if es != 0 {
             let (code, st) = signal::child_code(status);
-            self.raise(p, None, Info { signo: es, code, a: pid, b: 0, c: st });
+            self.raise(super::channels::Cause::Runtime, p, None, Info { signo: es, code, a: pid, b: 0, c: st });
         }
     }
 
@@ -4302,7 +4308,8 @@ impl Runtime {
 
     /// Finish a child wait if a child it matches has ended: the status, the
     /// zombie gone (unless WNOWAIT), and the call's result.
-    fn wait_result(&mut self, i: usize, k: usize, status: Va, options: u32, rusage: Va, infop: Option<Va>) -> i32 {
+    /// `k`: the child `channels::child_status` chose, with its permit.
+    fn wait_result(&mut self, i: usize, (k, _): (usize, super::channels::Permit), status: Va, options: u32, rusage: Va, infop: Option<Va>) -> i32 {
         let app = self.apps[i].as_mut().unwrap();
         let c = app.sig.children[k];
         if infop.is_none() || options & 0x0100_0000 == 0 {
@@ -4336,7 +4343,7 @@ impl Runtime {
         match super::channels::child_status(super::channels::Party { owner: &app.owner, pid: app.pid }, self.core_of(app.pid), &app.sig.children, pid) {
             Err(()) => self.wake(i, s, ECHILD),
             Ok(None) => {}
-            Ok(Some((k, _))) => {
+            Ok(Some(k)) => {
                 let r = self.wait_result(i, k, if waitid { 0 } else { status }, options, rusage, infop);
                 self.wake(i, s, r);
             }
@@ -4348,7 +4355,7 @@ impl Runtime {
         let app = self.apps[i].as_ref().unwrap();
         match super::channels::child_status(super::channels::Party { owner: &app.owner, pid: app.pid }, self.core_of(app.pid), &app.sig.children, pid) {
             Err(()) => Done(ECHILD),
-            Ok(Some((k, _))) => Done(self.wait_result(i, k, status, options, rusage, infop)),
+            Ok(Some(k)) => Done(self.wait_result(i, k, status, options, rusage, infop)),
             Ok(None) if options & 1 != 0 => {
                 // WNOHANG; waitid then reports si_pid 0.
                 if let Some(ptr) = infop.filter(|&p| p != 0) {
