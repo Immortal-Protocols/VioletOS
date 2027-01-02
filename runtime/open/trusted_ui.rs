@@ -1053,8 +1053,10 @@ impl Runtime {
         let blocked = !self.focused || self.power.asleep || locked() || !opened();
         if r.shown {
             if gone || blocked {
-                if r.answer.is_none() { call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(INSTALL_PID)); }
-                r.answer = Some(false);
+                if r.answer.is_none() {
+                    call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(INSTALL_PID));
+                    r.answer = Some(false);
+                }
             }
         } else if !blocked && !covers() && st().asked.is_none() && st().release_prompt.is_none() {
             let mut m = super::services::display::EXECUTE_SCREEN_PROMPT.of(CAP_INSTALL_CHANGE).with_arg(INSTALL_PID);
@@ -1514,6 +1516,14 @@ impl Runtime {
             let prompt = st().release_prompt.take().unwrap();
             if prompt.answer.is_none() {
                 call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(prompt.pid));
+            }
+        }
+    }
+
+    pub(super) fn cancel_install_review(&mut self, name: &str) {
+        if self.store.review.as_ref().is_some_and(|r| r.name == name) {
+            if self.store.review.take().is_some_and(|r| r.shown && r.answer.is_none()) {
+                call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(INSTALL_PID));
             }
         }
     }

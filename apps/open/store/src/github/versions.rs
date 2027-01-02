@@ -352,7 +352,10 @@ pub(super) fn guard_update(existing: bool, prior: bool, selected: bool) -> Resul
 /// What of a release this phone could have, if anything.
 fn candidate(release: &json::Val, pkg_id: &str, arch: TargetArch) -> Result<Option<ReleaseAsset>, String> {
     let named = release.get("tag_name").and_then(json::Val::as_str).is_some_and(safe_tag);
-    if !named || release.get("draft") == Some(&json::Val::Bool(true)) {
+    if !named
+        || release.get("draft") == Some(&json::Val::Bool(true))
+        || release.get("prerelease") == Some(&json::Val::Bool(true))
+    {
         return Ok(None);
     }
     Ok(pick_asset_in_release(release, pkg_id, arch)?.filter(|asset| asset.digest.is_some()))
@@ -635,7 +638,7 @@ pub(super) fn restore_previous_receipt(pkg: &str) -> Result<(), String> {
     }
     let path = receipt_path(pkg, 'p').ok_or("Invalid install receipt package")?;
     let scratch = receipt_path(pkg, 'q').ok_or("Invalid install receipt package")?;
-    restore_receipt(&path, &scratch)
+    restore_receipt(&path, &scratch, !is_installed(pkg))
         .map_err(|e| format!("Could not restore previous receipt: {e}"))
 }
 
@@ -663,7 +666,7 @@ pub(super) fn stage_receipt(path: &Path, scratch: &Path) -> std::io::Result<()> 
     replace_receipt_bytes(path, scratch, &staged)
 }
 
-pub(super) fn restore_receipt(path: &Path, scratch: &Path) -> std::io::Result<()> {
+pub(super) fn restore_receipt(path: &Path, scratch: &Path, remove_if_empty: bool) -> std::io::Result<()> {
     let mut staged = Vec::new();
     fs::File::open(path)?
         .take((INSTALL_PENDING.len() + RECEIPT_MAX_BYTES + 1) as u64)
@@ -671,6 +674,8 @@ pub(super) fn restore_receipt(path: &Path, scratch: &Path) -> std::io::Result<()
     if let Some(previous) = staged.strip_prefix(INSTALL_PENDING) {
         if decode_receipt(previous).is_some() {
             replace_receipt_bytes(path, scratch, previous)?;
+        } else if previous.is_empty() && remove_if_empty {
+            let _ = fs::remove_file(path);
         }
     }
     Ok(())
