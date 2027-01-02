@@ -78,6 +78,8 @@ shipped! {
     scorer = "../../../runtime/open/scorer.rs";
     sysui = "../../../runtime/open/sysui.rs";
     mic_policy = "../../../runtime/open/mic_policy.rs";
+    // What a press of the power key means (scenarios/app_session.rs).
+    lock = "../../../runtime/open/lock.rs";
     // The night light: how warm, when, and its way there.
     night = "../../../runtime/open/night.rs";
     snapshot = "../../../runtime/open/snapshot.rs";
@@ -365,6 +367,10 @@ pub struct Runtime {
     pub gpu_frozen: u32,
     /// Number of off-screen GPU presents paced on `Answer::Vsync` during shell motion.
     pub gpu_vsync_paced: u32,
+    /// device.rs's ephemeral `agent.session`: the app whose live session the Agent carries, `-` for none.
+    pub session: Option<String>,
+    /// device.rs's ephemeral `agent.surface`: whose screen shows that session, `agent` or `app`.
+    pub surface: Option<String>,
 }
 
 impl Runtime {

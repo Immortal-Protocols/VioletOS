@@ -143,6 +143,8 @@ Each online phone has a worker for microphone gating, conversation, transcripts 
 | [transport.py](voice/violet_voice/transport.py) | Audio transport between Violet Agent's framed link and the local speech pipeline |
 | [conductor.py](voice/violet_voice/conductor.py) | Conversation conductor with VioletOS tools (`find_apps`, `build_app`, `open_app`, `list_apps`, `remove_app`, `share_app`), local Inkling routing, and single-app task guard |
 | [local_inkling.py](voice/violet_voice/local_inkling.py) | Inkling 2 Mini chat, tool execution, and multimodal screen inspection client over NanoServer |
+| [app_session.py](voice/violet_voice/app_session.py) | A phone app's live session ([docs/app-sessions.md](../../docs/app-sessions.md)): its own prompt, tools and turn rules on Codex, Claude Code or Inkling (action lines), while Violet's conversation waits |
+| [tools/live_inject.py](voice/tools/live_inject.py) | Local only: feeds WAV files to a voice server as the phone's microphone and prints each turn's latency, or runs typed conversations against a backend |
 | [model_daemon.py](voice/violet_voice/model_daemon.py) | Shares ASR, turn detection and Phonon weights, and keeps each worker’s streaming state on its own private socket connection |
 | [phone.py](voice/violet_voice/phone.py) | VioletOS phone proxy and screenshot/touch `VisionSession` |
 | [codex-bridge](voice/codex-bridge) | Minimal Node.js stdio bridge to `codex app-server` and Google Antigravity (`agy acp --stdio`) |

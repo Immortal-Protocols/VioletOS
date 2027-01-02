@@ -1578,7 +1578,7 @@ impl Runtime {
                 }
                 crate::log!("audio: {} (pid {}) opened the output", self.apps[i].as_ref().map_or("?", |a| a.name.as_str()), self.apps[i].as_ref().map_or(0, |a| a.pid));
                 Kind::Audio {
-                    channels: 2, pending: Vec::new(), at: None,
+                    channels: 2, pending: Vec::new(), at: None, stream: super::device::AudioStream::new(),
                     #[cfg(target_arch = "aarch64")]
                     media: false,
                     #[cfg(target_arch = "aarch64")]
@@ -2159,6 +2159,11 @@ impl Runtime {
                     _ => Done(ENOTTY),
                 }
             }
+            // AUDIO_IOC_DUCK: the other streams down to `arg` (Q15), or back up from 32767 on.
+            AUDIO_IOC_DUCK => match &f.borrow().kind {
+                Kind::Audio { stream, at, .. } => Done(if super::device::audio_duck(stream, *at, arg) { 0 } else { EBUSY }),
+                _ => Done(ENOTTY),
+            },
             // AUDIO_IOC_DROP: what was written and not heard yet is not to be heard.
             AUDIO_IOC_DROP => match &mut f.borrow_mut().kind {
                 Kind::Audio { pending, at, .. } => {

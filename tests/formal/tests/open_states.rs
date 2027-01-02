@@ -1157,9 +1157,16 @@ fn notes_summary_is_the_count_alone() {
 #[test]
 fn power_key_covered_never_voice_or_hold() {
     for press in [Press::Short, Press::Double, Press::Long] {
-        for bits in 0u8..64 {
-            let c = KeyContext { awake: bits & 1 != 0, covered: bits & 2 != 0, shortcut: bits & 4 != 0, mac: bits & 8 != 0, voice_on: bits & 16 != 0, waking: bits & 32 != 0 };
+        for bits in 0u8..128 {
+            let c = KeyContext { awake: bits & 1 != 0, covered: bits & 2 != 0, shortcut: bits & 4 != 0, mac: bits & 8 != 0, voice_on: bits & 16 != 0, waking: bits & 32 != 0, session: bits & 64 != 0 };
             let a = action(press, c);
+            // An app's live session: no press ends it, and only it mutes (docs/app-sessions.md).
+            if c.session && c.voice_on {
+                assert!(a != KeyAction::EndAndSleep && a != KeyAction::ToggleVoice, "{press:?} {bits:07b}");
+            }
+            if a == KeyAction::Mute {
+                assert!(c.session && c.voice_on && c.awake, "{press:?} {bits:07b}");
+            }
             if c.covered {
                 assert!(a != KeyAction::ToggleVoice && a != KeyAction::Hold, "{press:?} {bits:06b}");
             }

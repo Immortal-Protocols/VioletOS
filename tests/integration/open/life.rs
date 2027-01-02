@@ -15,7 +15,7 @@ impl Runtime {
         8
     }
     fn own_facts(&self, i: usize, app: &App) -> lifecycle::Facts {
-        let reason = app.path == INSTALLER || app.reason;
+        let reason = app.path == INSTALLER || app.reason || lifecycle::carries_session(self.session.as_deref(), &app.path);
         let front = lifecycle::in_front(self.foreground == Some(i), super::trusted_ui::with(|s| s.asleep));
         lifecycle::Facts { front, home: self.home == Some(i), reason, shield: false, left_ns: app.used_ns }
     }

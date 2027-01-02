@@ -126,6 +126,9 @@ fn holds(f: &Typography, s: &Say) -> Holds {
         (_, Some(n)) if word.is_empty() => Holds { sign, word, end: End::Figure(n) },
         (_, Some(n)) => Holds { sign: String::new(), word, end: End::Figure(n) },
         (What::Music { .. }, _) => Holds { sign, word, end: End::Bars },
+        // (an app's live session: its sign, its name, and the microphone, or that it is muted)
+        (What::Call { muted: true, .. }, _) => Holds { sign, word, end: End::Key("Muted".into()) },
+        (What::Call { .. }, _) => Holds { sign, word, end: End::Sign("mic".into()) },
         (What::Try { yes, .. }, _) => Holds { sign: String::new(), word, end: End::Key(yes.clone()) },
         _ => Holds { sign: String::new(), word, end: if hers { End::Ring(sign) } else if sign.is_empty() { End::Nothing } else { End::Sign(sign) } },
     }
@@ -150,6 +153,7 @@ fn bead_word<'a>(s: &'a Say) -> &'a str {
         What::Ask { title, .. } => title,
         // (a sign and a figure are enough: 403)
         What::Music { .. } | What::Timer { .. } => "",
+        What::Call { title, .. } => title,
         What::Try { title, .. } => title,
     }
 }
@@ -292,7 +296,7 @@ pub fn shape(stands: &Stands, f: &Typography) -> Shape {
         Stands::Said(s) => match &s.what {
             What::Word { .. } => bead(f, s, false).shape(),
             What::Note { steps, .. } if !steps.is_empty() => Shape { h: BAR.h + STEP * steps.len() as f32 + 16.0, ..CARD },
-            What::Note { .. } | What::Music { .. } | What::Timer { .. } => BAR,
+            What::Note { .. } | What::Music { .. } | What::Timer { .. } | What::Call { .. } => BAR,
             What::Ask { .. } | What::Try { .. } => Shape { h: asked(f, s).keys + KEYS + KEYS_IN, ..CARD },
         },
     }
@@ -360,6 +364,11 @@ pub fn is_bead(stands: &Stands) -> bool {
 
 // ---------------------------------------------------------------- where its keys are
 
+/// The first key of a live session: the microphone, as it will be.
+pub fn mute_word(muted: bool) -> &'static str {
+    if muted { "Unmute" } else { "Mute" }
+}
+
 /// Two answers, side by side.
 fn two_keys(y: f32) -> Vec<(f32, f32, f32, f32)> {
     let w = (RIGHT - LEFT - 2.0 * KEYS_IN - APART) / 2.0;
@@ -386,6 +395,7 @@ fn keys(stands: &Stands, f: &Typography) -> Vec<(f32, f32, f32, f32)> {
             What::Note { key, .. } if !key.is_empty() => end(&[key]),
             What::Timer { .. } => end(&["Stop"]),
             What::Music { playing, .. } => end(&[if *playing { "pause" } else { "play" }, "next"]),
+            What::Call { muted, .. } => end(&[mute_word(*muted), "End"]),
             What::Ask { .. } | What::Try { .. } => two_keys(asked(f, s).keys),
             _ => Vec::new(),
         },
@@ -645,6 +655,13 @@ pub fn draw(cv: &mut Canvas, f: &Typography, t: &Tones, c: &Card, other: Option<
             What::Timer { end_ms, .. } => {
                 large(cv, f, THIN34, &clock_of(left_of(*end_ms)), BARE_X, ROW + 1.0, WHITE);
                 draw_key(cv, f, t, at[0], "Stop", false, tone(0));
+            }
+            What::Call { title, line, muted } => {
+                sign(cv, f, t, &s.sign, title, (LEFT + IN + 20.0, ROW + 20.0, IN_BAR), times, 1.0);
+                draw_words(cv, f, t, title, line, true, ends(0));
+                // (muted, what one does next is to speak again: that key is white)
+                draw_key(cv, f, t, at[0], mute_word(*muted), *muted, tone(0));
+                draw_key(cv, f, t, at[1], "End", false, tone(1));
             }
             What::Music { title, line, playing } => {
                 sign(cv, f, t, if s.sign.is_empty() { "app:music" } else { &s.sign }, title, (LEFT + IN + 20.0, ROW + 20.0, IN_BAR), times, 1.0);

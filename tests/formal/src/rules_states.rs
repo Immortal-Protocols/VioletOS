@@ -181,7 +181,7 @@ mod proofs {
             1 => Press::Double,
             _ => Press::Long,
         };
-        let c = KeyContext { awake: kani::any(), covered: kani::any(), shortcut: kani::any(), mac: kani::any(), voice_on: kani::any(), waking: kani::any() };
+        let c = KeyContext { awake: kani::any(), covered: kani::any(), shortcut: kani::any(), mac: kani::any(), voice_on: kani::any(), waking: kani::any(), session: kani::any() };
         let a = action(press, c);
         if c.covered {
             assert!(a != KeyAction::ToggleVoice && a != KeyAction::Hold);
@@ -194,6 +194,13 @@ mod proofs {
         }
         if a == KeyAction::EndAndSleep {
             assert!(c.mac && c.voice_on);
+        }
+        // An app's live session: no press ends it (docs/app-sessions.md).
+        if c.session && c.voice_on {
+            assert!(a != KeyAction::EndAndSleep && a != KeyAction::ToggleVoice);
+        }
+        if a == KeyAction::Mute {
+            assert!(c.session && c.voice_on && c.awake);
         }
     }
 

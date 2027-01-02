@@ -5,6 +5,10 @@ mod studio;
 #[path = "pairsheet.rs"]
 mod pairsheet;
 pub use pairsheet::Sheet;
+/// An app's live session on the Agent's own screen, in purple (docs/app-sessions.md section 5).
+#[path = "callscreen.rs"]
+pub mod callscreen;
+pub use callscreen::CallPress;
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
 use violet::{
@@ -159,6 +163,8 @@ pub struct Touch {
     send: bool,
 }
 pub struct Composer {
+    /// An app's session on this screen (callscreen.rs): its orb, and what was drawn.
+    pub call: callscreen::CallState,
     /// The ring over the first words of an empty conversation (round 25: the grille and the
     /// chosen figure are gone from the agent's own screen).
     captions: RefCell<Option<fp::words::Words>>,
@@ -281,6 +287,7 @@ impl PairView {
 impl Composer {
     pub fn new() -> Self {
         Self {
+            call: Default::default(),
             captions: RefCell::new(None),
             first_ring: std::cell::RefCell::new(Ring::with_glow(dust::FIRST_POINTS, fp::ring::FIRST_POINTS)),
             pending_ring: std::cell::RefCell::new(Ring::new(dust::PENDING_POINTS)),
@@ -921,6 +928,9 @@ fn conversation_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) 
 /// What moves on the agent's screen in front: the conversation once paired, else the pairing
 /// screen (`Motion`).
 pub fn motion(a: &Agent) -> Motion {
+    if callscreen::shown(a) {
+        return callscreen::motion(a);
+    }
     if let Some(s) = a.sheet.as_ref() {
         return pairsheet::motion(a, s);
     }
@@ -932,6 +942,9 @@ pub fn motion(a: &Agent) -> Motion {
 pub fn parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Option<Vec<violet::Rect>> {
     if motion(a) != Motion::Parts {
         return None;
+    }
+    if callscreen::shown(a) {
+        return callscreen::parts(a, cv, f, now);
     }
     if let Some(s) = a.sheet.as_ref() {
         return pairsheet::parts(a, s, cv, now);
@@ -2063,6 +2076,12 @@ pub fn frame(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
 }
 
 fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) {
+    if callscreen::shown(a) {
+        edit_drawn_clear(a);
+        return callscreen::draw(a, cv, f, now);
+    }
+    a.composer.call.drawn.set(None);
+    a.composer.call.ring.borrow_mut().hide();
     if let Some(s) = a.sheet.as_ref() {
         edit_drawn_clear(a);
         return pairsheet::draw(a, s, cv, f, now);
@@ -2127,6 +2146,11 @@ fn edit_drawn_clear(a: &Agent) {
     edit.pair.drawn.set(None);
     edit.pending_drawn.set(None);
     edit.first_drawn.set(None);
+}
+
+/// What is under a finger on the session's screen (logical px).
+pub fn call_hit(a: &Agent, _f: &Typography, x: f32, y: f32) -> Option<CallPress> {
+    callscreen::hit(a, x, y)
 }
 
 /// Talking with the agent here, on its own screen (a voice session while the screen is open).

@@ -575,7 +575,29 @@ fn played_of(chunks: &std::collections::VecDeque<Chunk>, piece: u64, now: Instan
     n
 }
 
-/// The phone's player for the Mac's speech.
+/// Where other apps' sound goes while Violet speaks (-12 dB), and how long
+/// after her last sample it comes back up: a pause between two pieces of one
+/// reply keeps the music down.
+const DUCK_GAIN: f32 = 0.25;
+const DUCK_TAIL: Duration = Duration::from_millis(200);
+/// Audio lets a duck lapse after 30 s unless asked again (pcmmix.rs HOLD),
+/// so a long reply asks again this often while she is still writing.
+const DUCK_RENEW: Duration = Duration::from_secs(10);
+
+/// Whether to ask for the duck now: never asked on this descriptor
+/// (`asked` is when it last was), or the last ask is `DUCK_RENEW` old.
+fn ask_duck(asked: Option<Instant>, now: Instant) -> bool {
+    asked.is_none_or(|at| now >= at + DUCK_RENEW)
+}
+
+/// Violet has drained: nothing more to write (or paused) and her last sample
+/// was heard `DUCK_TAIL` ago, so the other apps may come back up.
+fn lets_go(more: bool, heard_until: Instant, now: Instant) -> bool {
+    !more && now >= heard_until + DUCK_TAIL
+}
+
+/// The phone's player for the Mac's speech. While she speaks every other
+/// app's sound is ducked (AUDIO_IOC_DUCK, from API level 2 on).
 /// `level`: the peak of what the speaker plays around now (24 kHz sample
 /// units, 0 when quiet), for the screen; `log`: every part written, for the
 /// microphone gate's echo check.
@@ -592,6 +614,11 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
         let mut reported = Instant::now();
         let mut audible = false;
         let mut quiet_since: Option<Instant> = None;
+        // Ducking: whether this system can, when `out` last asked for its
+        // duck (None: it holds none), and when the last sample written is heard.
+        let can_duck = violet::api_level() >= 2;
+        let mut ducked: Option<Instant> = None;
+        let mut heard_until = Instant::now();
         // Chunks of finished pieces, kept for the level a little longer.
         let mut tail: VecDeque<Chunk> = VecDeque::new();
         loop {
@@ -651,6 +678,12 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                         out = open_audio();
                     }
                     if let Some(f) = out.as_mut() {
+                        if can_duck && ask_duck(ducked, now) {
+                            // Asked when the descriptor starts writing and again every DUCK_RENEW
+                            // while it writes; an error (another system, too many duckers) means no duck.
+                            ducked = Some(now);
+                            let _ = violet::device::duck(f, DUCK_GAIN);
+                        }
                         if let Err(err) = f.write_all(&upsample(&part, &mut last)) {
                             out = None;
                             // A lost private output interrupts this descriptor.
@@ -668,7 +701,17 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                     chunks.push_back(Chunk { piece: p.id, first: p.written, n, start: ahead_until, end: ahead_until + dur, peak });
                     line.lock().unwrap().push(p.seg, p.from + p.written, n, ahead_until, ahead_until + dur);
                     log.push(ahead_until, ahead_until + dur, peak);
+                    heard_until = ahead_until + dur;
                     p.written += n;
+                }
+            }
+            // A closed descriptor took its duck with it; an open one lets go once she has drained.
+            if out.is_none() {
+                ducked = None;
+            } else if ducked.is_some() && lets_go(!paused && pieces.iter().any(|p| p.written < p.pcm.len()), heard_until, now) {
+                ducked = None;
+                if let Some(f) = out.as_ref() {
+                    let _ = violet::device::duck(f, 1.0);
                 }
             }
             // Pieces that finished playing, then the one playing, every 100 ms.
@@ -745,6 +788,24 @@ mod tests {
         assert_eq!(gate.flush_buffers_samples(), 2 * MIC_CHUNK as u32);
         assert_eq!(gate.flush_buffers_samples(), 0);
     }
+    #[test]
+    fn the_others_come_back_up_a_moment_after_she_drains() {
+        let t = Instant::now();
+        let heard = t + Duration::from_millis(500);
+        assert!(!super::lets_go(true, t, t + Duration::from_secs(5)), "more to say");
+        assert!(!super::lets_go(false, heard, heard + Duration::from_millis(150)));
+        assert!(super::lets_go(false, heard, heard + super::DUCK_TAIL));
+    }
+
+    #[test]
+    fn a_long_reply_asks_for_the_duck_again_before_it_lapses() {
+        let t = Instant::now();
+        assert!(super::ask_duck(None, t), "a new descriptor asks");
+        assert!(!super::ask_duck(Some(t), t + Duration::from_secs(9)));
+        assert!(super::ask_duck(Some(t), t + super::DUCK_RENEW));
+        assert!(super::DUCK_RENEW < Duration::from_secs(30), "renewed well inside Audio's 30 s hold");
+    }
+
     #[test]
     fn mulaw_known_values() {
         let enc = |v: i16| super::mulaw(&v.to_le_bytes())[0];

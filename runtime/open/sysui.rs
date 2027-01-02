@@ -585,14 +585,25 @@ pub fn screen_share_target_allowed(owner: &str, image: bool, privileged_caps: bo
 /// foreground applications may share ordinary preferences but cannot start
 /// microphone turns or claim the voice backend. The authorized USB path
 /// calls write_setting directly after its existing access check.
+/// `agent.session` names the installed app whose live session the Agent carries (docs/app-sessions.md), `-` when none:
+/// only the Agent writes it, and the top edge's session tile, the power key and Power's wake-lock bound go by it.
+/// `agent.surface` says whose screen shows that session (docs/app-sessions.md §5): `agent`, the Agent's purple one, or
+/// `app`, the app's own. Only the Agent writes it too; the session tile opens the Agent by it.
 pub fn phone_voice_setting_allowed(owner: &str, key: &str, value: &str, covered: bool) -> bool {
-    if !matches!(key, "agent.hold" | "agent.voice") { return true; }
-    (if key == "agent.voice" { owner == "/apps/agent" } else { matches!(owner, "/apps/home" | "/apps/agent" | "/apps/topedge") })
+    if !matches!(key, "agent.hold" | "agent.voice" | "agent.session" | "agent.surface") { return true; }
+    (if key == "agent.hold" { matches!(owner, "/apps/home" | "/apps/agent" | "/apps/topedge") } else { owner == "/apps/agent" })
         && phone_voice_value_allowed(key, value, covered)
+}
+/// An app's folder name as `agent.session` carries it: what /apps/NAME may be called.
+pub fn session_name_ok(value: &str) -> bool {
+    (1..=32).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) && value != "agent"
 }
 pub fn phone_voice_value_allowed(key: &str, value: &str, covered: bool) -> bool {
     match key {
-        "agent.voice" => matches!(value, "ptt" | "phone-live" | "live" | "text"),
+        // `app`: the Agent carries an installed app's live session (docs/app-sessions.md).
+        "agent.voice" => matches!(value, "ptt" | "phone-live" | "live" | "text" | "app"),
+        "agent.session" => value == "-" || session_name_ok(value),
+        "agent.surface" => matches!(value, "agent" | "app"),
         "agent.hold" if value == "-" => true,
         "agent.hold" => value.split_once(':').is_some_and(|(owner, action)| {
             !owner.is_empty() && match action {
@@ -691,6 +702,9 @@ pub fn may(cmd: &Command, c: &Caller) -> Result<Permit, &'static str> {
         ("install-app", Some(".undo")) => NOT_LOCKED | ANYBODY,
         ("uninstall", _) if c.home => return if c.front && !c.locked && !c.covered { Ok(Permit(())) } else { Err("error not allowed\n") },
         ("screen-access", Some("on" | "off")) => return if c.settings && c.front && !c.locked { Ok(Permit(())) } else { Err("error not allowed\n") },
+        // For a live session (docs/app-sessions.md): which app is in front and whether the lock or a prompt covers it, and whether a
+        // phone call is on. Asked while locked as well: the answer says so. (Bare `front` names the app only on an open phone.)
+        ("front", Some("session" | "phone_call")) => SYSTEM,
         ("screen-share", Some("stop")) => FRONT | SYSTEM | USB,
         ("screen-share", _) => SYSTEM | USB,
         // The governor, the raw power hardware and suspend to RAM (powerctl.rs): the cable or a system app.

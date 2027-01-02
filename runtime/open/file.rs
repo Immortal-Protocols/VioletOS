@@ -20,11 +20,13 @@ pub enum Kind {
     Screen,
     /// 48 kHz s16 PCM to the Audio service; `pending` holds a partial frame,
     /// `at` the stream's place in the ring, where its next frame is mixed in
-    /// (pcmmix.rs; None until it first writes).
+    /// (pcmmix.rs; None until it first writes). `stream` names it among the
+    /// streams that duck (AUDIO_IOC_DUCK); its duck ends with the description.
     Audio {
         channels: u32,
         pending: Vec<u8>,
         at: Option<u32>,
+        stream: super::device::AudioStream,
         #[cfg(target_arch = "aarch64")]
         media: bool,
         #[cfg(target_arch = "aarch64")]

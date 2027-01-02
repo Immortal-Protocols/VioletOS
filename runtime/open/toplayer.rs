@@ -19,6 +19,30 @@ pub fn lighten(px: &mut [u32], by: u32) {
     }
 }
 
+/// The session's tile as the edge reads it (violet::top::Say `read`, `What::Call`): `name` the app's folder, `title` what Home
+/// calls it, `muted` the Agent's microphone. An installed app's title is its installer's, so a title that would pass for
+/// Violet's is its folder name instead, as anywhere it stands beside her.
+///
+/// `on_agent`: the session is shown on the Agent's purple screen (`agent.surface` = `agent`, docs/app-sessions.md §5). Then
+/// a touch opens the Agent, not the app (and so the edge shows the tile while the app is in front, and not while the Agent
+/// is), and its sign is the app's on purple (`live:NAME`, apps/open/topedge/src/draw.rs), never the Agent's ring: it is the
+/// app's call that is shown there, not Violet.
+pub fn session_say(name: &str, title: &str, muted: bool, on_agent: bool) -> String {
+    let title = if title.is_empty() || title.to_ascii_lowercase().contains("violet") { name } else { title };
+    let mut q = String::new();
+    for c in title.chars().filter(|c| !c.is_control()).take(40) {
+        if c == '"' || c == '\\' {
+            q.push('\\');
+        }
+        q.push(c);
+    }
+    let (sign, open) = if on_agent { ("live", "agent") } else { ("app", name) };
+    alloc::format!(
+        "{{\"c\":\"{q}\",\"l\":\"{}\",\"mu\":{muted},\"s\":\"{sign}:{name}\",\"open\":\"/apps/{open}\"}}",
+        if muted { "Muted" } else { "Live" }
+    )
+}
+
 const WIDTH: u32 = 720;
 const HEIGHT: u32 = 1600;
 const MOST_NEWS: usize = 48;

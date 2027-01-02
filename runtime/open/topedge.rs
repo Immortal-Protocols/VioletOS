@@ -20,7 +20,12 @@
 //!   the screen can be seen, and what the phone's own applications let it say (`top say KEY WORDS`).
 //!   What a person answered there goes back to who said it (`top tell`, `top answers`). Whoever says that something is only tried hears
 //!   "lock" there as well, when the phone is put away (`Said::put_away`).
-use super::super::toplayer::{News, Place, Said, Step, Trail, Volume, Waits};
+//! - **A live session.** While the Agent carries an installed app's live session (`agent.session`, docs/app-sessions.md) the
+//!   runtime itself says a tile under the key `session`: the app's title and sign, Mute (or Unmute) and End. Its answers are
+//!   the runtime's (`top_answer`): the key mutes or unmutes the Agent's microphone, End ends the call, and a touch opens the
+//!   app, or the Agent while the session is shown on its purple screen (`agent.surface` = `agent`; the tile then wears the
+//!   app's sign on purple). No application can say anything under that key, nor look like it (violet::top::Say `tamed`).
+use super::super::toplayer::{session_say, News, Place, Said, Step, Trail, Volume, Waits};
 use super::*;
 
 pub const APP: &str = "/apps/topedge";
@@ -30,6 +35,8 @@ const AFTER_HOME_NS: u64 = 700_000_000;
 const VOLUME_EVERY_NS: u64 = 30_000_000;
 const VOLUME_HELD_NS: u64 = 16_000_000;
 const LINE: usize = 600;
+/// The key of the live session's tile: the runtime's alone.
+pub const SESSION: &str = "session";
 
 #[derive(Default)]
 pub struct Top {
@@ -58,6 +65,9 @@ pub struct Top {
     foot: bool,
     /// What of the page is to be laid again for its last frame, while that moves.
     pub waits: Waits,
+    /// What the session's tile says now ("" none), and the app it is for with its title (read once for each session).
+    session: String,
+    session_of: (String, String),
 }
 
 impl Top {
@@ -152,6 +162,7 @@ impl Runtime {
             };
             gone.into_iter().for_each(|l| self.top_news(l));
         }
+        self.top_session();
         let seen = self.focused && !super::super::trusted_ui::covers() && !self.power.asleep;
         if seen != self.shell.top.seen {
             self.shell.top.seen = seen;
@@ -184,6 +195,55 @@ impl Runtime {
             }
         }
     }
+    /// The live session's tile: there while the Agent carries an app's call (`agent.session` names it and the call is on),
+    /// said again when the microphone is muted or unmuted or the session moves to or from the Agent's screen
+    /// (`agent.surface`), taken back when the call ends or the Agent is gone.
+    fn top_session(&mut self) {
+        let none = self.ephemeral_settings.get("agent.session").is_none_or(|n| n == "-");
+        if none && self.shell.top.session.is_empty() {
+            return;
+        }
+        let agent = self.apps.iter().flatten().find(|a| a.path == super::super::appstore::INSTALLER).map(|a| a.pid);
+        let name = self.ephemeral_settings.get("agent.session").filter(|n| super::super::sysui::session_name_ok(n)).cloned();
+        let line = match (name, agent) {
+            (Some(name), Some(_)) if self.agent_on() => {
+                if self.shell.top.session_of.0 != name {
+                    let title = self.titles().into_iter().find(|(n, _)| *n == name).map(|(_, t)| t).unwrap_or_default();
+                    self.shell.top.session_of = (name, title);
+                }
+                let (name, title) = &self.shell.top.session_of;
+                let on_agent = self.ephemeral_settings.get("agent.surface").is_some_and(|s| s == "agent");
+                String::from(SESSION) + " " + &session_say(name, title, self.agent_muted(), on_agent)
+            }
+            _ => String::new(),
+        };
+        if line == self.shell.top.session {
+            return;
+        }
+        self.shell.top.session = line.clone();
+        let said = if line.is_empty() { String::from(SESSION) } else { line };
+        self.shell.top.said.say(agent.unwrap_or(0), SESSION, &said);
+        self.top_news(String::from("say ") + &said);
+    }
+
+    /// What was answered on the session's tile: "key" mutes or unmutes, "end" ends the call. (A touch opens the app: the edge
+    /// does that itself, from the tile's `open`.)
+    fn session_answer(&mut self, what: &str) -> &'static str {
+        let now = sys::now_ns();
+        match what {
+            "key" => {
+                let verb = self.toggle_agent_mute(now);
+                crate::log!("top edge: the session's microphone ({verb})");
+            }
+            "end" => {
+                let verb = self.end_agent_voice_call(now);
+                crate::log!("top edge: the session ends ({verb})");
+            }
+            _ => {}
+        }
+        "ok\n"
+    }
+
     /// When `top_tick` is next due.
     pub fn top_deadline(&self) -> Option<u64> {
         let t = &self.shell.top;
@@ -392,6 +452,9 @@ impl Runtime {
     /// `KEY WHAT`: what was answered to something that was said here, back to who said it.
     fn top_answer(&mut self, text: &str) -> &'static str {
         let Some(key) = text.split(' ').next() else { return "error key\n" };
+        if key == SESSION {
+            return self.session_answer(text.split(' ').nth(1).unwrap_or(""));
+        }
         let Some(pid) = self.shell.top.said.of(key) else { return "error nobody\n" };
         // (what it opens now comes from here: places.rs)
         self.shell.places.answered(pid, text.split(' ').nth(1).unwrap_or(""), sys::now_ns());
@@ -458,6 +521,10 @@ impl Runtime {
             Some("say") => {
                 let text: String = rest("say").chars().filter(|c| !c.is_control()).take(LINE).collect();
                 let Some(key) = text.split(' ').next().filter(|k| !k.is_empty()).map(String::from) else { return String::from("error key\n") };
+                // (the session's tile is the runtime's own)
+                if key == SESSION {
+                    return String::from("error not allowed\n");
+                }
                 // (the agent says it itself, and what copies for it has just said it: once is enough)
                 if key == "copied" && text.len() > key.len() && !self.shell.top.said.copies(sys::now_ns()) {
                     return String::from("ok\n");

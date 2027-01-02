@@ -198,11 +198,13 @@ class _Seg:
 class Utterance:
     """One reply's speech. ``add`` is called from the conductor as text streams."""
 
-    def __init__(self, speaker: "Speaker", reply_id: int, t_user_end: float | None, origin: str = "phone"):
+    def __init__(self, speaker: "Speaker", reply_id: int, t_user_end: float | None, origin: str = "phone",
+                 voice: str | None = None):
         self.speaker = speaker
         self.id = reply_id
         self.t_user_end = t_user_end
         self.origin = origin
+        self.voice = voice  # an app session's own voice (prepare_voice first); None: the speaker's
         self.done = threading.Event()
         self.first_audio_at: float | None = None
         self.first_chunk_at: float | None = None  # first chunk ready for TTS
@@ -376,7 +378,7 @@ class Utterance:
     def _speak(self, seg: _Seg) -> Iterator[Any]:
         sp = self.speaker
         sp.bus.emit("assistant_say", id=self.id, seg=seg.id, text=seg.text, spoken=seg.spoken)
-        sp.models.call("speak", voice=sp.voice, text=seg.spoken)
+        sp.models.call("speak", voice=self.voice or sp.voice, text=seg.spoken)
         lead_keep = FIRST_MARGIN if self.first_audio_at is None else LEAD_KEEP
         held: list[np.ndarray] = []   # silent frames not sent yet
         pending: list[np.ndarray] = []
@@ -448,6 +450,16 @@ class Utterance:
                         tts_ms=round((now - (self.first_chunk_at or now)) * 1000, 1))
 
 
+def thinking_clip(period_s: float = 1.2, level: float = 0.06) -> np.ndarray:
+    """One loop of the thinking sound: two soft, low notes and a pause, well below speech (~-24 dBFS)."""
+    t = np.arange(int(0.11 * RATE)) / RATE
+    env = np.sin(np.pi * t / t[-1]) ** 2
+    note = lambda hz: (level * env * np.sin(2 * np.pi * hz * t)).astype(np.float32)
+    gap = np.zeros(int(0.07 * RATE), np.float32)
+    loop = np.concatenate([note(392.0), gap, note(330.0)])
+    return np.concatenate([loop, np.zeros(max(0, int(period_s * RATE) - len(loop)), np.float32)])
+
+
 def _weights(text: str) -> list[int]:
     """Rough spoken length of each word (characters once normalized)."""
 
@@ -496,6 +508,7 @@ class Speaker:
         self._stop_token = 0
         self._was_audible = False
         self._samples_per_unit = 0.055 * RATE  # speaking rate, learned from finished chunks
+        self._thinking: threading.Event | None = None
 
     # -------------------------------------------------------------- loading
     def load(self, voice: str = "zoey") -> None:
@@ -508,11 +521,44 @@ class Speaker:
         self.voice = self.models.call("load_voice", voice=voice)["voice"]
 
     # ------------------------------------------------------------ speaking
-    def utterance(self, reply_id: int, t_user_end: float | None, origin: str = "phone") -> Utterance:
-        utt = Utterance(self, reply_id, t_user_end, origin=origin)
+    def utterance(self, reply_id: int, t_user_end: float | None, origin: str = "phone",
+                  voice: str | None = None) -> Utterance:
+        utt = Utterance(self, reply_id, t_user_end, origin=origin, voice=voice)
         with self._lock:
             self._active.append(utt)
         return utt
+
+    def prepare_voice(self, voice: str) -> str:
+        """Load a voice for utterances that name it, leaving the speaker's own voice (Violet's) as it is."""
+        return self.models.call("load_voice", voice=voice)["voice"]
+
+    # --------------------------------------------------------- thinking sound
+    def thinking(self, on: bool) -> None:
+        """A soft, looping sound while a tool call runs (app sessions). It is sent in short pieces just ahead of
+        playback, so speech that follows waits at most one piece; it has no text, so it is never in heard() or
+        recent_spoken(), and it does not count as audible."""
+        with self._lock:
+            if on == (self._thinking is not None):
+                return
+            if not on:
+                self._thinking.set()
+                self._thinking = None
+                return
+            self._thinking = stop = threading.Event()
+        threading.Thread(target=self._think, args=(stop,), name="thinking-sound", daemon=True).start()
+
+    def _think(self, stop: threading.Event) -> None:
+        clip = thinking_clip()
+        seg = next(self._seg_ids)
+        piece, sent, started = int(0.1 * RATE), 0, time.monotonic()
+        while not stop.is_set():
+            ahead = sent / RATE - (time.monotonic() - started)
+            if ahead > 0.15 or self._stop_pending or self.audible:
+                stop.wait(0.02)
+                continue
+            at = sent % len(clip)
+            self.transport.send_audio(seg, clip[at:at + piece])
+            sent += len(clip[at:at + piece])
 
     def duck(self, gain: float = 0.25) -> None:
         if self._stop_pending:

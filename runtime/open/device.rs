@@ -701,10 +701,57 @@ fn pcm_room(at: Option<u32>) -> u32 {
     }
     super::pcmmix::room(at, written, played, PCM_FRAMES)
 }
+/// The streams that duck the others (pcmmix.rs `Ducks`). The runtime serves
+/// one call at a time, and only it writes the ring.
+static mut DUCKS: super::pcmmix::Ducks = super::pcmmix::Ducks::new();
+fn ducks() -> &'static mut super::pcmmix::Ducks {
+    unsafe { &mut *core::ptr::addr_of_mut!(DUCKS) }
+}
+/// The next audio descriptor's number among the streams.
+static NEXT_STREAM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// An audio descriptor's number among the streams. When the last reference
+/// to the description goes (close, exit), its duck ends with it.
+pub struct AudioStream(u32);
+
+impl AudioStream {
+    pub fn new() -> AudioStream {
+        AudioStream(NEXT_STREAM.fetch_add(1, core::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Drop for AudioStream {
+    fn drop(&mut self) {
+        let ducks = ducks();
+        if !ducks.is_empty() {
+            ducks.release(self.0, pcm_heads().0);
+        }
+    }
+}
+
+/// AUDIO_IOC_DUCK from `stream`, whose next frame goes at `at`: the other
+/// streams down to `gain` (Q15), or back up from 32767 on. False when too
+/// many streams duck already.
+pub fn audio_duck(stream: &AudioStream, at: Option<u32>, gain: u32) -> bool {
+    let (written, played) = pcm_heads();
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+    // The ring is this runtime's to write; Audio only reads it.
+    let ring = unsafe { core::slice::from_raw_parts_mut(PCM_RING, PCM_FRAMES as usize) };
+    let done = ducks().duck(ring, written, played, stream.0, at, gain);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    done
+}
+
+/// The route was lost: every duck ends, so what plays next on the new route is at full level.
+pub fn audio_route_lost() {
+    ducks().release_all(pcm_heads().0);
+}
+
 /// Mix whole frames from `data` (after any partial frame left over) into the
-/// ring at the stream's position `at` (pcmmix.rs). Returns the bytes taken,
-/// which may be fewer than given when the stream's room runs out.
-pub fn audio_write(channels: u32, pending: &mut Vec<u8>, at: &mut Option<u32>, data: &[u8]) -> usize {
+/// ring at the stream's position `at` (pcmmix.rs), brought down where other
+/// streams duck. Returns the bytes taken, which may be fewer than given when
+/// the stream's room runs out.
+pub fn audio_write(stream: &AudioStream, channels: u32, pending: &mut Vec<u8>, at: &mut Option<u32>, data: &[u8]) -> usize {
     let (mut written, played) = pcm_heads();
     core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     // The ring is this runtime's to write; Audio only reads it.
@@ -714,7 +761,9 @@ pub fn audio_write(channels: u32, pending: &mut Vec<u8>, at: &mut Option<u32>, d
         let bytes = super::pcmmix::room(*at, written, played, 48 * 60) as usize * channels as usize * 2;
         &data[..data.len().min(bytes.saturating_sub(pending.len()))]
     } else { data };
-    let take = super::pcmmix::write(ring, &mut written, played, at, channels, pending, data);
+    let ducks = ducks();
+    ducks.settle(played);
+    let take = super::pcmmix::write_ducked(ring, &mut written, played, at, channels, pending, data, ducks, stream.0);
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     unsafe { PCM_HEADER.add(2).write_volatile(written) };
     take
@@ -2470,8 +2519,8 @@ impl Runtime {
             v
         };
         let mut f = f.borrow_mut();
-        let Kind::Audio { channels, pending, at, .. } = &mut f.kind else { return EBADF };
-        audio_write(*channels, pending, at, &data) as i32
+        let Kind::Audio { channels, pending, at, stream, .. } = &mut f.kind else { return EBADF };
+        audio_write(stream, *channels, pending, at, &data) as i32
     }
 
     /// Only the authentic executable built into the image can carry the
@@ -2772,6 +2821,19 @@ impl Runtime {
             Some("front") => {
                 if !self.is_image_installer(i) {
                     return String::from("error only the agent may query the foreground app\n");
+                }
+                // `front session`: "ok NAME locked|unlocked", the app in front and whether a person sees it open (docs/app-sessions.md:
+                // the Agent starts an app's live session only from the app in front of an open phone). The screen off, the lock,
+                // the passcode pad or a prompt count as locked.
+                if words.clone().next() == Some("session") {
+                    let front = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str());
+                    let shut = super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep;
+                    return alloc::format!("ok {front} {}\n", if shut { "locked" } else { "unlocked" });
+                }
+                // `front phone_call`: "ok yes|no", whether a cellular call is on. The phone places and takes no voice calls
+                // over its cellular radio yet (only data), so there never is one.
+                if words.clone().next() == Some("phone_call") {
+                    return String::from("ok no\n");
                 }
                 if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
                     return String::from("error unavailable\n");
@@ -3206,6 +3268,12 @@ impl Runtime {
                 let out = self.write_setting(words, true);
                 if looks && out.starts_with("ok") {
                     self.look_changed(i);
+                }
+                // The Agent carries an app's live session, or none (docs/app-sessions.md): Power exempts its wake lock from
+                // the screen-off bound meanwhile (powerctl.rs `session`). Only the Agent may set it (sysui.rs).
+                if key == "agent.session" && out.starts_with("ok") {
+                    let pid = self.apps[i].as_ref().map_or(0, |a| a.pid);
+                    super::powerctl::session(pid, value != "-");
                 }
                 out
             }

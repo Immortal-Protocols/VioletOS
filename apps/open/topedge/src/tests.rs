@@ -1757,6 +1757,112 @@ fn what_plays_stands_there_small_and_comes_out_with_another_song() {
     assert!(p.key().is_empty() && p.e.tiles.is_empty());
 }
 
+/// An app's live session through the Agent (runtime/open/topedge.rs `top_session`): small beside the camera as long as it goes on, with the app's
+/// name; touched, its card with Mute and End, whose answers are the phone's; its own page shows it itself; gone when the call ends.
+#[test]
+fn a_live_session_stands_there_with_mute_and_end() {
+    let _look = worn();
+    let mut p = Phone::new();
+    let call = |muted| Say::call("Trainer", muted).sign("app:trainer").opens("/apps/trainer");
+    let small = |p: &Phone| p.key() == "session" && p.e.card.as_ref().is_some_and(|c| c.stands.small());
+    p.e.news("front /apps/home");
+    p.say("session", call(false));
+    p.run(1.0);
+    assert!(small(&p) && p.e.liquid.h.value == card::BEAD, "its sign, its name and the microphone, beside the camera");
+    p.did();
+    p.tap(150.0, 14.0);
+    p.run(1.0);
+    assert!(p.key() == "session" && !small(&p), "touched, it comes out with its keys");
+    p.did();
+    p.tap(196.0, ROW);
+    p.run(0.3);
+    let did = p.did();
+    assert!(did.contains("top tell session key") && !did.contains("session end"), "{did}");
+    // muted, it says so, and its key unmutes
+    p.say("session", call(true));
+    p.run(0.3);
+    assert!(matches!(&p.e.card.as_ref().unwrap().stands, Stands::Said(Say { what: What::Call { muted: true, .. }, .. })));
+    p.tap(300.0, ROW);
+    p.run(0.3);
+    let did = p.did();
+    assert!(did.contains("top tell session end") && !did.contains("session key"), "{did}");
+    p.run(6.0);
+    assert!(small(&p), "it goes on small");
+    // a touch on it leads to the app
+    p.did();
+    p.tap(150.0, 14.0);
+    p.run(1.0);
+    p.tap(120.0, ROW);
+    let did = p.did();
+    assert!(did.contains("open /apps/trainer"), "{did}");
+    // in front the app shows its own call
+    p.e.news("front /apps/trainer");
+    p.run(6.0);
+    assert!(p.key().is_empty(), "{}", p.key());
+    p.e.news("front /apps/home");
+    p.run(1.0);
+    assert!(p.key() == "session");
+    // its own timer stands beside it, under its own name
+    p.say("live:/apps/trainer", Say::timer(60));
+    p.run(1.0);
+    assert!(p.e.tiles.iter().any(|t| t.key == "live:/apps/trainer") && p.e.tiles.iter().any(|t| t.key == "session"), "{:?}", p.e.tiles.iter().map(|t| &t.key).collect::<Vec<_>>());
+    // the call ends: nothing of it stays
+    p.e.news("say session");
+    p.run(1.0);
+    assert!(p.key() != "session" && p.e.tiles.iter().all(|t| t.key != "session"));
+    // an application's own live item cannot be a call
+    p.e.news(&format!("say live:/apps/trainer {}", call(false).wire()));
+    p.run(1.0);
+    assert!(p.e.tiles.iter().all(|t| !matches!(&t.stands, Stands::Said(Say { what: What::Call { .. }, .. }) | Stands::Small(Say { what: What::Call { .. }, .. }))));
+}
+
+/// A session shown on the Agent's purple screen (`agent.surface` = `agent`, runtime/open/toplayer.rs `session_say`): the tile
+/// leads to the Agent, so it stands there while the app is in front and goes while the Agent is; a touch opens the Agent
+/// without her black pouring over the glass (it is the app's call, not Violet); Mute and End are as ever.
+#[test]
+fn a_session_on_the_agent_s_screen_leads_to_the_agent() {
+    let _look = worn();
+    let mut p = Phone::new();
+    let call = |muted| Say::call("Trainer", muted).sign("live:trainer").opens("/apps/agent");
+    p.e.news("front /apps/trainer");
+    p.say("session", call(false));
+    p.run(1.0);
+    assert!(p.key() == "session", "the app in front: the tile stands there, {}", p.key());
+    // touched, it comes out; its key mutes, as the app's own tile does
+    p.did();
+    p.tap(150.0, 14.0);
+    p.run(1.0);
+    assert!(p.key() == "session");
+    p.did();
+    p.tap(196.0, ROW);
+    p.run(0.3);
+    let did = p.did();
+    assert!(did.contains("top tell session key") && !did.contains("open "), "{did}");
+    p.run(6.0);
+    // a touch on its words opens the Agent, and nothing of her own page pours
+    p.did();
+    p.tap(150.0, 14.0);
+    p.run(1.0);
+    p.tap(120.0, ROW);
+    let did = p.did();
+    assert!(did.contains("open /apps/agent") && !p.e.pours() && !p.e.open, "{did}");
+    // the Agent in front shows the session itself
+    p.e.news("front /apps/agent");
+    p.run(6.0);
+    assert!(p.key().is_empty(), "{}", p.key());
+    p.e.news("front /apps/trainer");
+    p.run(1.0);
+    assert!(p.key() == "session");
+    // and its sign is drawn: the app's on purple, not her ring
+    let mut cv = Canvas::new(200, 200);
+    let mid = 100.0 / SCALE;
+    crate::draw::sign(&mut cv, &p.e.f, &crate::draw::TONES, "live:trainer", "Trainer", (mid, mid, 34.0), (0.0, 0.0), 1.0);
+    assert!(cv.px.iter().any(|&c| c == crate::draw::SESSION_PURPLE) && cv.px.iter().any(|&c| c == crate::draw::WHITE), "the app's sign, white on purple");
+    let mut app = Canvas::new(200, 200);
+    crate::draw::sign(&mut app, &p.e.f, &crate::draw::TONES, "app:trainer", "Trainer", (mid, mid, 34.0), (0.0, 0.0), 1.0);
+    assert!(!app.px.iter().any(|&c| c == crate::draw::SESSION_PURPLE), "an app's own session has no purple");
+}
+
 #[test]
 fn a_touch_opens_what_a_message_leads_to_and_its_key_is_its_owner_s() {
     let _look = worn();

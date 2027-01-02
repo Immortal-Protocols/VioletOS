@@ -707,6 +707,94 @@ class LocalInklingChat:
                 self._trim()
 
 
+SESSION_KEEP_MESSAGES = 64  # an app session's history: past this many messages the oldest half goes at once
+SESSION_REPLY_TOKENS = (1024, 2048)
+
+
+class LiveInklingChat:
+    """An app's live session on Inkling 2 Mini (app_session.py): the app's own prompt and history.
+
+    Unlike ``LocalInklingChat`` there is no one-sentence rule, no router and no tool schemas: every step streams on
+    the no-think path (``reasoning_effort`` none), and the caller reads tool calls out of the text (action lines).
+    The history is trimmed in blocks, half at a time, so the cached prefix survives most turns instead of shifting
+    by one pair on every turn once it is full.
+    """
+
+    def __init__(self, *, port: int = DEFAULT_PORT, model: str = DEFAULT_MODEL, system: str = "",
+                 history: list[dict] | None = None, log: Callable[[str], None] = print):
+        self.port, self.model, self.log = port, model, log
+        self.system = system
+        self.history: list[dict] = [dict(m) for m in history or []]
+        self._lock = threading.Lock()
+        self._trim()
+
+    def set_system(self, system: str) -> None:
+        with self._lock:
+            self.system = system
+
+    def messages(self, extra: list[dict] = ()) -> list[dict]:
+        with self._lock:
+            return [{"role": "system", "content": self.system}, *self.history, *extra]
+
+    def warm(self) -> float:
+        """Prefill the session's prompt so the first turn pays only for what was said. Seconds taken."""
+        started = time.monotonic()
+        payload = {"model": self.model, "messages": self.messages([{"role": "user", "content": "Say ok."}]),
+                   "temperature": 0.0, "max_tokens": 4, "reasoning_effort": "none"}
+        try:
+            _chat_completion(self.port, payload, timeout=90.0, max_busy_retries=2)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 503):
+                raise InklingBusy from exc
+            raise InklingUnavailable(_failure_detail(exc) or "Inkling could not load the session's prompt") from exc
+        except Exception as exc:
+            raise InklingUnavailable(_failure_detail(exc) or "Inkling did not answer") from exc
+        return time.monotonic() - started
+
+    def step(self, extra: list[dict], on_piece: Callable[[str], None], cancelled: Callable[[], bool]) -> str:
+        """Stream one reply to ``history + extra``; the history is not changed here (see ``record``)."""
+        for limit in SESSION_REPLY_TOKENS:
+            if cancelled():
+                return ""
+            payload = {"model": self.model, "messages": self.messages(extra), "temperature": 0.0,
+                       "max_tokens": limit, "reasoning_effort": "none"}
+            try:
+                content, _calls = _chat_stream(self.port, payload, on_piece, cancelled, timeout=60.0)
+            except urllib.error.HTTPError as exc:
+                if exc.code in (429, 503) and _models_healthy(self.port, self.model):
+                    raise InklingBusy from exc
+                raise InklingUnavailable(_failure_detail(exc) or "Inkling could not finish the turn") from exc
+            except (InklingBusy, InklingUnavailable):
+                raise
+            except Exception as exc:
+                if cancelled():
+                    return ""
+                raise InklingUnavailable(_failure_detail(exc) or "Inkling could not finish the turn") from exc
+            if content.strip() or cancelled():
+                return content
+        return ""
+
+    def record(self, *messages: dict) -> None:
+        with self._lock:
+            self.history.extend(dict(m) for m in messages if str(m.get("content") or "").strip())
+            self._trim()
+
+    def replace_last(self, role: str, content: str) -> None:
+        """What the user heard replaces what was written, after a barge-in."""
+        with self._lock:
+            for m in reversed(self.history):
+                if m["role"] == role:
+                    m["content"] = content
+                    return
+
+    def _trim(self) -> None:
+        if len(self.history) > SESSION_KEEP_MESSAGES:
+            drop = len(self.history) - SESSION_KEEP_MESSAGES // 2
+            while drop < len(self.history) and self.history[drop]["role"] != "user":
+                drop += 1  # keep whole exchanges: the kept part starts with the user
+            self.history = self.history[drop:]
+
+
 def _chunk_speech(text: str):
     """Yield small chunks so the TTS pipeline can start speaking immediately."""
     words = text.split(" ")

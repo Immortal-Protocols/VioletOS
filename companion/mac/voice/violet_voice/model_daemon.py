@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 
-from .runtime import LISTEN, SPEAK, Runtime
+from .runtime import BACKGROUND, LISTEN, SPEAK, Runtime
 
 
 class SpeechModels:
@@ -127,8 +127,9 @@ class Session:
         self.stream = None
         self.synthesis = None
 
-    def call(self, command, *, audio=b"", **args):
-        priority = SPEAK if command in {"speak", "load_voice", "speech_frame", "cancel_speech"} else LISTEN
+    def call(self, command, *, audio=b"", background=False, **args):
+        # background: an app's lines (app_speech.py), which wait for live speech and listening
+        priority = BACKGROUND if background else SPEAK if command in {"speak", "load_voice", "speech_frame", "cancel_speech"} else LISTEN
         return self.engine.runtime.run(lambda: self._call(command, audio, args), priority=priority, name=command)
 
     def _call(self, command, audio, args):

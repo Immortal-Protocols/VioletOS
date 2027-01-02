@@ -20,7 +20,8 @@ from store_index import API, HEX, ROOT, STORE, bounded, identity, require
 PLATFORM = "linux/arm64"
 MANIFEST = "violet-build.json"
 COMMIT = re.compile("[0-9a-f]{40}")
-SDK = ("apps/lib/violet", "targets/moto-g-pure/credential.rs", "targets/board/board.py",
+# apps/open/store/looks: the pictures the SDK's shop parts embed (feature net).
+SDK = ("apps/lib/violet", "apps/open/store/looks", "targets/moto-g-pure/credential.rs", "targets/board/board.py",
        "image/packages/violet_arch.py", "tools/agent-workspace/Cargo.toml",
        "tools/store-builder", "tools/build_initfs.py", "tools/elf_check.py",
        "tools/violet_toolchain.py", "tools/violet_symbols.py", "tools/violet_build_cas.py",

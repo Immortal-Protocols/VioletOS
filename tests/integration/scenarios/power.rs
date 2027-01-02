@@ -91,6 +91,16 @@ fn wake_locks_and_governors() {
                 manager.owner_gone(board, owner, now);
                 Ok(())
             }
+            3 => {
+                manager.session(board, Some(owner), now);
+                Ok(())
+            }
+            4 => {
+                if manager.locks.session_owner() == owner {
+                    manager.session(board, None, now);
+                }
+                Ok(())
+            }
             _ => Err(power::LockError::BadKind),
         };
         match result {
@@ -231,6 +241,48 @@ fn wake_locks_and_governors() {
     }
     hw.borrow_mut().power.clear();
 
+    // ---- an app's live session (docs/app-sessions.md): the Agent's lock outlasts the screen-off bound ----
+    // (device.rs calls powerctl::session as the Agent sets `agent.session`; device.rs is not built here)
+    let session_owner = || service.borrow().0.locks.session_owner();
+    assert_eq!(w.app(agent).sys("wakelock 1"), "ok");
+    crate::open::powerctl::session(agent_pid, true);
+    assert_eq!(session_owner(), power::APP_OWNER + agent_pid);
+    assert_eq!(w.logged(&format!("wakelock: pid {agent_pid} carries a live session")), 1);
+    crate::open::powerctl::session(agent_pid, true);
+    assert_eq!(w.logged(&format!("wakelock: pid {agent_pid} carries a live session")), 1, "said once");
+    let other_pid = w.app(other).pid();
+    {
+        let now = clock::now_ns() / 1_000_000;
+        let (manager, board) = &mut *service.borrow_mut();
+        assert_eq!(manager.sleep(board, now), Ok(1 << power::KIND_CPU), "the screen goes off in a pocket");
+    }
+    // A 48-minute workout: the Agent renews every four minutes (apps/open/agent `sync_wakelock`).
+    for minute in (4..=48).step_by(4) {
+        w.advance_secs(240);
+        assert_eq!(w.app(agent).sys("wakelock 1"), "ok", "minute {minute}");
+        assert!(crate::open::powerctl::holds(agent_pid, clock::now_ns()));
+    }
+    assert!(hw.borrow().power.is_empty(), "no suspend under the call");
+    assert_eq!(w.app(other).sys("wakelock 1"), "error screen-off", "any other app is bounded as always");
+    assert!(!crate::open::powerctl::holds(other_pid, clock::now_ns()));
+    // The session ends: the Agent is an app like any other again, and 48 minutes in the dark is past its allowance.
+    crate::open::powerctl::session(agent_pid, false);
+    assert_eq!(session_owner(), 0);
+    assert_eq!(w.logged(&format!("wakelock: pid {agent_pid} carries no live session")), 1);
+    assert_eq!(w.app(agent).sys("wakelock 1"), "error screen-off");
+    assert_eq!(locks(), 0);
+    {
+        let (manager, board) = &mut *service.borrow_mut();
+        assert!(manager.wake(board));
+    }
+    hw.borrow_mut().power.clear();
+    // An Agent that exits takes its session with it.
+    assert_eq!(w.app(agent).sys("wakelock 1"), "ok");
+    crate::open::powerctl::session(agent_pid, true);
+    assert_eq!(session_owner(), power::APP_OWNER + agent_pid);
+    assert_eq!(w.app(agent).syscall(248, [0; 6]), 0);
+    assert_eq!((session_owner(), locks()), (0, 0));
+
     // ---- a critical temperature powers the machine off, once ----
     hw.borrow_mut().temperature = Some(Reading::Ok(96_000));
     tick(&mut w, 3000);
@@ -322,5 +374,46 @@ fn fogona_clusters_leave_the_top_point_while_the_phone_rests() {
         assert_eq!(violet_fogona_cpu_guard_due(hz, hz + hz / 2, hz, 1, 1), 1);
         assert_eq!(violet_fogona_cpu_guard_due(hz, hz + 1, hz, 1, 0), 1, "waking");
         assert_eq!(violet_fogona_cpu_guard_due(hz, hz + 1, hz, 0, 1), 1, "resting");
+    }
+}
+
+/// The emulator's power key raises Power's wake line on every press (targets/qemu/power.rs word 13), and Power, awake,
+/// asks the launcher for sleep (services/power/policy.rs `wake_sources`). With the Open Runtime installed the key is its
+/// own (runtime/open/lock.rs): a hold during an app's live session only asks Violet aside, so the launcher must not put
+/// the screen out under it (it did: "in front: false (focus 0)" before "power key held", the screen black until the next
+/// press woke it). Power's wake after a press that ended the screen-off is still carried out.
+#[test]
+fn with_the_open_runtime_the_power_key_never_sleeps_the_screen_behind_its_back() {
+    #[derive(Default)]
+    struct Key { events: u32, last: Snapshot }
+    impl Board for Key {
+        fn temperature(&mut self) -> Reading { Reading::Absent }
+        fn load_percent(&mut self) -> Option<u32> { None }
+        fn opps(&self) -> &'static [Opp] { &OPPS }
+        fn apply(&mut self, _: DvfsStep) -> bool { true }
+        fn power(&mut self, _: u32) -> bool { true }
+        fn screen_peripherals(&mut self, _: bool) {}
+        fn publish(&mut self, s: &Snapshot) { self.last = *s; }
+        const SUSPENDS: bool = true;
+        fn wake_events(&mut self) -> u32 { std::mem::take(&mut self.events) }
+    }
+    // POWER_INFO's want bits, as services/power/process.rs `info` answers the launcher.
+    let info = |b: &Key| {
+        u32::from(b.last.want == power::WANT_WAKE) * POWER_INFO_WANT_WAKE | u32::from(b.last.want == power::WANT_SLEEP) * POWER_INFO_WANT_SLEEP
+    };
+    for open_runtime in [true, false] {
+        let (mut b, mut m) = (Key::default(), Manager::new(ZONE, 0));
+        // The key goes down with the screen on (the Agent's purple screen, a session live).
+        b.events = power::WAKE_KEY;
+        m.tick(&mut b, 10);
+        assert_eq!(b.last.want, power::WANT_SLEEP, "Power's own word is unchanged");
+        let asked = power_wants(OK, info(&b), open_runtime);
+        assert_eq!(asked, if open_runtime { None } else { Some(1) }, "the launcher's command, open runtime {open_runtime}");
+        // The Open Runtime puts the screen out itself (a double press): the next press wakes it through Power too.
+        assert_eq!(m.sleep(&mut b, 20), Ok(0));
+        b.events = power::WAKE_KEY;
+        m.tick(&mut b, 30);
+        assert_eq!(power_wants(OK, info(&b), open_runtime), Some(0), "a press that ends the screen-off wakes it");
+        assert_eq!(power_wants(BUSY, POWER_INFO_WANT_WAKE, open_runtime), None, "no answer, no command");
     }
 }

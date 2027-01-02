@@ -1448,8 +1448,16 @@ impl Runtime {
                     self.sync_mic_keep_asleep();
                 }
             }
-            // Its wake lock, if it held one, ends with it.
-            WakeLock => powerctl::app_gone(app.pid),
+            // Its wake lock, if it held one, ends with it; and the Agent's live session for an app (lifecycle.rs
+            // `carries_session`, the top edge's tile).
+            WakeLock => {
+                powerctl::app_gone(app.pid);
+                if app.path == appstore::INSTALLER {
+                    for (key, value) in lifecycle::AGENT_GONE {
+                        self.ephemeral_settings.insert(String::from(key), String::from(value));
+                    }
+                }
+            }
             // Any screen share or prompt bound to this process ends with it.
             ScreenShare => {
                 if trusted_ui::screen_share_app_gone(app.pid) {
@@ -3393,7 +3401,7 @@ impl Runtime {
 const _: () = assert!(abi::LIFECYCLE_LOW_MEMORY == lifecycle::LIFECYCLE_LOW_MEMORY);
 
 impl Runtime {
-    /// A reason to keep running behind: the agent; an audio stream, the
+    /// A reason to keep running behind: the agent; the app whose live session it carries; an audio stream, the
     /// microphone or Bluetooth open; a TCP upload in progress (bytes sent
     /// and not yet reported, or reported in the grace period; guard.rs); or a
     /// TCP connect not yet answered (bounded by its timeout), so the app hears
@@ -3405,6 +3413,7 @@ impl Runtime {
         let sending = self.tx_stats.iter().flatten()
             .any(|t| t.index == i && t.pid == app.pid && (t.pending > 0 || now.wrapping_sub(t.last_ns) < lifecycle::GRACE_NS));
         let reason = app.path == appstore::INSTALLER || sending
+            || lifecycle::carries_session(self.ephemeral_settings.get("agent.session").map(String::as_str), &app.path)
             || app.fds.iter().flatten().any(|f| match f.borrow().kind {
                 Audio { .. } | Mic { revoked: false, .. } | Hci { .. } | Bluetooth { .. } | Vpn { .. } => true,
                 Tcp { slot: Some(s), .. } if self.net.state(s).0 == net::CONNECTING => true,

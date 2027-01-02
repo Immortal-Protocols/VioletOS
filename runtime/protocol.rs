@@ -165,7 +165,8 @@ impl Message {
 // Power sub-requests in `value` under the POWER key (services/power/process.rs).
 // GET POWER_INFO: thermal level, flags and governor state. GET POWER_LOCKS|index:
 // a held wake lock, or with arg 1 an owner's accounting. EXECUTE
-// POWER_LOCK|action<<4|kind with the app's pid in arg (0 release, 1 take, 2 app gone).
+// POWER_LOCK|action<<4|kind with the app's pid in arg (0 release, 1 take, 2 app gone,
+// 3 the lock carries a live app session, 4 it no longer does).
 pub const POWER_INFO: u32 = 0x100;
 pub const AUDIO_SPEAKERS: u32 = 0x407e;
 pub const POWER_LOCKS: u32 = 0x200;
@@ -212,6 +213,25 @@ pub const POWER_INFO_SCREEN_OFF: u32 = 16;
 pub const POWER_INFO_SUSPENDED: u32 = 32;
 pub const POWER_INFO_WANT_WAKE: u32 = 64;
 pub const POWER_INFO_WANT_SLEEP: u32 = 128;
+/// What the launcher (apps/launcher/process.rs) sends Runtime for Power's
+/// POWER_INFO answer (`op`, `arg`): Some(0) wake, Some(1) sleep, None nothing.
+/// With the Open Runtime installed (`open_runtime`) the power key is its own
+/// (runtime/open/power.rs, lock.rs: a press in an app's live session mutes, a
+/// hold asks Violet aside, two put the screen out), so Power's "the key was
+/// pressed with the screen on, sleep" is not carried out: it turned the screen
+/// off under every press in the emulator, where the key raises the wake line.
+/// Its wake (a press or touch that ended a suspend) still is.
+pub const fn power_wants(op: u32, arg: u32, open_runtime: bool) -> Option<u32> {
+    if op != OK {
+        None
+    } else if arg & POWER_INFO_WANT_WAKE != 0 {
+        Some(0)
+    } else if arg & POWER_INFO_WANT_SLEEP != 0 && !open_runtime {
+        Some(1)
+    } else {
+        None
+    }
+}
 // POWER_INFO's tail: the battery charger (services/power/charger.rs
 // `Report::words`). Word 0: state 3:0 (POWER_CHARGE_*), source 7:4 (0 none,
 // 1 a USB host, 2 an adapter, 3 not known yet), chip 11:8, input limit in
