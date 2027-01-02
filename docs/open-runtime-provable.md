@@ -378,6 +378,8 @@ One run differs from the next by 2 to 3 percent, so stage 1 and `main` are not t
 
 **What the phone found in stage 1.** The first form of the typed request read 3 to 4 percent lower (5,716 round trips a second), on every run. The runtime is built for size (`opt-level=z`), where a struct copy is a call to `memcpy` and a small function is not inlined unless told. A request to the process manager, 2.4 of them an event, had gained a rebuild of its message, a call of its own for the link, a slot lookup and two compares that were calls. Now a `Call` holds its message whole, a service's number is its slot, the link is inlined and the copy loop compares one word. Rule for the later stages: on the serve loop's path a new type must cost no copy and no call, and the disassembly of `open.elf` says whether it does; measure each stage on the phone before its PR.
 
+**Stage 2 on the phone.** Six runs read 5,776 round trips a second, then stage 1 booted again read 5,814, then stage 2 again 5,803. The phone had drifted about 1 percent since the stage 1 figures above, so compare a stage with the one before it in the same sitting. Nothing stage 2 changed runs for each message: two sockets of one app never ask what the app serves.
+
 ## How this fits the runtime split
 
 - **Step 3 before the split's step 2.** The split adds badge checks and three placements to the same glue. Its step 4 wants host tests for "each cell that says no". Those tests should run the shipped dispatch, not a wider `front.rs`.
