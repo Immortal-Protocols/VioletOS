@@ -334,6 +334,8 @@ Read on `main` at 9829d072 on January 1, 2027, by three surveys. Nothing was bui
 
 **Decisions 1 and 2.** Only one `execve` in the tree changes the owner: the Agent running `/apps/native-tools/bin/native-build` (`apps/open/agent/src/standalone/native.rs`). It also ends that tool and waits for it, so it is decision 1's one real user too. A core app that runs a program outside `/apps` changes owner as well (to `~hash`), and the rule must cover it. The proof's comments and the known-failures list say Home forks and runs apps; that is wrong and stage 1 corrects it. Build close-by-default; leave the keep mark out until something needs it.
 
+- Built in stage 4: `channels::exec_inherit` answers for each descriptor, and `execve` closes what it refuses at both of its ends (in place, and a vfork child's). The keep mark is not built; nothing needs it. The working directory stays: it is a path, checked as the new owner at each use. A host test runs the shipped `execve` both ways (`glue/phone.rs`).
+
 **Decision 3.** The single caller is `serves()` in `sockets.rs`; the mask goes there, not where the manifest is parsed. An image app updated from the Store becomes an installed app, and so do the pinned support packages, so "image app" must be said in a way that keeps those. Open: whether an installed app's `serve: ladybird` is ignored too. Separately, ChatGPT sign-in on trial builds connects to the Agent on a loopback port and looks refused since #579 changed the Agent's manifest word. Read only, not confirmed, and not this work's to fix.
 
 - Built in stage 2: what an app serves is a `Serves` value (`loopback.rs`), made only from the manifest's words and the app's standing, and the gates take nothing else. "Image app" is said as: the image's own file, or a support package the image pins by hash (`violet-auth` is one, and says `serve: apps`). Any other app keeps `serve: lan` alone; its `serve: apps` and `serve: ladybird` are ignored. `sockets.rs` `serves` finds the standing; that function is glue and is read, not proved. Since stage 3 a host test runs it (`glue/phone.rs`).
@@ -359,6 +361,10 @@ Read on `main` at 9829d072 on January 1, 2027, by three surveys. Nothing was bui
 - Not built: nothing yet stops an app that is not a core app from being started as the image's `home`, `settings` or `agent` other than what already does (the origin is the image's only for the image's own unchanged file in its own folder).
 
 **Decisions 5b and 6a.** No shipped app hands a plain `/tmp` name to another app; all such exchange is by the reserved dot names. What breaks: the runtime's `/tmp/get-SHA256` install staging (read the caller's own `/tmp` instead), and the `wxprobe` test program, which keeps a counter in `/tmp` across launches (move it to `/data`). Cost: files, open descriptors, the working directory and the quota are all keyed by the path string, so a private `/tmp` needs the owner in the internal key, translated back wherever a path is shown. To settle when built: what "last process" means across hot swap and overlay, files still open through a passed descriptor, `~hash` owners, and who is charged for a reserved name after its writer ends.
+
+- Built in stage 4: what an app calls `/tmp` is the folder `/tmp/.own/OWNER`. `paths::resolve_for` turns the app's words into the kept path at the one place paths come in (`syscall.rs` `at`, and `execve` for a "#!" line), and `paths::shown` turns it back where a path is told (`getcwd`, `/proc/self/exe`). So files, open descriptors, the working directory and the quota keep one key, the kept path, and nothing else was changed for them. The Sentinel's rule gives the folder to its owner alone and no plain `/tmp` name to anyone. The install staging reads the caller's own `/tmp`.
+- What was settled: the last process is the last app slot with that owner, so an app replaced by hot swap or closed in the background starts with an empty `/tmp`. An `execve` that changes the owner counts as the old owner's process ending. `~hash` owners follow the same rule. A reserved dot name stays when its writer ends and stays charged to it. A descriptor passed to another app cannot outlive the folder, because stage 4 also closes descriptors at the only crossing (decision 2).
+- What an app can notice: a listing of `/tmp` no longer shows the reserved dot names, and where the Shield names a program run from `/tmp` it may name the kept path (not checked).
 
 ### The speed baseline
 
@@ -393,6 +399,8 @@ One run differs from the next by 2 to 3 percent, so stage 1 and `main` are not t
 **Stage 2 on the phone.** Six runs read 5,776 round trips a second, then stage 1 booted again read 5,814, then stage 2 again 5,803. The phone had drifted about 1 percent since the stage 1 figures above, so compare a stage with the one before it in the same sitting. Nothing stage 2 changed runs for each message: two sockets of one app never ask what the app serves.
 
 **Stage 3 on the phone.** Six runs read 5,768 round trips a second (median of 30 windows, 5,708 to 5,800), then stage 2 booted again read 5,764 (5,629 to 5,887). `open.elf` is 296 bytes larger than stage 2. On the phone `start` and `pass` are inlined back into `run`, and `fixed` is the address it is given.
+
+**Stage 4 on the phone.** Six runs read 5,870 round trips a second (median of 30 windows, 5,808 to 5,929), then stage 3 booted again read 5,848 (5,498 to 5,926). `open.elf` is 7,520 bytes larger than stage 3. Nothing stage 4 added runs for a message; a call that takes a path pays two prefix tests more.
 
 ## How this fits the runtime split
 

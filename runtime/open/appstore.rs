@@ -1217,6 +1217,7 @@ impl Store {
         name: &str,
         title: &str,
         digest: &str,
+        tmp: &str,
         time: u32,
         allow_replace: bool,
     ) -> Result<bool, &'static str> {
@@ -1238,7 +1239,9 @@ impl Store {
             None if fs.stat(&app_path(name)).is_some() => return Err("name already in use"),
             None => None,
         };
-        let mut path = String::from("/tmp/get-");
+        // The download, in the /tmp of the app that asks (`tmp`, its folder).
+        let mut path = String::from(tmp);
+        path.push_str("/get-");
         path.push_str(digest);
         let Some(data) = fs.contents(&path) else {
             return Err(if existing_bundle.is_some() && !allow_replace {
@@ -1280,14 +1283,14 @@ impl Store {
     /// Installers can add ordinary apps. They cannot replace a program, unpack a
     /// runtime package or touch a transfer in progress in the Agent's staging file.
     /// Returns true for a new installation and false for an identical retry.
-    pub fn add_app(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, digest: &str, time: u32) -> Result<bool, &'static str> {
-        self.commit_staged_app(fs, m, name, title, digest, time, false)
+    pub fn add_app(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, digest: &str, tmp: &str, time: u32) -> Result<bool, &'static str> {
+        self.commit_staged_app(fs, m, name, title, digest, tmp, time, false)
     }
 
     /// Trusted Store/system path: install or replace an existing non-built-in
     /// app in place while leaving its `/data` state untouched.
-    pub fn update_app(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, digest: &str, time: u32) -> Result<bool, &'static str> {
-        self.commit_staged_app(fs, m, name, title, digest, time, true)
+    pub fn update_app(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, digest: &str, tmp: &str, time: u32) -> Result<bool, &'static str> {
+        self.commit_staged_app(fs, m, name, title, digest, tmp, time, true)
     }
 
     fn commit_program(&mut self, fs: &mut Fs, m: &mut dyn Medium, name: &str, title: &str, time: u32, data: &mut Vec<u8>, verified_hash: Option<[u8; 32]>) -> Result<(usize, bool), &'static str> {

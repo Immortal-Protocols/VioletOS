@@ -308,12 +308,23 @@ pub fn path_rule_in(owner: &str, profile: &Profile, path: &str, write: bool, sha
         }
     }
     let image = profile.origin == Origin::Image;
+    if let Some(rest) = under(OWN_TMP) {
+        // An app's own /tmp: its owner's folder and what is in it, and
+        // nothing of another app's. The folder itself is the runtime's to
+        // make and remove, as /tmp was.
+        let mut parts = rest.splitn(3, '/').skip(1);
+        return match (parts.next(), parts.next()) {
+            (Some(o), None) if o == owner => if write { refuse(false) } else { Ok(()) },
+            (Some(o), Some(_)) if o == owner => Ok(()),
+            _ => Err(ENOENT),
+        };
+    }
     if let Some(rest) = path.strip_prefix("/tmp/") {
-        // Shared by all apps, except dot names: those only for the image
-        // apps whose manifests name them (Settings' /tmp/.ota-chunk, the
-        // Music and Agent exchange /tmp/.locomo.*).
+        // No name here is every app's. A dot name is for the image apps
+        // whose manifests name it (Settings' /tmp/.ota-chunk, the Music
+        // and Agent exchange /tmp/.locomo.*); any other name is not there.
         let name = rest.split('/').next().unwrap_or("");
-        return if !name.starts_with('.') || image && profile.tmp.iter().any(|t| covers(t, name)) { Ok(()) } else { Err(ENOENT) };
+        return if name.starts_with('.') && image && profile.tmp.iter().any(|t| covers(t, name)) { Ok(()) } else { Err(ENOENT) };
     }
     if matches!(path, "/data/.publish-code" | "/data/.publish-key") {
         return if image && owner == "agent" && !write { Ok(()) } else { Err(ENOENT) };

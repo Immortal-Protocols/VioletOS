@@ -138,6 +138,9 @@ pub enum End {
     Objects,
     /// Its screen surface is let go.
     Surface,
+    /// Its own /tmp is deleted, and the quota's charge with it, if this
+    /// was the last process of its app.
+    Tmp,
 }
 
 /// What gives a thing back.
@@ -210,9 +213,10 @@ pub const TABLE: [Row; 22] = [
     // there is one for each number (syscall.rs `epoll_ctl`: EBADF, EEXIST),
     // so the Fd row is this limit too and no call is refused at it.
     row(Res::EpollEntry, Cap::Fixed(FDS), Key::Process, 0, Release::By(End::Fds)),
-    // tmpquota.rs. The files and their charge stay when the app ends.
-    row(Res::TmpBytes, Cap::Fixed(tmpquota::BYTES), Key::Owner, tmpquota::EDQUOT, Release::Never),
-    row(Res::TmpEntries, Cap::Fixed(tmpquota::ENTRIES), Key::Owner, tmpquota::EDQUOT, Release::Never),
+    // tmpquota.rs. An app's own /tmp and its charge go when its last
+    // process ends. A reserved dot name it wrote stays, charged to it.
+    row(Res::TmpBytes, Cap::Fixed(tmpquota::BYTES), Key::Owner, tmpquota::EDQUOT, Release::By(End::Tmp)),
+    row(Res::TmpEntries, Cap::Fixed(tmpquota::ENTRIES), Key::Owner, tmpquota::EDQUOT, Release::By(End::Tmp)),
     // app_api.rs: 32 processes for the phone, 16 calls each. It answers "busy".
     row(Res::Endpoint, Cap::Rule, Key::Phone, 0, Release::By(End::AppApi)),
     // The Storage service's quota, not the runtime's. Removing the app frees it.
@@ -223,7 +227,7 @@ pub const TABLE: [Row; 22] = [
 ];
 
 /// The steps of ending an app, in the order `reap` takes them.
-pub const END: [End; 15] = [
+pub const END: [End; 16] = [
     End::SharedFiles,
     End::Gpu,
     End::AppApi,
@@ -239,6 +243,7 @@ pub const END: [End; 15] = [
     End::Threads,
     End::Objects,
     End::Surface,
+    End::Tmp,
 ];
 
 /// How many of `END` run while the App is still in its place. The rest
@@ -271,6 +276,7 @@ macro_rules! end_taken {
         ($step)(limits::End::Threads);
         ($step)(limits::End::Objects);
         ($step)(limits::End::Surface);
+        ($step)(limits::End::Tmp);
     };
 }
 pub(crate) use {end_in_slot, end_taken};

@@ -1421,7 +1421,17 @@ impl Runtime {
                 }
             }
             Gpu => self.gpu_ended(index),
-            AppApi | Waits | Parent | Fds | Vpn | Mic | WakeLock | ScreenShare | Snapshot | Names | Threads | Objects | Surface => {}
+            AppApi | Waits | Parent | Fds | Vpn | Mic | WakeLock | ScreenShare | Snapshot | Names | Threads | Objects | Surface | Tmp => {}
+        }
+    }
+
+    /// No process of app `owner` may be left (one just ended, or became
+    /// another app's by execve): if none is, its own /tmp is deleted and
+    /// the quota charges it for nothing that is gone (decision 6a).
+    pub(crate) fn own_tmp_ends(&mut self, owner: &str) {
+        if !self.apps.iter().flatten().any(|a| a.owner == owner) {
+            self.fs.local_mut().remove_tmp_tree(&paths::own_tmp(owner));
+            self.tmp.ended(self.fs.local(), owner);
         }
     }
 
@@ -1467,6 +1477,10 @@ impl Runtime {
             }
             // The resolver forgets the names it resolved (names.rs).
             Names => self.net.forget(app.pid),
+            // Its own /tmp goes with the last process of its app (an app is
+            // its owner: a process it forked or a program it ran is the same
+            // app, and keeps the folder).
+            Tmp => self.own_tmp_ends(&app.owner),
             Threads => {
                 for t in &app.threads {
                     if t.alive {

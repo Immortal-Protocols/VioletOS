@@ -372,11 +372,26 @@ impl Runtime {
                 _ => return Err(ENOTDIR),
             }
         };
-        // The passcode record is the runtime's alone (trusted_ui.rs).
-        super::paths::resolve(&base, &path, |p| {
+        // The passcode record is the runtime's alone (trusted_ui.rs), and
+        // /tmp is the app's own (paths.rs `resolve_for`).
+        let owner = &self.apps[i].as_ref().unwrap().owner;
+        let kept = super::paths::resolve_for(owner, &base, &path, |p| {
             trace_path(p);
             super::trusted_ui::private_path(p)
-        })
+        })?;
+        self.own_tmp_made(i, &kept);
+        Ok(kept)
+    }
+    /// The folder that is app `i`'s /tmp is there before anything is
+    /// looked up or made in it. It is the runtime's, charged to nobody.
+    #[inline]
+    fn own_tmp_made(&mut self, i: usize, kept: &str) {
+        if kept.starts_with(super::paths::OWN_TMP) {
+            let dir = super::paths::own_tmp(&self.apps[i].as_ref().unwrap().owner);
+            if !self.fs.local().is_dir(&dir) {
+                let _ = self.fs.local_mut().mkdir(&dir);
+            }
+        }
     }
     fn timespec(&mut self, i: usize, ptr: Va, time64: bool) -> Option<u64> {
         let b = self.rd(i, ptr, if time64 { 12 } else { 8 })?;
@@ -996,7 +1011,8 @@ impl Runtime {
             }
             217 | 141 => self.getdents(i, a[0] as i32, v[1], a[2]),
             183 => {
-                let mut cwd = self.apps[i].as_ref().unwrap().cwd.clone().into_bytes();
+                let app = self.apps[i].as_ref().unwrap();
+                let mut cwd = super::paths::shown(&app.owner, &app.cwd).into_owned().into_bytes();
                 cwd.push(0);
                 if cwd.len() > a[1] as usize {
                     return Done(ERANGE);
@@ -1094,7 +1110,8 @@ impl Runtime {
                 let (dirfd, ptr, buf, len) = if n == 85 { (AT_FDCWD, v[0], v[1], a[2]) } else { (a[0] as i32, v[1], v[2], a[3]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
                 if p == "/proc/self/exe" {
-                    let exe = self.apps[i].as_ref().unwrap().path.clone();
+                    let app = self.apps[i].as_ref().unwrap();
+                    let exe = super::paths::shown(&app.owner, &app.path).into_owned();
                     let bytes = &exe.as_bytes()[..exe.len().min(len as usize)];
                     let count = bytes.len() as i32;
                     return Done(if self.wr(i, buf, bytes) { count } else { EFAULT });
@@ -2955,13 +2972,20 @@ impl Runtime {
         }
         o
     }
-    /// The descriptors that stay open across execve.
-    fn close_on_exec(fds: &mut Vec<Option<FileRef>>, cloexec: &[CloseOnExec]) {
+    /// The descriptors that stay open across execve: those not marked
+    /// FD_CLOEXEC, and of those the ones the program may have from its
+    /// starter (`inherit`: channels.rs `exec_inherit` for each number).
+    fn close_on_exec(fds: &mut Vec<Option<FileRef>>, cloexec: &[CloseOnExec], inherit: impl Fn(u32) -> Option<super::channels::Permit>) {
         for (n, w) in cloexec {
             if let Some(slot) = fds.get_mut(*n as usize) {
                 if slot.as_ref().is_some_and(|f| core::ptr::eq(w.as_ptr(), Rc::as_ptr(f))) {
                     *slot = None;
                 }
+            }
+        }
+        for (n, slot) in fds.iter_mut().enumerate() {
+            if slot.is_some() && inherit(n as u32).is_none() {
+                *slot = None;
             }
         }
     }
@@ -4513,11 +4537,13 @@ impl Runtime {
         if program != path {
             // The interpreter is a path the caller names too: the same
             // checks as any (a refused or private one is not there).
-            let named = super::paths::resolve(&self.apps[i].as_ref().unwrap().cwd, &program, |p| {
+            let app = self.apps[i].as_ref().unwrap();
+            let named = super::paths::resolve_for(&app.owner, &app.cwd, &program, |p| {
                 args[0] = String::from(p);
                 super::trusted_ui::private_path(p)
             });
             program = match named { Ok(p) => p.into_string(), Err(e) => return Done(e) };
+            self.own_tmp_made(i, &program);
             if let Err(e) = self.see(i, &program) {
                 return Done(e);
             }
@@ -4567,9 +4593,9 @@ impl Runtime {
         let owner = self.shield_owner(&path, &digest, Some(i));
         // Another app's program started by this one is not that app (manifest.rs `exec_identity`).
         let (owner, new_hash) = self.exec_identity(i, &path, owner, new_hash);
-        // Its descriptors go with it, to another app too when the owner changes (channels.rs).
-        let from = self.party(i);
-        let _ = super::channels::exec_inherit_unchecked(from, super::channels::Party { owner: &owner, pid: from.pid });
+        // Its descriptors go with it inside one app; when the owner changes
+        // only 0, 1 and 2 do (channels.rs `exec_inherit`).
+        let from_owner = String::from(self.owner_of(i));
         let mut drawn = [0u8; 40];
         if !self.entropy.fill(&mut drawn) && !(super::sys::entropy_collect(&mut self.entropy) && self.entropy.fill(&mut drawn)) {
             return Done(EAGAIN);
@@ -4619,7 +4645,7 @@ impl Runtime {
             self.vfork_swap(i, slot);
             let Some(v) = self.vfork_end(i, slot, None) else { return Gone };
             let mut fds = v.fds;
-            Self::close_on_exec(&mut fds, &v.cloexec);
+            Self::close_on_exec(&mut fds, &v.cloexec, |fd| super::channels::exec_inherit(super::channels::Party { owner: &from_owner, pid: v.pid }, super::channels::Party { owner: &owner, pid: v.pid }, fd));
             let mut sig = signal::Proc::new(v.ppid);
             (sig.actions, sig.children, sig.pending) = (v.actions, v.children, v.pending);
             sig.exec_reset();
@@ -4659,11 +4685,13 @@ impl Runtime {
             Ok((mut space, cnode, loaded)) => {
                 space.join(&app.space); // still its family's pages (procmgr.rs)
                 (app.space, app.cnode, app.threads) = (space, cnode, Vec::new());
-                Self::close_on_exec(&mut app.fds, &app.sig.cloexec);
+                Self::close_on_exec(&mut app.fds, &app.sig.cloexec, |fd| super::channels::exec_inherit(super::channels::Party { owner: &from_owner, pid }, super::channels::Party { owner: &owner, pid }, fd));
                 app.sig.exec_reset();
                 app.diagnostic = diagnostic(loaded.text);
                 (app.name, app.path, app.digest, app.new_hash, app.owner, app.exit_code) = (name, path, digest, new_hash, owner, None);
                 self.apps[i] = Some(app);
+                // The app it was may have no process left now.
+                self.own_tmp_ends(&from_owner);
                 self.exec_start(i, pid, loaded, blocked, pending, &program);
             }
             Err(e) => {

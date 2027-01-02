@@ -7,6 +7,9 @@
 //! buffer the file holds, not its length: cutting a file short does not hand
 //! its room back, emptying or deleting it does. The runtime's own files in
 //! /tmp (a screenshot, a picture for Home) are charged to nobody.
+//!
+//! Each app has its own /tmp (paths.rs `resolve_for`), and it is deleted,
+//! with its charge, when the app's last process ends (`ended`).
 use super::fs::Fs;
 use alloc::{string::String, vec::Vec};
 
@@ -86,6 +89,13 @@ impl Quota {
                 }
             }
         }
+    }
+
+    /// App `owner` has ended and its own /tmp is gone (fs.rs
+    /// `remove_tmp_tree`): it is charged for nothing that is not there. A
+    /// reserved name it wrote stays, and stays charged to it.
+    pub fn ended(&mut self, fs: &Fs, owner: &str) {
+        self.owners.retain(|(p, o)| o != owner || fs.stat(p).is_some());
     }
 
     /// (One copy of the code for all: the Open Runtime's package window is nearly full.)

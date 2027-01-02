@@ -240,7 +240,7 @@ fn ota_reconciles_superseded_elf_and_preserves_builtin_and_home_titles() {
     let old_notes = wrapped(b"\x7fELF old-store-notes");
     let d1 = sha256(&old_notes);
     *fs1.writable(&format!("/tmp/get-{}", hex_lower(&d1)), true, true, 0).unwrap() = old_notes.clone();
-    assert_eq!(store1.add_app(&mut fs1, &mut medium, "notes", "Notes", &hex_lower(&d1), 1), Ok(true));
+    assert_eq!(store1.add_app(&mut fs1, &mut medium, "notes", "Notes", &hex_lower(&d1), "/tmp", 1), Ok(true));
     assert_eq!(mounted(&fs1, &mut medium, "notes"), b"\x7fELF old-store-notes");
 
     // Boot 2 (OTA restores built-in `notes`): Store::load must drop APPSTORE's `notes`,
@@ -401,17 +401,17 @@ fn deleting_a_bundle_from_full_store_frees_a_durable_slot() {
     let staged = format!("/tmp/get-{hash}");
     for n in 0..30 {
         *fs.writable(&staged, true, true, 0).unwrap() = program.clone();
-        assert_eq!(store.add_app(&mut fs, &mut medium, &format!("game{n}"), "Game", &hash, 1), Ok(true));
+        assert_eq!(store.add_app(&mut fs, &mut medium, &format!("game{n}"), "Game", &hash, "/tmp", 1), Ok(true));
     }
     assert_eq!(store.entries.len(), 31);
     assert_eq!(store.preflight_bundle(&fs, "dots", 8192), Err(appstore::InstallError::Slots));
     assert_eq!(store.preflight_bundle(&fs, "notes", 8192), Ok(()));
     *fs.writable(&staged, true, true, 0).unwrap() = program.clone();
-    assert_eq!(store.add_app(&mut fs, &mut medium, "dots", "Dots", &hash, 1), Err("too many installed apps"));
+    assert_eq!(store.add_app(&mut fs, &mut medium, "dots", "Dots", &hash, "/tmp", 1), Err("too many installed apps"));
     assert_eq!(store.remove(&mut fs, &mut medium, "notes"), Ok(()));
     assert_eq!(store.entries.len(), 30);
     assert!(fs.stat("/apps/notes").is_none());
-    assert_eq!(store.add_app(&mut fs, &mut medium, "dots", "Dots", &hash, 2), Ok(true));
+    assert_eq!(store.add_app(&mut fs, &mut medium, "dots", "Dots", &hash, "/tmp", 2), Ok(true));
 
     let mut rebooted_fs = fs::Fs::new(image);
     let rebooted_store = appstore::Store::load(&mut rebooted_fs, &mut medium);
@@ -435,7 +435,7 @@ fn remove_unshadows_image_app_via_unshadow_and_never_hides_it() {
     let store_compass = wrapped(b"\x7fELF store-compass");
     let d = sha256(&store_compass);
     *fs1.writable(&format!("/tmp/get-{}", hex_lower(&d)), true, true, 0).unwrap() = store_compass;
-    assert_eq!(store.add_app(&mut fs1, &mut medium, "compass", "Compass", &hex_lower(&d), 1), Ok(true));
+    assert_eq!(store.add_app(&mut fs1, &mut medium, "compass", "Compass", &hex_lower(&d), "/tmp", 1), Ok(true));
 
     // Attach to image Fs containing built-in `/apps/compass` plus a legacy shadow in `layer`.
     let img_with_compass = leaked_cpio(&[
@@ -454,8 +454,8 @@ fn remove_unshadows_image_app_via_unshadow_and_never_hides_it() {
     // Built-in apps cannot be overwritten via add_app, update_app, or chunked bundles.
     let d_new = sha256(b"replacement");
     *fs_shadowed.writable(&format!("/tmp/get-{}", hex_lower(&d_new)), true, true, 0).unwrap() = b"replacement".to_vec();
-    assert_eq!(store.add_app(&mut fs_shadowed, &mut medium, "compass", "Compass", &hex_lower(&d_new), 2), Err("name already in use"));
-    assert_eq!(store.update_app(&mut fs_shadowed, &mut medium, "compass", "Compass", &hex_lower(&d_new), 2), Err("name already in use"));
+    assert_eq!(store.add_app(&mut fs_shadowed, &mut medium, "compass", "Compass", &hex_lower(&d_new), "/tmp", 2), Err("name already in use"));
+    assert_eq!(store.update_app(&mut fs_shadowed, &mut medium, "compass", "Compass", &hex_lower(&d_new), "/tmp", 2), Err("name already in use"));
 }
 
 #[test]
@@ -472,13 +472,13 @@ fn update_app_and_verified_chunked_bundle_replace_in_place_and_abort_cleanly() {
     let v1 = wrapped(b"\x7fELF kino-v1");
     let d1 = sha256(&v1);
     *fs.writable(&format!("/tmp/get-{}", hex_lower(&d1)), true, true, 0).unwrap() = v1.clone();
-    assert_eq!(store.add_app(&mut fs, &mut medium, "kino", "Kino", &hex_lower(&d1), 1), Ok(true));
+    assert_eq!(store.add_app(&mut fs, &mut medium, "kino", "Kino", &hex_lower(&d1), "/tmp", 1), Ok(true));
 
     let v2 = wrapped(b"\x7fELF kino-v2");
     let d2 = sha256(&v2);
     *fs.writable(&format!("/tmp/get-{}", hex_lower(&d2)), true, true, 0).unwrap() = v2.clone();
-    assert_eq!(store.add_app(&mut fs, &mut medium, "kino", "Kino", &hex_lower(&d2), 2), Err("remove existing version first"));
-    assert_eq!(store.update_app(&mut fs, &mut medium, "kino", "Kino 2", &hex_lower(&d2), 2), Ok(true));
+    assert_eq!(store.add_app(&mut fs, &mut medium, "kino", "Kino", &hex_lower(&d2), "/tmp", 2), Err("remove existing version first"));
+    assert_eq!(store.update_app(&mut fs, &mut medium, "kino", "Kino 2", &hex_lower(&d2), "/tmp", 2), Ok(true));
     assert_eq!(mounted(&fs, &mut medium, "kino"), b"\x7fELF kino-v2");
     let home = core::str::from_utf8(fs.contents("/apps/.home").unwrap()).unwrap();
     assert_eq!(home.matches("kino\t").count(), 1);
@@ -766,7 +766,7 @@ fn put(store: &mut appstore::Store, fs: &mut fs::Fs, medium: &mut HostMedium, na
     let download = wrapped(program);
     let hash = hex_lower(&sha256(&download));
     *fs.writable(&format!("/tmp/get-{hash}"), true, true, 0).unwrap() = download;
-    store.add_app(fs, medium, name, name, &hash, 7)
+    store.add_app(fs, medium, name, name, &hash, "/tmp", 7)
 }
 fn titles(fs: &fs::Fs) -> String {
     String::from_utf8_lossy(fs.contents("/apps/.home").unwrap()).into_owned()
@@ -1069,13 +1069,13 @@ fn chunked_bundle_retry_returns_false_for_add_and_update() {
     let stage = format!("/tmp/get-{digest}");
 
     *fs.writable(&stage, true, true, 1).unwrap() = raw.clone();
-    assert_eq!(store.add_app(&mut fs, &mut medium, "counter", "Counter", &digest, 1), Ok(true));
+    assert_eq!(store.add_app(&mut fs, &mut medium, "counter", "Counter", &digest, "/tmp", 1), Ok(true));
     let first_sector = store.twin_bundle("counter", &fs).unwrap().first_sector;
     let first_gen = medium.sealed_gen;
 
     *fs.writable(&stage, true, true, 2).unwrap() = raw.clone();
-    assert_eq!(store.add_app(&mut fs, &mut medium, "counter", "Counter", &digest, 2), Ok(false));
-    assert_eq!(store.update_app(&mut fs, &mut medium, "counter", "Counter", &digest, 3), Ok(false));
+    assert_eq!(store.add_app(&mut fs, &mut medium, "counter", "Counter", &digest, "/tmp", 2), Ok(false));
+    assert_eq!(store.update_app(&mut fs, &mut medium, "counter", "Counter", &digest, "/tmp", 3), Ok(false));
     assert_eq!(store.twin_bundle("counter", &fs).unwrap().first_sector, first_sector);
     assert_eq!(medium.sealed_gen, first_gen);
 
@@ -1090,11 +1090,11 @@ fn chunked_bundle_retry_returns_false_for_add_and_update() {
     let updated_stage = format!("/tmp/get-{updated_digest}");
     *fs.writable(&updated_stage, true, true, 4).unwrap() = updated;
     assert_eq!(
-        store.add_app(&mut fs, &mut medium, "counter", "Counter", &updated_digest, 4),
+        store.add_app(&mut fs, &mut medium, "counter", "Counter", &updated_digest, "/tmp", 4),
         Err("remove existing version first")
     );
     assert_eq!(
-        store.update_app(&mut fs, &mut medium, "counter", "Counter", &updated_digest, 5),
+        store.update_app(&mut fs, &mut medium, "counter", "Counter", &updated_digest, "/tmp", 5),
         Ok(true)
     );
 }
@@ -1128,12 +1128,12 @@ fn chunked_bundle_update_repairs_corrupted_payload_and_preserves_app_data() {
             assert_eq!(store.push_bundle_finish_verified(&mut fs, &mut medium, "counter", raw.len() as u32, raw_hash, 1), Ok(()));
         } else {
             *fs.writable(&stage, true, true, 1).unwrap() = raw.clone();
-            assert_eq!(store.add_app(&mut fs, &mut medium, "counter", "Counter", &digest, 1), Ok(true));
+            assert_eq!(store.add_app(&mut fs, &mut medium, "counter", "Counter", &digest, "/tmp", 1), Ok(true));
         }
 
         let gen_before = medium.sealed_gen;
         *fs.writable(&stage, true, true, 2).unwrap() = raw.clone();
-        assert_eq!(store.update_app(&mut fs, &mut medium, "counter", "Counter", &digest, 2), Ok(false));
+        assert_eq!(store.update_app(&mut fs, &mut medium, "counter", "Counter", &digest, "/tmp", 2), Ok(false));
         assert_eq!(medium.sealed_gen, gen_before);
 
         let backing = store.twin_bundle("counter", &fs).unwrap();
@@ -1142,7 +1142,7 @@ fn chunked_bundle_update_repairs_corrupted_payload_and_preserves_app_data() {
         assert!(appstore::Store::read_bundle_archive_slice(&mut medium, backing.first_sector, backing.len, u64::from(payload_start) + 65536, 4096).is_none());
 
         *fs.writable(&stage, true, true, 3).unwrap() = raw.clone();
-        assert_eq!(store.update_app(&mut fs, &mut medium, "counter", "Counter", &digest, 3), Ok(true));
+        assert_eq!(store.update_app(&mut fs, &mut medium, "counter", "Counter", &digest, "/tmp", 3), Ok(true));
         assert_ne!(medium.sealed_gen, gen_before);
         assert_eq!(fs.contents("/data/counter"), Some(b"saved-state".as_slice()));
 

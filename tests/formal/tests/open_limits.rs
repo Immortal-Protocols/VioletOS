@@ -113,27 +113,30 @@ fn how_each_row_is_released_today() {
     // Held across calls and given back by a step of END.
     assert_eq!(
         by(|x| matches!(x, Release::By(_))),
-        [Res::Frames, Res::Thread, Res::Fd, Res::Pipe, Res::PipeBytes, Res::Socket, Res::Name, Res::EpollEntry, Res::Endpoint]
+        [Res::Frames, Res::Thread, Res::Fd, Res::Pipe, Res::PipeBytes, Res::Socket, Res::Name, Res::EpollEntry, Res::TmpBytes, Res::TmpEntries, Res::Endpoint]
     );
     // Part of the App value: no step, the drop gives them back.
     assert_eq!(by(|x| x == Release::WithApp), [Res::Slot, Res::Child, Res::Timer, Res::Pending, Res::Event, Res::Heap]);
     // Not held once the call has answered.
     assert_eq!(by(|x| x == Release::WithCall), [Res::PathBytes, Res::ArgStrings, Res::ArgBytes, Res::PollSet]);
     // Not given back when the app ends.
-    assert_eq!(by(|x| x == Release::Never), [Res::TmpBytes, Res::TmpEntries, Res::DataBytes]);
+    assert_eq!(by(|x| x == Release::Never), [Res::DataBytes]);
     // The steps that give a row back.
     let mut steps: Vec<End> = TABLE.iter().filter_map(|row| if let Release::By(e) = row.release { Some(e) } else { None }).collect();
     steps.sort_by_key(|e| *e as u8);
     steps.dedup();
-    assert_eq!(steps, [End::AppApi, End::Fds, End::Names, End::Threads, End::Objects]);
+    assert_eq!(steps, [End::AppApi, End::Fds, End::Names, End::Threads, End::Objects, End::Tmp]);
 }
 
-// KNOWN FAILURE: GAP: TmpBytes, TmpEntries and DataBytes are Release::Never, so /tmp files and their quota charge outlive the app (G9).
+/// G9: what an app holds is given back when it ends. The one row that is
+/// not is its saved files in /data, which are kept on purpose: they are
+/// what the app is for, the Storage service holds and counts them, and
+/// removing the app frees them. (Its /tmp was the other, until decision
+/// 6a: docs/open-runtime-provable.md.)
 #[test]
-#[should_panic(expected = "not given back when the app ends")]
 fn everything_an_app_holds_is_given_back_when_it_ends() {
     let kept: Vec<Res> = ALL.into_iter().filter(|r| TABLE[*r as usize].release == Release::Never).collect();
-    assert!(kept.is_empty(), "not given back when the app ends: {kept:?}");
+    assert_eq!(kept, [Res::DataBytes], "not given back when the app ends: {kept:?}");
 }
 
 // KNOWN FAILURE: GAP: Heap is Cap::None, so nothing limits the runtime heap an app takes (G3).
@@ -887,19 +890,34 @@ fn tmp_a_file_moved_out_of_tmp_is_charged_to_nobody() {
     w.check(&["a"], 0, &|| String::from("16 MiB after moving everything out"));
 }
 
-/// G9, by the quota itself: the charge is kept by owner name, and no step
-/// of END touches it (the Tmp rows are Release::Never). So a new process
-/// of the same app, after the first has ended, starts with what the first
-/// left. Passes today; it states what
-/// `everything_an_app_holds_is_given_back_when_it_ends` fails on.
+/// G9, by the quota and the file layer themselves: when an app's last
+/// process ends, `reap`'s step End::Tmp (mod.rs `own_tmp_ends`) deletes
+/// the folder that is its /tmp and tells the quota. The app starts again
+/// with all of its room, another app's files and charge are as they were,
+/// and a reserved dot name the app wrote stays, charged to it.
 #[test]
-fn tmp_charge_outlives_the_process_that_made_it() {
-    let mut w = byte_world();
-    // The process ends: `reap` walks END. None of its steps is the quota's
-    // or deletes a file (mod.rs end_in_slot, end_taken), so nothing to do.
-    assert!(TABLE[Res::TmpBytes as usize].release == Release::Never);
-    assert!(TABLE[Res::TmpEntries as usize].release == Release::Never);
-    // The app starts again and has 256 KiB, not 18 MiB.
-    assert_eq!(w.write("a", "/tmp/again", ROOM as u64 + 1), Err(EDQUOT));
-    assert_eq!(w.fs.held("/tmp/big"), vma::FILE_MAX as usize);
+fn tmp_files_and_their_charge_end_with_the_app() {
+    let mut w = World::new();
+    // (paths.rs `own_tmp`)
+    let (a, b) = (String::from("/tmp/.own/a"), String::from("/tmp/.own/b"));
+    for dir in ["/tmp/.own", a.as_str(), b.as_str()] {
+        let _ = w.fs.mkdir(dir);
+    }
+    assert!(TABLE[Res::TmpBytes as usize].release == Release::By(End::Tmp));
+    assert!(TABLE[Res::TmpEntries as usize].release == Release::By(End::Tmp));
+    w.write("a", &format!("{a}/big"), vma::FILE_MAX).unwrap();
+    w.write("a", &format!("{a}/big2"), (BYTES - vma::FILE_MAX as usize - ROOM) as u64).unwrap();
+    w.write("a", "/tmp/.clip", 100).unwrap();
+    w.write("b", &format!("{b}/theirs"), 4096).unwrap();
+    let (before_b, _) = w.held("b");
+    assert_eq!(w.write("a", &format!("{a}/again"), ROOM as u64 + 1), Err(EDQUOT));
+    // The app ends.
+    w.fs.remove_tmp_tree(&a);
+    w.quota.ended(&w.fs, "a");
+    assert!(w.fs.stat(&format!("{a}/big")).is_none() && !w.fs.is_dir(&a));
+    assert!(w.fs.stat("/tmp/.clip").is_some() && w.fs.stat(&format!("{b}/theirs")).is_some());
+    assert_eq!(w.held("b").0, before_b);
+    // It starts again: its folder is made, and it has its room less the reserved name.
+    w.fs.mkdir(&a).unwrap();
+    assert_eq!(w.write("a", &format!("{a}/again"), vma::FILE_MAX), Ok(()));
 }

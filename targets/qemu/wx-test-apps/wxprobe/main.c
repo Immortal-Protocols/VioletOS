@@ -4,7 +4,7 @@
  * (writable+executable memory, data turned into code, system calls writing
  * where the app may not) and prints where its stack, heap and mappings are.
  * Then it does one thing the hardware must stop, a different one each launch
- * (counted in /tmp/wxprobe.n): the runtime ends the app there, since signals
+ * (counted in /data/wxprobe.n): the runtime ends the app there, since signals
  * are not delivered. The seventh launch does nothing fatal and exits 0.
  */
 #include <errno.h>
@@ -36,9 +36,9 @@ int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
     int n = 0;
     unsigned char before_map[16];
-    FILE *f = fopen("/tmp/wxprobe.n", "r");
+    FILE *f = fopen("/data/wxprobe.n", "r");
     if (f) { fscanf(f, "%d", &n); fclose(f); }
-    f = fopen("/tmp/wxprobe.n", "w");
+    f = fopen("/data/wxprobe.n", "w");
     if (f) { fprintf(f, "%d\n", n + 1); fclose(f); }
 
     const int anon = MAP_PRIVATE | MAP_ANONYMOUS;

@@ -79,6 +79,71 @@ pub(super) fn resolve(base: &str, named: &str, private: impl FnOnce(&str) -> boo
     Ok(Resolved(path))
 }
 
+/// Each app has a /tmp of its own (decision 5b): what app `owner` calls
+/// /tmp is the folder `OWN_TMP`/owner, so the same name in two apps is two
+/// files. The reserved dot names (/tmp/.NAME, which image apps share by
+/// their manifests) are the same file for every app. These three
+/// functions are the whole of that: `resolve_for` for a path an app names,
+/// `shown` for a path it is told, `own_tmp` for the folder.
+pub use policy::OWN_TMP;
+
+/// The folder that is /tmp for app `owner`.
+pub fn own_tmp(owner: &str) -> String {
+    let mut dir = String::with_capacity(OWN_TMP.len() + 1 + owner.len());
+    dir.push_str(OWN_TMP);
+    dir.push('/');
+    dir.push_str(owner);
+    dir
+}
+
+/// What is left of `kept` inside the folder that is `owner`'s /tmp: ""
+/// for the folder, "/NAME..." for what is in it, None for any other path.
+#[inline]
+fn in_own_tmp<'a>(owner: &str, kept: &'a str) -> Option<&'a str> {
+    let rest = kept.strip_prefix(OWN_TMP)?.strip_prefix('/')?.strip_prefix(owner)?;
+    (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+}
+
+/// A path as the runtime keeps it (an open file's, the working
+/// directory's), as app `owner` is to see it: its own /tmp is "/tmp".
+/// Every other path is itself, and nothing is copied for it.
+#[inline]
+pub fn shown<'a>(owner: &str, kept: &'a str) -> alloc::borrow::Cow<'a, str> {
+    match in_own_tmp(owner, kept) {
+        None => alloc::borrow::Cow::Borrowed(kept),
+        Some(rest) => {
+            let mut s = String::with_capacity(4 + rest.len());
+            s.push_str("/tmp");
+            s.push_str(rest);
+            alloc::borrow::Cow::Owned(s)
+        }
+    }
+}
+
+/// `resolve`, for app `owner`: `base` is a path as the runtime keeps it,
+/// and so is the answer. The app's words are followed in the names it
+/// sees (".." from its /tmp is "/"), and then /tmp and a name in it that
+/// is not a reserved dot name become the app's own. `OWN_TMP` itself is
+/// not a name an app can say: it is not there (ENOENT).
+#[inline]
+pub(super) fn resolve_for(owner: &str, base: &str, named: &str, private: impl FnOnce(&str) -> bool) -> Result<Resolved, i32> {
+    let seen = resolve(&shown(owner, base), named, private)?;
+    let Some(rest) = seen.0.strip_prefix("/tmp") else { return Ok(seen) };
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return Ok(seen); // /tmpfoo
+    }
+    let first = rest.get(1..).unwrap_or("").split('/').next().unwrap_or("");
+    if first == &OWN_TMP[5..] {
+        return Err(ENOENT);
+    }
+    if first.starts_with('.') {
+        return Ok(seen);
+    }
+    let mut kept = own_tmp(owner);
+    kept.push_str(rest);
+    Ok(Resolved(kept))
+}
+
 /// A path the app may read.
 #[derive(Clone, Copy)]
 pub struct Seen<'a>(&'a str);
@@ -165,6 +230,52 @@ mod tests {
         let p = resolve("/tmp", "a", private).unwrap();
         assert_eq!((&*p, p.len()), ("/tmp/a", 6));
         assert_eq!(p.into_string(), "/tmp/a");
+    }
+
+    /// Decision 5b: /tmp and the names in it are the app's own; reserved
+    /// dot names are not moved; the folder's real name cannot be said.
+    #[test]
+    fn tmp_as_an_app_names_it_is_its_own_folder() {
+        let none = |_: &str| false;
+        let at = |owner: &str, base: &str, named: &str| resolve_for(owner, base, named, none).map(Resolved::into_string);
+        assert_eq!(at("notes", "/", "/tmp").as_deref(), Ok("/tmp/.own/notes"));
+        assert_eq!(at("notes", "/", "/tmp/a/b").as_deref(), Ok("/tmp/.own/notes/a/b"));
+        assert_eq!(at("notes", "/data", "../tmp/./a").as_deref(), Ok("/tmp/.own/notes/a"));
+        assert_eq!(at("spy", "/", "/tmp/a").as_deref(), Ok("/tmp/.own/spy/a"));
+        // From a base the runtime kept (a working directory, an open folder).
+        assert_eq!(at("notes", "/tmp/.own/notes", "a").as_deref(), Ok("/tmp/.own/notes/a"));
+        assert_eq!(at("notes", "/tmp/.own/notes/d", "..").as_deref(), Ok("/tmp/.own/notes"));
+        assert_eq!(at("notes", "/tmp/.own/notes", "..").as_deref(), Ok("/"));
+        assert_eq!(at("notes", "/tmp/.own/notes", "../data/x").as_deref(), Ok("/data/x"));
+        // Reserved names are every app's one file, by the rule.
+        assert_eq!(at("notes", "/", "/tmp/.clip").as_deref(), Ok("/tmp/.clip"));
+        assert_eq!(at("notes", "/tmp/.own/notes", ".locomo.1/a").as_deref(), Ok("/tmp/.locomo.1/a"));
+        // The folder's own name is not there, its own or another's.
+        for named in ["/tmp/.own", "/tmp/.own/notes", "/tmp/.own/spy/a", "/tmp/x/../.own/spy/a"] {
+            assert_eq!(at("notes", "/", named), Err(ENOENT), "{named}");
+        }
+        assert_eq!(at("notes", "/tmp/.own/notes", ".own/spy/a"), Err(ENOENT));
+        // Not /tmp.
+        assert_eq!(at("notes", "/", "/tmpx/a").as_deref(), Ok("/tmpx/a"));
+        assert_eq!(at("notes", "/", "/data/tmp/a").as_deref(), Ok("/data/tmp/a"));
+        // What was private before is private still, by the name the app sees.
+        assert_eq!(resolve_for("notes", "/tmp/.own/notes", "../data/.lock", |p| p == "/data/.lock").err(), Some(ENOENT));
+    }
+
+    #[test]
+    fn a_kept_path_is_shown_as_the_app_named_it() {
+        assert_eq!(shown("notes", "/tmp/.own/notes"), "/tmp");
+        assert_eq!(shown("notes", "/tmp/.own/notes/a/b"), "/tmp/a/b");
+        // Another app's folder, a longer owner and any other path are themselves, not copied.
+        for kept in ["/tmp/.own/notes2/a", "/tmp/.own/note", "/tmp/.own", "/tmp/.clip", "/data/notes", "/"] {
+            assert!(matches!(shown("notes", kept), alloc::borrow::Cow::Borrowed(p) if core::ptr::eq(p, kept)), "{kept}");
+        }
+        // Every path `resolve_for` keeps is shown as it was named.
+        for named in ["/tmp", "/tmp/a", "/tmp/a/b", "/tmp/.clip", "/data/x", "/"] {
+            let kept = resolve_for("notes", "/", named, |_| false).unwrap().into_string();
+            assert_eq!(shown("notes", &kept), named);
+        }
+        assert_eq!(own_tmp("notes"), "/tmp/.own/notes");
     }
 
     #[test]

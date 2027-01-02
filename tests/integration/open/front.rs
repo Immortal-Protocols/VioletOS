@@ -96,9 +96,12 @@ impl Runtime {
                 None => return Err(EBADF),
             }
         };
-        let path = super::fs::normalize(&base, &path);
-        if path == trusted_ui::LOCK_FILE {
-            return Err(ENOENT);
+        // The shipped rule for the app's own /tmp (paths.rs `resolve_for`),
+        // and its folder made as syscall.rs `own_tmp_made` makes it.
+        let owner = self.apps[i].as_ref().unwrap().owner.clone();
+        let path = super::paths::resolve_for(&owner, &base, &path, |p| p == trusted_ui::LOCK_FILE)?.into_string();
+        if path.starts_with(super::paths::OWN_TMP) && !self.fs.is_dir(&super::paths::own_tmp(&owner)) {
+            let _ = self.fs.mkdir(&super::paths::own_tmp(&owner));
         }
         Ok(path)
     }
@@ -203,7 +206,12 @@ impl Runtime {
         if self.foreground == Some(i) {
             self.foreground = None;
         }
-        self.apps[i] = None;
+        // mod.rs `own_tmp_ends`: its own /tmp goes with the app's last process.
+        let owner = self.apps[i].take().map(|a| a.owner).unwrap_or_default();
+        if !self.apps.iter().flatten().any(|a| a.owner == owner) {
+            self.fs.remove_tmp_tree(&super::paths::own_tmp(&owner));
+            self.tmp.ended(&self.fs, &owner);
+        }
     }
 
     /// One Linux ARM system call by app `i`: number `n`, arguments r0..r5.

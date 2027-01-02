@@ -102,7 +102,12 @@ pub mod nr {
     pub const CLOSE: u64 = 57;
     pub const READ: u64 = 63;
     pub const WRITE: u64 = 64;
+    pub const GETCWD: u64 = 17;
+    pub const FCNTL: u64 = 25;
+    pub const CHDIR: u64 = 49;
+    pub const EXIT_GROUP: u64 = 94;
     pub const KILL: u64 = 129;
+    pub const EXECVE: u64 = 221;
     pub const GETPID: u64 = 172;
     pub const SOCKET: u64 = 198;
     pub const BIND: u64 = 200;
@@ -113,6 +118,7 @@ pub mod nr {
 pub const AT_FDCWD: u64 = -100i64 as u64;
 pub const ENOENT: i64 = -2;
 pub const EPERM: i64 = -1;
+pub const EBADF: i64 = -9;
 pub const ECONNREFUSED: i64 = -111;
 
 /// Pool pages of a host phone: 64 MiB.
@@ -234,6 +240,23 @@ impl Phone {
         self.poke(i, at, format!("{path}\0").as_bytes());
         self.call(i, nr::OPENAT, [AT_FDCWD, at, flags, 0, 0, 0]).expect("openat answers")
     }
+    /// execve(path, [path], []) by app `i`: None once the new program runs.
+    pub fn exec(&mut self, i: usize, path: &str) -> Option<i64> {
+        let at = self.scratch(i);
+        let mut page = format!("{path}\0").into_bytes();
+        page.resize(64, 0);
+        page.extend_from_slice(&at.to_le_bytes()); // argv[0]
+        page.extend_from_slice(&[0; 16]); // argv's end, and the empty envp
+        self.poke(i, at, &page);
+        self.call(i, nr::EXECVE, [at, at + 64, at + 72, 0, 0, 0])
+    }
+    /// Is descriptor `fd` of app `i` open (fcntl F_GETFD)?
+    pub fn holds(&mut self, i: usize, fd: i64) -> bool {
+        self.call(i, nr::FCNTL, [fd as u64, 1, 0, 0, 0, 0]).expect("fcntl answers") != EBADF
+    }
+    pub fn owner(&self, i: usize) -> String {
+        self.rt.apps[i].as_ref().expect("the app runs").owner.clone()
+    }
     pub fn pid(&mut self, i: usize) -> i64 {
         self.call(i, nr::GETPID, [0; 6]).expect("getpid answers")
     }
@@ -335,4 +358,62 @@ crate::own_process!(loopback_reaches_a_system_app_that_serves_apps, {
     let (hub, spy) = (p.start("/apps/hub"), p.start("/apps/spy"));
     listens(&mut p, hub, 8081);
     assert_eq!(connects(&mut p, spy, 8081), 0, "{}", p.log());
+});
+
+// Decision 2, in the shipped execve: what an app opened stays open in a
+// program of the same app, and only 0, 1 and 2 when the owner changes.
+crate::own_process!(execve_into_another_app_keeps_only_0_1_and_2, {
+    let mut p = Phone::boot(Image::new().app("notes", "").app("tool", ""));
+    for _ in 0..4 {
+        p.pass();
+    }
+    // Inside one app: as on Linux.
+    let notes = p.start("/apps/notes");
+    let fd = p.open(notes, "/apps/notes", 0);
+    assert!(fd >= 3, "{fd}");
+    assert_eq!(p.exec(notes, "/apps/notes"), None, "{}", p.log());
+    assert_eq!(p.owner(notes), "notes");
+    assert!(p.holds(notes, fd), "its own descriptor stays\n{}", p.log());
+    // A core app running another app's program: the owner changes.
+    let home = p.rt.home.expect("Home runs");
+    let fd = p.open(home, "/apps/notes", 0);
+    assert!(fd >= 3, "{fd}");
+    assert_eq!(p.exec(home, "/apps/tool"), None, "{}", p.log());
+    assert_eq!(p.owner(home), "tool");
+    assert!(!p.holds(home, fd), "Home's descriptor is not the tool's");
+    for std in 0..3 {
+        assert!(p.holds(home, std), "{std}");
+    }
+});
+
+// Decisions 5b and 6a, in the shipped open, chdir, getcwd and exit: an
+// app's /tmp is its own, is called /tmp, and ends with its last process.
+crate::own_process!(an_app_has_its_own_tmp_until_it_ends, {
+    const O_CREAT_WRONLY: u64 = 0o101;
+    let mut p = Phone::boot(Image::new().app("notes", "").app("spy", ""));
+    for _ in 0..4 {
+        p.pass();
+    }
+    let (notes, spy) = (p.start("/apps/notes"), p.start("/apps/spy"));
+    assert!(p.open(notes, "/tmp/draft", O_CREAT_WRONLY) >= 0, "{}", p.log());
+    assert!(p.open(notes, "/tmp/draft", 0) >= 0);
+    for path in ["/tmp/draft", "/tmp/.own/notes/draft", "/tmp/.own", "/tmp/../tmp/.own/notes/draft"] {
+        assert_eq!(p.open(spy, path, 0), ENOENT, "{path}");
+    }
+    // The same name is another file for the other app.
+    assert!(p.open(spy, "/tmp/draft", O_CREAT_WRONLY) >= 0);
+    assert!(p.rt.fs.local().stat("/tmp/.own/notes/draft").is_some() && p.rt.fs.local().stat("/tmp/.own/spy/draft").is_some());
+    // Its working directory there is called /tmp, and ".." leaves it for "/".
+    let at = p.scratch(notes);
+    p.poke(notes, at, b"/tmp\0");
+    assert_eq!(p.call(notes, nr::CHDIR, [at, 0, 0, 0, 0, 0]), Some(0));
+    assert_eq!(p.call(notes, nr::GETCWD, [at, 64, 0, 0, 0, 0]), Some(5));
+    assert_eq!(p.peek(notes, at, 5), b"/tmp\0");
+    assert!(p.open(notes, "draft", 0) >= 0);
+    assert!(p.open(notes, "../apps/notes", 0) >= 0, "{}", p.log());
+    // It ends: its /tmp goes, the other app's stays.
+    assert_eq!(p.call(notes, nr::EXIT_GROUP, [0; 6]), None);
+    assert!(p.rt.apps[notes].is_none(), "{}", p.log());
+    assert!(p.rt.fs.local().stat("/tmp/.own/notes/draft").is_none() && !p.rt.fs.local().is_dir("/tmp/.own/notes"));
+    assert!(p.rt.fs.local().stat("/tmp/.own/spy/draft").is_some());
 });
