@@ -46,8 +46,9 @@ pub struct Fault {
 pub struct Sel4 {
     /// Faults waiting at the endpoint, oldest first.
     pub faults: VecDeque<Fault>,
-    /// The reply to the fault received last, if the runtime answered it.
-    pub reply: Option<Vec<u64>>,
+    /// The runtime's replies to the faults it received, in order (each to
+    /// the fault received before it).
+    pub replies: Vec<Vec<u64>>,
     /// Replies sent later, to a saved caller: (slot, words).
     pub sent: Vec<(u32, Vec<u64>)>,
     /// Capability slots the supervisor left empty (a copy from one fails).
@@ -300,10 +301,7 @@ extern "C" fn open_tcb_resume(tcb: u32) -> i32 {
 }
 #[no_mangle]
 extern "C" fn open_receive64(_ep: u32, block: i32, badge: *mut u64, mrs: *mut u64) -> u32 {
-    let next = sel4(|s| {
-        s.reply = None;
-        s.faults.pop_front()
-    });
+    let next = sel4(|s| s.faults.pop_front());
     match next {
         Some(f) => {
             unsafe {
@@ -328,7 +326,7 @@ extern "C" fn open_receive64(_ep: u32, block: i32, badge: *mut u64, mrs: *mut u6
 #[no_mangle]
 extern "C" fn open_reply64(mrs: *const u64, length: u32) {
     let words = unsafe { core::slice::from_raw_parts(mrs, length as usize) }.to_vec();
-    sel4(|s| s.reply = Some(words));
+    sel4(|s| s.replies.push(words));
 }
 #[no_mangle]
 extern "C" fn open_send64(cap: u32, mrs: *const u64, length: u32) {

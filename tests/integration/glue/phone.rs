@@ -23,7 +23,7 @@ impl rt::memory::Link for ManagerWire {
         // process.rs `run`): the pool is cut already here, the runtime's
         // heap is the host's, and the image is not unpacked.
         let r = match m.op {
-            BOOT => with_words(crate::protocol::Message::new(0, 0, rt::MAX_APPS as u32), &[0, kernel::pool::PAGES as u64, kernel::pool::PAGES as u64]),
+            BOOT => with_words(crate::protocol::Message::new(0, 0, rt::MAX_APPS as u32), &[0, POOL_PAGES as u64, POOL_PAGES as u64]),
             IMAGE => answer(Err(crate::open::errno::ENOMEM)),
             SEAL => answer(Ok(())),
             _ => server.handle(crate::open::server::SYSTEM, &m, window),
@@ -89,6 +89,8 @@ const POOL_PAGES: usize = kernel::pool::MOST;
 pub struct Phone {
     pub rt: &'static mut rt::Runtime,
     busy_since: u64,
+    /// Who Runtime says is in front (protocol.rs OPEN_APPS: the open apps).
+    pub focus: Rc<std::cell::Cell<u32>>,
 }
 
 impl Phone {
@@ -108,8 +110,10 @@ impl Phone {
         fixed_bytes(rt::sys::INITFS, cpio.len()).copy_from_slice(cpio);
         // The process manager, with the pool and kernel memory for every slot.
         *crate::open::procmgr::ledger() = crate::open::procmgr::frames::Frames::new(0, u32::MAX);
+        let mut pool = crate::open::pool::Pool::new();
+        pool.grow(POOL_PAGES - kernel::pool::PAGES);
         let slices: Vec<u32> = (0..rt::MAX_APPS as u32).map(|j| 501 + j).collect();
-        let server = crate::open::server::Server::new(crate::open::pool::Kernel::new(), crate::open::pool::Pool::with_pages(kernel::pool::PAGES), slices, kernel::pool::PAGES);
+        let server = crate::open::server::Server::new(crate::open::pool::Kernel::new(), pool, slices, POOL_PAGES);
         let manager = Rc::new(RefCell::new(Manager { server, window: vec![0; crate::open::proto::WINDOW], status: vec![0; crate::open::proto::ST_WORDS] }));
         {
             let mut p = manager.borrow_mut();
@@ -130,10 +134,22 @@ impl Phone {
         // The network bridge with a Radio online, and the Bluetooth service.
         let net = crate::netbridge::bridge(1, 16);
         rt::net::host::set(Box::new(NetWire(net)));
+        // Runtime (the built-in process that has the screen's focus and the
+        // lanes to the other services): the open apps are in front, and it
+        // has no service to lend. Each request gets a ticket, as there.
+        let focus = Rc::new(std::cell::Cell::new(crate::protocol::OPEN_APPS));
+        let f = focus.clone();
+        crate::world::serve_through_runtime(move |m| {
+            use crate::protocol::*;
+            match (m.op, m.key) {
+                (GET, FOCUS) => Message::result(f.get()),
+                (GET, INVENTORY) => Message::result(0),
+                _ => Message::error(DENIED),
+            }
+        });
         let bt = crate::btservice::service(crate::bluetooth::Air::new(), true);
         rt::btremote::host::set(Box::new(BtWire(bt)));
-        let _ = POOL_PAGES;
-        Phone { rt: rt::start(), busy_since: 0 }
+        Phone { rt: rt::start(), busy_since: 0, focus }
     }
     /// One pass of the serve loop (mod.rs `pass`).
     pub fn pass(&mut self) {
@@ -143,6 +159,21 @@ impl Phone {
     pub fn log(&self) -> String {
         serial::text()
     }
+    /// The app in slot `i` makes AArch64 system call `nr` from its first
+    /// thread: the fault the kernel would deliver, one pass of the loop,
+    /// and x0 of the reply. None: the runtime has not answered yet (the
+    /// thread waits in the call).
+    pub fn call(&mut self, i: usize, nr: u64, args: [u64; 6]) -> Option<i64> {
+        let mut mrs = [0u64; 16];
+        mrs[..6].copy_from_slice(&args);
+        mrs[rt::sys::MR_FAULT_IP] = 0x40_0000;
+        mrs[rt::sys::MR_SYSCALL] = nr;
+        let badge = rt::sender::fault_badge(i, 0) as u64;
+        sel4(|s| s.replies.clear());
+        self.fault(Fault { badge, label: rt::sys::FAULT_UNKNOWN_SYSCALL, length: 13, mrs });
+        self.pass();
+        sel4(|s| s.replies.pop()).map(|r| r[0] as i64)
+    }
     /// A fault for the runtime's endpoint: served on the next pass.
     pub fn fault(&mut self, f: Fault) {
         sel4(|s| s.faults.push_back(f));
@@ -151,7 +182,15 @@ impl Phone {
 
 crate::own_process!(the_shipped_runtime_boots_on_a_host, {
     let p = Phone::boot(Image::new());
+    let mut p = p;
+    for _ in 0..20 {
+        p.pass();
+    }
     let log = p.log();
     println!("{log}");
     assert!(log.contains("ready:"), "{log}");
+    assert!(log.contains("started /apps/home as pid 100"), "{log}");
+    // Home's getpid (AArch64 call 172), through the shipped dispatch.
+    let home = p.rt.home.expect("Home runs");
+    assert_eq!(p.call(home, 172, [0; 6]), Some(100));
 });
