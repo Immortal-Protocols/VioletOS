@@ -2,6 +2,7 @@
 //! worker dispatches and accounts for replies. The UI can withdraw interest.
 use super::{Tile, BASE, BODY, SESSION};
 use std::{
+    io,
     sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
@@ -30,9 +31,12 @@ struct Work {
 
 pub(super) struct Downloads {
     send: mpsc::SyncSender<Work>,
-    replies: mpsc::Receiver<(Work, Option<Vec<u8>>)>,
+    replies: mpsc::Receiver<(Work, io::Result<Vec<u8>>)>,
     interest: Interest,
     reserved: usize,
+    // The revision is pinned and the budget can only shrink. Remember the
+    // last oversized tile so a small pan cannot immediately request it again.
+    rejected: Option<(Tile, usize)>,
 }
 
 impl Downloads {
@@ -40,7 +44,7 @@ impl Downloads {
     pub(super) fn start(
         interest: Interest,
         revision: &str,
-        fetch: impl Fn(&str, usize, &http::Transfer) -> Option<Vec<u8>> + Send + Sync + 'static,
+        fetch: impl Fn(&str, usize, &http::Transfer) -> io::Result<Vec<u8>> + Send + Sync + 'static,
     ) -> Option<Self> {
         let (send, jobs) = mpsc::sync_channel::<Work>(LANES);
         let jobs = Arc::new(Mutex::new(jobs));
@@ -59,7 +63,7 @@ impl Downloads {
                     let Tile(z, x, y) = work.tile;
                     let url = format!("{root}/{z}/{x}/{y}.pbf");
                     let bytes = if work.token.cancelled() {
-                        None
+                        Err(io::ErrorKind::Interrupted.into())
                     } else {
                         fetch(&url, work.limit, &work.token)
                     };
@@ -74,11 +78,17 @@ impl Downloads {
             replies,
             interest,
             reserved: 0,
+            rejected: None,
         })
     }
 
     pub(super) fn reserved(&self) -> usize {
         self.reserved
+    }
+
+    pub(super) fn rejected_limit(&self, tiles: &[Tile]) -> Option<usize> {
+        let (tile, limit) = self.rejected?;
+        tiles.contains(&tile).then_some(limit)
     }
 
     /// Keep a slot and its byte reservation until the response is consumed,
@@ -89,6 +99,9 @@ impl Downloads {
         used: &mut usize,
         current: &impl Fn() -> bool,
     ) -> Option<(Tile, Vec<u8>)> {
+        if self.rejected_limit(missing).is_some() {
+            return None;
+        }
         loop {
             {
                 let mut running = self.interest.0.lock().unwrap();
@@ -139,7 +152,14 @@ impl Downloads {
             if work.token.cancelled() || !missing.contains(&work.tile) {
                 continue;
             }
-            return Some((work.tile, bytes.filter(|b| b.len() <= work.limit)?));
+            match bytes {
+                Ok(body) if body.len() <= work.limit => return Some((work.tile, body)),
+                Err(e) if e.kind() != io::ErrorKind::FileTooLarge => return None,
+                _ => {
+                    self.rejected = Some((work.tile, work.limit));
+                    return None;
+                }
+            }
         }
     }
 }
@@ -181,10 +201,12 @@ mod tests {
             assert!(!shared.cancelled());
             for (_, token, release) in flights {
                 assert!(token.cancelled());
-                release.send(None).unwrap();
+                release
+                    .send(Err(io::ErrorKind::Interrupted.into()))
+                    .unwrap();
             }
             assert!(old.join().unwrap().is_none());
-            finish.send(Some(vec![7])).unwrap();
+            finish.send(Ok(vec![7])).unwrap();
         });
         assert_eq!(
             pool.next(&tiles[..1], &mut used, &|| true),
@@ -205,7 +227,9 @@ mod tests {
         let mut used = 45 * TILE_BYTES;
         let mut missing: Vec<_> = (0..3).map(|y| Tile(14, 15, y)).collect();
         let mut pool = Downloads::start(Interest::default(), "v1", |_, limit, _| {
-            (limit >= TILE_BYTES).then(|| vec![0; TILE_BYTES])
+            (limit >= TILE_BYTES)
+                .then(|| vec![0; TILE_BYTES])
+                .ok_or_else(|| io::ErrorKind::FileTooLarge.into())
         })
         .unwrap();
 
@@ -224,10 +248,32 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_tile_does_not_spend_the_balance_or_block_a_smaller_tile() {
+        let large = Tile(14, 1, 1);
+        let small = Tile(14, 2, 1);
+        let mut used = SESSION - 10;
+        let mut pool = Downloads::start(Interest::default(), "v1", |url, limit, _| {
+            assert_eq!(limit, 10);
+            if url.ends_with("/1/1.pbf") {
+                Err(io::ErrorKind::FileTooLarge.into())
+            } else {
+                Ok(vec![0; 6])
+            }
+        })
+        .unwrap();
+        assert!(pool.next(&[large], &mut used, &|| true).is_none());
+        assert_eq!(pool.reserved(), 0);
+        assert!(pool.next(&[small, large], &mut used, &|| true).is_none());
+        assert_eq!(used, SESSION - 10);
+        assert_eq!(pool.next(&[small], &mut used, &|| true).unwrap().0, small);
+        assert_eq!(used, SESSION - 4);
+    }
+
+    #[test]
     fn final_bytes_are_reserved_only_once_and_unused_capacity_returns() {
         let tiles = [Tile(14, 1, 1), Tile(14, 2, 1)];
         let mut pool = Downloads::start(Interest::default(), "v1", |_, limit, _| {
-            Some(vec![0; limit.min(6)])
+            Ok(vec![0; limit.min(6)])
         })
         .unwrap();
         let mut used = SESSION - 10;

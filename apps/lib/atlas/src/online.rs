@@ -9,6 +9,7 @@ use super::{
 };
 use downloads::{Downloads, Interest};
 use std::{
+    io,
     sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
@@ -35,10 +36,12 @@ fn revision(data: &[u8]) -> Option<String> {
     .then(|| rev.to_owned())
 }
 
-fn fetch(url: &str, limit: usize, token: &http::Transfer) -> Option<Vec<u8>> {
-    let r =
-        http::get_cancellable(url, &[("User-Agent", "VioletOS-Maps/1.0")], limit, token).ok()?;
-    (r.status == 200).then_some(r.body)
+fn fetch(url: &str, limit: usize, token: &http::Transfer) -> io::Result<Vec<u8>> {
+    let r = http::get_cancellable(url, &[("User-Agent", "VioletOS-Maps/1.0")], limit, token)?;
+    if r.status != 200 {
+        return Err(io::Error::other("map request failed"));
+    }
+    Ok(r.body)
 }
 
 #[derive(Default)]
@@ -57,14 +60,14 @@ impl Source {
         active: impl Fn() -> bool,
         interest: &Interest,
         metadata: &http::Transfer,
-        get: impl Fn(&str, usize, &http::Transfer) -> Option<Vec<u8>> + Send + Sync + 'static,
+        get: impl Fn(&str, usize, &http::Transfer) -> io::Result<Vec<u8>> + Send + Sync + 'static,
     ) -> Option<Ground> {
         if self.revision.is_none() {
             let limit = (128 << 10).min(SESSION - self.used);
             if limit == 0 || !active() {
                 return None;
             }
-            let bytes = get(BASE, limit, metadata);
+            let bytes = get(BASE, limit, metadata).ok();
             self.used += bytes.as_ref().map_or(limit, |v| v.len().min(limit));
             self.revision = revision(&bytes.filter(|b| b.len() <= limit)?);
         }
@@ -194,9 +197,20 @@ impl Online {
                     self.status = "Map data limit reached";
                 } else {
                     self.interest.retain(&[]);
-                    self.status = "Online map unavailable";
-                    self.retry = Some(now + Duration::from_secs(30));
-                    self.view.clear();
+                    let rejected = self
+                        .source
+                        .downloads
+                        .as_ref()
+                        .and_then(|d| d.rejected_limit(&tiles));
+                    self.status = match rejected {
+                        Some(limit) if limit < BODY => "Map data limit reached",
+                        Some(_) => "Online map unavailable",
+                        None => {
+                            self.retry = Some(now + Duration::from_secs(30));
+                            self.view.clear();
+                            "Online map unavailable"
+                        }
+                    };
                 }
                 return result;
             }
@@ -237,7 +251,7 @@ impl Online {
         origin: Point,
         tiles: Vec<Tile>,
         now: Instant,
-        get: impl Fn(&str, usize, &http::Transfer) -> Option<Vec<u8>> + Send + Sync + 'static,
+        get: impl Fn(&str, usize, &http::Transfer) -> io::Result<Vec<u8>> + Send + Sync + 'static,
     ) {
         let (send, reply) = mpsc::channel();
         let active = Arc::new(());
@@ -314,7 +328,7 @@ mod tests {
             move |url, _, _| {
                 send.send(url.to_owned()).unwrap();
                 ready.lock().unwrap().recv_timeout(timeout).unwrap();
-                Some(META.to_vec())
+                Ok(META.to_vec())
             },
         );
         assert_eq!(requests.recv_timeout(timeout).unwrap(), BASE);
@@ -337,11 +351,11 @@ mod tests {
         let b = Tile(14, 8415, 5384);
         online.start(DAM, vec![a, b], Instant::now(), move |url, _, token| {
             if url == BASE {
-                return Some(META.to_vec());
+                return Ok(META.to_vec());
             }
             send.send(token.clone()).unwrap();
             ready.lock().unwrap().recv_timeout(timeout).unwrap();
-            None
+            Err(io::ErrorKind::Interrupted.into())
         });
         let first = started.recv_timeout(timeout).unwrap();
         let second = started.recv_timeout(timeout).unwrap();
@@ -355,6 +369,43 @@ mod tests {
     }
 
     #[test]
+    fn only_temporary_failures_schedule_another_attempt() {
+        use io::ErrorKind::{FileTooLarge, TimedOut};
+        let cam = Camera {
+            x: 0.,
+            y: 0.,
+            z: 0.24,
+        };
+        // The sixth trip east in the Amsterdam replay had 234,979 bytes left.
+        let unavailable = "Online map unavailable";
+        for (remaining, error, status, retry) in [
+            (234_979, FileTooLarge, "Map data limit reached", false),
+            (SESSION, FileTooLarge, unavailable, false),
+            (234_979, TimedOut, unavailable, true),
+        ] {
+            let mut online = Online::default();
+            online.source.revision = Some("v1".into());
+            online.source.used = SESSION - remaining;
+            let now = Instant::now();
+            online.start(DAM, vector::visible(DAM, cam), now, move |_, limit, _| {
+                assert_eq!(limit, remaining.min(BODY));
+                Err(error.into())
+            });
+            while online.pending.is_some() {
+                assert!(now.elapsed() < Duration::from_secs(3));
+                online.update(DAM, cam, now);
+                std::thread::yield_now();
+            }
+            assert_eq!(online.status, status);
+            assert_eq!(online.source.used, SESSION - remaining);
+            assert_eq!(
+                online.wake(),
+                retry.then_some(now + Duration::from_secs(30))
+            );
+        }
+    }
+
+    #[test]
     fn reuse_overlap_and_stop_at_the_session_limit() {
         let mut source = Source::default();
         let tile = Tile(14, 8414, 5384);
@@ -363,7 +414,7 @@ mod tests {
         let (send, requests) = mpsc::channel();
         let get = move |url: &str, _: usize, _: &http::Transfer| {
             send.send(url.to_string()).unwrap();
-            Some(if url == BASE { META.to_vec() } else { vec![] })
+            Ok(if url == BASE { META.to_vec() } else { vec![] })
         };
         source
             .load(DAM, &[tile], || true, &interest, &token, get.clone())
@@ -411,9 +462,9 @@ mod tests {
                 &http::Transfer::default(),
                 move |url, _, _| {
                     if url == BASE {
-                        return Some(META.to_vec());
+                        return Ok(META.to_vec());
                     }
-                    std::fs::read(root.join(url.split("/14/").nth(1)?.replace('/', "-"))).ok()
+                    std::fs::read(root.join(url.split_once("/14/").unwrap().1.replace('/', "-")))
                 },
             )
             .unwrap();

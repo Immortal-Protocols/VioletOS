@@ -82,6 +82,14 @@ The source accounts for the larger of the response body and the socket
 bytes observed by the transfer token, up to the reservation. The budget
 limits tile data, not all network overhead or process memory.
 
+HTTP reports an oversized body separately from a broken connection,
+including when gzip expansion crosses the limit. Reconnecting cannot
+make that body fit. Atlas remembers the last rejected tile for the pinned
+revision and skips retries while the view needs it. A reduced allowance
+shows the session limit. A tile exceeding the full 2 MiB allowance shows
+as unavailable. Smaller tiles elsewhere can still use the remaining
+budget. Temporary failures keep the 30-second retry.
+
 During a drag, Maps can cancel requests that have left the screen. A tile
 shared by successive views keeps its transfer. New requests wait for the
 camera to settle and the usual coverage and permission checks. The UI
