@@ -1466,6 +1466,24 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
 
     dag.add("compile:libviolet_verify", compile_verify_rlib, deps=["prep:libpackagecrypto", "prep:fx:integration"], priority=1)
 
+    # The whole Open Runtime as a host library, in its AArch64 form on every host (tests/integration/run.sh).
+    def compile_runtime_rlib() -> tuple[bool, str]:
+        glyphs = int_out / "glyphs.rs"
+        text = 'const ALPHABET:&[u8]=b"";\nconst GLYPHS:&[[u8;5]]=&[];\n'
+        if not glyphs.exists() or glyphs.read_text() != text:
+            glyphs.write_text(text)
+        host = subprocess.run([rustc_bin, "-vV"], capture_output=True, text=True).stdout
+        form = [] if "host: aarch64-" in host else ["--cfg", 'target_arch="aarch64"', "-A", "explicit_builtin_cfgs_in_flags"]
+        ok, err, _ = cas.compile_rustc(
+            rustc_bin,
+            ["--edition=2021", "-O", "--crate-type=rlib", "--crate-name", "open_runtime", "--cfg", "runtime_host", *form,
+             "tests/integration/glue/runtime.rs"],
+            int_out / "libopen_runtime.rlib", cwd=REPO, extra_env={"VIOLET_GLYPHS_RS": str(glyphs.resolve())}, cc_bin=cc_bin, mode=0o644,
+        )
+        return ok, err
+
+    dag.add("compile:libopen_runtime", compile_runtime_rlib, deps=["prep:fx:integration"], priority=1)
+
     # The page64 build is also the one with the mesh draws of a Vulkan image (tests/integration/run.sh).
     vulkan = ["fogona_vulkan", "fogona_gpu_governor", "fogona_gpu_rate_diag", "gpu_async_meter"]
     for tag, extra in (("integration", []), ("integration-page64", [x for c in ["page64", "loop_meter", *vulkan] for x in ("--cfg", c)])):
@@ -1481,7 +1499,8 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
                      "-L", str(int_out),
                      "-l", "static=packagecrypto", "-l", "static=btcrypto", "-l", "static=wifitls",
                      "-l", "static=watchdoggate", "-l", "static=fogonausb",
-                     "--extern", f"violet_verify={int_out / 'libviolet_verify.rlib'}"],
+                     "--extern", f"violet_verify={int_out / 'libviolet_verify.rlib'}",
+                     "--extern", f"open_runtime={int_out / 'libopen_runtime.rlib'}"],
                     outp, cwd=REPO, extra_env=env, cc_bin=cc_bin, mode=0o755,
                 )
                 return ok, err
@@ -1490,7 +1509,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         dag.add(
             cname,
             make_comp(extra, bin_path),
-            deps=["compile:libviolet_verify", "prep:libwifitls", "prep:libbtcrypto", "prep:libwatchdoggate", "prep:libfogonausb"],
+            deps=["compile:libviolet_verify", "compile:libopen_runtime", "prep:libwifitls", "prep:libbtcrypto", "prep:libwatchdoggate", "prep:libfogonausb"],
             priority=1,
         )
         dag.add(
