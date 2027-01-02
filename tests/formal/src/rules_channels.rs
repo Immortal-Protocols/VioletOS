@@ -33,7 +33,7 @@
 //! | file | the Sentinel said yes. The gate adds nothing |
 //! | command | the command table said yes. The gate adds nothing and ignores the channel |
 //! | passed_descriptor_unchecked | always |
-//! | exec_inherit_unchecked | always |
+//! | exec_inherit | the owner is the same, or the descriptor is 0, 1 or 2 |
 //! | shared_mapping_unchecked | always |
 //! | program_files_unchecked | always |
 //!
@@ -41,8 +41,6 @@
 //! - passed_descriptor_unchecked: sockets.rs, sendmsg with SCM_RIGHTS
 //!   (about line 1195) and recvmsg taking the queued descriptors (about
 //!   line 1261). Also tests/integration/scenarios/channels.rs.
-//! - exec_inherit_unchecked: syscall.rs execve, after exec_identity
-//!   (about line 4564). Also tests/integration/scenarios/channels.rs.
 //! - shared_mapping_unchecked: syscall.rs shared_maps, AArch64 only
 //!   (about line 2507).
 //! - program_files_unchecked: no caller. The read goes through
@@ -353,28 +351,22 @@ mod proofs {
 
     // ---- the property the design wants ----
 
-    // Bound: owners of up to 4 ASCII bytes, every pid on each side.
-    // The one gate with no rule that is given both apps, so the statement
-    // is made over the shipped gate and its own arguments: it refuses a
-    // crossing between two different owners. It fails today because the
-    // gate always allows. It passes on the day the gate refuses every
-    // execve that changes the owner, and it fails again if a later rule
-    // lets some of them through, which is then the time to restate it.
-    // Only a core app's execve changes the owner today (manifest.rs
-    // `exec_identity`). In the tree that is the Agent running its native
-    // build tool; Home, Settings and the Agent open an app by a command,
-    // and the runtime makes that process with fresh descriptors. What the
-    // gate is to ask is decided (docs/open-runtime-provable.md, decision
-    // 2) and not built. This harness does not say
-    // that some app reaches the crossing: the gate's caller is not here.
-    // KNOWN FAILURE: GAP: exec_inherit_unchecked has no rule, so every descriptor stays open when execve changes the owner.
+    // Bound: owners of up to 4 ASCII bytes, every pid on each side, every
+    // descriptor number.
+    // Decision 2 (docs/open-runtime-provable.md): across an execve that
+    // changes the owner only standard input, output and error stay open;
+    // inside one app every descriptor does. Only a core app's execve
+    // changes the owner today (manifest.rs `exec_identity`); in the tree
+    // that is the Agent running its native build tool. This harness does
+    // not say that syscall.rs closes what the gate refuses: a host test on
+    // the shipped execve does (tests/integration/glue/phone.rs).
     #[kani::proof]
     #[kani::unwind(6)]
-    fn kani_channels_exec_inherit_refuses_another_owner() {
+    fn kani_channels_exec_inherit_keeps_only_0_1_and_2_for_another_owner() {
         let (a, b) = (Name::any(), Name::any());
         let from = Party { owner: a.as_str(), pid: kani::any() };
         let to = Party { owner: b.as_str(), pid: kani::any() };
-        kani::assume(!a.same(&b));
-        assert!(!channels::exec_inherit_unchecked(from, to).granted());
+        let fd: u32 = kani::any();
+        assert_eq!(channels::exec_inherit(from, to, fd).granted(), a.same(&b) || fd < 3);
     }
 }

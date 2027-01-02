@@ -38,7 +38,7 @@ fn every_name_a_manifest_shares_is_on_the_list() {
 /// about. A program Home starts is the other app, with what Home left
 /// open in it; a program a plain app starts stays that app.
 #[test]
-fn descriptors_cross_to_another_app_unasked() {
+fn descriptors_cross_to_another_app_only_as_0_1_and_2() {
     use crate::open::channels::Party;
     use crate::world::*;
     let mut w = World::boot(Image::new().app("notes", "").app("music", ""));
@@ -51,7 +51,8 @@ fn descriptors_cross_to_another_app_unasked() {
     assert_eq!((owner(&w, home).as_str(), owner(&w, started).as_str()), ("home", "music"));
     let (from, to) = (owner(&w, home), owner(&w, started));
     let (from, to) = (Party { owner: &from, pid: pid(&w, home) }, Party { owner: &to, pid: pid(&w, started) });
-    let _: channels::Permit = channels::exec_inherit_unchecked(from, to);
+    assert!(channels::exec_inherit(from, to, 2).is_some() && channels::exec_inherit(from, to, 3).is_none());
+    assert!(channels::exec_inherit(from, from, 3).is_some());
     // What either then sends the other over a socketpair it kept.
     let _: channels::Permit = channels::passed_descriptor_unchecked(from);
     let _: channels::Permit = channels::passed_descriptor_unchecked(to);

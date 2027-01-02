@@ -17,7 +17,7 @@ Only FAULT counts as a bug found. None is left below: the two that were there, b
 
 There was a fifth class, LINUX: differs from Linux, and the shipped file documents it as intended. No mark carries it now. Each such place has a proof that states what the shipped code does and passes: see [Differences from Linux kept on purpose](#differences-from-linux-kept-on-purpose).
 
-Counts, taken from the files: 3 Kani harnesses and 5 plain tests carry a mark. A fault that has both forms has one row. Two things below have no mark, since no proof of them fails: the GAP row for the `VGZ1` boot image, and the note under LATENT on what `Consent` alone can forget.
+Counts, taken from the files: 2 Kani harnesses and 5 plain tests carry a mark. A fault that has both forms has one row. Two things below have no mark, since no proof of them fails: the GAP row for the `VGZ1` boot image, and the note under LATENT on what `Consent` alone can forget.
 
 - **Guarantee** is G1 to G9 of the design document.
 - **Shown by** names the harness (`kani_...`, in `src/`) and the plain test (in `tests/`).
@@ -38,7 +38,6 @@ The gap found while deciding, that any app's manifest could say `serve: apps`, i
 
 | What is wrong | Guarantee | Shown by | Counterexample | Where |
 | --- | --- | --- | --- | --- |
-| `execve` keeps every descriptor open when it changes the owner. The gate asks nothing | G1 | `kani_channels_exec_inherit_refuses_another_owner` | From owner `agent`, pid 5, to owner `native-tools`, pid 5: a permit, and every descriptor not marked close-on-exec stays open under the new owner. Only a core app's `execve` changes the owner, and in the tree only the Agent does it, for its native build tool (Home, Settings and the Agent open an app by a command, and the runtime makes that process with fresh descriptors). The harness does not show that an app reaches the crossing | `runtime/open/channels.rs:148-150`, called at `runtime/open/syscall.rs:4564` |
 | A `/tmp` name without a leading dot is open to every app, with no check | G1 | `known_failure_a_tmp_name_is_not_shared_unless_a_manifest_says_so` (`open_paths.rs`) | App `alpha` may write `/tmp/notes-draft` and app `gamma`, which has no folder and no manifest entry, may read it | `system/sentinel/decide.rs:289-294` |
 | Nothing limits what one app takes of the runtime's heap | G3 | `every_row_has_a_limit` (`open_limits.rs`) | Nothing adds up what the heap holds for one app. An app is closed only once the heap is already low, and only if it is the largest holder by pipe bytes | The `Heap` row of `runtime/open/limits.rs` `TABLE` (`Cap::None`), `runtime/open/lifecycle.rs:255` (`heap_victim`) |
 | An app's `/tmp` files and their quota charge stay when the app ends | G9 | `everything_an_app_holds_is_given_back_when_it_ends`, pinned by `tmp_charge_outlives_the_process_that_made_it` (`open_limits.rs`) | An app writes 18 MiB less 256 KiB to `/tmp` and ends. The bytes stay in the runtime's heap, and a new process of that app starts with 256 KiB of room. `/data` also stays, by design: removing the app frees it | The `TmpBytes`, `TmpEntries` and `DataBytes` rows of `runtime/open/limits.rs` `TABLE` (`Release::Never`) |

@@ -102,7 +102,9 @@ pub mod nr {
     pub const CLOSE: u64 = 57;
     pub const READ: u64 = 63;
     pub const WRITE: u64 = 64;
+    pub const FCNTL: u64 = 25;
     pub const KILL: u64 = 129;
+    pub const EXECVE: u64 = 221;
     pub const GETPID: u64 = 172;
     pub const SOCKET: u64 = 198;
     pub const BIND: u64 = 200;
@@ -113,6 +115,7 @@ pub mod nr {
 pub const AT_FDCWD: u64 = -100i64 as u64;
 pub const ENOENT: i64 = -2;
 pub const EPERM: i64 = -1;
+pub const EBADF: i64 = -9;
 pub const ECONNREFUSED: i64 = -111;
 
 /// Pool pages of a host phone: 64 MiB.
@@ -234,6 +237,23 @@ impl Phone {
         self.poke(i, at, format!("{path}\0").as_bytes());
         self.call(i, nr::OPENAT, [AT_FDCWD, at, flags, 0, 0, 0]).expect("openat answers")
     }
+    /// execve(path, [path], []) by app `i`: None once the new program runs.
+    pub fn exec(&mut self, i: usize, path: &str) -> Option<i64> {
+        let at = self.scratch(i);
+        let mut page = format!("{path}\0").into_bytes();
+        page.resize(64, 0);
+        page.extend_from_slice(&at.to_le_bytes()); // argv[0]
+        page.extend_from_slice(&[0; 16]); // argv's end, and the empty envp
+        self.poke(i, at, &page);
+        self.call(i, nr::EXECVE, [at, at + 64, at + 72, 0, 0, 0])
+    }
+    /// Is descriptor `fd` of app `i` open (fcntl F_GETFD)?
+    pub fn holds(&mut self, i: usize, fd: i64) -> bool {
+        self.call(i, nr::FCNTL, [fd as u64, 1, 0, 0, 0, 0]).expect("fcntl answers") != EBADF
+    }
+    pub fn owner(&self, i: usize) -> String {
+        self.rt.apps[i].as_ref().expect("the app runs").owner.clone()
+    }
     pub fn pid(&mut self, i: usize) -> i64 {
         self.call(i, nr::GETPID, [0; 6]).expect("getpid answers")
     }
@@ -335,4 +355,30 @@ crate::own_process!(loopback_reaches_a_system_app_that_serves_apps, {
     let (hub, spy) = (p.start("/apps/hub"), p.start("/apps/spy"));
     listens(&mut p, hub, 8081);
     assert_eq!(connects(&mut p, spy, 8081), 0, "{}", p.log());
+});
+
+// Decision 2, in the shipped execve: what an app opened stays open in a
+// program of the same app, and only 0, 1 and 2 when the owner changes.
+crate::own_process!(execve_into_another_app_keeps_only_0_1_and_2, {
+    let mut p = Phone::boot(Image::new().app("notes", "").app("tool", ""));
+    for _ in 0..4 {
+        p.pass();
+    }
+    // Inside one app: as on Linux.
+    let notes = p.start("/apps/notes");
+    let fd = p.open(notes, "/apps/notes", 0);
+    assert!(fd >= 3, "{fd}");
+    assert_eq!(p.exec(notes, "/apps/notes"), None, "{}", p.log());
+    assert_eq!(p.owner(notes), "notes");
+    assert!(p.holds(notes, fd), "its own descriptor stays\n{}", p.log());
+    // A core app running another app's program: the owner changes.
+    let home = p.rt.home.expect("Home runs");
+    let fd = p.open(home, "/apps/notes", 0);
+    assert!(fd >= 3, "{fd}");
+    assert_eq!(p.exec(home, "/apps/tool"), None, "{}", p.log());
+    assert_eq!(p.owner(home), "tool");
+    assert!(!p.holds(home, fd), "Home's descriptor is not the tool's");
+    for std in 0..3 {
+        assert!(p.holds(home, std), "{std}");
+    }
 });

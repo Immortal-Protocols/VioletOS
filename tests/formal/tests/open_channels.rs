@@ -9,9 +9,8 @@
 //!    another owner's app without consent.
 //!
 //! The gates with no rule (`_unchecked`) have no test of the second kind
-//! here. Three of them see one app only, so no test on them can tell a
-//! right body from a wrong one. The fourth, exec_inherit_unchecked, has
-//! its statement as a Kani harness in src/rules_channels.rs.
+//! here: each sees one app only, so no test on them can tell a right body
+//! from a wrong one.
 
 use violetos_formal::rules_channels::channels::{self, Channel, Core, Party, Permit};
 use violetos_formal::rules_channels::loopback::{self, Serves, Standing, AGENT_PORT, SERVE_APPS, SERVE_LADYBIRD};
@@ -231,4 +230,20 @@ fn an_exit_status_crosses_owners_only_to_a_core_parent() {
     assert_eq!(channels::child_status(party("notes", 2), Core::No, &children, -1).map(|k| k.map(|(k, _)| k)), Ok(Some(1)));
     assert_eq!(channels::child_status(party("notes", 2), Core::No, &children, 5).map(|k| k.map(|(k, _)| k)), Err(()), "ECHILD: not its child");
     assert_eq!(channels::child_status(party("notes", 2), Core::No, &children[..1], -1).map(|k| k.map(|(k, _)| k)), Err(()));
+}
+
+/// Decision 2: what an app holds open does not become another app's
+/// because it started that app's program. Standard input, output and error
+/// are what a launcher hands over on purpose.
+#[test]
+fn a_descriptor_crosses_owners_at_execve_only_as_0_1_or_2() {
+    let owners = ["home", "agent", "notes", "native-tools", "~1a2b3c4d", ""];
+    for from in owners {
+        for to in owners {
+            for fd in [0, 1, 2, 3, 4, 63, 1023, u32::MAX] {
+                let kept = channels::exec_inherit(party(from, 5), party(to, 5), fd).is_some();
+                assert_eq!(kept, from == to || fd < 3, "{from} to {to}, descriptor {fd}");
+            }
+        }
+    }
 }

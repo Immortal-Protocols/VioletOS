@@ -2955,13 +2955,20 @@ impl Runtime {
         }
         o
     }
-    /// The descriptors that stay open across execve.
-    fn close_on_exec(fds: &mut Vec<Option<FileRef>>, cloexec: &[CloseOnExec]) {
+    /// The descriptors that stay open across execve: those not marked
+    /// FD_CLOEXEC, and of those the ones the program may have from its
+    /// starter (`inherit`: channels.rs `exec_inherit` for each number).
+    fn close_on_exec(fds: &mut Vec<Option<FileRef>>, cloexec: &[CloseOnExec], inherit: impl Fn(u32) -> Option<super::channels::Permit>) {
         for (n, w) in cloexec {
             if let Some(slot) = fds.get_mut(*n as usize) {
                 if slot.as_ref().is_some_and(|f| core::ptr::eq(w.as_ptr(), Rc::as_ptr(f))) {
                     *slot = None;
                 }
+            }
+        }
+        for (n, slot) in fds.iter_mut().enumerate() {
+            if slot.is_some() && inherit(n as u32).is_none() {
+                *slot = None;
             }
         }
     }
@@ -4567,9 +4574,9 @@ impl Runtime {
         let owner = self.shield_owner(&path, &digest, Some(i));
         // Another app's program started by this one is not that app (manifest.rs `exec_identity`).
         let (owner, new_hash) = self.exec_identity(i, &path, owner, new_hash);
-        // Its descriptors go with it, to another app too when the owner changes (channels.rs).
-        let from = self.party(i);
-        let _ = super::channels::exec_inherit_unchecked(from, super::channels::Party { owner: &owner, pid: from.pid });
+        // Its descriptors go with it inside one app; when the owner changes
+        // only 0, 1 and 2 do (channels.rs `exec_inherit`).
+        let from_owner = String::from(self.owner_of(i));
         let mut drawn = [0u8; 40];
         if !self.entropy.fill(&mut drawn) && !(super::sys::entropy_collect(&mut self.entropy) && self.entropy.fill(&mut drawn)) {
             return Done(EAGAIN);
@@ -4619,7 +4626,7 @@ impl Runtime {
             self.vfork_swap(i, slot);
             let Some(v) = self.vfork_end(i, slot, None) else { return Gone };
             let mut fds = v.fds;
-            Self::close_on_exec(&mut fds, &v.cloexec);
+            Self::close_on_exec(&mut fds, &v.cloexec, |fd| super::channels::exec_inherit(super::channels::Party { owner: &from_owner, pid: v.pid }, super::channels::Party { owner: &owner, pid: v.pid }, fd));
             let mut sig = signal::Proc::new(v.ppid);
             (sig.actions, sig.children, sig.pending) = (v.actions, v.children, v.pending);
             sig.exec_reset();
@@ -4659,7 +4666,7 @@ impl Runtime {
             Ok((mut space, cnode, loaded)) => {
                 space.join(&app.space); // still its family's pages (procmgr.rs)
                 (app.space, app.cnode, app.threads) = (space, cnode, Vec::new());
-                Self::close_on_exec(&mut app.fds, &app.sig.cloexec);
+                Self::close_on_exec(&mut app.fds, &app.sig.cloexec, |fd| super::channels::exec_inherit(super::channels::Party { owner: &from_owner, pid }, super::channels::Party { owner: &owner, pid }, fd));
                 app.sig.exec_reset();
                 app.diagnostic = diagnostic(loaded.text);
                 (app.name, app.path, app.digest, app.new_hash, app.owner, app.exit_code) = (name, path, digest, new_hash, owner, None);

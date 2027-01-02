@@ -154,11 +154,17 @@ pub fn passed_descriptor_unchecked(_holder: Party) -> Permit {
     Permit(())
 }
 
-/// The descriptors process `_from` holds stay open in the program execve
-/// starts as `_to`. Nothing is asked today, also when the owner changes.
+/// The first descriptors that are not standard input, output or error.
+pub const FIRST_OWN_FD: u32 = 3;
+
+/// Descriptor `fd`, which process `from` holds, stays open in the program
+/// execve starts as `to`. Inside one app that is as on Linux: every
+/// descriptor (the caller then closes the ones marked close-on-exec). When
+/// the owner changes, only standard input, output and error stay: what one
+/// app opened does not become another's because it started the program.
 #[inline]
-pub fn exec_inherit_unchecked(_from: Party, _to: Party) -> Permit {
-    Permit(())
+pub fn exec_inherit(from: Party, to: Party, fd: u32) -> Option<Permit> {
+    (from.owner == to.owner || fd < FIRST_OWN_FD).then_some(Permit(()))
 }
 
 /// `_holder` has a /data file mapped shared, so what any app writes to the
@@ -268,13 +274,22 @@ mod tests {
         assert_eq!(command(Channel::Settings, Err("error not allowed\n")), Err("error not allowed\n"));
     }
 
+    /// Decision 2: an execve that changes the owner keeps 0, 1 and 2 only.
+    #[test]
+    fn a_descriptor_stays_across_execve_inside_one_app_only() {
+        let (agent, tool) = (party("agent", 5), party("native-tools", 5));
+        for fd in [0, 1, 2, 3, 4, 1023, u32::MAX] {
+            assert!(exec_inherit(agent, party("agent", 5), fd).is_some());
+            assert_eq!(exec_inherit(agent, tool, fd).is_some(), fd < 3, "{fd}");
+        }
+    }
+
     /// What is on the list with nothing asked. A change here is a change of
     /// what apps can do to each other, and belongs with a rule.
     #[test]
     fn what_has_no_rule_today_is_allowed_between_any_two_apps() {
         let (home, notes) = (party("home", 2), party("notes", 9));
         let _: Permit = passed_descriptor_unchecked(notes);
-        let _: Permit = exec_inherit_unchecked(home, notes);
         let _: Permit = shared_mapping_unchecked(notes);
         let _: Permit = program_files_unchecked(notes);
         assert_eq!(core::mem::size_of::<Permit>(), 0);

@@ -26,7 +26,7 @@ The counts are taken from the files as they stand. A number in brackets is how m
 | `rules_commands.rs` | `runtime/open/sysui.rs` (`Command::parse`, `may`), `policy.rs` `sys_cap_of` | 5 | `open_commands.rs` | 17 |
 | `rules_services.rs` | `runtime/open/services.rs` | 8 | `open_services.rs` | 12 |
 | `rules_paths.rs` | `runtime/open/manifest.rs`, `paths.rs`, `policy.rs`, `fs.rs` `normalize`, the Sentinel's `decide.rs` | 2 | `open_paths.rs` | 18 (1) |
-| `rules_channels.rs` | `runtime/open/channels.rs`, `loopback.rs`, `signal.rs` | 9 (1) | `open_channels.rs` | 9 |
+| `rules_channels.rs` | `runtime/open/channels.rs`, `loopback.rs`, `signal.rs` | 9 | `open_channels.rs` | 10 |
 | `rules_states.rs` | `runtime/open/mic_policy.rs`, `sysui.rs` (`Consent`, `SystemAsk`), `lock.rs`, and `Pass`, `Ui` and `Taps` of `system/compositor/trusted.rs` | 6 | `open_states.rs` | 16 |
 | `rules_limits.rs` | `runtime/open/limits.rs`, `tmpquota.rs`, `signal.rs`, with `fs.rs` and `fileops.rs` under the quota walk | 7 | `open_limits.rs` | 22 (2) |
 | **Total** | | **147 (3)** | | **185 (5)** |
