@@ -74,7 +74,10 @@ within the same set of tiles does not trigger a reload.
 
 `online/downloads.rs` runs up to four HTTPS GETs at once. Each slot
 reserves up to 2 MiB against the 32 MiB session budget until the source
-consumes the reply. Queued and cancelled transfers still occupy a slot.
+consumes the reply. If other reservations leave too little room for a
+tile, the source waits for replies before dispatching it. Only bytes
+already spent can reduce the 2 MiB limit on a request. Queued and
+cancelled transfers still occupy a slot.
 The source accounts for the larger of the response body and the socket
 bytes observed by the transfer token, up to the reservation. The budget
 limits tile data, not all network overhead or process memory.

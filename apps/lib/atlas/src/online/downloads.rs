@@ -97,9 +97,12 @@ impl Downloads {
                 if !current() {
                     return None;
                 }
+                // Only spent bytes can lower a request's limit. If other
+                // transfers hold the space, wait for their actual sizes.
+                let remaining = SESSION - *used;
+                let limit = BODY.min(remaining);
                 for &tile in missing {
-                    let limit = BODY.min(SESSION - *used - self.reserved);
-                    if running.len() == LANES || limit == 0 {
+                    if running.len() == LANES || limit == 0 || self.reserved + limit > remaining {
                         break;
                     }
                     if running.iter().any(|(t, _)| *t == tile) {
@@ -192,6 +195,32 @@ mod tests {
             "shared tile was requested twice"
         );
         assert_eq!(used, 1);
+    }
+
+    #[test]
+    fn defer_the_third_tile_until_the_first_two_reservations_settle() {
+        // After 45 tiles the session can fit the whole next column, but
+        // reserving 2 MiB twice leaves only 322 KiB for the third request.
+        const TILE_BYTES: usize = 630 * 1024;
+        let mut used = 45 * TILE_BYTES;
+        let mut missing: Vec<_> = (0..3).map(|y| Tile(14, 15, y)).collect();
+        let mut pool = Downloads::start(Interest::default(), "v1", |_, limit, _| {
+            (limit >= TILE_BYTES).then(|| vec![0; TILE_BYTES])
+        })
+        .unwrap();
+
+        // Both full reservations fit initially. Even after the first
+        // reply, the third tile must wait for the other reservation.
+        for reserved in [BODY, 0, 0] {
+            let (tile, body) = pool
+                .next(&missing, &mut used, &|| true)
+                .expect("all three fixed-size tiles fit the session budget");
+            assert_eq!(body.len(), TILE_BYTES);
+            assert_eq!(pool.reserved(), reserved);
+            missing.retain(|t| *t != tile);
+        }
+        assert_eq!(used, 48 * TILE_BYTES);
+        assert!(missing.is_empty());
     }
 
     #[test]
