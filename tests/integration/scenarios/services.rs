@@ -31,7 +31,7 @@ fn no_file_calls_a_service_but_through_services_rs() {
             // The one call there is.
             "services.rs" => {
                 assert_eq!(found.len(), 1, "services.rs: {found:?}");
-                assert_eq!(lines[found[0]].trim(), "c.m().call(c.req.op.service.slot())");
+                assert_eq!(lines[found[0]].trim(), "c.m.call(c.req.op.service.slot())");
                 // And it takes only a `Call`, which only a named request makes.
                 assert_eq!(lines[found[0] - 1].trim(), "pub fn call(c: Call) -> Message {");
                 assert!(text.contains("const fn keyed(service: Service") && text.contains("const fn plain(service: Service"));

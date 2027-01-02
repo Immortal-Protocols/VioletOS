@@ -289,7 +289,7 @@ mod lane {
         super::super::key_settle();
         let (value, data) = encode(steps);
         let mut m = services::rt::EXECUTE_POWER.of(value);
-        m.data = data;
+        *m.data_mut() = data;
         let r = services::call(m);
         if r.op != OK {
             return false;

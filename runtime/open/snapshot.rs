@@ -8,7 +8,7 @@ const RELEASE_NS: u64 = 4_000_000_000;
 
 fn request(action: u32, id: u32, requester: u32) -> super::services::Call {
     let mut m = super::services::display::EXECUTE_SCREEN_SNAPSHOT.of(action).with_arg(id);
-    m.data[..4].copy_from_slice(&requester.to_le_bytes());
+    m.data_mut()[..4].copy_from_slice(&requester.to_le_bytes());
     m
 }
 

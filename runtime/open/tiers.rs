@@ -44,36 +44,30 @@ impl Tier {
         }
     }
 }
-/// The processes the runtime calls.
+/// The processes the runtime calls. Each one's number is its endpoint's slot.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Service {
     /// Runtime, the broker: power, sound, radio, Storage's lane.
-    Runtime,
-    Display,
+    Runtime = 2,
+    Display = 14,
     /// The process manager: every app's memory.
-    Procmgr,
-    Sentinel,
-    Gpu,
+    Procmgr = 18,
+    Sentinel = 9,
+    Gpu = 28,
     /// The file bridge: /data (AArch64).
-    Files,
+    Files = 27,
     /// The net bridge: sockets (AArch64).
-    Net,
+    Net = 17,
     /// The Bluetooth service (AArch64).
-    Bluetooth,
+    Bluetooth = 19,
 }
 impl Service {
-    /// The endpoint's slot in this process's CSpace (supervisor.c OPEN_SLOT_*).
+    /// The endpoint's slot in the runtime's CSpace (supervisor.c
+    /// OPEN_SLOT_*). It is the service's own number above, so finding it
+    /// costs nothing at a call.
+    #[inline(always)]
     pub const fn slot(self) -> u32 {
-        match self {
-            Service::Runtime => 2,
-            Service::Display => 14,
-            Service::Procmgr => 18,
-            Service::Sentinel => 9,
-            Service::Gpu => 28,
-            Service::Files => 27,
-            Service::Net => 17,
-            Service::Bluetooth => 19,
-        }
+        self as u32
     }
 }

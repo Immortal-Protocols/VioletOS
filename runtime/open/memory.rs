@@ -62,6 +62,9 @@ mod wire {
     const STATUS_VA: usize = 0x0917_0000;
     pub struct Wire;
     impl super::Link for Wire {
+        // Inlined into `call` below: the runtime is built for size, and
+        // left alone this is one more call on every request.
+        #[inline(always)]
         fn call(&mut self, m: super::super::services::Call) -> Message {
             services::call(m)
         }
@@ -100,7 +103,12 @@ use host::with;
 use super::services::pm as q;
 /// A request of this link, by its name in services.rs.
 fn request(r: super::services::Req, slot: usize, value: u32, arg: u32, w: &[u64]) -> super::services::Call {
-    r.over(proto::request(r.code(), slot, value, arg, w))
+    // Built in place: proto.rs `request` and `with_words`, without a message to copy.
+    let mut c = r.with(slot as u32, value).with_arg(arg);
+    for (i, word) in w.iter().take(4).enumerate() {
+        c.data_mut()[8 * i..8 * i + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    c
 }
 fn call(m: super::services::Call) -> Message {
     let t = super::sys::now_ns();
@@ -543,17 +551,19 @@ impl Space {
     /// against the app's regions with every piece. All or nothing, as far
     /// as the regions go (memory running out part way stops it there).
     fn copy(&self, op: super::services::Req, va: Va, len: usize, mut piece: impl FnMut(&mut [u8], usize)) -> bool {
+        // One word says it: every request here is the process manager's.
+        let reads = op.code() == q::READ.code();
         let mut off = 0usize;
         loop {
             let n = (len - off).min(proto::WINDOW);
-            if op != q::READ {
+            if !reads {
                 with(|l| piece(&mut l.window()[..n], off));
             }
             let r = call(request(op, self.index, 0, 0, &[va, len as u64, off as u64, n as u64]));
             if status(&r).is_err() {
                 return false;
             }
-            if op == q::READ {
+            if reads {
                 with(|l| piece(&mut l.window()[..n], off));
             }
             off += n;

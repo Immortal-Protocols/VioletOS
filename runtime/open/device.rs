@@ -291,9 +291,9 @@ pub const OK_GREEN: u32 = 0xff6ee7a8;
 /// it draws the screen's outline at (None: refused, it draws no liquid here).
 fn lip_call(value: u32, x: f32, under: bool, now: bool) -> Option<f32> {
     let mut m = super::services::display::EXECUTE_SCREEN_LIP.of(value);
-    m.arg = x.to_bits();
-    m.data[0] = under as u8;
-    m.data[1] = now as u8;
+    m.set_arg(x.to_bits());
+    m.data_mut()[0] = under as u8;
+    m.data_mut()[1] = now as u8;
     let r = super::services::call(m);
     super::trusted_ui::note_word(r.value);
     (r.op == OK).then(|| f32::from_bits(r.arg))

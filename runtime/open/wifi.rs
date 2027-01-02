@@ -459,11 +459,11 @@ fn pieces(credential: &[u8]) -> Vec<(Step, Call)> {
         .enumerate()
         .map(|(i, chunk)| {
             let mut m = services::rt::EXECUTE_WIFI_SECRET.of((i * 40) as u32);
-            m.arg = credential.len() as u32;
+            m.set_arg(credential.len() as u32);
             let n = chunk.len().min(32);
-            m.data[..n].copy_from_slice(&chunk[..n]);
+            m.data_mut()[..n].copy_from_slice(&chunk[..n]);
             if chunk.len() > 32 {
-                m.tail[..chunk.len() - 32].copy_from_slice(&chunk[32..]);
+                m.tail_mut()[..chunk.len() - 32].copy_from_slice(&chunk[32..]);
             }
             (Step::Secret, m)
         })
@@ -487,8 +487,8 @@ fn before_join(credential: Option<&[u8]>) -> Vec<(Step, Call)> {
 /// The join request for `id`: its PMK (or none) and the wall clock.
 fn join_message(id: u32, pmk: Option<[u8; 32]>, wall_s: u64) -> Call {
     let mut join = services::rt::EXECUTE_PROFILE.of(id);
-    join.data = pmk.unwrap_or([0; 32]);
-    join.tail = wall_s.to_le_bytes();
+    *join.data_mut() = pmk.unwrap_or([0; 32]);
+    *join.tail_mut() = wall_s.to_le_bytes();
     join
 }
 
@@ -1028,9 +1028,9 @@ impl Wifi {
                 steps.push((Step::Join, join));
                 let answer = self.start(admin, &steps);
                 for step in &mut steps {
-                    (step.1.data, step.1.tail) = ([0; 32], [0; 8]);
+                    (*step.1.data_mut(), *step.1.tail_mut()) = ([0; 32], [0; 8]);
                 }
-                join.data = [0; 32];
+                *join.data_mut() = [0; 32];
                 if answer == "ok\n" {
                     // The app chose a network: rejoin on its own again from now on.
                     self.auto.paused = false;
@@ -1601,7 +1601,7 @@ impl Wifi {
                     return String::from("error busy\n");
                 }
                 let mut m = services::rt::EXECUTE_CELLULAR.of(CELL_CMD_SET_PIN);
-                m.data[..pin.len()].copy_from_slice(pin.as_bytes());
+                m.data_mut()[..pin.len()].copy_from_slice(pin.as_bytes());
                 let r = request_msg(m);
                 if r.op == OK { String::from("ok\n") } else if r.op == BUSY { String::from("error busy\n") } else { String::from("error unavailable\n") }
             }

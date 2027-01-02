@@ -61,7 +61,7 @@ fn install_words(pid: u32, reason: &str) -> bool {
     }
     for (i, part) in reason.as_bytes().chunks(32).enumerate() {
         let mut m = super::services::display::EXECUTE_SCREEN_PROMPT_WHY.of(i as u32 + 1).with_arg(pid);
-        m.data[..part.len()].copy_from_slice(part);
+        m.data_mut()[..part.len()].copy_from_slice(part);
         if call(m).op != OK { return false; }
     }
     true
@@ -1015,17 +1015,17 @@ impl Runtime {
                 flags |= SYNC_CONFIG_CHANGED;
             }
             let mut m = super::services::display::EXECUTE_SCREEN_SYNC.of(flags);
-            m.arg = counts;
+            m.set_arg(counts);
             put_title(&mut m, &title);
-            m.data[24..28].copy_from_slice(&status.to_le_bytes());
+            m.data_mut()[24..28].copy_from_slice(&status.to_le_bytes());
             // the island (round 22): its tone, then its version, the phase, answered
-            m.data[28..32].copy_from_slice(&island.to_be_bytes());
+            m.data_mut()[28..32].copy_from_slice(&island.to_be_bytes());
             // The app in front, which a pairing prompt is shown over (Display's rule).
-            m.tail[..4].copy_from_slice(&st().front.to_le_bytes());
-            m.tail[4] = v_flags | side;
-            m.tail[5] = v_out;
-            m.tail[6] = v_in;
-            m.tail[7] = drop;
+            m.tail_mut()[..4].copy_from_slice(&st().front.to_le_bytes());
+            m.tail_mut()[4] = v_flags | side;
+            m.tail_mut()[5] = v_out;
+            m.tail_mut()[6] = v_in;
+            m.tail_mut()[7] = drop;
             let r = call(m);
             if r.op == OK {
                 st().config_changed = false;
@@ -1078,7 +1078,7 @@ impl Runtime {
         self.prompt_words(i, pid);
         let mut m = super::services::display::EXECUTE_SCREEN_PROMPT.of(cap).with_arg(pid);
         put_title(&mut m, &title);
-        m.tail[0] = installed as u8;
+        m.tail_mut()[0] = installed as u8;
         if call(m).op == OK {
             st().asked = want;
         } else {
@@ -1096,13 +1096,13 @@ impl Runtime {
         let (why, n) = image.as_ref().map_or(([0; sysui::WHY], 0), |(_, p)| sysui::manifest_why(p.text()));
         let name = image.and_then(|(i, _)| self.apps[i].as_ref().map(|a| a.owner.clone())).unwrap_or_default();
         let mut m = super::services::display::EXECUTE_SCREEN_PROMPT_WHY.of(0).with_arg(pid);
-        for (d, b) in m.data.iter_mut().zip(name.bytes().take(sysui::PICTURE_NAME)) {
+        for (d, b) in m.data_mut().iter_mut().zip(name.bytes().take(sysui::PICTURE_NAME)) {
             *d = b;
         }
         call(m);
         for (k, piece) in why[..n].chunks(32).enumerate() {
             let mut m = super::services::display::EXECUTE_SCREEN_PROMPT_WHY.of(k as u32 + 1).with_arg(pid);
-            m.data[..piece.len()].copy_from_slice(piece);
+            m.data_mut()[..piece.len()].copy_from_slice(piece);
             call(m);
         }
     }
@@ -1580,7 +1580,7 @@ impl Runtime {
         let cap = if one_shot { sysui::CAP_SCREEN_ONCE } else { sysui::CAP_SCREEN_APP };
         let mut m = super::services::display::EXECUTE_SCREEN_PROMPT.of(cap).with_arg(pid);
         put_title(&mut m, &title);
-        m.tail[0] = installed as u8;
+        m.tail_mut()[0] = installed as u8;
         if call(m).op == OK {
             st().screen_prompt = Some((pid, owner, one_shot));
             "consent_required"

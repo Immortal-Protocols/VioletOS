@@ -833,7 +833,7 @@ impl GpuClient {
             return ENODEV;
         }
         let mut req = op.with(self.client_id, handle).with_arg(arg);
-        req.data[0..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        req.data_mut()[0..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
         match with_link(|l| l.call(req)).op {
             crate::protocol::OK => 0,
             op => map_ipc_err(op, EBUSY),
@@ -1167,7 +1167,7 @@ impl GpuClient {
             if !to_window(&key) { return ENODEV; }
             let reply = ask(q::OP_VK_PAIR_KEY, self.client_id, target, key.len() as u32);
             if reply.op != crate::protocol::OK { return map_ipc_err(reply.op, EBUSY); }
-            request.data[0] = 1;
+            request.data_mut()[0] = 1;
         }
         if !to_window(&bytes) { return ENODEV; }
         let rep = with_link(|l| l.call(request));
@@ -1247,8 +1247,8 @@ impl GpuClient {
             let mut req = q::OP_VK_PLAY.with(self.client_id, target)
                 .with_arg(pipeline);
             if later {
-                req.data[0] = proto::VK_PLAY_ASYNC;
-                req.data[1] = place.map_or(0, |(s, _)| s as u8 + 1);
+                req.data_mut()[0] = proto::VK_PLAY_ASYNC;
+                req.data_mut()[1] = place.map_or(0, |(s, _)| s as u8 + 1);
             }
             let rep = l.call(req);
             if rep.op != crate::protocol::OK {
@@ -1457,8 +1457,8 @@ impl GpuClient {
                 target,
             )
             .with_arg(surf_idx as u32);
-            req.data[0..4].copy_from_slice(&y_req.to_le_bytes());
-            req.data[4..8].copy_from_slice(&h.to_le_bytes());
+            req.data_mut()[0..4].copy_from_slice(&y_req.to_le_bytes());
+            req.data_mut()[4..8].copy_from_slice(&h.to_le_bytes());
             l.call(req)
         });
         if rep.op != crate::protocol::OK || !lease.is_some_and(|t|with_ownership(|r|r.accepts(t))) {

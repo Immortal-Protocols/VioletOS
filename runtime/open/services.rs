@@ -99,33 +99,44 @@ impl Req {
     /// This request with `value`. Its key is its own, or 0 where it has none.
     #[inline(always)]
     pub fn of(self, value: u32) -> Call {
-        Call { req: self, key: self.op.sel, value, arg: 0, data: [0; 32], tail: [0; 8] }
+        Call { m: Message { op: self.op.code, key: self.op.sel, value, arg: 0, data: [0; 32], tail: [0; 8] }, req: self }
     }
     /// This request with the caller's `key` (a slot, a client, a hint): for
     /// the services that do not tell requests apart by it. A request that
     /// has its own key keeps it.
     #[inline(always)]
     pub fn with(self, key: u32, value: u32) -> Call {
-        Call { key: if self.keyed { self.op.sel } else { key }, ..self.of(value) }
+        Call { m: Message { op: self.op.code, key: if self.keyed { self.op.sel } else { key }, value, arg: 0, data: [0; 32], tail: [0; 8] }, req: self }
     }
     /// This request with `m`'s payload. Whatever `m` says its `op` is (and
     /// its `key`, where this request has its own), what is sent is this request.
     #[inline(always)]
-    pub fn over(self, m: Message) -> Call {
-        Call { arg: m.arg, data: m.data, tail: m.tail, ..self.with(m.key, m.value) }
+    pub fn over(self, mut m: Message) -> Call {
+        m.op = self.op.code;
+        if self.keyed {
+            m.key = self.op.sel;
+        }
+        Call { m, req: self }
     }
 }
 
-/// A request ready to send: a `Req` and its payload. Made only by a `Req`,
-/// and the words that say which request it is cannot be changed after.
+/// A request ready to send: a `Req` and the message that says it. Made only
+/// by a `Req`. The message is private: the payload can be read (a `Call`
+/// reads as its `Message`) and set by the functions below, and the two
+/// words that say which request it is cannot be changed after. The message
+/// is held whole so that sending it copies nothing (the runtime is built
+/// for size, and a copy there is a call).
 #[derive(Clone, Copy)]
 pub struct Call {
+    m: Message,
     req: Req,
-    key: u32,
-    pub value: u32,
-    pub arg: u32,
-    pub data: [u8; 32],
-    pub tail: [u8; 8],
+}
+impl core::ops::Deref for Call {
+    type Target = Message;
+    #[inline(always)]
+    fn deref(&self) -> &Message {
+        &self.m
+    }
 }
 impl Call {
     pub const fn req(&self) -> Req {
@@ -134,18 +145,34 @@ impl Call {
     /// The message as it is sent.
     #[inline(always)]
     pub const fn m(&self) -> Message {
-        Message { op: self.req.op.code, key: self.key, value: self.value, arg: self.arg, data: self.data, tail: self.tail }
+        self.m
     }
     #[inline(always)]
     pub fn with_arg(mut self, arg: u32) -> Call {
-        self.arg = arg;
+        self.m.arg = arg;
         self
+    }
+    #[inline(always)]
+    pub fn set_value(&mut self, value: u32) {
+        self.m.value = value;
+    }
+    #[inline(always)]
+    pub fn set_arg(&mut self, arg: u32) {
+        self.m.arg = arg;
+    }
+    /// The payload's first 32 bytes, to fill.
+    #[inline(always)]
+    pub fn data_mut(&mut self) -> &mut [u8; 32] {
+        &mut self.m.data
+    }
+    /// The payload's last 8 bytes, to fill.
+    #[inline(always)]
+    pub fn tail_mut(&mut self) -> &mut [u8; 8] {
+        &mut self.m.tail
     }
     /// As `Message::put_text`.
     pub fn put_text(&mut self, bytes: &[u8]) {
-        let mut m = self.m();
-        m.put_text(bytes);
-        (self.data, self.tail) = (m.data, m.tail);
+        self.m.put_text(bytes);
     }
 }
 
@@ -601,7 +628,7 @@ pub fn named(s: Service, m: &Message) -> Option<Req> {
 /// The call itself.
 #[inline(always)]
 pub fn call(c: Call) -> Message {
-    c.m().call(c.req.op.service.slot())
+    c.m.call(c.req.op.service.slot())
 }
 
 #[cfg(test)]

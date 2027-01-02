@@ -80,7 +80,7 @@ mod port {
                 }
             }
             let mut m = services::ask::CARRIER.of(seq).with_arg(len);
-            m.data[..4].copy_from_slice(&crc.to_le_bytes());
+            m.data_mut()[..4].copy_from_slice(&crc.to_le_bytes());
             let r = services::call(m);
             let word = |n: usize| u32::from_le_bytes([r.data[n], r.data[n + 1], r.data[n + 2], r.data[n + 3]]);
             Some([r.op, r.key, r.value, r.arg, word(0), word(4)])
