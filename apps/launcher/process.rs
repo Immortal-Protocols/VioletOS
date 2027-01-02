@@ -7,6 +7,8 @@
 //! It is also the one client Runtime takes sleep and wake from, so it carries
 //! out what Power asks for (services/power): sleep when the power key is
 //! pressed with the screen on, wake when the key or a touch ends a suspend.
+//! With the Open Runtime installed the key is its own, so only the wake is
+//! carried out (protocol.rs `power_wants`).
 //! Runtime blanks and unblanks the screen and tells Power; Power decides when
 //! the system then suspends to idle.
 use crate::{drawing::*, protocol::*, sdk::*};
@@ -40,7 +42,8 @@ pub fn run() -> ! {
         #[cfg(not(any(moto_board, power_never_asks)))]
         if unsafe { ticks().wrapping_sub(power_poll) >= ticks_per_ms * 100 } {
             power_poll = unsafe { ticks() };
-            if let Some(command) = power_wants(&request(GET, POWER, POWER_INFO)) {
+            let info = request(GET, POWER, POWER_INFO);
+            if let Some(command) = power_wants(info.op, info.arg, open_apps) {
                 request(EXECUTE, POWER, command);
             }
         }
@@ -85,18 +88,5 @@ pub fn run() -> ! {
         unsafe {
             delay_ms(20);
         }
-    }
-}
-
-/// What Power's state asks Runtime for: Some(0) wake, Some(1) sleep.
-fn power_wants(info: &Message) -> Option<u32> {
-    if info.op != OK {
-        None
-    } else if info.arg & POWER_INFO_WANT_WAKE != 0 {
-        Some(0)
-    } else if info.arg & POWER_INFO_WANT_SLEEP != 0 {
-        Some(1)
-    } else {
-        None
     }
 }

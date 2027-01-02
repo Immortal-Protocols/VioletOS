@@ -376,3 +376,44 @@ fn fogona_clusters_leave_the_top_point_while_the_phone_rests() {
         assert_eq!(violet_fogona_cpu_guard_due(hz, hz + 1, hz, 0, 1), 1, "resting");
     }
 }
+
+/// The emulator's power key raises Power's wake line on every press (targets/qemu/power.rs word 13), and Power, awake,
+/// asks the launcher for sleep (services/power/policy.rs `wake_sources`). With the Open Runtime installed the key is its
+/// own (runtime/open/lock.rs): a hold during an app's live session only asks Violet aside, so the launcher must not put
+/// the screen out under it (it did: "in front: false (focus 0)" before "power key held", the screen black until the next
+/// press woke it). Power's wake after a press that ended the screen-off is still carried out.
+#[test]
+fn with_the_open_runtime_the_power_key_never_sleeps_the_screen_behind_its_back() {
+    #[derive(Default)]
+    struct Key { events: u32, last: Snapshot }
+    impl Board for Key {
+        fn temperature(&mut self) -> Reading { Reading::Absent }
+        fn load_percent(&mut self) -> Option<u32> { None }
+        fn opps(&self) -> &'static [Opp] { &OPPS }
+        fn apply(&mut self, _: DvfsStep) -> bool { true }
+        fn power(&mut self, _: u32) -> bool { true }
+        fn screen_peripherals(&mut self, _: bool) {}
+        fn publish(&mut self, s: &Snapshot) { self.last = *s; }
+        const SUSPENDS: bool = true;
+        fn wake_events(&mut self) -> u32 { std::mem::take(&mut self.events) }
+    }
+    // POWER_INFO's want bits, as services/power/process.rs `info` answers the launcher.
+    let info = |b: &Key| {
+        u32::from(b.last.want == power::WANT_WAKE) * POWER_INFO_WANT_WAKE | u32::from(b.last.want == power::WANT_SLEEP) * POWER_INFO_WANT_SLEEP
+    };
+    for open_runtime in [true, false] {
+        let (mut b, mut m) = (Key::default(), Manager::new(ZONE, 0));
+        // The key goes down with the screen on (the Agent's purple screen, a session live).
+        b.events = power::WAKE_KEY;
+        m.tick(&mut b, 10);
+        assert_eq!(b.last.want, power::WANT_SLEEP, "Power's own word is unchanged");
+        let asked = power_wants(OK, info(&b), open_runtime);
+        assert_eq!(asked, if open_runtime { None } else { Some(1) }, "the launcher's command, open runtime {open_runtime}");
+        // The Open Runtime puts the screen out itself (a double press): the next press wakes it through Power too.
+        assert_eq!(m.sleep(&mut b, 20), Ok(0));
+        b.events = power::WAKE_KEY;
+        m.tick(&mut b, 30);
+        assert_eq!(power_wants(OK, info(&b), open_runtime), Some(0), "a press that ends the screen-off wakes it");
+        assert_eq!(power_wants(BUSY, POWER_INFO_WANT_WAKE, open_runtime), None, "no answer, no command");
+    }
+}
