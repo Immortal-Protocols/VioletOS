@@ -119,7 +119,7 @@ impl gpu::Link for Link {
     fn show_gpu(&mut self) -> Option<u32> {
         Some(0)
     }
-    fn call(&mut self, m: Message) -> Message {
+    fn raw(&mut self, m: Message) -> Message {
         let s = &mut *self.service.borrow_mut();
         s.step();
         self.lifetime.dispatch(s, &m, |s, m| s.serve(m))

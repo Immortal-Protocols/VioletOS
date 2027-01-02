@@ -28,8 +28,8 @@
 //! | loopback_stream | the port is not AGENT_PORT, and the receiver's manifest says `serve: apps`, or says `serve: ladybird` and the sender is the browser |
 //! | loopback_datagram | the receiver's manifest says `serve: apps` |
 //! | agent_model | the listener is the image's Agent. The gate does not see the caller's `llm` capability |
-//! | signal | the sender is the target or in the target's ancestry. Owners are not asked |
-//! | child_status | the child is in the parent's own list, has ended and matches wait4's pid. Owners are not asked |
+//! | signal | the sender is a core app, and is in the target's ancestry |
+//! | child_status | the parent is a core app, and the child is in its own list, has ended and matches wait4's pid |
 //! | file | the Sentinel said yes. The gate adds nothing |
 //! | command | the command table said yes. The gate adds nothing and ignores the channel |
 //! | passed_descriptor_unchecked | always |
@@ -60,158 +60,6 @@ pub mod signal;
 #[path = "../../../runtime/open/channels.rs"]
 pub mod channels;
 
-/// A small phone for the process gates: who forked whom, and whose app
-/// each process is. The gates `signal` and `child_status` take pids only,
-/// so a statement about owners needs the table the pids come from.
-///
-/// This is a model, not shipped code. It follows syscall.rs: `chain` walks
-/// parents as `descends` does, `children` is `App::sig.children` (the
-/// processes a parent forked and has not waited for). The gate itself is
-/// the shipped one. So a statement here that names owners is about the
-/// shipped gate given this model of fork and exec, not about syscall.rs.
-pub mod world {
-    use super::channels::{self, Party, Permit};
-    use super::signal::{Child, SIGCHLD};
-
-    /// Processes in the table.
-    pub const N: usize = 4;
-
-    #[derive(Clone, Copy, Debug)]
-    pub struct Process {
-        pub pid: u32,
-        /// The parent's pid. 0: none (an app the runtime launched). It may
-        /// also name a process that has ended and is not in the table.
-        pub ppid: u32,
-        /// The app, as a number. Equal numbers are equal `App::owner`s.
-        pub owner: u32,
-        /// Home, Settings or the Agent (shield.rs ROLE_CORE). Every other
-        /// app is public.
-        pub core: bool,
-        /// Its wait status if it has ended and its parent has not waited.
-        pub ended: Option<u32>,
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    pub struct World {
-        pub table: [Process; N],
-    }
-
-    impl World {
-        /// Pids are not 0 and no two processes share one (mod.rs next_pid
-        /// only counts up).
-        pub fn well_formed(&self) -> bool {
-            let mut k = 0;
-            while k < N {
-                if self.table[k].pid == 0 {
-                    return false;
-                }
-                let mut j = k + 1;
-                while j < N {
-                    if self.table[j].pid == self.table[k].pid {
-                        return false;
-                    }
-                    j += 1;
-                }
-                k += 1;
-            }
-            true
-        }
-
-        /// What fork and execve leave, as read from syscall.rs and
-        /// manifest.rs `exec_identity`. Assumed here, not proved.
-        /// - Whether an app is core follows from its owner.
-        /// - A process whose parent is public is the parent's app: fork
-        ///   copies the owner, and a public app's execve keeps it.
-        /// A child of a core app can be any app: a core app's execve of
-        /// another app's program takes that app's owner.
-        /// The second line also assumes that a core process which becomes
-        /// another app by execve has no children of its own at that time.
-        pub fn as_fork_and_exec_leave_it(&self) -> bool {
-            let mut k = 0;
-            while k < N {
-                let p = self.table[k];
-                let mut j = 0;
-                while j < N {
-                    let q = self.table[j];
-                    if p.owner == q.owner && p.core != q.core {
-                        return false;
-                    }
-                    if p.ppid == q.pid && !q.core && p.owner != q.owner {
-                        return false;
-                    }
-                    j += 1;
-                }
-                k += 1;
-            }
-            true
-        }
-
-        fn ppid_of(&self, pid: u32) -> u32 {
-            let mut k = 0;
-            while k < N {
-                if self.table[k].pid == pid {
-                    return self.table[k].ppid;
-                }
-                k += 1;
-            }
-            0
-        }
-
-        /// The ancestry of `pid`, parent first, as syscall.rs `descends`
-        /// builds it. It walks N steps where the runtime walks
-        /// MAX_APPS * 2: enough for every ancestor a table of N can hold.
-        pub fn chain(&self, pid: u32) -> ([u32; N], usize) {
-            let mut chain = [0u32; N];
-            let mut len = 0;
-            let mut p = pid;
-            while len < N {
-                p = self.ppid_of(p);
-                if p == 0 {
-                    break;
-                }
-                chain[len] = p;
-                len += 1;
-            }
-            (chain, len)
-        }
-
-        /// kill from process `from` to process `to` (indexes of the table):
-        /// the shipped gate, asked as syscall.rs `descends` asks it.
-        pub fn kill(&self, from: usize, to: usize) -> Option<Permit> {
-            let (chain, len) = self.chain(self.table[to].pid);
-            channels::signal(self.table[from].pid, self.table[to].pid, &chain[..len])
-        }
-
-        /// The children list of `parent`, and the table index of each.
-        pub fn children(&self, parent: usize) -> ([Child; N], [usize; N], usize) {
-            let mut list = [Child { pid: 0, status: None, exit_signal: SIGCHLD }; N];
-            let mut index = [0usize; N];
-            let mut len = 0;
-            let mut k = 0;
-            while k < N {
-                if k != parent && self.table[k].ppid == self.table[parent].pid {
-                    list[len] = Child { pid: self.table[k].pid, status: self.table[k].ended, exit_signal: SIGCHLD };
-                    index[len] = k;
-                    len += 1;
-                }
-                k += 1;
-            }
-            (list, index, len)
-        }
-
-        /// wait4(`pid`) by process `parent`: the table index of the child
-        /// whose status the shipped gate lets it take, if any.
-        pub fn wait(&self, parent: usize, pid: i32) -> Option<usize> {
-            let (list, index, len) = self.children(parent);
-            let party = Party { owner: "", pid: self.table[parent].pid };
-            match channels::child_status(party, &list[..len], pid) {
-                Ok(Some((k, _permit))) => Some(index[k]),
-                _ => None,
-            }
-        }
-    }
-}
-
 /// Whether a gate gave its Permit. A gate with no rule returns a bare
 /// `Permit`, which is always a yes. A gate with a rule returns an
 /// `Option<Permit>`. Both are read here, so a harness written over a gate
@@ -232,10 +80,9 @@ impl Granted for Option<channels::Permit> {
 
 #[cfg(kani)]
 mod proofs {
-    use super::channels::{self, Channel, Party};
+    use super::channels::{self, Channel, Core, Party};
     use super::loopback::{AGENT_PORT, SERVE_APPS, SERVE_LADYBIRD};
     use super::signal::Child;
-    use super::world::{Process, World, N};
     use super::Granted;
 
     /// An owner name: up to 4 ASCII bytes, any of them, any length 0 to 4.
@@ -331,50 +178,84 @@ mod proofs {
         assert_eq!(channels::agent_model(from, to, to_is_image_agent).is_some(), to_is_image_agent);
     }
 
+    fn any_core() -> Core {
+        if kani::any() { Core::Yes } else { Core::No }
+    }
+
     // Bound: an ancestry of up to 4 pids, any values. Every sender and
-    // target pid. Longer ancestries are not covered (the runtime builds up
-    // to MAX_APPS * 2).
-    // A Permit exactly when the sender is the target or is in the
-    // target's ancestry.
+    // target pid, owners of up to 4 ASCII bytes, core or not. Longer
+    // ancestries are not covered (the runtime builds up to MAX_APPS * 2).
+    // A Permit exactly when the sender is the target or is in the target's
+    // ancestry, and the two are one app or the sender is a core app.
     #[kani::proof]
     #[kani::unwind(6)]
     fn kani_channels_signal_rule() {
-        let (from, to): (u32, u32) = (kani::any(), kani::any());
+        let (a, b) = (Name::any(), Name::any());
+        let (from, to) = (Party { owner: a.as_str(), pid: kani::any() }, Party { owner: b.as_str(), pid: kani::any() });
+        let core = any_core();
         let chain: [u32; 4] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= 4);
-        let permit = channels::signal(from, to, &chain[..len]).is_some();
+        let permit = channels::signal(from, core, to, &chain[..len]).is_some();
         let mut ancestor = false;
         let mut k = 0;
         while k < 4 {
-            if k < len && chain[k] == from {
+            if k < len && chain[k] == from.pid {
                 ancestor = true;
             }
             k += 1;
         }
-        assert_eq!(permit, to == from || ancestor);
+        assert_eq!(permit, (to.pid == from.pid || ancestor) && (a.same(&b) || core == Core::Yes));
+    }
+
+    // Bound: as above.
+    // The property the design wants, over the shipped gate and its own
+    // arguments: a signal reaches another owner's app only from a core app
+    // that is its ancestor. From any other app it stays inside the app.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_channels_signal_crosses_owners_only_from_a_core_ancestor() {
+        let (a, b) = (Name::any(), Name::any());
+        let (from, to) = (Party { owner: a.as_str(), pid: kani::any() }, Party { owner: b.as_str(), pid: kani::any() });
+        let core = any_core();
+        let chain: [u32; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        let permit = channels::signal(from, core, to, &chain[..len]).is_some();
+        kani::cover!(permit && !a.same(&b));
+        if permit && !a.same(&b) {
+            assert!(core == Core::Yes);
+        }
+        if core == Core::No && permit {
+            assert!(a.same(&b));
+        }
     }
 
     fn any_child() -> Child {
-        Child { pid: kani::any(), status: if kani::any() { Some(kani::any()) } else { None }, exit_signal: kani::any() }
+        Child { pid: kani::any(), status: if kani::any() { Some(kani::any()) } else { None }, exit_signal: kani::any(), other: kani::any() }
     }
 
     // Bound: a list of up to 3 children, any contents. Every wait4
-    // argument and parent pid. Longer lists are not covered (the runtime
-    // allows 64).
+    // argument and parent pid, core or not. Longer lists are not covered
+    // (the runtime allows 64).
     // The status a parent may take is of a child in its own list, that has
-    // ended, that wait4's argument names, and the first such. With none
-    // ended it waits, with none named it gets ECHILD.
+    // ended, that wait4's argument names, and the first such. One that
+    // ended as another owner's app counts only for a core app: for any
+    // other parent it is not a child at all. With none ended it waits,
+    // with none named it gets ECHILD.
     #[kani::proof]
     #[kani::unwind(5)]
     fn kani_channels_child_status_rule() {
         let name = Name::any();
         let parent = Party { owner: name.as_str(), pid: kani::any() };
+        let core = any_core();
         let children = [any_child(), any_child(), any_child()];
         let len: usize = kani::any();
         kani::assume(len <= 3);
         let pid: i32 = kani::any();
-        let named = |c: &Child| pid == -1 || pid == 0 || (pid > 0 && c.pid == pid as u32) || (pid < -1 && pid.unsigned_abs() == parent.pid);
+        let named = |c: &Child| {
+            (core == Core::Yes || !c.other) && (pid == -1 || pid == 0 || (pid > 0 && c.pid == pid as u32) || (pid < -1 && pid.unsigned_abs() == parent.pid))
+        };
         let (mut any_named, mut first_ended) = (false, None);
         let mut k = 0;
         while k < 3 {
@@ -386,12 +267,14 @@ mod proofs {
             }
             k += 1;
         }
-        match channels::child_status(parent, &children[..len], pid) {
+        match channels::child_status(parent, core, &children[..len], pid) {
             Ok(Some((k, _permit))) => {
                 assert!(k < len);
                 assert!(children[k].status.is_some());
                 assert!(named(&children[k]));
                 assert_eq!(first_ended, Some(k));
+                // The property the design wants: an exit status crosses owners only to a core app.
+                assert!(!children[k].other || core == Core::Yes);
             }
             Ok(None) => assert!(any_named && first_ended.is_none()),
             Err(()) => assert!(!any_named),
@@ -455,106 +338,6 @@ mod proofs {
 
     // ---- the property the design wants ----
 
-    fn any_world() -> World {
-        let any_process = || Process { pid: kani::any(), ppid: kani::any(), owner: kani::any(), core: kani::any(), ended: if kani::any() { Some(kani::any()) } else { None } };
-        let w = World { table: [any_process(), any_process(), any_process(), any_process()] };
-        kani::assume(w.well_formed());
-        kani::assume(w.as_fork_and_exec_leave_it());
-        w
-    }
-
-    // The four harnesses from here to kani_channels_child_status_public_parent_stays_in_owner
-    // share one limit. The shipped gates `signal` and `child_status` take
-    // only pids. They are never told an owner. The owners in these
-    // harnesses come from `world::World`, a model of fork and exec written
-    // in this file, with the rule `as_fork_and_exec_leave_it` assumed and
-    // not proved. Each result is about the shipped gate on that model, not
-    // about what syscall.rs does on a phone.
-
-    // Bound: a table of 4 processes (world::N), every pid, parent, owner
-    // and core flag. Larger process trees are not covered. Threads and
-    // vfork children are not modelled.
-    // Owners come from a model of fork and exec written in this file. The
-    // gate `signal` itself takes only the two pids and the ancestry.
-    // Wanted: kill never reaches an app of another owner. It does: the
-    // rule is ancestry alone, and a child of a core app can be another
-    // app. That is also how Home ends an app it started, so whether it is
-    // wrong is a decision to make, and no shipped rule says either way.
-    // KNOWN FAILURE: GAP: kill is pid ancestry only, so a core app's kill reaches the other app its child became.
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn kani_channels_signal_never_crosses_owners() {
-        let w = any_world();
-        let (from, to): (usize, usize) = (kani::any(), kani::any());
-        kani::assume(from < N && to < N);
-        if w.kill(from, to).is_some() {
-            assert!(w.table[from].owner == w.table[to].owner);
-        }
-    }
-
-    // Bound: as above, 4 processes.
-    // Owners come from a model of fork and exec written in this file. The
-    // gate `signal` itself takes only the two pids and the ancestry.
-    // A public app's kill stays inside its own app, given what fork and
-    // execve leave (`World::as_fork_and_exec_leave_it`, assumed). It holds
-    // only under that assumption.
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn kani_channels_signal_public_sender_stays_in_owner() {
-        let w = any_world();
-        let (from, to): (usize, usize) = (kani::any(), kani::any());
-        kani::assume(from < N && to < N);
-        kani::assume(!w.table[from].core);
-        let permit = w.kill(from, to).is_some();
-        // The assumptions leave a public app a child to signal.
-        kani::cover!(permit && from != to);
-        if permit {
-            assert!(w.table[from].owner == w.table[to].owner);
-        }
-    }
-
-    // Bound: as above, 4 processes, every wait4 argument.
-    // Owners come from a model of fork and exec written in this file. The
-    // gate `child_status` itself takes only pids: the parent's, the
-    // children's and wait4's argument. (`World::wait` hands it a Party
-    // with an empty owner, and the gate reads only its pid.)
-    // Wanted: a wait status never passes to another owner. It does, from
-    // the other app a core app's child became to the core app. That is
-    // also how Home learns that an app it started has ended, so whether it
-    // is wrong is a decision to make.
-    // KNOWN FAILURE: GAP: wait4 hands a core app the status of a child that is another owner's app.
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn kani_channels_child_status_never_crosses_owners() {
-        let w = any_world();
-        let parent: usize = kani::any();
-        kani::assume(parent < N);
-        if let Some(child) = w.wait(parent, kani::any()) {
-            assert!(w.table[child].owner == w.table[parent].owner);
-        }
-    }
-
-    // Bound: as above, 4 processes, every wait4 argument.
-    // Owners come from a model of fork and exec written in this file. The
-    // gate `child_status` itself takes only pids.
-    // A public app takes the wait status of its own app's processes only,
-    // under the same assumption, and only under it.
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn kani_channels_child_status_public_parent_stays_in_owner() {
-        let w = any_world();
-        let parent: usize = kani::any();
-        kani::assume(parent < N);
-        kani::assume(!w.table[parent].core);
-        let taken = w.wait(parent, kani::any());
-        // The assumptions leave a public app a child to wait for.
-        kani::cover!(taken.is_some());
-        if let Some(child) = taken {
-            assert!(w.table[child].owner == w.table[parent].owner);
-            assert!(w.table[child].ppid == w.table[parent].pid);
-        }
-    }
-
     // Bound: owners of up to 4 ASCII bytes, every pid on each side.
     // The one gate with no rule that is given both apps, so the statement
     // is made over the shipped gate and its own arguments: it refuses a
@@ -563,8 +346,11 @@ mod proofs {
     // execve that changes the owner, and it fails again if a later rule
     // lets some of them through, which is then the time to restate it.
     // Only a core app's execve changes the owner today (manifest.rs
-    // `exec_identity`), and that is how Home starts an app, so what the
-    // gate should ask is a decision to make. This harness does not say
+    // `exec_identity`). In the tree that is the Agent running its native
+    // build tool; Home, Settings and the Agent open an app by a command,
+    // and the runtime makes that process with fresh descriptors. What the
+    // gate is to ask is decided (docs/open-runtime-provable.md, decision
+    // 2) and not built. This harness does not say
     // that some app reaches the crossing: the gate's caller is not here.
     // KNOWN FAILURE: GAP: exec_inherit_unchecked has no rule, so every descriptor stays open when execve changes the owner.
     #[kani::proof]

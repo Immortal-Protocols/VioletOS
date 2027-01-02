@@ -1,18 +1,17 @@
 //! Plain tests of the shipped service table and rule
 //! (`runtime/open/services.rs`), by enumeration. The Kani harnesses in
 //! src/rules_services.rs cover the full u32 range of op and key. These cover
-//! what Kani cannot reach on a host: `may` refusing by its assert, `call`
-//! down to the IPC symbol, and the slot numbers against supervisor.c.
+//! what Kani cannot reach on a host: `call` down to the IPC symbol, and the
+//! slot numbers against supervisor.c.
 //!
 //! The table here is the host build's: no `fogona_vulkan` rows.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::panic::catch_unwind;
 
 use violetos_formal::protocol::{Message, EXECUTE, POLL};
 use violetos_formal::rules_services::open::services::call;
-use violetos_formal::rules_services::{allows, may, scan, Op, Service, Tier, SERVICES, TABLE, TIER, TIERS};
+use violetos_formal::rules_services::{allows, named, scan, Op, Service, Tier, SERVICES, TABLE, TIER, TIERS};
 
 thread_local! {
     /// What reached the IPC symbol on this thread: the slot and the request.
@@ -96,20 +95,22 @@ fn every_row_is_the_systems_and_the_others_follow_the_contract() {
     }
 }
 
-/// allows() against the plain scan, for the two lower tiers, over every
-/// interesting (service, op, key). For the system tier it is true for all.
+/// allows() against the plain scan, for every tier, over every interesting
+/// (service, op, key). What OPEN_JIT may send OPEN_APP may, and what
+/// OPEN_APP may the system may.
 #[test]
-fn allows_is_the_scan_for_lower_tiers_and_true_for_sys() {
+fn allows_is_the_scan_for_every_tier() {
     let (codes, sels) = interesting();
     let mut asked = 0u64;
     for s in SERVICES {
         for &code in &codes {
             for &sel in &sels {
                 let op = Op { service: s, code, sel };
-                for t in [Tier::App, Tier::Jit] {
+                for t in TIERS {
                     assert_eq!(allows(t, op), scan(t, op));
                 }
-                assert!(allows(Tier::Sys, op));
+                assert!(!allows(Tier::Jit, op) || allows(Tier::App, op));
+                assert!(!allows(Tier::App, op) || allows(Tier::Sys, op));
                 asked += 1;
             }
         }
@@ -117,8 +118,7 @@ fn allows_is_the_scan_for_lower_tiers_and_true_for_sys() {
     assert!(asked > 400_000, "{asked}");
 }
 
-/// A lower tier is allowed a subset of what the system tier is: over every
-/// row, and over the rows with their tier bits read as any of the three.
+/// A lower tier is allowed a subset of what the system tier is.
 #[test]
 fn a_lower_tier_is_allowed_a_subset_of_sys() {
     for r in TABLE {
@@ -131,76 +131,63 @@ fn a_lower_tier_is_allowed_a_subset_of_sys() {
     }
 }
 
-/// The rule as P5 words it would have allows() equal to the scan for the
-/// system tier too. It is not: an operation with no row is allowed.
-// KNOWN FAILURE: GAP: allows(Tier::Sys, op) is true for an operation with no row (Gpu, op 0xffff, key 0).
+/// The rule as P5 words it: the table bounds the system tier too. (Until
+/// the requests became named constants this failed: an operation with no
+/// row was allowed.)
 #[test]
-#[should_panic(expected = "the table does not bound the system tier")]
 fn allows_agrees_with_the_scan_for_the_system_tier() {
     let op = Op { service: Service::Gpu, code: 0xffff, sel: 0 };
     assert!(!scan(Tier::Sys, op), "the counterexample got a row: pick another");
     assert_eq!(allows(Tier::Sys, op), scan(Tier::Sys, op), "the table does not bound the system tier");
 }
 
-/// may() on a host: a Permit for each row, and for a (service, op, key)
-/// with no row for this tier the assert fires, so no Permit comes back.
+/// Every row that is a message has a name, and a (service, op, key) with no
+/// row has none: there is nothing to give `call`.
 #[test]
-fn may_grants_a_permit_only_for_a_row_of_this_tier() {
+fn only_a_row_has_a_name() {
     assert!(matches!(TIER, Tier::Sys));
+    let mut names = 0;
     for r in TABLE {
-        assert!(may(r.op).is_some());
+        let m = Message::new(r.op.code, r.op.sel, 0);
+        let frame = matches!(r.op.service, Service::Sentinel) && r.op.sel == 0;
+        assert_eq!(named(r.op.service, &m).is_some(), !frame);
+        names += !frame as usize;
     }
+    assert_eq!(names, TABLE.len() - 12, "the Sentinel's twelve questions are frame bytes, not messages");
     let (codes, sels) = interesting();
-    let mut refused = 0;
-    'all: for s in SERVICES {
-        // A few hundred unlisted operations per service: every table code
-        // of the service with a key it is not listed under, and the reverse.
+    let mut unnamed = 0;
+    for s in SERVICES {
         for &code in codes.iter().filter(|c| **c >= 0x1f0 || TABLE.iter().any(|r| r.op.code == **c)) {
             for &sel in sels.iter().step_by(7) {
-                let op = Op { service: s, code, sel };
-                if scan(TIER, op) {
-                    continue;
-                }
-                let got = catch_unwind(|| may(op).is_some());
-                assert!(got.is_err(), "service {} op {code:#x} key {sel:#x}: no row, and may() answered {got:?}", s as u8);
-                refused += 1;
-                if refused % 400 == 0 {
-                    continue 'all;
+                let m = Message::new(code, sel, 0);
+                if !scan(TIER, Op::of(s, &m)) {
+                    assert!(named(s, &m).is_none(), "service {} op {code:#x} key {sel:#x}", s as u8);
+                    unnamed += 1;
                 }
             }
         }
     }
-    assert!(refused >= 8 * 400 - 400, "{refused}");
+    assert!(unnamed > 3000, "{unnamed}");
 }
 
-/// call(): each row's request reaches the IPC symbol once, on the slot of
-/// its own service, unchanged, and the answer comes back.
+/// call(): each named request reaches the IPC symbol once, on the slot of
+/// its own service, as its row, and the answer comes back. Whatever op (and
+/// key, where the service reads it) the payload carried is not what is sent.
 #[test]
-fn call_sends_a_listed_request_once_to_its_services_slot() {
+fn call_sends_a_named_request_once_to_its_services_slot() {
     for r in TABLE {
         let s = r.op.service;
-        // The message Op::of reads this row from.
-        let m = Message::new(r.op.code, r.op.sel, 7);
-        let named = Op::of(s, &m);
-        assert!(same(named, r.op));
-        SENT.with(|x| x.borrow_mut().clear());
-        let answer = call(s, m);
-        let sent = SENT.with(|x| x.borrow().clone());
-        assert_eq!(sent, vec![(s.slot(), r.op.code, r.op.sel)]);
-        assert_eq!(answer.op, 0x5a5a);
-    }
-}
-
-/// call(): a request with no row sends nothing. On a host it stops at the
-/// assert in may().
-#[test]
-fn call_sends_nothing_for_an_unlisted_request() {
-    for s in SERVICES {
-        let m = Message::new(0x7fff_0000, 0x7fff_0001, 0);
-        assert!(!scan(TIER, Op::of(s, &m)));
-        SENT.with(|x| x.borrow_mut().clear());
-        assert!(catch_unwind(|| call(s, m).op).is_err());
-        assert!(SENT.with(|x| x.borrow().is_empty()));
+        let Some(req) = named(s, &Message::new(r.op.code, r.op.sel, 7)) else { continue };
+        assert!(same(req.op(), r.op));
+        for payload in [Message::new(r.op.code, r.op.sel, 7), Message::new(0x7fff_0000, 0x7fff_0001, 7)] {
+            SENT.with(|x| x.borrow_mut().clear());
+            let answer = call(req.over(payload));
+            let sent = SENT.with(|x| x.borrow().clone());
+            assert_eq!(sent.len(), 1);
+            assert_eq!((sent[0].0, sent[0].1), (s.slot(), r.op.code));
+            assert!(same(Op::of(s, &Message::new(sent[0].1, sent[0].2, 0)), r.op));
+            assert_eq!(answer.op, 0x5a5a);
+        }
     }
 }
 

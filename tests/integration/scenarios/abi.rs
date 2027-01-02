@@ -109,8 +109,8 @@ fn an_app_signals_itself_and_its_descendants_only() {
     let zombies = w.rt.apps[child].as_ref().unwrap().sig.children.clone();
     assert_eq!(zombies.len(), 1);
     assert_eq!(signal::child_code(zombies[0].status.unwrap()), (signal::CLD_KILLED, 15));
-    assert_eq!(signal::wait_pick(&zombies, -1, child_pid), Ok(Some(0)));
-    assert_eq!(signal::wait_pick(&[], -1, child_pid), Err(()), "ECHILD");
+    assert_eq!(signal::wait_pick(&zombies, -1, child_pid, false), Ok(Some(0)));
+    assert_eq!(signal::wait_pick(&[], -1, child_pid, false), Err(()), "ECHILD");
     // SIGKILL ends a child whatever it handles.
     assert_eq!(w.app(child).sigaction(15, HANDLER, 0), Ok(0));
     assert_eq!(w.app(parent).kill(child_pid as i32, SIGKILL), Ok(0));
@@ -140,7 +140,7 @@ fn limits_from_signal_rs_hold_where_the_runtime_applies_them() {
     // most; a "#!" line that names nothing is refused.
     assert_eq!(signal::timer_ns(1_000), signal::TIMER_MIN);
     assert_eq!(signal::timer_ns(5_000_000), 5_000_000);
-    let kids: Vec<signal::Child> = (0..signal::MAX_CHILDREN as u32).map(|pid| signal::Child { pid, status: Some(0), exit_signal: 17 }).collect();
+    let kids: Vec<signal::Child> = (0..signal::MAX_CHILDREN as u32).map(|pid| signal::Child { pid, status: Some(0), exit_signal: 17, other: false }).collect();
     assert!(!signal::room_for_child(&kids) && signal::room_for_child(&kids[1..]));
     assert_eq!(signal::shebang(b"#!/bin/python3 -u\nprint(1)\n"), Some(Ok(("/bin/python3", Some("-u")))));
     assert_eq!(signal::shebang(b"#! \n"), Some(Err(())));

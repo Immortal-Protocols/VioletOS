@@ -43,7 +43,7 @@ thread_local! {
 }
 struct Wire(Rc<RefCell<Phone>>);
 impl Link for Wire {
-    fn call(&mut self, m: Message) -> Message {
+    fn raw(&mut self, m: Message) -> Message {
         let mut p = self.0.borrow_mut();
         let Phone { server, window, status } = &mut *p;
         let sent = RECORD.with(|r| r.borrow().is_some()).then(|| window.clone());
@@ -81,12 +81,12 @@ pub(crate) fn manager(pages: usize) -> Rc<RefCell<Phone>> {
 
 /// A raw request, as a runtime that ignores memory.rs could send it.
 fn ask(op: u32, slot: usize, value: u32, w: &[u64]) -> Message {
-    memory::host::with(|l| l.call(proto::request(op, slot, value, 0, w)))
+    memory::host::with(|l| l.raw(proto::request(op, slot, value, 0, w)))
 }
 
 /// THREAD for thread `n` of slot `j`, its TCB copied to the runtime's slot `rt`, with the badge it must have.
 fn thread(j: usize, n: u32, rt: u64) -> Message {
-    memory::host::with(|l| l.call(proto::request(proto::THREAD, j, n, proto::fault_badge(j, n as usize), &[rt, 0])))
+    memory::host::with(|l| l.raw(proto::request(proto::THREAD, j, n, proto::fault_badge(j, n as usize), &[rt, 0])))
 }
 
 /// A program loaded in slot `j` at the fixed layout, with one thread.
@@ -424,7 +424,7 @@ fn an_apps_fault_endpoint_cannot_receive_and_names_its_own_threads_only() {
     let badges: Vec<u32> = HW.with(|h| h.borrow().threads.iter().map(|t| t.2).collect());
     assert_eq!(badges, [proto::fault_badge(0, 0), proto::fault_badge(1, 0), proto::fault_badge(1, 1)]);
     for (j, n, badge) in [(0, 1, proto::fault_badge(1, 1)), (0, 1, 0), (1, 2, proto::fault_badge(1, 3))] {
-        let r = memory::host::with(|l| l.call(proto::request(proto::THREAD, j, n, badge, &[110, 0])));
+        let r = memory::host::with(|l| l.raw(proto::request(proto::THREAD, j, n, badge, &[110, 0])));
         assert_ne!(r.op, 0, "slot {j} thread {n} minted badge {badge:#x}");
     }
     // Every badge decodes to the app and thread it was made for; the

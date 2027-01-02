@@ -40,7 +40,17 @@ pub const EHOSTUNREACH: i32 = -113;
 /// How requests travel: the bridge's endpoint and the shared window on the
 /// phone, the bridge's own code in memory on a host (tests/integration).
 pub trait Link {
-    fn call(&mut self, m: Message) -> Message;
+    #[cfg(target_os = "none")]
+    fn call(&mut self, m: super::services::Call) -> Message;
+    /// On a host, a link takes the message itself (`raw`), and the tests that
+    /// play a runtime that ignores services.rs send through that.
+    #[cfg(not(target_os = "none"))]
+    fn call(&mut self, m: super::services::Call) -> Message {
+        self.raw(m.m())
+    }
+    #[cfg(not(target_os = "none"))]
+    fn raw(&mut self, m: Message) -> Message;
+
     fn window(&mut self) -> &mut [u8];
 }
 
@@ -53,8 +63,8 @@ mod wire {
     const WINDOW_VA: usize = 0x0919_0000;
     pub struct Wire;
     impl super::Link for Wire {
-        fn call(&mut self, m: Message) -> Message {
-            services::call(Service::Net, m)
+        fn call(&mut self, m: super::super::services::Call) -> Message {
+            services::call(m)
         }
         fn window(&mut self) -> &mut [u8] {
             unsafe { core::slice::from_raw_parts_mut(WINDOW_VA as *mut u8, WINDOW) }
@@ -117,7 +127,12 @@ fn forget_state() {
     *state() = FRESH;
 }
 
-fn call(m: Message) -> Message {
+use super::services::sock as q;
+/// A request of this link, by its name in services.rs.
+fn request(r: super::services::Req, owner: u32, value: u32, arg: u32, w: &[u32]) -> super::services::Call {
+    r.over(proto::request(r.code(), owner, value, arg, w))
+}
+fn call(m: super::services::Call) -> Message {
     let r = with(|l| l.call(m));
     // The bridge faulted on this request and the supervisor started it
     // again (services/net/process.rs): its resolver is empty, its slots
@@ -147,13 +162,13 @@ pub fn restarts() -> u32 {
 /// PROBE_FAULT). What that request got, and what the next one did.
 #[cfg(net_fault_probe)]
 pub fn probe_fault() -> (i32, u32) {
-    let got = call(request(PROBE_FAULT, slots::SYSTEM, 0, 0, &[])).op as i32;
+    let got = call(request(q::PROBE_FAULT, slots::SYSTEM, 0, 0, &[])).op as i32;
     (got, Net::new(true).online())
 }
 /// A request about `slot`, under the owner it was opened for.
-fn about(op: u32, slot: usize, arg: u32, w: &[u32]) -> Result<Message, i32> {
+fn about(op: super::services::Req, slot: usize, arg: u32, w: &[u32]) -> Result<Message, i32> {
     let owner = state().owners.get(slot).copied().flatten().ok_or(EBADF)?;
-    if op != STATUS {
+    if op != q::STATUS {
         state().status[slot] = None;
     }
     let r = call(request(op, owner, slot as u32, arg, w));
@@ -174,31 +189,31 @@ fn from_window(n: usize) -> Vec<u8> {
 // /dev/violet/vpn never owns a normal socket slot. The Radio owns
 // the fixed-peer UDP transport, and the system app owns this packet handle.
 pub fn vpn_open(owner: u32) -> Result<u32, i32> {
-    result(&call(request(VPN_OPEN, owner, 0, 0, &[])))
+    result(&call(request(q::VPN_OPEN, owner, 0, 0, &[])))
 }
 pub fn vpn_write(owner: u32, claim: u32, data: &[u8]) -> Result<u32, i32> {
     if data.len() > 1473 { return Err(-90); }
     let len = to_window(data);
-    result(&call(request(VPN_WRITE, owner, claim, len, &[])))
+    result(&call(request(q::VPN_WRITE, owner, claim, len, &[])))
 }
 pub fn vpn_read(owner: u32, claim: u32, max: usize) -> Result<Vec<u8>, i32> {
-    let r = call(request(VPN_READ, owner, claim, max.min(1473) as u32, &[]));
+    let r = call(request(q::VPN_READ, owner, claim, max.min(1473) as u32, &[]));
     result(&r).map(|n| from_window(n as usize))
 }
 pub fn vpn_poll(owner: u32, claim: u32) -> u32 {
-    result(&call(request(VPN_POLL, owner, claim, 0, &[]))).unwrap_or(0x18)
+    result(&call(request(q::VPN_POLL, owner, claim, 0, &[]))).unwrap_or(0x18)
 }
 pub fn vpn_close(owner: u32, claim: u32) {
-    let _ = call(request(VPN_CLOSE, owner, claim, 0, &[]));
+    let _ = call(request(q::VPN_CLOSE, owner, claim, 0, &[]));
 }
 pub fn vpn_release(owner: u32) {
-    let _ = call(request(VPN_RELEASE, owner, 0, 0, &[]));
+    let _ = call(request(q::VPN_RELEASE, owner, 0, 0, &[]));
 }
 pub fn vpn_status() -> u32 {
-    result(&call(request(VPN_STATUS, 0, 0, 0, &[]))).unwrap_or(0)
+    result(&call(request(q::VPN_STATUS, 0, 0, 0, &[]))).unwrap_or(0)
 }
 pub fn vpn_stop() -> Result<u32, i32> {
-    result(&call(request(VPN_STOP, 0, 0, 0, &[])))
+    result(&call(request(q::VPN_STOP, 0, 0, 0, &[])))
 }
 
 pub fn in_use(slot: usize) -> bool {
@@ -216,7 +231,7 @@ pub fn literal(ip: u32) -> String {
 /// Close a connection (the last descriptor for it closed). The bridge may
 /// keep it a while to deliver what was sent (net.rs `close`).
 pub fn close(slot: usize) {
-    if let Ok(r) = about(CLOSE, slot, 0, &[]) {
+    if let Ok(r) = about(q::CLOSE, slot, 0, &[]) {
         state().lingering = r.value != 0;
     }
     if slot < SLOTS {
@@ -231,13 +246,13 @@ pub fn linger_tick(_now: u64) {
     s.status = [None; SLOTS];
     s.online = None;
     if s.lingering {
-        s.lingering = call(request(TICK, slots::SYSTEM, 0, 0, &[])).value != 0;
+        s.lingering = call(request(q::TICK, slots::SYSTEM, 0, 0, &[])).value != 0;
     }
 }
 /// Every slot an owner holds goes, whatever descriptors still name them
 /// (the bridge's RELEASE).
 pub fn release(owner: u32) {
-    call(request(RELEASE, owner, 0, 0, &[]));
+    call(request(q::RELEASE, owner, 0, 0, &[]));
     for o in state().owners.iter_mut().filter(|o| **o == Some(owner)) {
         *o = None;
     }
@@ -261,7 +276,7 @@ impl Net {
         if let Some(w) = state().status.get(slot).copied().flatten() {
             return w;
         }
-        let w = match about(STATUS, slot, 0, &[]) {
+        let w = match about(q::STATUS, slot, 0, &[]) {
             Ok(r) => core::array::from_fn(|i| word(&r, i)),
             // A slot this side never opened (or closed): failed, nothing to move.
             Err(e) => [FAILED, (-e) as u32, 0, 0, 0, 0, 0, 0],
@@ -276,26 +291,26 @@ impl Net {
         if !self.present {
             return 0;
         }
-        *state().online.get_or_insert_with(|| call(request(ONLINE, slots::SYSTEM, 0, 0, &[])).value)
+        *state().online.get_or_insert_with(|| call(request(q::ONLINE, slots::SYSTEM, 0, 0, &[])).value)
     }
     /// The Open Runtime's own stand-in address for a name; 0 if none.
     pub fn address_for(&mut self, name: &str) -> u32 {
         let n = to_window(name.as_bytes());
-        call(request(RESOLVE, slots::SYSTEM, 0, n, &[])).value
+        call(request(q::RESOLVE, slots::SYSTEM, 0, n, &[])).value
     }
     /// The host an owner means by an address (net.rs `host_of`).
     pub fn host_of(&mut self, owner: u32, ip: u32) -> Option<String> {
         if !names::is_stand_in(ip) {
             return Some(literal(ip));
         }
-        let r = call(request(HOST_OF, owner, 0, 0, &[ip]));
+        let r = call(request(q::HOST_OF, owner, 0, 0, &[ip]));
         (r.op == 0 && r.value == 1).then(|| String::from_utf8_lossy(&from_window(r.arg as usize)).into_owned())
     }
     pub fn is_stand_in(&self, ip: u32) -> bool {
         names::is_stand_in(ip)
     }
     pub fn forget(&mut self, owner: u32) {
-        call(request(FORGET, owner, 0, 0, &[]));
+        call(request(q::FORGET, owner, 0, 0, &[]));
     }
     /// An owner's DNS question to the phone's resolver, in the bridge:
     /// with the stand-in addresses this process's sockets hold.
@@ -313,14 +328,14 @@ impl Net {
             }
             query.len() as u32
         });
-        let r = call(request(DNS, owner, count as u32, n, &[all as u32]));
+        let r = call(request(q::DNS, owner, count as u32, n, &[all as u32]));
         (r.op == 0 && r.value > 0).then(|| from_window(r.value as usize))
     }
     fn open(&mut self, owner: u32, apps: usize, cmd: u32, w: [u32; 3]) -> Result<usize, i32> {
         if !self.present {
             return Err(-101);
         }
-        let r = call(request(proto::OPEN, owner, cmd, apps as u32, &w));
+        let r = call(request(q::OPEN, owner, cmd, apps as u32, &w));
         let slot = match result(&r) {
             Ok(slot) => slot as usize,
             Err(e) => {
@@ -383,10 +398,10 @@ impl Net {
     }
     pub fn send(&mut self, slot: usize, data: &[u8]) -> usize {
         let n = to_window(data);
-        about(SEND, slot, n, &[]).map_or(0, |r| r.value as usize)
+        about(q::SEND, slot, n, &[]).map_or(0, |r| r.value as usize)
     }
     pub fn recv(&mut self, slot: usize, max: usize) -> Vec<u8> {
-        match about(RECV, slot, max.min(WINDOW) as u32, &[]) {
+        match about(q::RECV, slot, max.min(WINDOW) as u32, &[]) {
             Ok(r) => from_window(r.value as usize),
             Err(_) => Vec::new(),
         }
@@ -399,14 +414,14 @@ impl Net {
     /// forked child may send on its parent's socket).
     pub fn send_datagram(&mut self, slot: usize, owner: u32, ip: u32, port: u16, data: &[u8]) -> Result<bool, i32> {
         let n = to_window(&data[..data.len().min(MAX_DATAGRAM)]);
-        about(SEND_DATAGRAM, slot, n, &[ip, u32::from(port), owner]).map(|r| r.value != 0)
+        about(q::SEND_DATAGRAM, slot, n, &[ip, u32::from(port), owner]).map(|r| r.value != 0)
     }
     pub fn recv_datagram(&mut self, slot: usize) -> Option<((u32, u16), Vec<u8>)> {
-        let r = about(RECV_DATAGRAM, slot, 0, &[]).ok()?;
+        let r = about(q::RECV_DATAGRAM, slot, 0, &[]).ok()?;
         Some(((word(&r, 0), word(&r, 1) as u16), from_window(r.value as usize)))
     }
     pub fn send_closed(&self, slot: usize) -> bool { self.status(slot)[7] != 0 }
     pub fn shutdown_send(&mut self, slot: usize) {
-        let _ = about(SHUTDOWN, slot, 0, &[]);
+        let _ = about(q::SHUTDOWN, slot, 0, &[]);
     }
 }

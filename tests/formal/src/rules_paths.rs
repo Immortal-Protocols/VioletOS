@@ -246,19 +246,23 @@ pub mod open {
 
         // Bound: any ASCII text of at most 4 bytes.
         // Covers: a token is the very string it was made from (same address and
-        // length), by every constructor and by `Writ::seen` and `to_make`. So
-        // the path a file operation gets is the path that was asked about.
-        // Does not cover: who called the constructor. They are `pub(super)`,
-        // which the compiler holds to runtime/open and no narrower.
+        // length), by `held` and `own` and by `Writ::seen` and `to_make`. So
+        // the path a file operation gets is the path that was named.
+        // A checked token has no constructor: only paths.rs `see` and
+        // `change` make one, after the rule's yes (tests/open_paths.rs
+        // `a_checked_token_is_the_rules_yes_about_that_path`).
+        // Does not cover: who calls `held`, `own` and `to_make`. They are
+        // `pub(super)`, which the compiler holds to runtime/open and no
+        // narrower.
         #[kani::proof]
         #[kani::unwind(6)]
         fn kani_paths_token_is_the_string_it_was_made_from() {
             let mut b = [0u8; 4];
             let p = crate::rules_paths::ascii(&mut b);
             let same = |q: &str| core::ptr::eq(q, p);
-            assert!(same(Seen::checked(p).as_str()) && same(Seen::held(p).as_str()) && same(Seen::own(p).as_str()));
-            assert!(same(Writ::checked(p).as_str()) && same(Writ::held(p).as_str()) && same(Writ::own(p).as_str()));
-            assert!(same(Writ::checked(p).seen().as_str()) && same(Seen::checked(p).to_make().as_str()));
+            assert!(same(Seen::held(p).as_str()) && same(Seen::own(p).as_str()));
+            assert!(same(Writ::held(p).as_str()) && same(Writ::own(p).as_str()));
+            assert!(same(Writ::held(p).seen().as_str()) && same(Seen::held(p).to_make().as_str()));
         }
     }
 }

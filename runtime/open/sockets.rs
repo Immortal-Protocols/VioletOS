@@ -127,7 +127,7 @@ impl Runtime {
         super::QUOTA_APPS | if front { super::slots::FRONT } else { 0 }
     }
     /// The app (App::owner) app `i` is part of; forked children share it.
-    fn owner_of(&self, i: usize) -> &str {
+    pub(super) fn owner_of(&self, i: usize) -> &str {
         self.apps[i].as_ref().map_or("", |a| a.owner.as_str())
     }
     /// App `i` as one side of a crossing between apps (channels.rs).

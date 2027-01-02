@@ -56,12 +56,12 @@ use voice_header::VoiceUi;
 const INSTALL_PID: u32 = 0x7fff_fffb;
 
 fn install_words(pid: u32, reason: &str) -> bool {
-    if reason.len() > 160 || call(Message::new(EXECUTE, SCREEN_PROMPT_WHY, 0).with_arg(pid)).op != OK {
+    if reason.len() > 160 || call(super::services::display::EXECUTE_SCREEN_PROMPT_WHY.of(0).with_arg(pid)).op != OK {
         return false;
     }
     for (i, part) in reason.as_bytes().chunks(32).enumerate() {
-        let mut m = Message::new(EXECUTE, SCREEN_PROMPT_WHY, i as u32 + 1).with_arg(pid);
-        m.data[..part.len()].copy_from_slice(part);
+        let mut m = super::services::display::EXECUTE_SCREEN_PROMPT_WHY.of(i as u32 + 1).with_arg(pid);
+        m.data_mut()[..part.len()].copy_from_slice(part);
         if call(m).op != OK { return false; }
     }
     true
@@ -213,14 +213,14 @@ fn st() -> &'static mut State {
 }
 
 /// A call to Display; its state word is kept.
-pub(super) fn call(m: Message) -> Message {
-    let r = super::services::call(super::services::Service::Display, m);
+pub(super) fn call(m: super::services::Call) -> Message {
+    let r = super::services::call(m);
     st().word = r.value;
-    if m.key == SCREEN_SYNC && r.op == OK && r.data[SYNC_MOVED] != 0 {
+    if m.req() == super::services::display::EXECUTE_SCREEN_SYNC && r.op == OK && r.data[SYNC_MOVED] != 0 {
         super::device::moving::of_display(&r.data[SYNC_MOVED..]);
     }
     // Every SYNC consumes Display events, including the immediate screen-off call.
-    if m.key == SCREEN_SYNC && r.op == OK && r.arg & EV_PROMPT_GONE != 0 {
+    if m.req() == super::services::display::EXECUTE_SCREEN_SYNC && r.op == OK && r.arg & EV_PROMPT_GONE != 0 {
         let gone = u32::from_le_bytes(r.data[16..20].try_into().unwrap());
         if gone != 0 {
             // A withdrawn question has no answer to save in /data/.grants.
@@ -259,7 +259,7 @@ pub fn paired_as_known(read: impl FnOnce() -> bool) -> bool {
 /// At start: Display reads the key block (a passcode locks the phone before
 /// anything is shown, and /data stays closed until it is typed).
 pub fn boot() {
-    let r = call(Message::new(EXECUTE, SCREEN_SYNC, 0));
+    let r = call(super::services::display::EXECUTE_SCREEN_SYNC.of(0));
     if r.value & ST_STARTED == 0 {
         crate::log!("trusted ui: Display did not answer ({})", r.op);
     }
@@ -286,7 +286,7 @@ pub fn finger(op: u32, id: u32) -> &'static str {
     if st().consent.prompt.is_some() {
         return "error not now\n";
     }
-    let r = call(Message::new(EXECUTE, SCREEN_FP, op).with_arg(id));
+    let r = call(super::services::display::EXECUTE_SCREEN_FP.of(op).with_arg(id));
     match (r.op, r.arg) {
         (OK, 0) => "ok\n",
         (OK, _) => {
@@ -349,12 +349,12 @@ pub fn screen_off() {
     s.screen_prompt = None;
     s.screen_denied = None;
     if let Some((pid, _, _)) = s.enroll_prompt.take() {
-        call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+        call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(pid));
     }
     // (Display refuses it by itself as the screen goes off)
     s.system.closed(false);
     s.usb_asking = false;
-    call(Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP));
+    call(super::services::display::EXECUTE_SCREEN_SYNC.of(SYNC_ASLEEP));
 }
 /// Ask the person, for the app at `by`, about a whole system (`what`): the
 /// owner's whose manifest Storage holds, the one being tried or the previous one.
@@ -364,7 +364,7 @@ pub fn ask_system(by: &str, what: sysui::System) -> u32 {
     if st().consent.prompt.is_some() {
         return DENIED;
     }
-    let r = call(Message::new(EXECUTE, SCREEN_PROMPT, what.cap()).with_arg(sysui::SystemAsk::PID));
+    let r = call(super::services::display::EXECUTE_SCREEN_PROMPT.of(what.cap()).with_arg(sysui::SystemAsk::PID));
     if r.op == OK {
         st().system.raised(by, what);
         note("system prompt");
@@ -377,7 +377,7 @@ fn ask_usb() -> &'static str {
     if st().consent.prompt.is_some() {
         return "error not now\n";
     }
-    match call(Message::new(EXECUTE, SCREEN_PROMPT, sysui::CAP_USB).with_arg(sysui::USB_PROMPT_PID)).op {
+    match call(super::services::display::EXECUTE_SCREEN_PROMPT.of(sysui::CAP_USB).with_arg(sysui::USB_PROMPT_PID)).op {
         OK => {
             st().usb_asking = true;
             note("usb access prompt");
@@ -393,12 +393,12 @@ pub fn system_ask<R>(f: impl FnOnce(&mut sysui::SystemAsk) -> R) -> R {
 /// The manifest Storage held was replaced: a prompt about it goes.
 pub fn system_replaced() {
     if st().system.replaced() {
-        call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(sysui::SystemAsk::PID));
+        call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(sysui::SystemAsk::PID));
     }
 }
 /// Whether there is a previous system to go back to.
 pub fn can_go_back() -> bool {
-    call(Message::new(EXECUTE, SCREEN_OS_BACK, 0)).arg == 1
+    call(super::services::display::EXECUTE_SCREEN_OS_BACK.of(0)).arg == 1
 }
 /// Active ephemeral screen share, if Display still holds it.
 pub fn screen_share_active() -> Option<(u32, String, bool)> {
@@ -414,9 +414,9 @@ pub fn screen_share_revoke() {
     let s = st();
     s.screen_share = None;
     if let Some((pid, _, _)) = s.screen_prompt.take() {
-        call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+        call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(pid));
     }
-    call(Message::new(EXECUTE, SCREEN_SHARE, SHARE_REVOKE));
+    call(super::services::display::EXECUTE_SCREEN_SHARE.of(SHARE_REVOKE));
 }
 /// The app `pid` exited or was replaced: revoke any screen share or prompt bound to it.
 pub fn screen_share_app_gone(pid: u32) -> bool {
@@ -435,11 +435,11 @@ pub fn screen_share_app_gone(pid: u32) -> bool {
         }
     };
     if revoke_display {
-        call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+        call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(pid));
     }
     if st().screen_share.as_ref().is_some_and(|(p, _, _)| *p == pid) {
         st().screen_share = None;
-        call(Message::new(EXECUTE, SCREEN_SHARE, SHARE_REVOKE));
+        call(super::services::display::EXECUTE_SCREEN_SHARE.of(SHARE_REVOKE));
         cleared = true;
     }
     cleared
@@ -456,7 +456,7 @@ pub fn screen_share_consume(pid: u32, owner: &str) -> Result<bool, &'static str>
     };
     match grant {
         Some((gp, gowner, one_shot)) if gp == pid && gowner == owner => {
-            let r = call(Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(pid));
+            let r = call(super::services::display::EXECUTE_SCREEN_SHARE.of(SHARE_CONSUME).with_arg(pid));
             if r.op == OK {
                 if one_shot {
                     st().screen_share = None;
@@ -690,7 +690,7 @@ fn bt_prompt() {
     let bt = super::btlink::service();
     match bt.prompt.step(&mut bt.host, front, blocked, busy) {
         super::bluetooth::PromptAct::Show { pid, text } => {
-            let mut m = Message::new(EXECUTE, SCREEN_PROMPT, sysui::CAP_PAIR).with_arg(pid);
+            let mut m = super::services::display::EXECUTE_SCREEN_PROMPT.of(sysui::CAP_PAIR).with_arg(pid);
             m.put_text(&text);
             if call(m).op == OK {
                 note("pairing prompt");
@@ -699,14 +699,14 @@ fn bt_prompt() {
             }
         }
         super::bluetooth::PromptAct::Withdraw { pid } => {
-            call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+            call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(pid));
         }
         super::bluetooth::PromptAct::Nothing => {}
     }
 }
 
 /// Up to TITLE bytes of a title, zero-padded, for a message's text.
-fn put_title(m: &mut Message, title: &str) {
+fn put_title(m: &mut super::services::Call, title: &str) {
     let mut t = [0u8; 40];
     for (d, b) in t.iter_mut().zip(title.bytes().take(sysui::TITLE)) {
         *d = b;
@@ -824,7 +824,7 @@ impl Runtime {
             }
         }
         if let Some(gains) = self.night.step(now) {
-            let r = call(Message::new(EXECUTE, SCREEN_NIGHT, super::night::packed(gains)));
+            let r = call(super::services::display::EXECUTE_SCREEN_NIGHT.of(super::night::packed(gains)));
             let done = r.op == OK && r.arg == 1;
             self.night.hardware = done;
             if super::scanout::set_warm((!done && gains != super::night::DAY).then_some(gains)) {
@@ -880,13 +880,13 @@ impl Runtime {
         }
         if let Some((pid, _, _)) = s.screen_prompt.as_ref().filter(|(p, _, _)| *p != s.front).cloned() {
             s.screen_prompt = None;
-            call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+            call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(pid));
         }
         if s.release_prompt.as_ref().is_some_and(|p| {
             p.pid != front || now >= p.until || s.asleep || s.usb || s.word & ST_LOCKED != 0
         }) || migration_cable {
             if let Some(prompt) = st().release_prompt.take() {
-                call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(prompt.pid));
+                call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(prompt.pid));
             }
         }
         if st().word & ST_SCREEN_SHARE == 0 && st().screen_share.is_some() {
@@ -942,7 +942,7 @@ impl Runtime {
         }
         let voice_word = (v_flags as u32) | ((v_out as u32) << 8) | ((v_in as u32) << 16);
         if st().battery_checked.is_none_or(|t| now.saturating_sub(t) >= 30_000_000_000) {
-            let battery = super::request(GET, POWER, 0);
+            let battery = super::request(super::services::rt::GET_POWER, 0);
             let (percent, _) = super::powerctl::battery(&battery);
             st().battery_checked = Some(now);
             st().battery_present = percent.is_some();
@@ -950,7 +950,7 @@ impl Runtime {
         }
         if st().charge_checked.is_none_or(|t| now.saturating_sub(t) >= CHARGE_EVERY_NS) {
             // POWER_INFO's tail word 0: the charger's state in its low four bits
-            let info = super::request_with(GET, POWER, POWER_INFO, 0);
+            let info = super::request_with(super::services::rt::GET_POWER, POWER_INFO, 0);
             let charger = u32::from_le_bytes([info.tail[0], info.tail[1], info.tail[2], info.tail[3]]);
             st().charge_checked = Some(now);
             st().charging = info.op == OK && matches!(charger & 0xf, POWER_CHARGE_CHARGING | POWER_CHARGE_FULL);
@@ -1014,18 +1014,18 @@ impl Runtime {
             if s.config_changed {
                 flags |= SYNC_CONFIG_CHANGED;
             }
-            let mut m = Message::new(EXECUTE, SCREEN_SYNC, flags);
-            m.arg = counts;
+            let mut m = super::services::display::EXECUTE_SCREEN_SYNC.of(flags);
+            m.set_arg(counts);
             put_title(&mut m, &title);
-            m.data[24..28].copy_from_slice(&status.to_le_bytes());
+            m.data_mut()[24..28].copy_from_slice(&status.to_le_bytes());
             // the island (round 22): its tone, then its version, the phase, answered
-            m.data[28..32].copy_from_slice(&island.to_be_bytes());
+            m.data_mut()[28..32].copy_from_slice(&island.to_be_bytes());
             // The app in front, which a pairing prompt is shown over (Display's rule).
-            m.tail[..4].copy_from_slice(&st().front.to_le_bytes());
-            m.tail[4] = v_flags | side;
-            m.tail[5] = v_out;
-            m.tail[6] = v_in;
-            m.tail[7] = drop;
+            m.tail_mut()[..4].copy_from_slice(&st().front.to_le_bytes());
+            m.tail_mut()[4] = v_flags | side;
+            m.tail_mut()[5] = v_out;
+            m.tail_mut()[6] = v_in;
+            m.tail_mut()[7] = drop;
             let r = call(m);
             if r.op == OK {
                 st().config_changed = false;
@@ -1045,7 +1045,7 @@ impl Runtime {
         let gone = core::mem::take(&mut st().install_gone);
         if self.store.review_stale(now) {
             if self.store.review.take().is_some_and(|r| r.shown && r.answer.is_none()) {
-                call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(INSTALL_PID));
+                call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(INSTALL_PID));
             }
             return;
         }
@@ -1053,11 +1053,11 @@ impl Runtime {
         let blocked = !self.focused || self.power.asleep || locked() || !opened();
         if r.shown {
             if gone || blocked {
-                if r.answer.is_none() { call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(INSTALL_PID)); }
+                if r.answer.is_none() { call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(INSTALL_PID)); }
                 r.answer = Some(false);
             }
         } else if !blocked && !covers() && st().asked.is_none() && st().release_prompt.is_none() {
-            let mut m = Message::new(EXECUTE, SCREEN_PROMPT, CAP_INSTALL_CHANGE).with_arg(INSTALL_PID);
+            let mut m = super::services::display::EXECUTE_SCREEN_PROMPT.of(CAP_INSTALL_CHANGE).with_arg(INSTALL_PID);
             put_title(&mut m, &r.name);
             r.shown = install_words(INSTALL_PID, &r.reason) && call(m).op == OK;
         }
@@ -1070,15 +1070,15 @@ impl Runtime {
             return;
         }
         if let Some((pid, _)) = st().asked.take() {
-            call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+            call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(pid));
         }
         let Some((pid, cap)) = want else { return };
         let i = (0..self.apps.len()).find(|&i| self.apps[i].as_ref().is_some_and(|a| a.pid == pid));
         let (title, installed) = i.map_or((String::new(), true), |i| self.app_title(i));
         self.prompt_words(i, pid);
-        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(pid);
+        let mut m = super::services::display::EXECUTE_SCREEN_PROMPT.of(cap).with_arg(pid);
         put_title(&mut m, &title);
-        m.tail[0] = installed as u8;
+        m.tail_mut()[0] = installed as u8;
         if call(m).op == OK {
             st().asked = want;
         } else {
@@ -1095,14 +1095,14 @@ impl Runtime {
         let image = i.map(|i| (i, self.profile(i))).filter(|(i, p)| p.origin == super::policy::Origin::Image && !self.apps[*i].as_ref().is_some_and(|a| a.new_hash));
         let (why, n) = image.as_ref().map_or(([0; sysui::WHY], 0), |(_, p)| sysui::manifest_why(p.text()));
         let name = image.and_then(|(i, _)| self.apps[i].as_ref().map(|a| a.owner.clone())).unwrap_or_default();
-        let mut m = Message::new(EXECUTE, SCREEN_PROMPT_WHY, 0).with_arg(pid);
-        for (d, b) in m.data.iter_mut().zip(name.bytes().take(sysui::PICTURE_NAME)) {
+        let mut m = super::services::display::EXECUTE_SCREEN_PROMPT_WHY.of(0).with_arg(pid);
+        for (d, b) in m.data_mut().iter_mut().zip(name.bytes().take(sysui::PICTURE_NAME)) {
             *d = b;
         }
         call(m);
         for (k, piece) in why[..n].chunks(32).enumerate() {
-            let mut m = Message::new(EXECUTE, SCREEN_PROMPT_WHY, k as u32 + 1).with_arg(pid);
-            m.data[..piece.len()].copy_from_slice(piece);
+            let mut m = super::services::display::EXECUTE_SCREEN_PROMPT_WHY.of(k as u32 + 1).with_arg(pid);
+            m.data_mut()[..piece.len()].copy_from_slice(piece);
             call(m);
         }
     }
@@ -1398,7 +1398,7 @@ impl Runtime {
             // trusted band still shows MIC). Passcode entry, permission prompts,
             // and ordinary foreground apps always stop recording.
             if self.audio && !mic_policy::keep_mic_on_ui_switch(to as u32, self.background_listener().is_some()) {
-                super::request(EXECUTE, MICROPHONE, MIC_OFF);
+                super::request(super::services::rt::EXECUTE_MICROPHONE, MIC_OFF);
             }
             if self.camera {
                 device::camera::want(false);
@@ -1501,7 +1501,7 @@ impl Runtime {
             || st().screen_prompt.is_some() || st().enroll_prompt.is_some() {
             return Err("credential migration busy");
         }
-        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, CAP_CREDENTIAL_MIGRATION).with_arg(pid);
+        let mut m = super::services::display::EXECUTE_SCREEN_PROMPT.of(CAP_CREDENTIAL_MIGRATION).with_arg(pid);
         if !install_words(pid, &candidate.additions) { return Err("credential migration busy"); }
         put_title(&mut m, candidate.name());
         if call(m).op != OK { return Err("credential migration busy"); }
@@ -1513,7 +1513,7 @@ impl Runtime {
         if st().release_prompt.as_ref().is_some_and(|p| p.candidate.name() == name) {
             let prompt = st().release_prompt.take().unwrap();
             if prompt.answer.is_none() {
-                call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(prompt.pid));
+                call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(prompt.pid));
             }
         }
     }
@@ -1550,7 +1550,7 @@ impl Runtime {
             return Err("busy");
         }
         let title = super::overlay::prompt_name(mac_name, sysui::TITLE);
-        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, sysui::CAP_INSTALL_APPS).with_arg(ENROLL_PROMPT_PID);
+        let mut m = super::services::display::EXECUTE_SCREEN_PROMPT.of(sysui::CAP_INSTALL_APPS).with_arg(ENROLL_PROMPT_PID);
         m.put_text(title.as_bytes());
         if call(m).op == OK {
             st().enroll_prompt = Some((ENROLL_PROMPT_PID, pubkey, String::from(mac_name)));
@@ -1578,9 +1578,9 @@ impl Runtime {
         }
         let (title, installed) = self.app_title(fg);
         let cap = if one_shot { sysui::CAP_SCREEN_ONCE } else { sysui::CAP_SCREEN_APP };
-        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(pid);
+        let mut m = super::services::display::EXECUTE_SCREEN_PROMPT.of(cap).with_arg(pid);
         put_title(&mut m, &title);
-        m.tail[0] = installed as u8;
+        m.tail_mut()[0] = installed as u8;
         if call(m).op == OK {
             st().screen_prompt = Some((pid, owner, one_shot));
             "consent_required"
@@ -1647,7 +1647,7 @@ impl Runtime {
                 if !self.entropy.fill(&mut salts) {
                     return String::from("error no entropy\n");
                 }
-                let mut m = Message::new(EXECUTE, SCREEN_PASSCODE, (what == "set") as u32);
+                let mut m = super::services::display::EXECUTE_SCREEN_PASSCODE.of((what == "set") as u32);
                 m.put_text(&salts);
                 let r = call(m);
                 if r.op == OK && what == "set" {
@@ -1662,18 +1662,18 @@ impl Runtime {
             }
             ("usb", Some("on")) => String::from(ask_usb()),
             ("usb", Some("off")) => {
-                let saved = call(Message::new(EXECUTE, SCREEN_USB, 0)).op == OK;
+                let saved = call(super::services::display::EXECUTE_SCREEN_USB.of(0)).op == OK;
                 note("usb access off");
                 String::from(if saved { "ok\n" } else { "error not saved\n" })
             }
-            ("lock", _) => ok(call(Message::new(EXECUTE, SCREEN_LOCK, 0)).arg == 1),
+            ("lock", _) => ok(call(super::services::display::EXECUTE_SCREEN_LOCK.of(0)).arg == 1),
             ("brightness", None) => {
-                let r = call(Message::new(EXECUTE, SCREEN_BRIGHTNESS, u32::MAX));
+                let r = call(super::services::display::EXECUTE_SCREEN_BRIGHTNESS.of(u32::MAX));
                 alloc::format!("{}\n", r.arg)
             }
             ("brightness", Some(val)) => {
                 let Ok(pct) = val.parse::<u32>() else { return String::from("error usage: brightness [0..100]\n") };
-                let r = call(Message::new(EXECUTE, SCREEN_BRIGHTNESS, pct.min(100)));
+                let r = call(super::services::display::EXECUTE_SCREEN_BRIGHTNESS.of(pct.min(100)));
                 alloc::format!("{}\n", r.arg)
             }
             ("consent", Some(word)) => {
@@ -1704,6 +1704,6 @@ impl Runtime {
 
 /// Fresh Display gate; the PID is obtained from the trapped app by Runtime.
 pub fn credential_display_ready(pid:u32)->bool {
-    pid!=0 && call(Message::new(EXECUTE, SCREEN_VAULT_QUERY, 0).with_arg(pid)).op==OK
+    pid!=0 && call(super::services::display::EXECUTE_SCREEN_VAULT_QUERY.of(0).with_arg(pid)).op==OK
 }
 pub fn credential_cable()->bool { st().usb }

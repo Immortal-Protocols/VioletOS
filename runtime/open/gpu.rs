@@ -34,13 +34,25 @@ pub mod ownership;
 #[path = "gpu_lane.rs"]
 pub mod gpu_lane;
 
+use super::services::{gfx as q, Call, Req};
+
 /// Narrow kernel/hardware edge for GPU IPC and scanout handoff:
 /// `SLOT_GPU` + `GPU_WINDOW` + `scanout` on the phone, an in-memory fake GPU
 /// service + Display handoff on the host (`tests/integration`).
 pub trait Link {
     fn lifetime_protocol(&self)->bool{false}
     fn probe(&mut self) -> bool;
-    fn call(&mut self, m: crate::protocol::Message) -> crate::protocol::Message;
+    #[cfg(target_os = "none")]
+    fn call(&mut self, m: Call) -> crate::protocol::Message;
+    /// On a host, a link takes the message itself (`raw`), and the tests that
+    /// play a runtime that ignores services.rs send through that.
+    #[cfg(not(target_os = "none"))]
+    fn call(&mut self, m: Call) -> crate::protocol::Message {
+        self.raw(m.m())
+    }
+    #[cfg(not(target_os = "none"))]
+    fn raw(&mut self, m: crate::protocol::Message) -> crate::protocol::Message;
+
     fn window(&mut self) -> &mut [u8];
     fn target_gpu(&mut self, y0: u32, y1: u32) -> Option<usize>;
     fn wrote(&mut self, x0: u32, y0: u32, x1: u32, y1: u32);
@@ -60,7 +72,7 @@ pub trait Link {
 
 #[cfg(target_os = "none")]
 mod wire {
-    use super::super::services::{self, Service};
+    use super::super::services;
     use super::super::{scanout, sys};
     use super::{proto, Link};
 
@@ -78,8 +90,8 @@ mod wire {
                 false
             }
         }
-        fn call(&mut self, m: crate::protocol::Message) -> crate::protocol::Message {
-            services::call(Service::Gpu, m)
+        fn call(&mut self, m: super::Call) -> crate::protocol::Message {
+            services::call(m)
         }
         fn window(&mut self) -> &mut [u8] {
             unsafe { core::slice::from_raw_parts_mut(sys::GPU_WINDOW as *mut u8, proto::WINDOW_BYTES) }
@@ -150,7 +162,7 @@ pub mod host {
         fn probe(&mut self) -> bool {
             false
         }
-        fn call(&mut self, _m: crate::protocol::Message) -> crate::protocol::Message {
+        fn raw(&mut self, _m: crate::protocol::Message) -> crate::protocol::Message {
             crate::protocol::Message::error(crate::protocol::OFFLINE)
         }
         fn window(&mut self) -> &mut [u8] {
@@ -249,8 +261,9 @@ struct LifetimeLink<'a>{inner:&'a mut dyn Link}
 impl Link for LifetimeLink<'_>{
  fn lifetime_protocol(&self)->bool{true}
  fn probe(&mut self)->bool{self.inner.probe()}
- fn call(&mut self,request:crate::protocol::Message)->crate::protocol::Message{
-  let result=gpu_generation::with_client(|state|state.exchange(request,|m|self.inner.call(m)));
+ fn call(&mut self,request:Call)->crate::protocol::Message{
+  // What goes out is this request, or the exchange's own question about the service's generation.
+  let result=gpu_generation::with_client(|state|state.exchange(request.m(),|binding,m|self.inner.call(if binding{q::OP_GET_PARAM.over(m)}else{request.req().over(m)})));
   if result.invalidate{
    backend_lost();
    // Only what the service says: a call can be refused for a copy of Display's.
@@ -271,6 +284,8 @@ impl Link for LifetimeLink<'_>{
   }
   result.reply
  }
+ #[cfg(not(target_os="none"))]
+ fn raw(&mut self,m:crate::protocol::Message)->crate::protocol::Message{self.inner.raw(m)}
  fn window(&mut self)->&mut[u8]{self.inner.window()}
  fn target_gpu(&mut self,y0:u32,y1:u32)->Option<usize>{self.inner.target_gpu(y0,y1)}
  fn wrote(&mut self,x0:u32,y0:u32,x1:u32,y1:u32){self.inner.wrote(x0,y0,x1,y1)}
@@ -295,8 +310,8 @@ fn to_window(bytes: &[u8]) -> bool {
 }
 /// One call without data. (Kept out of line: it is made in many places.)
 #[inline(never)]
-fn ask(op: u32, key: u32, value: u32, arg: u32) -> crate::protocol::Message {
-    with_link(|l| l.call(crate::protocol::Message::new(op, key, value).with_arg(arg)))
+fn ask(op: Req, key: u32, value: u32, arg: u32) -> crate::protocol::Message {
+    with_link(|l| l.call(op.with(key, value).with_arg(arg)))
 }
 
 #[cfg(all(target_os = "none", not(any(small_catalog, moto_board))))]
@@ -315,9 +330,7 @@ pub fn probe() -> bool {
             if !l.probe() {
                 return false;
             }
-            let rep = l.call(crate::protocol::Message::new(
-                proto::OP_GET_PARAM,
-                proto::MSM_PARAM_CHIP_ID,
+            let rep = l.call(q::OP_GET_PARAM.with(proto::MSM_PARAM_CHIP_ID,
                 0,
             ));
             rep.op == crate::protocol::OK && rep.value != 0
@@ -425,7 +438,7 @@ pub fn retry_retirements(){
  // (While a draw is out the service refuses a destroy: `gpu_tick` comes back here.)
  if !present()||lane_busy(){return}
  let pending=with_ownership(|r|r.retry_batch());
- for id in pending{if id==0{break}let ok=ask(proto::OP_3D_DESTROY_CLIENT,id,0,0).op==crate::protocol::OK;with_ownership(|r|r.acknowledge(id,ok));}
+ for id in pending{if id==0{break}let ok=ask(q::OP_3D_DESTROY_CLIENT,id,0,0).op==crate::protocol::OK;with_ownership(|r|r.acknowledge(id,ok));}
 }
 fn retire_client(id:u32){with_ownership(|r|r.retire(id));retry_retirements();}
 
@@ -520,7 +533,7 @@ pub fn settle(surface: usize) {
     let mut whole = p.stage != gpu_lane::Stage::Drawing;
     while let Some(f) = with_lane(|l| l.flight()) {
         // (The service keeps the answer for `collect`.)
-        let rep = ask(proto::OP_VK_POLL, f.client, f.seq, 0);
+        let rep = ask(q::OP_VK_POLL, f.client, f.seq, 0);
         if rep.op == crate::protocol::BUSY && super::sys::now_ns().saturating_sub(f.since) < gpu_lane::GIVE_UP_NS {
             super::sys::pause();
             continue;
@@ -533,7 +546,7 @@ pub fn settle(surface: usize) {
         break;
     }
     if whole && live(p.client) {
-        ask(proto::OP_VK_RECALL, p.client, p.target, p.surface as u32);
+        ask(q::OP_VK_RECALL, p.client, p.target, p.surface as u32);
         #[cfg(gpu_async_meter)]
         draw_meter::with(|m| m.count(super::meter::draws::RECALLED));
     }
@@ -684,7 +697,7 @@ pub mod draw_meter {
 #[cfg(fogona_vulkan)]
 pub fn collect(now: u64, serving: bool) -> Option<Finished> {
     let f = with_lane(|l| l.due(now))?;
-    let rep = ask(proto::OP_VK_POLL, f.client, f.seq, 0);
+    let rep = ask(q::OP_VK_POLL, f.client, f.seq, 0);
     #[cfg(gpu_async_meter)]
     draw_meter::with(|m| {
         m.count(super::meter::draws::POLLS);
@@ -805,7 +818,7 @@ impl GpuClient {
     /// Make a buffer, texture or target. From the first one on the service
     /// holds something for this client, until it has destroyed it.
     #[inline(never)]
-    fn create(&self, op: u32, value: u32, arg: u32) -> Result<(u32, u32), i32> {
+    fn create(&self, op: Req, value: u32, arg: u32) -> Result<(u32, u32), i32> {
         let rep = ask(op, self.client_id, value, arg);
         if rep.op != crate::protocol::OK {
             return Err(map_ipc_err(rep.op, ENOMEM));
@@ -815,12 +828,12 @@ impl GpuClient {
     }
     /// Send `data` of an upload through the window.
     #[inline(never)]
-    fn send(&self, op: u32, handle: u32, arg: u32, data: &[u8]) -> i32 {
+    fn send(&self, op: Req, handle: u32, arg: u32, data: &[u8]) -> i32 {
         if !to_window(data) {
             return ENODEV;
         }
-        let mut req = crate::protocol::Message::new(op, self.client_id, handle).with_arg(arg);
-        req.data[0..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        let mut req = op.with(self.client_id, handle).with_arg(arg);
+        req.data_mut()[0..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
         match with_link(|l| l.call(req)).op {
             crate::protocol::OK => 0,
             op => map_ipc_err(op, EBUSY),
@@ -829,7 +842,7 @@ impl GpuClient {
     /// The app cannot be told of what was just made for it.
     #[inline(never)]
     fn unmake(&self, handle: u32) -> i32 {
-        ask(proto::OP_3D_DESTROY_HANDLE, self.client_id, handle, 0);
+        ask(q::OP_3D_DESTROY_HANDLE, self.client_id, handle, 0);
         EFAULT
     }
 
@@ -868,7 +881,7 @@ impl GpuClient {
             }
         }
         Answer::Done(match nr {
-            proto::VIOLET_GPU_IOC_NR_GET_CAPS => self.ioctl_read(rt, i, ptr, proto::OP_3D_GET_CAPS, core::mem::size_of::<proto::Gpu3dCaps>()),
+            proto::VIOLET_GPU_IOC_NR_GET_CAPS => self.ioctl_read(rt, i, ptr, q::OP_3D_GET_CAPS, core::mem::size_of::<proto::Gpu3dCaps>()),
             proto::VIOLET_GPU_IOC_NR_CREATE_BUF => self.ioctl_create_buf(rt, i, ptr),
             proto::VIOLET_GPU_IOC_NR_UPLOAD_BUF => self.ioctl_upload_buf(rt, i, ptr),
             proto::VIOLET_GPU_IOC_NR_CREATE_TEX => self.ioctl_create_tex(rt, i, ptr),
@@ -883,14 +896,14 @@ impl GpuClient {
             proto::VIOLET_GPU_IOC_NR_SUBMIT_PASS => self.ioctl_submit_pass(rt, i, ptr),
             proto::VIOLET_GPU_IOC_NR_PRESENT => return self.ioctl_present(rt, i, ptr),
             proto::VIOLET_GPU_IOC_NR_DESTROY => self.ioctl_destroy(rt, i, ptr),
-            proto::VIOLET_GPU_IOC_NR_GET_STATS => self.ioctl_read(rt, i, ptr, proto::OP_3D_GET_STATS, core::mem::size_of::<proto::Gpu3dStats>()),
+            proto::VIOLET_GPU_IOC_NR_GET_STATS => self.ioctl_read(rt, i, ptr, q::OP_3D_GET_STATS, core::mem::size_of::<proto::Gpu3dStats>()),
             _ => ENOTTY,
         })
     }
 
     /// What the service puts in the window for a read, to the app.
     #[inline(never)]
-    fn ioctl_read(&self, rt: &mut Runtime, i: usize, ptr: Va, op: u32, bytes: usize) -> i32 {
+    fn ioctl_read(&self, rt: &mut Runtime, i: usize, ptr: Va, op: Req, bytes: usize) -> i32 {
         let rep = ask(op, 0, 0, 0);
         if rep.op != crate::protocol::OK {
             return map_ipc_err(rep.op, EBUSY);
@@ -914,7 +927,7 @@ impl GpuClient {
         if usage == 0 || (usage & !proto::BUF_USAGE_VALID_MASK) != 0 {
             return EINVAL;
         }
-        let (handle, aligned_size) = match self.create(proto::OP_3D_CREATE_BUF, size, usage) { Ok(v) => v, Err(e) => return e };
+        let (handle, aligned_size) = match self.create(q::OP_3D_CREATE_BUF, size, usage) { Ok(v) => v, Err(e) => return e };
         buf[8..12].copy_from_slice(&handle.to_le_bytes());
         buf[12..16].copy_from_slice(&aligned_size.to_le_bytes());
         if !rt.wr(i, ptr, &buf) {
@@ -956,7 +969,7 @@ impl GpuClient {
             let chunk = (total - off).min(proto::WINDOW_BYTES);
             let Some(src_va) = src_ptr.checked_add(off as u64) else { return EFAULT };
             let Some(data) = rt.rd(i, src_va, chunk) else { return EFAULT };
-            let rc = self.send(proto::OP_3D_UPLOAD_BUF, handle, dst_off + off as u32, &data);
+            let rc = self.send(q::OP_3D_UPLOAD_BUF, handle, dst_off + off as u32, &data);
             if rc != 0 {
                 return rc;
             }
@@ -981,7 +994,7 @@ impl GpuClient {
         {
             return EINVAL;
         }
-        let (handle, pitch) = match self.create(proto::OP_3D_CREATE_TEX, (width << 16) | height, flags) { Ok(v) => v, Err(e) => return e };
+        let (handle, pitch) = match self.create(q::OP_3D_CREATE_TEX, (width << 16) | height, flags) { Ok(v) => v, Err(e) => return e };
         buf[16..20].copy_from_slice(&handle.to_le_bytes());
         buf[20..24].copy_from_slice(&pitch.to_le_bytes());
         if !rt.wr(i, ptr, &buf) {
@@ -1037,7 +1050,7 @@ impl GpuClient {
             }
 
             let y_cur = y + done as u32;
-            let rc = self.send(proto::OP_3D_UPLOAD_TEX, handle, (y_cur << 16) | (chunk_rows as u32), &data);
+            let rc = self.send(q::OP_3D_UPLOAD_TEX, handle, (y_cur << 16) | (chunk_rows as u32), &data);
             if rc != 0 {
                 return rc;
             }
@@ -1061,7 +1074,7 @@ impl GpuClient {
         {
             return EINVAL;
         }
-        let (handle, _) = match self.create(proto::OP_3D_CREATE_TARGET, (width << 16) | height, flags) { Ok(v) => v, Err(e) => return e };
+        let (handle, _) = match self.create(q::OP_3D_CREATE_TARGET, (width << 16) | height, flags) { Ok(v) => v, Err(e) => return e };
         buf[12..16].copy_from_slice(&handle.to_le_bytes());
         if !rt.wr(i, ptr, &buf) {
             return self.unmake(handle);
@@ -1117,7 +1130,7 @@ impl GpuClient {
             if result != 0 {
                 return result;
             }
-            let rep = ask(proto::OP_VK_MESH_DATA, self.client_id, target, count as u32);
+            let rep = ask(q::OP_VK_MESH_DATA, self.client_id, target, count as u32);
             if rep.op != crate::protocol::OK {
                 return map_ipc_err(rep.op, EBUSY);
             }
@@ -1149,12 +1162,12 @@ impl GpuClient {
         let Some(bytes) = rt.rd(i, rd_u64(&buf, 8), len) else { return EFAULT };
         let lease=with_ownership(|r|r.ticket(self.client_id)).ok_or(ENODEV);
         let Ok(lease)=lease else{return ENODEV};
-        let mut request = crate::protocol::Message::new(proto::OP_VK_LOAD_PROGRAM, self.client_id, target).with_arg(len as u32);
+        let mut request = q::OP_VK_LOAD_PROGRAM.with(self.client_id, target).with_arg(len as u32);
         if let Some(key) = rt.developer_game_key() {
             if !to_window(&key) { return ENODEV; }
-            let reply = ask(proto::OP_VK_PAIR_KEY, self.client_id, target, key.len() as u32);
+            let reply = ask(q::OP_VK_PAIR_KEY, self.client_id, target, key.len() as u32);
             if reply.op != crate::protocol::OK { return map_ipc_err(reply.op, EBUSY); }
-            request.data[0] = 1;
+            request.data_mut()[0] = 1;
         }
         if !to_window(&bytes) { return ENODEV; }
         let rep = with_link(|l| l.call(request));
@@ -1231,11 +1244,11 @@ impl GpuClient {
         held(gpu_lane::Stage::Drawing);
         let reply = with_link(|l| {
             l.window()[..64].copy_from_slice(&buf[8..72]);
-            let mut req = crate::protocol::Message::new(proto::OP_VK_PLAY, self.client_id, target)
+            let mut req = q::OP_VK_PLAY.with(self.client_id, target)
                 .with_arg(pipeline);
             if later {
-                req.data[0] = proto::VK_PLAY_ASYNC;
-                req.data[1] = place.map_or(0, |(s, _)| s as u8 + 1);
+                req.data_mut()[0] = proto::VK_PLAY_ASYNC;
+                req.data_mut()[1] = place.map_or(0, |(s, _)| s as u8 + 1);
             }
             let rep = l.call(req);
             if rep.op != crate::protocol::OK {
@@ -1293,7 +1306,7 @@ impl GpuClient {
             #[cfg(any(gpu_submit_ab, gpu_submit_sync))]
             if !in_flight {
                 // The service keeps the last draw's times. It answered at retirement.
-                let rep = ask(proto::OP_VK_POLL, self.client_id, fence, 0);
+                let rep = ask(q::OP_VK_POLL, self.client_id, fence, 0);
                 if rep.op == crate::protocol::OK {
                     draw_meter::with(|m| m.ended(None, &rep.data));
                 }
@@ -1339,7 +1352,7 @@ impl GpuClient {
         if !to_window(&stream) {
             return ENODEV;
         }
-        let rep = ask(proto::OP_3D_SUBMIT_PASS, self.client_id, target, stream_len);
+        let rep = ask(q::OP_3D_SUBMIT_PASS, self.client_id, target, stream_len);
         if rep.op != crate::protocol::OK {
             return map_ipc_err(rep.op, EBUSY);
         }
@@ -1419,7 +1432,7 @@ impl GpuClient {
                     });
                     if shown.is_some() { rt.replacement_presented(i); }
                     // The copy would have told the service of this frame.
-                    ask(proto::OP_VK_SHOWN, self.client_id, 0, 0);
+                    ask(q::OP_VK_SHOWN, self.client_id, 0, 0);
                     return Answer::Done(0);
                 }
                 settle(p.surface);
@@ -1440,14 +1453,12 @@ impl GpuClient {
         };
         let lease=with_ownership(|r|r.ticket(self.client_id));
         let rep = with_link(|l| {
-            let mut req = crate::protocol::Message::new(
-                proto::OP_3D_PRESENT_TARGET,
-                self.client_id,
+            let mut req = q::OP_3D_PRESENT_TARGET.with(self.client_id,
                 target,
             )
             .with_arg(surf_idx as u32);
-            req.data[0..4].copy_from_slice(&y_req.to_le_bytes());
-            req.data[4..8].copy_from_slice(&h.to_le_bytes());
+            req.data_mut()[0..4].copy_from_slice(&y_req.to_le_bytes());
+            req.data_mut()[4..8].copy_from_slice(&h.to_le_bytes());
             l.call(req)
         });
         if rep.op != crate::protocol::OK || !lease.is_some_and(|t|with_ownership(|r|r.accepts(t))) {
@@ -1482,7 +1493,7 @@ impl GpuClient {
         if handle == 0 {
             return EINVAL;
         }
-        let rep = ask(proto::OP_3D_DESTROY_HANDLE, self.client_id, handle, 0);
+        let rep = ask(q::OP_3D_DESTROY_HANDLE, self.client_id, handle, 0);
         if rep.op != crate::protocol::OK {
             return map_ipc_err(rep.op, EBUSY);
         }
@@ -1567,7 +1578,7 @@ pub fn stage_surface(slot: u32, src_surf: u32, y0: u32, h: u32) -> bool {
     if !present() || slot as usize >= proto::STAGE_SLOTS || src_surf as usize >= super::flip::SURFACES {
         return false;
     }
-    let rep = ask(proto::OP_STAGE_SURFACE, slot, src_surf, (y0 << 16) | (h & 0xffff));
+    let rep = ask(q::OP_STAGE_SURFACE, slot, src_surf, (y0 << 16) | (h & 0xffff));
     if rep.op != crate::protocol::OK {
         with_stage_cache(|c| c[slot as usize] = None);
         return false;
@@ -1589,9 +1600,7 @@ pub fn motion_composite(cmd: &proto::MotionGpuCmd) -> bool {
         unsafe {
             core::ptr::write_unaligned(win.as_mut_ptr() as *mut proto::MotionGpuCmd, *cmd);
         }
-        let rep = l.call(crate::protocol::Message::new(
-            proto::OP_MOTION_COMPOSIT,
-            cmd.dst_surf,
+        let rep = l.call(q::OP_MOTION_COMPOSIT.with(cmd.dst_surf,
             0,
         ));
         rep.op == crate::protocol::OK

@@ -36,7 +36,17 @@ pub const WINDOW: Va = 0x1_0000;
 /// window on the phone, the process manager's own code in memory on the
 /// host (tests/integration).
 pub trait Link {
-    fn call(&mut self, m: Message) -> Message;
+    #[cfg(target_os = "none")]
+    fn call(&mut self, m: super::services::Call) -> Message;
+    /// On a host, a link takes the message itself (`raw`), and the tests that
+    /// play a runtime that ignores services.rs send through that.
+    #[cfg(not(target_os = "none"))]
+    fn call(&mut self, m: super::services::Call) -> Message {
+        self.raw(m.m())
+    }
+    #[cfg(not(target_os = "none"))]
+    fn raw(&mut self, m: Message) -> Message;
+
     fn window(&mut self) -> &mut [u8];
     /// A word of the status page (proto.rs ST_*).
     fn status(&self, word: usize) -> u32;
@@ -52,8 +62,11 @@ mod wire {
     const STATUS_VA: usize = 0x0917_0000;
     pub struct Wire;
     impl super::Link for Wire {
-        fn call(&mut self, m: Message) -> Message {
-            services::call(Service::Procmgr, m)
+        // Inlined into `call` below: the runtime is built for size, and
+        // left alone this is one more call on every request.
+        #[inline(always)]
+        fn call(&mut self, m: super::super::services::Call) -> Message {
+            services::call(m)
         }
         fn window(&mut self) -> &mut [u8] {
             unsafe { core::slice::from_raw_parts_mut(WINDOW_VA as *mut u8, WINDOW) }
@@ -87,7 +100,17 @@ pub mod host {
 #[cfg(not(target_os = "none"))]
 use host::with;
 
-fn call(m: Message) -> Message {
+use super::services::pm as q;
+/// A request of this link, by its name in services.rs.
+fn request(r: super::services::Req, slot: usize, value: u32, arg: u32, w: &[u64]) -> super::services::Call {
+    // Built in place: proto.rs `request` and `with_words`, without a message to copy.
+    let mut c = r.with(slot as u32, value).with_arg(arg);
+    for (i, word) in w.iter().take(4).enumerate() {
+        c.data_mut()[8 * i..8 * i + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    c
+}
+fn call(m: super::services::Call) -> Message {
     let t = super::sys::now_ns();
     let r = with(|l| l.call(m));
     super::meter::PROCMGR.add(super::sys::now_ns().wrapping_sub(t));
@@ -110,7 +133,7 @@ pub struct Boot {
 /// The first request: the process manager maps this process's heap (the
 /// first pool pages, at POOL_VA) and says how many app slots it made.
 pub fn boot() -> Result<Boot, i32> {
-    let r = call(request(BOOT, 0, 0, 0, &[]));
+    let r = call(request(q::BOOT, 0, 0, 0, &[]));
     status(&r)?;
     let w = words(&r);
     Ok(Boot { slots: r.value as usize, heap_pages: w[0] as usize, app_pages: w[1] as usize, total: w[2] as usize })
@@ -118,19 +141,19 @@ pub fn boot() -> Result<Boot, i32> {
 /// `pages` pages at the pool's top for the unpacked /apps image: their
 /// address in this process (contiguous), or None.
 pub fn image(pages: usize) -> Option<usize> {
-    let r = call(request(IMAGE, 0, pages as u32, 0, &[]));
+    let r = call(request(q::IMAGE, 0, pages as u32, 0, &[]));
     status(&r).ok()?;
     Some(words(&r)[0] as usize)
 }
 /// Boot is over: the image's pages are taken for good and apps' can map.
 pub fn seal() {
-    call(request(SEAL, 0, 0, 0, &[]));
+    call(request(q::SEAL, 0, 0, 0, &[]));
 }
 /// Slot `j` is free: its kernel memory revoked (every thread the process
 /// manager made there, this process's copies of them included), its pages
 /// and screen surface back in the pool.
 pub fn drop_slot(j: usize) {
-    call(request(DROP, j, 0, 0, &[]));
+    call(request(q::DROP, j, 0, 0, &[]));
 }
 /// The screen surface for slot `j`: `pages` pool pages this process sees
 /// at their pool addresses and the app may map (`Space::map_surface`), plus
@@ -138,7 +161,7 @@ pub fn drop_slot(j: usize) {
 /// (in which case the caller must zero all `pages * PAGE` bytes before exposing
 /// them to the new app).
 pub fn surface_with_recycled(j: usize, pages: usize) -> Result<(Vec<u32>, bool), i32> {
-    let r = call(request(SURFACE, j, pages as u32, 0, &[]));
+    let r = call(request(q::SURFACE, j, pages as u32, 0, &[]));
     status(&r)?;
     let list = with(|l| l.window()[..4 * pages].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect());
     Ok((list, r.value != 0))
@@ -148,12 +171,12 @@ pub fn surface(j: usize, pages: usize) -> Result<Vec<u32>, i32> {
 }
 /// Drain all prepared screen surfaces from `procmgr`'s surface pool back to the pool.
 pub fn surface_trim() {
-    let _ = call(request(SURFACE_TRIM, 0, 0, 0, &[]));
+    let _ = call(request(q::SURFACE_TRIM, 0, 0, 0, &[]));
 }
 /// Optionally pre-warm 1 prepared screen surface of `pages` pages into `procmgr`'s
 /// surface pool when empty and at least `pages + reserve_margin` pages are free.
 pub fn surface_prewarm(pages: usize, reserve_margin: usize) -> bool {
-    let r = call(request(SURFACE_PREWARM, 0, pages as u32, 0, &[reserve_margin as u64]));
+    let r = call(request(q::SURFACE_PREWARM, 0, pages as u32, 0, &[reserve_margin as u64]));
     status(&r).is_ok() && r.value != 0
 }
 /// The process manager's free heap, KiB (its page records and ledger).
@@ -248,7 +271,7 @@ impl Space {
     /// A new address space in app slot `slot` (the runtime's `untypeds`
     /// entries are slot numbers now).
     pub fn new<K>(_k: &mut K, slot: u32) -> Result<Space, i32> {
-        status(&call(request(NEW, slot as usize, 0, 0, &[])))?;
+        status(&call(request(q::NEW, slot as usize, 0, 0, &[])))?;
         Ok(Space { near: Near::default(), index: slot as usize, vmas: Vec::new(), brk_start: 0, brk: 0, layout: Layout::native(), object_slots: Vec::new(), files: Vec::new() })
     }
     /// Read the process manager's regions, break and layout (after a load
@@ -256,7 +279,7 @@ impl Space {
     pub fn refresh(&mut self) -> bool {
         let mut vmas = Vec::new();
         loop {
-            let r = call(request(REGIONS, self.index, 0, 0, &[vmas.len() as u64]));
+            let r = call(request(q::REGIONS, self.index, 0, 0, &[vmas.len() as u64]));
             if status(&r).is_err() {
                 return false;
             }
@@ -283,7 +306,7 @@ impl Space {
     pub fn thread(&mut self, k: &mut super::pool::Kernel, slot: usize, badge: u32, mcs: bool) -> Result<(u32, u32), i32> {
         let tcb = k.slot();
         let sc = if mcs { k.slot() } else { 0 };
-        let r = call(request(THREAD, self.index, slot as u32, badge, &[u64::from(tcb), u64::from(sc)]));
+        let r = call(request(q::THREAD, self.index, slot as u32, badge, &[u64::from(tcb), u64::from(sc)]));
         if let Err(e) = status(&r) {
             k.release(tcb);
             if sc != 0 {
@@ -316,11 +339,11 @@ impl Space {
         self.find(va).is_some_and(|v| access.allowed(v.prot)) && !self.holds(va)
     }
     pub fn holds(&self, va: Va) -> bool {
-        call(request(HOLDS, self.index, 0, 0, &[va])).value == 1
+        call(request(q::HOLDS, self.index, 0, 0, &[va])).value == 1
     }
     /// execve: this new space counts with `old`'s family.
     pub fn join(&mut self, old: &Space) {
-        call(request(JOIN, self.index, old.index as u32, 0, &[]));
+        call(request(q::JOIN, self.index, old.index as u32, 0, &[]));
     }
     pub fn find(&self, va: Va) -> Option<&Vma> {
         vma::find(&self.vmas, va)
@@ -331,7 +354,7 @@ impl Space {
     }
     /// Thread `slot`'s trampoline to `target`, written by the process manager.
     pub fn stub<K, P>(&mut self, _k: &mut K, _p: &mut P, slot: usize, target: u32) -> Option<Va> {
-        let r = call(request(STUB, self.index, slot as u32, 0, &[u64::from(target)]));
+        let r = call(request(q::STUB, self.index, slot as u32, 0, &[u64::from(target)]));
         status(&r).ok()?;
         Some(words(&r)[0])
     }
@@ -341,17 +364,17 @@ impl Space {
     /// New clock data for this app's vDSO (procmgr server.rs `clock64`):
     /// false if it has none (an AArch32 app, or one not started yet).
     pub fn clock64(&self, hz: u64, wall: u64) -> bool {
-        status(&call(request(CLOCK64, self.index, 0, 0, &[hz, wall]))).is_ok()
+        status(&call(request(q::CLOCK64, self.index, 0, 0, &[hz, wall]))).is_ok()
     }
     /// fork: `child` (a new, empty space) gets a copy of this one.
     pub fn fork_into<K, P>(&self, child: &mut Space, _k: &mut K, _p: &mut P) -> Result<(), i32> {
-        status(&call(request(FORK, self.index, child.index as u32, 0, &[])))?;
+        status(&call(request(q::FORK, self.index, child.index as u32, 0, &[])))?;
         // The child maps the same files (its pages so far are the parent's, shared or copied).
         child.files = self.files.clone();
         if child.refresh() { Ok(()) } else { Err(ENOMEM) }
     }
     pub fn resolve<K, P>(&mut self, _k: &mut K, _p: &mut P, va: Va) -> Option<usize> {
-        (call(request(RESOLVE, self.index, 0, 0, &[va])).value == 1).then_some(1)
+        (call(request(q::RESOLVE, self.index, 0, 0, &[va])).value == 1).then_some(1)
     }
     /// A page fault: whether the page is now mapped to serve `access`.
     /// Where file-backed pages follow closely, only the page itself comes
@@ -379,7 +402,7 @@ impl Space {
         let page = sys_page();
         let near = va & !(page - 1);
         let alone = if self.files.iter().any(|f| f.end > near && f.start < near.saturating_add(8 * page)) { FAULT_ALONE } else { 0 };
-        call(request(FAULT, self.index, access_code(access) | alone, 0, &[va])).value == 1
+        call(request(q::FAULT, self.index, access_code(access) | alone, 0, &[va])).value == 1
     }
     /// A fault at `va` in file mapping `m`: the pages around it filled from
     /// the file where no app filled them yet, those the space lacks mapped
@@ -455,7 +478,7 @@ impl Space {
         bytes.resize(page as usize, 0);
         let at = va & !(page - 1);
         let code = self.find(va).is_some_and(|v| v.prot & 7 == vma::PROT_READ | vma::PROT_EXEC);
-        let op = if code { POKE_CODE } else { POKE };
+        let op = if code { q::POKE_CODE } else { q::POKE };
         if !self.copy(op, at, bytes.len(), |w, off| w.copy_from_slice(&bytes[off..off + w.len()])) {
             return false;
         }
@@ -522,23 +545,25 @@ impl Space {
     /// them (FILE_MAP): whether the page is now mapped to serve `access`.
     pub fn map_file(&mut self, object: &FileObj, first: u64, count: u64, va: Va, at: Va, access: Access) -> bool {
         let word = (at & !(object.page - 1)) | Va::from(access_code(access));
-        call(request(FILE_MAP, self.index, object.id, 0, &[first, count, va, word])).value == 1
+        call(request(q::FILE_MAP, self.index, object.id, 0, &[first, count, va, word])).value == 1
     }
     /// Copy app memory in pieces of the window; the whole range is checked
     /// against the app's regions with every piece. All or nothing, as far
     /// as the regions go (memory running out part way stops it there).
-    fn copy(&self, op: u32, va: Va, len: usize, mut piece: impl FnMut(&mut [u8], usize)) -> bool {
+    fn copy(&self, op: super::services::Req, va: Va, len: usize, mut piece: impl FnMut(&mut [u8], usize)) -> bool {
+        // One word says it: every request here is the process manager's.
+        let reads = op.code() == q::READ.code();
         let mut off = 0usize;
         loop {
             let n = (len - off).min(proto::WINDOW);
-            if op != READ {
+            if !reads {
                 with(|l| piece(&mut l.window()[..n], off));
             }
             let r = call(request(op, self.index, 0, 0, &[va, len as u64, off as u64, n as u64]));
             if status(&r).is_err() {
                 return false;
             }
-            if op == READ {
+            if reads {
                 with(|l| piece(&mut l.window()[..n], off));
             }
             off += n;
@@ -566,7 +591,7 @@ impl Space {
             let whole = (end - start) as usize;
             if vma::permits(&self.vmas, start, whole, 7) {
                 let mut bytes = alloc::vec![0u8; whole];
-                if self.copy(READ, start, whole, |w, off| bytes[off..off + w.len()].copy_from_slice(w)) {
+                if self.copy(q::READ, start, whole, |w, off| bytes[off..off + w.len()].copy_from_slice(w)) {
                     let o = (va - start) as usize;
                     out.copy_from_slice(&bytes[o..o + len]);
                     self.near = Near { call: this_call(), start, bytes };
@@ -574,7 +599,7 @@ impl Space {
                 }
             }
         }
-        self.copy(READ, va, len, |w, off| out[off..off + w.len()].copy_from_slice(w))
+        self.copy(q::READ, va, len, |w, off| out[off..off + w.len()].copy_from_slice(w))
     }
     pub fn write<K, P>(&mut self, _k: &mut K, _p: &mut P, va: Va, data: &[u8]) -> bool {
         if !vma::permits(&self.vmas, va, data.len(), PROT_WRITE) || !self.populate(va, data.len(), Access::Write) {
@@ -582,7 +607,7 @@ impl Space {
         }
         // What was read before may be what this changes (in this app or one sharing the page).
         new_call();
-        self.copy(WRITE, va, data.len(), |w, off| w.copy_from_slice(&data[off..off + w.len()]))
+        self.copy(q::WRITE, va, data.len(), |w, off| w.copy_from_slice(&data[off..off + w.len()]))
     }
     pub fn writable(&self, va: Va, len: usize) -> bool {
         vma::permits(&self.vmas, va, len, PROT_WRITE)
@@ -590,15 +615,15 @@ impl Space {
     /// File contents for mmap (procmgr.rs `poke`).
     pub fn poke<K, P>(&mut self, _k: &mut K, _p: &mut P, va: Va, data: &[u8]) -> bool {
         new_call();
-        self.copy(POKE, va, data.len(), |w, off| w.copy_from_slice(&data[off..off + w.len()]))
+        self.copy(q::POKE, va, data.len(), |w, off| w.copy_from_slice(&data[off..off + w.len()]))
     }
     /// Write immutable shared-library code into a `PROT_READ | PROT_EXEC` region.
     pub fn poke_code<K, P>(&mut self, _k: &mut K, _p: &mut P, va: Va, data: &[u8]) -> bool {
-        self.copy(POKE_CODE, va, data.len(), |w, off| w.copy_from_slice(&data[off..off + w.len()]))
+        self.copy(q::POKE_CODE, va, data.len(), |w, off| w.copy_from_slice(&data[off..off + w.len()]))
     }
     /// Add a read+exec (never writable) code region for a verified immutable `.so`.
     pub fn add_code(&mut self, start: Va, end: Va) -> Result<(), i32> {
-        status(&call(request(ADD_CODE, self.index, 0, 0, &[start, end])))?;
+        status(&call(request(q::ADD_CODE, self.index, 0, 0, &[start, end])))?;
         vma::insert(&mut self.vmas, start, end, vma::PROT_READ | vma::PROT_EXEC);
         self.unback(start, end);
         Ok(())
@@ -619,7 +644,7 @@ impl Space {
             if !self.populate(at, (limit + 1 - bytes.len()).min(within), Access::Read) {
                 return None;
             }
-            let r = call(request(READ_STRING, self.index, 0, 0, &[at, (limit + 1 - bytes.len()).min(proto::WINDOW) as u64]));
+            let r = call(request(q::READ_STRING, self.index, 0, 0, &[at, (limit + 1 - bytes.len()).min(proto::WINDOW) as u64]));
             status(&r).ok()?;
             let n = r.value as usize;
             with(|l| bytes.extend_from_slice(&l.window()[..n]));
@@ -638,7 +663,7 @@ impl Space {
     /// `refuses` would, except the trampoline region after a load).
     pub fn add(&mut self, start: Va, end: Va, prot: u32) {
         new_call(); // the regions change: bytes read before may no longer be there
-        if status(&call(request(ADD, self.index, prot, 0, &[start, end]))).is_ok() {
+        if status(&call(request(q::ADD, self.index, prot, 0, &[start, end]))).is_ok() {
             vma::insert(&mut self.vmas, start, end, prot);
             self.unback(start, end);
         }
@@ -652,7 +677,7 @@ impl Space {
             return;
         }
         // Refused only past the bound on regions (`room`), which callers check first.
-        if status(&call(request(REMOVE, self.index, 0, 0, &[start, end]))).is_ok() {
+        if status(&call(request(q::REMOVE, self.index, 0, 0, &[start, end]))).is_ok() {
             self.carve(start, end);
         }
     }
@@ -675,13 +700,13 @@ impl Space {
         if start < end {
             // What was read around here may read differently now (`Near`).
             new_call();
-            call(request(DISCARD, self.index, 0, 0, &[start, end]));
+            call(request(q::DISCARD, self.index, 0, 0, &[start, end]));
         }
     }
     /// mprotect.
     pub fn protect(&mut self, start: Va, end: Va, prot: u32) -> Result<(), i32> {
         new_call(); // the regions change: bytes read before may no longer be there
-        status(&call(request(PROTECT, self.index, prot, 0, &[start, end])))?;
+        status(&call(request(q::PROTECT, self.index, prot, 0, &[start, end])))?;
         // As the process manager: a JIT region stays one (vma.rs PROT_JIT).
         let prot = if vma::jit_only(&self.vmas, start, end) { prot | vma::PROT_JIT } else { prot };
         let mut pieces = Vec::new();
@@ -705,7 +730,7 @@ impl Space {
     /// brk(2): the process manager moves the break; the copy follows.
     pub fn set_brk<K, P>(&mut self, _k: &mut K, _p: &mut P, want: Va) -> Va {
         new_call(); // the regions change: bytes read before may no longer be there
-        let r = call(request(BRK, self.index, 0, 0, &[want]));
+        let r = call(request(q::BRK, self.index, 0, 0, &[want]));
         if status(&r).is_err() {
             return self.brk;
         }
@@ -724,23 +749,23 @@ impl Space {
         brk
     }
     pub fn destroy<K, P>(&mut self, _k: &mut K, _p: &mut P) {
-        call(request(DESTROY, self.index, 0, 0, &[]));
+        call(request(q::DESTROY, self.index, 0, 0, &[]));
         self.vmas.clear();
         self.files.clear();
     }
     pub fn sync_code(&self, start: Va, end: Va) {
         if start < end {
-            call(request(SYNC_CODE, self.index, 0, 0, &[start, end]));
+            call(request(q::SYNC_CODE, self.index, 0, 0, &[start, end]));
         }
     }
     /// Map surface page `index` (one of this app's: `surface`) at `va`.
     pub fn map<K, P>(&mut self, _k: &mut K, _p: &P, va: Va, index: u32, _owned: bool) -> Result<(), i32> {
-        status(&call(request(MAP, self.index, index, 0, &[va])))
+        status(&call(request(q::MAP, self.index, index, 0, &[va])))
     }
     /// Batch-map surface pages `[first, first + count)` (of this app's `surface`) at `va`.
     pub fn map_surface(&mut self, va: Va, first: usize, count: usize) -> Result<(), i32> {
         new_call();
-        status(&call(request(SURFACE_MAP, self.index, 0, 0, &[va, first as u64, count as u64])))
+        status(&call(request(q::SURFACE_MAP, self.index, 0, 0, &[va, first as u64, count as u64])))
     }
 }
 
@@ -817,7 +842,7 @@ pub struct FileObj {
 impl FileObj {
     pub fn new(key: String, len: u64, source: Source) -> Result<FileObj, i32> {
         let pages = len.div_ceil(sys_page());
-        let r = call(request(FILE_NEW, 0, 0, 0, &[pages]));
+        let r = call(request(q::FILE_NEW, 0, 0, 0, &[pages]));
         status(&r)?;
         let page = words(&r)[0].max(1);
         let filled = core::cell::RefCell::new(alloc::vec![0; pages.div_ceil(64) as usize]);
@@ -840,7 +865,7 @@ impl FileObj {
         let mut n = first;
         while n <= last {
             let count = per.min(last + 1 - n);
-            status(&call(request(FILE_READ, 0, self.id, 0, &[n, count]))).ok()?;
+            status(&call(request(q::FILE_READ, 0, self.id, 0, &[n, count]))).ok()?;
             let from = if n == first { (off - n * self.page) as usize } else { 0 };
             let upto = ((count * self.page).min(end - n * self.page)) as usize;
             with(|l| out.extend_from_slice(&l.window()[from..upto]));
@@ -863,7 +888,7 @@ impl FileObj {
         let mut tried = false;
         loop {
             with(|l| l.window()[..bytes.len()].copy_from_slice(bytes));
-            match status(&call(request(FILE_FILL, 0, self.id, 0, &[first, n as u64]))) {
+            match status(&call(request(q::FILE_FILL, 0, self.id, 0, &[first, n as u64]))) {
                 Err(ENOMEM) if !tried && pagein::release(n as u64) > 0 => tried = true,
                 r => break r?,
             }
@@ -898,7 +923,7 @@ impl FileObj {
 }
 impl Drop for FileObj {
     fn drop(&mut self) {
-        call(request(SHM_FREE, 0, self.id, 0, &[]));
+        call(request(q::SHM_FREE, 0, self.id, 0, &[]));
     }
 }
 /// Addresses [start, end) of a space, backed by `object` from its page
@@ -949,7 +974,7 @@ impl Shm {
     /// One app `slot` makes (memfd_create): its pages count in that app's
     /// family, under the same cap as the rest of its memory.
     pub fn made_by(slot: Option<usize>) -> Result<Shm, i32> {
-        let r = call(request(SHM_NEW, 0, slot.map_or(0, |s| s as u32 + 1), 0, &[]));
+        let r = call(request(q::SHM_NEW, 0, slot.map_or(0, |s| s as u32 + 1), 0, &[]));
         status(&r)?;
         Ok(Shm { id: r.value, page: words(&r)[0].max(1), size: core::cell::Cell::new(0) })
     }
@@ -959,7 +984,7 @@ impl Shm {
     /// ftruncate: the bytes past a shorter length read as zeros if it grows again.
     pub fn resize(&self, len: u64) -> Result<(), i32> {
         let old = self.size.get();
-        status(&call(request(SHM_SIZE, 0, self.id, 0, &[len.div_ceil(self.page)])))?;
+        status(&call(request(q::SHM_SIZE, 0, self.id, 0, &[len.div_ceil(self.page)])))?;
         if len < old && len % self.page != 0 {
             let tail = (self.page - len % self.page).min(old - len) as usize;
             if !self.write_at(len, &alloc::vec![0u8; tail]) {
@@ -974,7 +999,7 @@ impl Shm {
         while done < data.len() {
             let n = (data.len() - done).min(proto::WINDOW);
             with(|l| l.window()[..n].copy_from_slice(&data[done..done + n]));
-            if status(&call(request(SHM_WRITE, 0, self.id, 0, &[off + done as u64, n as u64]))).is_err() {
+            if status(&call(request(q::SHM_WRITE, 0, self.id, 0, &[off + done as u64, n as u64]))).is_err() {
                 return false;
             }
             done += n;
@@ -996,7 +1021,7 @@ impl Shm {
         let mut done = 0;
         while done < out.len() {
             let n = (out.len() - done).min(proto::WINDOW);
-            if status(&call(request(SHM_READ, 0, self.id, 0, &[off + done as u64, n as u64]))).is_err() {
+            if status(&call(request(q::SHM_READ, 0, self.id, 0, &[off + done as u64, n as u64]))).is_err() {
                 out.truncate(done);
                 break;
             }
@@ -1008,7 +1033,7 @@ impl Shm {
 }
 impl Drop for Shm {
     fn drop(&mut self) {
-        call(request(SHM_FREE, 0, self.id, 0, &[]));
+        call(request(q::SHM_FREE, 0, self.id, 0, &[]));
     }
 }
 impl Space {
@@ -1016,7 +1041,7 @@ impl Space {
     /// at `va`, inside a region mmap has added.
     pub fn map_shm(&mut self, va: Va, shm: &Shm, first: u64, count: u64) -> Result<(), i32> {
         new_call(); // the pages there change: bytes read before may no longer be there
-        status(&call(request(SHM_MAP, self.index, shm.id, 0, &[va, first, count])))
+        status(&call(request(q::SHM_MAP, self.index, shm.id, 0, &[va, first, count])))
     }
 }
 
@@ -1033,7 +1058,7 @@ pub fn load<K, P>(space: &mut Space, _k: &mut K, _p: &mut P, image: &[u8], inter
     };
     let j = space.index;
     let refused = |r: &Message| LOAD_ERRORS.get(r.value as usize).copied().unwrap_or(LOAD_ERRORS[0]);
-    let step = |value: u32, arg: u32, w: &[u64]| call(request(LOAD, j, value, arg, w));
+    let step = |value: u32, arg: u32, w: &[u64]| call(request(q::LOAD, j, value, arg, w));
     let files: Vec<(&[u8], &elf::Plan)> = core::iter::once((image, &plan)).chain(ld.as_ref().map(|(p, i)| (*i, p))).collect();
     for (which, (file, _)) in files.iter().enumerate() {
         let n = file.len().min(proto::WINDOW);
@@ -1135,7 +1160,7 @@ where
     }
     let j = space.index;
     let refused = |r: &Message| LOAD_ERRORS.get(r.value as usize).copied().unwrap_or(LOAD_ERRORS[0]);
-    let step = |value: u32, arg: u32, w: &[u64]| call(request(LOAD, j, value, arg, w));
+    let step = |value: u32, arg: u32, w: &[u64]| call(request(q::LOAD, j, value, arg, w));
     let n = head.len().min(proto::WINDOW);
     with(|l| l.window()[..n].copy_from_slice(&head[..n]));
     let r = step(LOAD_HEAD, 0, &[file_len, n as u64]);
@@ -1211,5 +1236,5 @@ where
 /// vDSO with its clock data before it: counter frequency `hz`, wall-clock
 /// base `wall` (../arch/vdso64.rs).
 pub fn install_gate<K, P>(space: &mut Space, _k: &mut K, _p: &mut P, hz: u64, wall: u64) -> bool {
-    status(&call(request(GATE64, space.index, 0, 0, &[hz, wall]))).is_ok()
+    status(&call(request(q::GATE64, space.index, 0, 0, &[hz, wall]))).is_ok()
 }

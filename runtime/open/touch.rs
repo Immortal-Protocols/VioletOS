@@ -61,7 +61,7 @@ impl Ring {
     pub fn take_timed(&mut self, sample: bool, now_ns: u64) -> ([Report; TOUCH_REPORTS], [u64; TOUCH_REPORTS], usize) {
         let mut out = [(0, 0, false, false, None); TOUCH_REPORTS];
         let mut hw_ns = [0u64; TOUCH_REPORTS];
-        let r = services::call(Service::Display, Message::new(EXECUTE, SCREEN_TOUCH, sample as u32 * TOUCH_SAMPLE));
+        let r = services::call(services::display::EXECUTE_SCREEN_TOUCH.of(sample as u32 * TOUCH_SAMPLE));
         self.signalled = false;
         self.note_status(r.value);
         if sample {
@@ -103,7 +103,7 @@ impl Ring {
     /// zero extra controller SPI reads).
     pub fn take_slots(&mut self) -> ([MultiSlot; TOUCH_SLOTS], usize) {
         let mut out = [MultiSlot::default(); TOUCH_SLOTS];
-        let r = services::call(Service::Display, Message::new(EXECUTE, SCREEN_TOUCH_SLOTS, 0));
+        let r = services::call(services::display::EXECUTE_SCREEN_TOUCH_SLOTS.of(0));
         self.note_status(r.value);
         if r.op != OK {
             return (out, 0);

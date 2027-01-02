@@ -262,21 +262,21 @@ impl App {
 const RESERVE_PAGES: usize = 32 * sys::MIB_PAGES;
 
 /// A request to Runtime, waiting for its ticket like the app SDK does.
-pub fn request(op: u32, key: u32, value: u32) -> Message {
-    request_with(op, key, value, 0)
+pub fn request(r: services::Req, value: u32) -> Message {
+    request_with(r, value, 0)
 }
 /// As `request`, with the argument word (a tone's pitch and length).
-pub fn request_with(op: u32, key: u32, value: u32, arg: u32) -> Message {
+pub fn request_with(r: services::Req, value: u32, arg: u32) -> Message {
     // Only Power / power-key operations share Power's lane and need `key_settle`.
-    if matches!(key, POWER | POWER_KEY) {
+    if matches!(r.op().sel, POWER | POWER_KEY) {
         key_settle();
     }
-    let r = services::call(services::Service::Runtime, Message::new(op, key, value).with_arg(arg));
+    let r = services::call(r.of(value).with_arg(arg));
     if r.op != OK {
         return Message::error(r.op);
     }
     loop {
-        let p = services::call(services::Service::Runtime, Message::new(POLL, 0, r.value));
+        let p = services::call(services::rt::POLL.of(r.value));
         if p.op != BUSY {
             return p;
         }
@@ -293,7 +293,7 @@ static mut KEY_ANSWER: Option<Message> = None;
 /// Ask Power for the power key without waiting (the ticket is kept).
 fn key_ask() -> Result<(), u32> {
     key_settle();
-    let r = services::call(services::Service::Runtime, Message::new(GET, POWER_KEY, 0));
+    let r = services::call(services::rt::GET_POWER_KEY.of(0));
     if r.op != OK {
         return Err(r.op);
     }
@@ -310,7 +310,7 @@ fn key_answer() -> Option<Message> {
         return Some(a);
     }
     let ticket = unsafe { *core::ptr::addr_of!(KEY_TICKET) }?;
-    let p = services::call(services::Service::Runtime, Message::new(POLL, 0, ticket));
+    let p = services::call(services::rt::POLL.of(ticket));
     if p.op == BUSY {
         return None;
     }
@@ -322,7 +322,7 @@ fn key_answer() -> Option<Message> {
 fn key_settle() {
     let Some(ticket) = (unsafe { (*core::ptr::addr_of_mut!(KEY_TICKET)).take() }) else { return };
     let p = loop {
-        let p = services::call(services::Service::Runtime, Message::new(POLL, 0, ticket));
+        let p = services::call(services::rt::POLL.of(ticket));
         if p.op != BUSY {
             break p;
         }
@@ -482,8 +482,8 @@ impl Runtime {
         log!(
             "files: the file bridge (component 29) answers (start {}); Runtime refuses this process Storage's lane ({}) and files ({})",
             data::starts(),
-            request(GET, APPSTORE, 0).op,
-            request(GET, FILE_LIST, 0).op
+            request(services::rt::GET_APPSTORE, 0).op,
+            request(services::rt::GET_FILE_LIST, 0).op
         );
         // The surfaces are device memory nobody cleared: black before
         // anything shows, drawn into the one Display does not show (after a
@@ -2656,7 +2656,7 @@ impl Runtime {
         let focused = if need_focus {
             // With the poll, whether the lock screen is up: Runtime then keeps the
             // open apps in front, so no built-in screen is reachable behind it.
-            let focus = request(GET, FOCUS, locked as u32);
+            let focus = request(services::rt::GET_FOCUS, locked as u32);
             self.last_focus_ns = t1;
             self.focus_locked_sent = locked;
             let t2 = sys::now_ns();
@@ -3772,7 +3772,7 @@ fn boot() -> &'static mut Runtime {
             }
         }
     };
-    let inventory = request(GET, INVENTORY, 0);
+    let inventory = request(services::rt::GET_INVENTORY, 0);
     rt.audio = inventory.op == OK && inventory.value & (1 << AUDIO_COMPONENT) != 0;
     rt.camera = inventory.op == OK && inventory.value & (1 << CAMERA_COMPONENT) != 0;
     rt.store.camera_mapped = rt.camera;

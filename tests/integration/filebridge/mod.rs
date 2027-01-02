@@ -14,6 +14,10 @@ pub mod vma;
 pub mod fs;
 #[path = "../../../runtime/open/fileops.rs"]
 pub mod fileops;
+/// The requests datalink.rs may send: the shipped table (runtime/open/services.rs).
+pub use crate::open::services;
+/// The rule paths.rs asks, and the list of channels its answer goes by.
+pub use crate::open::{channels, policy};
 /// runtime/open/mod.rs's `data` on AArch64.
 #[path = "../../../runtime/open/datalink.rs"]
 pub mod data;
@@ -91,7 +95,7 @@ pub struct Bridge {
 }
 struct Wire(Rc<RefCell<Bridge>>);
 impl data::Link for Wire {
-    fn call(&mut self, m: Message) -> Message {
+    fn raw(&mut self, m: Message) -> Message {
         let mut b = self.0.borrow_mut();
         b.seen.push(m.op);
         if std::mem::take(&mut b.fault_next) || b.fault_op == Some(m.op) {
@@ -164,6 +168,6 @@ pub fn power_cut_to(image: Vec<u8>, b: &Rc<RefCell<Bridge>>, rt: &mut Runtime) {
 pub fn ask(op: u32, value: u32, w: &[u32], paths: &bridge::proto::Paths, bytes: &[u8]) -> Message {
     data::host::with(|l| {
         let n = bridge::proto::put(l.window(), paths, bytes).expect("fits");
-        l.call(bridge::proto::request(op, value, n as u32, w))
+        l.raw(bridge::proto::request(op, value, n as u32, w))
     })
 }

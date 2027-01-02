@@ -33,6 +33,8 @@ pub mod server;
 pub use crate::open::entropy;
 #[path = "../../services/bluetooth/seed.rs"]
 pub mod seed;
+/// The requests btremote.rs may send: the shipped table (runtime/open/services.rs).
+pub use crate::open::services;
 /// The Open Runtime's side.
 #[path = "../../runtime/open/btremote.rs"]
 pub mod btremote;
@@ -140,7 +142,7 @@ pub struct Svc {
 }
 struct Wire(Rc<RefCell<Svc>>);
 impl btremote::Link for Wire {
-    fn call(&mut self, m: Message) -> Message {
+    fn raw(&mut self, m: Message) -> Message {
         let mut s = self.0.borrow_mut();
         if std::mem::take(&mut s.fault_next) {
             let b = &mut s.server.b;
@@ -168,7 +170,7 @@ pub fn service(air: Air, display: bool) -> Rc<RefCell<Svc>> {
 
 /// A raw request, as an Open Runtime that ignores btremote.rs could send it.
 pub fn ask(op: u32, owner: u32, value: u32, arg: u32) -> Message {
-    btremote::host::with(|l| l.call(proto::request(op, owner, value, arg)))
+    btremote::host::with(|l| l.raw(proto::request(op, owner, value, arg)))
 }
 
 /// The bond store's file as the Open Runtime's file system keeps it.

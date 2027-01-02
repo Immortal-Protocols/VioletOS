@@ -51,7 +51,7 @@
 //! scans and runs the WPA2 handshake), so they run as Runtime tickets polled
 //! from here, and other apps keep running meanwhile. Only Settings manages
 //! network profiles. Control Center may request power changes through trusted UI.
-use super::services::{self, Service};
+use super::services::{self, Call};
 use super::{request, sys, Files};
 use crate::log;
 use crate::protocol::*;
@@ -110,7 +110,7 @@ pub struct Wifi {
     /// The request Runtime is working on: what it is, and its ticket.
     job: Option<(Step, u32)>,
     /// Requests still to send once it finishes (leave, scan, then join).
-    queue: VecDeque<(Step, Message)>,
+    queue: VecDeque<(Step, Call)>,
     /// The outcome of the last request the app asked for: (what, ok, reason).
     last: Option<(Step, bool, u32)>,
     connected: u32,
@@ -215,7 +215,7 @@ struct Cellular {
     fallback_since_ns: u64,
     next_poll_ns: u64,
     job: Option<(CellStep, u32)>,
-    queue: VecDeque<(CellStep, Message)>,
+    queue: VecDeque<(CellStep, Call)>,
 }
 
 #[cfg(any(test, not(any(target_arch = "arm", moto_board))))]
@@ -333,25 +333,25 @@ fn cstr_trim(bytes: &[u8]) -> &str {
 }
 
 #[cfg(any(test, not(any(target_arch = "arm", moto_board))))]
-fn cell_apn_msg(apn: &str, fam: u8) -> Message {
-    let mut m = Message::new(EXECUTE, CELLULAR, CELL_CMD_SET_APN).with_arg(u32::from(fam));
+fn cell_apn_msg(apn: &str, fam: u8) -> Call {
+    let mut m = services::rt::EXECUTE_CELLULAR.of(CELL_CMD_SET_APN).with_arg(u32::from(fam));
     m.put_text(&apn.as_bytes()[..apn.len().min(39)]);
     m
 }
 
 #[cfg(any(test, not(any(target_arch = "arm", moto_board))))]
-fn cell_enable_msg(mode: u8) -> Message {
-    Message::new(EXECUTE, CELLULAR, CELL_CMD_SET_ENABLED).with_arg(u32::from(mode))
+fn cell_enable_msg(mode: u8) -> Call {
+    services::rt::EXECUTE_CELLULAR.of(CELL_CMD_SET_ENABLED).with_arg(u32::from(mode))
 }
 
 #[cfg(any(test, not(any(target_arch = "arm", moto_board))))]
-fn request_msg(m: Message) -> Message {
-    let r = services::call(Service::Runtime, m);
+fn request_msg(m: Call) -> Message {
+    let r = services::call(m);
     if r.op != OK {
         return Message::error(r.op);
     }
     loop {
-        let p = services::call(Service::Runtime, Message::new(POLL, 0, r.value));
+        let p = services::call(services::rt::POLL.of(r.value));
         if p.op != BUSY {
             return p;
         }
@@ -401,8 +401,8 @@ fn backoff_ns(tries: u32) -> u64 {
     (30_000_000_000u64 << tries.saturating_sub(1).min(5)).min(600_000_000_000)
 }
 
-fn submit(m: Message) -> Result<u32, u32> {
-    let r = services::call(Service::Runtime, m);
+fn submit(m: Call) -> Result<u32, u32> {
+    let r = services::call(m);
     if r.op == OK {
         Ok(r.value)
     } else {
@@ -453,17 +453,17 @@ fn bytes(s: &str) -> Option<Vec<u8>> {
 }
 
 /// The WIFI_SECRET pieces that hand `credential` to Radio.
-fn pieces(credential: &[u8]) -> Vec<(Step, Message)> {
+fn pieces(credential: &[u8]) -> Vec<(Step, Call)> {
     credential
         .chunks(40)
         .enumerate()
         .map(|(i, chunk)| {
-            let mut m = Message::new(EXECUTE, WIFI_SECRET, (i * 40) as u32);
-            m.arg = credential.len() as u32;
+            let mut m = services::rt::EXECUTE_WIFI_SECRET.of((i * 40) as u32);
+            m.set_arg(credential.len() as u32);
             let n = chunk.len().min(32);
-            m.data[..n].copy_from_slice(&chunk[..n]);
+            m.data_mut()[..n].copy_from_slice(&chunk[..n]);
             if chunk.len() > 32 {
-                m.tail[..chunk.len() - 32].copy_from_slice(&chunk[32..]);
+                m.tail_mut()[..chunk.len() - 32].copy_from_slice(&chunk[32..]);
             }
             (Step::Secret, m)
         })
@@ -471,13 +471,13 @@ fn pieces(credential: &[u8]) -> Vec<(Step, Message)> {
 }
 
 /// Drop the credential Radio holds.
-fn forget() -> (Step, Message) {
-    (Step::Forget, Message::new(EXECUTE, WIFI_SECRET, 0))
+fn forget() -> (Step, Call) {
+    (Step::Forget, services::rt::EXECUTE_WIFI_SECRET.of(0))
 }
 
 /// What goes to Radio before a join: the credential's pieces, or the drop
 /// of whatever Radio holds.
-fn before_join(credential: Option<&[u8]>) -> Vec<(Step, Message)> {
+fn before_join(credential: Option<&[u8]>) -> Vec<(Step, Call)> {
     match credential {
         Some(c) => pieces(c),
         None => alloc::vec![forget()],
@@ -485,10 +485,10 @@ fn before_join(credential: Option<&[u8]>) -> Vec<(Step, Message)> {
 }
 
 /// The join request for `id`: its PMK (or none) and the wall clock.
-fn join_message(id: u32, pmk: Option<[u8; 32]>, wall_s: u64) -> Message {
-    let mut join = Message::new(EXECUTE, PROFILE, id);
-    join.data = pmk.unwrap_or([0; 32]);
-    join.tail = wall_s.to_le_bytes();
+fn join_message(id: u32, pmk: Option<[u8; 32]>, wall_s: u64) -> Call {
+    let mut join = services::rt::EXECUTE_PROFILE.of(id);
+    *join.data_mut() = pmk.unwrap_or([0; 32]);
+    *join.tail_mut() = wall_s.to_le_bytes();
     join
 }
 
@@ -542,12 +542,12 @@ impl Wifi {
         if self.job.is_some() || !self.queue.is_empty() { return; }
         if self.verify_power.is_some() {
             self.retry_power_ns = now + 1_000_000_000;
-            self.queue.push_back((Step::Snapshot, Message::new(GET, PROFILE, 0)));
+            self.queue.push_back((Step::Snapshot, services::rt::GET_PROFILE.of(0)));
             self.poll();
         } else if self.switched_off && (self.observed_at.is_none() || self.radio_enabled) {
             // The controller can start enabled after a reboot.
             self.retry_power_ns = now + 1_000_000_000;
-            self.start(false, &[(Step::PowerOff, Message::new(EXECUTE, RADIO, 0))]);
+            self.start(false, &[(Step::PowerOff, services::rt::EXECUTE_RADIO.of(0))]);
         }
     }
 
@@ -579,7 +579,7 @@ impl Wifi {
     pub fn switches(&mut self, set: Option<(&str, bool)>, bt: Option<bool>) -> Option<(&'static str, &'static str)> {
         self.poll();
         if set.is_none() && self.job.is_none() && self.queue.is_empty() && self.profile_stale() {
-            self.queue.push_back((Step::Snapshot, Message::new(GET, PROFILE, 0)));
+            self.queue.push_back((Step::Snapshot, services::rt::GET_PROFILE.of(0)));
             self.poll();
         }
         let available = !self.diagnostic.is_some_and(|d| d[3] == 0);
@@ -587,13 +587,13 @@ impl Wifi {
             self.observed_at?;
             // A cellular ticket can hold a queued command before Radio accepts it.
             if self.job.is_none() && !self.queue.is_empty() { return None; }
-            let (step, key) = match which {
-                "wifi" if available && !self.restoring_power => (if on { Step::PowerOn } else { Step::PowerOff }, RADIO),
-                "bluetooth" if self.bluetooth(bt).is_some() => (Step::Bluetooth, BLUETOOTH_POWER),
+            let (step, req) = match which {
+                "wifi" if available && !self.restoring_power => (if on { Step::PowerOn } else { Step::PowerOff }, services::rt::EXECUTE_RADIO),
+                "bluetooth" if self.bluetooth(bt).is_some() => (Step::Bluetooth, services::rt::EXECUTE_BLUETOOTH_POWER),
                 _ => return None,
             };
             // A user turning Wi-Fi off takes precedence over a background auto-join.
-            if self.start(step == Step::PowerOff, &[(step, Message::new(EXECUTE, key, on as u32))]) != "ok\n" {
+            if self.start(step == Step::PowerOff, &[(step, req.of(on as u32))]) != "ok\n" {
                 return None;
             }
         }
@@ -628,7 +628,7 @@ impl Wifi {
     fn read_scan(&mut self) {
         self.scan_rows.clear();
         for i in 0..SCAN_ROWS {
-            let row = request(GET, SCAN, i);
+            let row = request(super::services::rt::GET_SCAN, i);
             if row.op != OK || row.value == 0 { break; }
             self.scan_rows.push(row);
         }
@@ -668,14 +668,14 @@ impl Wifi {
                 } else {
                     0
                 };
-                let mut p = services::call(Service::Runtime, Message::new(POLL, key, ticket));
+                let mut p = services::call(services::rt::POLL.with(key, ticket));
                 // A credential piece is answered at once unless Radio is busy
                 // (joining or rejoining): wait a little for it, not a loop turn.
                 let mut spins = 0;
                 while p.op == BUSY && matches!(step, Step::Secret | Step::Forget) && spins < 40 {
                     sys::pause();
                     spins += 1;
-                    p = services::call(Service::Runtime, Message::new(POLL, 0, ticket));
+                    p = services::call(services::rt::POLL.of(ticket));
                 }
                 if p.op == BUSY {
                     if key == PROFILE && p.arg & PROFILE_SWITCH != 0 { self.observe_profile(&p); }
@@ -709,7 +709,7 @@ impl Wifi {
                         }
                     }
                     self.observed_at = None;
-                    self.queue.push_back((Step::Snapshot, Message::new(GET, PROFILE, 0)));
+                    self.queue.push_back((Step::Snapshot, services::rt::GET_PROFILE.of(0)));
                     continue;
                 }
                 if step == Step::Scan && p.op == OK { self.read_scan(); }
@@ -719,8 +719,8 @@ impl Wifi {
                 if step == Step::PrepareJoin && p.op == OK {
                     if let Some((_, target)) = self.queue.back() {
                         if p.value != 0 && p.value != target.value && p.arg & PROFILE_SWITCH == 0 {
-                            self.queue.push_front((Step::Scan, Message::new(EXECUTE, RADIO, 1)));
-                            self.queue.push_front((Step::Leave, Message::new(EXECUTE, PROFILE, 0)));
+                            self.queue.push_front((Step::Scan, services::rt::EXECUTE_RADIO.of(1)));
+                            self.queue.push_front((Step::Leave, services::rt::EXECUTE_PROFILE.of(0)));
                         }
                     }
                 }
@@ -780,7 +780,7 @@ impl Wifi {
         }
     }
 
-    fn start(&mut self, preempt: bool, steps: &[(Step, Message)]) -> String {
+    fn start(&mut self, preempt: bool, steps: &[(Step, Call)]) -> String {
         self.poll();
         if let Some((step, _)) = self.job {
             if self.superseded || (step != Step::Snapshot && (!preempt || !self.auto_job)) {
@@ -819,13 +819,13 @@ impl Wifi {
         } else if saved.trim().is_empty() {
             self.auto.next_ns = now + WATCH_NS;
         } else {
-            self.auto_start(Step::Check, Message::new(GET, PROFILE, 0));
+            self.auto_start(Step::Check, services::rt::GET_PROFILE.of(0));
         }
         self.poll();
     }
 
     /// Queue an auto-connector request; poll() sends it.
-    fn auto_start(&mut self, step: Step, m: Message) {
+    fn auto_start(&mut self, step: Step, m: Call) {
         self.auto_job = true;
         self.auto.next_ns = u64::MAX; // auto_done sets the next look
         self.queue.push_back((step, m));
@@ -879,7 +879,7 @@ impl Wifi {
             if ok && self.connected == 0 && !self.diagnostic.is_some_and(|d| d[2] != 0) {
                 // Nothing joined: scan first, as the handset joins only what its
                 // last scan found.
-                return self.auto_start(Step::Scan, Message::new(EXECUTE, RADIO, 1));
+                return self.auto_start(Step::Scan, services::rt::EXECUTE_RADIO.of(1));
             }
             // Joined (or Radio is busy): look again later.
             self.auto.next_ns = now + WATCH_NS;
@@ -916,7 +916,7 @@ impl Wifi {
             None | Some("state" | "info") => {
                 self.poll();
                 if self.job.is_none() && self.queue.is_empty() && self.profile_stale() {
-                    self.queue.push_back((Step::Snapshot, Message::new(GET, PROFILE, 0)));
+                    self.queue.push_back((Step::Snapshot, services::rt::GET_PROFILE.of(0)));
                     self.poll();
                 }
                 if sub == Some("info") {
@@ -978,7 +978,7 @@ impl Wifi {
             Some("scan" | "join") if self.power_off_requested() => {
                 String::from("error Wi-Fi is off\n")
             }
-            Some("scan") => self.start(admin, &[(Step::Scan, Message::new(EXECUTE, RADIO, 1))]),
+            Some("scan") => self.start(admin, &[(Step::Scan, services::rt::EXECUTE_RADIO.of(1))]),
             Some("list") => {
                 self.poll();
                 if !self.has_scan && self.job.is_none() { self.read_scan(); }
@@ -1023,14 +1023,14 @@ impl Wifi {
                 let mut join = join_message(id, pmk, self.wall_s);
                 let secret = before_join(credential.as_deref());
                 let mut steps = Vec::new();
-                steps.push((Step::PrepareJoin, Message::new(GET, PROFILE, 0)));
+                steps.push((Step::PrepareJoin, services::rt::GET_PROFILE.of(0)));
                 steps.extend(secret);
                 steps.push((Step::Join, join));
                 let answer = self.start(admin, &steps);
                 for step in &mut steps {
-                    (step.1.data, step.1.tail) = ([0; 32], [0; 8]);
+                    (*step.1.data_mut(), *step.1.tail_mut()) = ([0; 32], [0; 8]);
                 }
-                join.data = [0; 32];
+                *join.data_mut() = [0; 32];
                 if answer == "ok\n" {
                     // The app chose a network: rejoin on its own again from now on.
                     self.auto.paused = false;
@@ -1040,7 +1040,7 @@ impl Wifi {
                 answer
             }
             Some("leave") => {
-                let answer = self.start(admin, &[forget(), (Step::Leave, Message::new(EXECUTE, PROFILE, 0))]);
+                let answer = self.start(admin, &[forget(), (Step::Leave, services::rt::EXECUTE_PROFILE.of(0))]);
                 if answer == "ok\n" {
                     self.auto.paused = true;
                 }
@@ -1050,7 +1050,7 @@ impl Wifi {
             // Settings explicitly turned Wi-Fi on. A scan alone cannot do this.
             Some("resume") if self.restoring_power => String::from("error busy\n"),
             Some("resume") if self.power_off_requested() => {
-                self.start(false, &[(Step::PowerOn, Message::new(EXECUTE, RADIO, 1))])
+                self.start(false, &[(Step::PowerOn, services::rt::EXECUTE_RADIO.of(1))])
             }
             Some("resume") => {
                 self.auto = Auto { next_ns: 1, ..Auto::default() };
@@ -1195,7 +1195,7 @@ impl Wifi {
         self.job.is_none() && self.cell.job.is_none()
     }
 
-    fn exec_cell_cmd(&mut self, step: CellStep, m: Message) -> bool {
+    fn exec_cell_cmd(&mut self, step: CellStep, m: Call) -> bool {
         if !self.drain_cell_for_sync() {
             self.cell.queue.push_back((step, m));
             return true;
@@ -1214,21 +1214,21 @@ impl Wifi {
     fn refresh_cellular(&mut self) -> bool {
         if !self.drain_cell_for_sync() {
             if !self.cell.queue.iter().any(|(s, _)| *s == CellStep::Page0) {
-                self.cell.queue.push_back((CellStep::Page0, Message::new(GET, CELLULAR, 0)));
+                self.cell.queue.push_back((CellStep::Page0, services::rt::GET_CELLULAR.of(0)));
             }
             return self.cell.available;
         }
-        let r0 = request(GET, CELLULAR, 0);
+        let r0 = request(super::services::rt::GET_CELLULAR, 0);
         if r0.op == BUSY {
             return self.cell.available;
         }
         if !self.apply_cell_page0(&r0) {
             return false;
         }
-        let r1 = request(GET, CELLULAR, 1);
+        let r1 = request(super::services::rt::GET_CELLULAR, 1);
         self.apply_cell_page1(&r1);
         if self.cell.iccid.is_empty() && self.cell.slot_present {
-            let r2 = request(GET, CELLULAR, 2);
+            let r2 = request(super::services::rt::GET_CELLULAR, 2);
             self.apply_cell_page2(&r2);
         }
         true
@@ -1239,7 +1239,7 @@ impl Wifi {
     fn poll_cell(&mut self) -> bool {
         loop {
             if let Some((step, ticket)) = self.cell.job {
-                let p = services::call(Service::Runtime, Message::new(POLL, 0, ticket));
+                let p = services::call(services::rt::POLL.of(ticket));
                 if p.op == BUSY {
                     return false;
                 }
@@ -1255,9 +1255,9 @@ impl Wifi {
                             return true;
                         }
                         if self.cell.available {
-                            self.cell.queue.push_back((CellStep::Page1, Message::new(GET, CELLULAR, 1)));
+                            self.cell.queue.push_back((CellStep::Page1, services::rt::GET_CELLULAR.of(1)));
                             if self.cell.iccid.is_empty() && self.cell.slot_present {
-                                self.cell.queue.push_back((CellStep::Page2, Message::new(GET, CELLULAR, 2)));
+                                self.cell.queue.push_back((CellStep::Page2, services::rt::GET_CELLULAR.of(2)));
                             }
                         }
                     }
@@ -1341,7 +1341,7 @@ impl Wifi {
         }
         if !self.cell.pending_actions && now >= self.cell.next_poll_ns {
             self.cell.next_poll_ns = now + CELLULAR_POLL_NS;
-            self.cell.queue.push_back((CellStep::Page0, Message::new(GET, CELLULAR, 0)));
+            self.cell.queue.push_back((CellStep::Page0, services::rt::GET_CELLULAR.of(0)));
             if !self.poll_cell() {
                 return;
             }
@@ -1397,7 +1397,7 @@ impl Wifi {
             }
         }
         if pushed {
-            self.cell.queue.push_back((CellStep::Page0, Message::new(GET, CELLULAR, 0)));
+            self.cell.queue.push_back((CellStep::Page0, services::rt::GET_CELLULAR.of(0)));
             let _ = self.poll_cell();
             self.cell.pending_actions = false;
         }
@@ -1488,9 +1488,9 @@ impl Wifi {
                 if !self.refresh_cellular() {
                     return String::from("unavailable\n");
                 }
-                let r2 = request(GET, CELLULAR, 2);
-                let r3 = request(GET, CELLULAR, 3);
-                let r4 = request(GET, CELLULAR, 4);
+                let r2 = request(super::services::rt::GET_CELLULAR, 2);
+                let r3 = request(super::services::rt::GET_CELLULAR, 3);
+                let r4 = request(super::services::rt::GET_CELLULAR, 4);
                 let (iccid, imsi) = if r2.op == OK {
                     let mut ib = [0u8; 16];
                     ib[..8].copy_from_slice(&r2.data[24..32]);
@@ -1600,8 +1600,8 @@ impl Wifi {
                 if !self.drain_cell_for_sync() {
                     return String::from("error busy\n");
                 }
-                let mut m = Message::new(EXECUTE, CELLULAR, CELL_CMD_SET_PIN);
-                m.data[..pin.len()].copy_from_slice(pin.as_bytes());
+                let mut m = services::rt::EXECUTE_CELLULAR.of(CELL_CMD_SET_PIN);
+                m.data_mut()[..pin.len()].copy_from_slice(pin.as_bytes());
                 let r = request_msg(m);
                 if r.op == OK { String::from("ok\n") } else if r.op == BUSY { String::from("error busy\n") } else { String::from("error unavailable\n") }
             }

@@ -116,13 +116,13 @@ impl Wifi {
         {
             return;
         }
-        let mut msg = Message::new(EXECUTE, CELLULAR, CELL_CMD_METER).with_arg(if m.allowed {
+        let mut msg = services::rt::EXECUTE_CELLULAR.of(CELL_CMD_METER).with_arg(if m.allowed {
             m.ceiling
         } else {
             u32::MAX
         });
-        msg.data[..4].copy_from_slice(&m.day.to_le_bytes());
-        msg.data[4..8].copy_from_slice(&m.floor.to_le_bytes());
+        msg.data_mut()[..4].copy_from_slice(&m.day.to_le_bytes());
+        msg.data_mut()[4..8].copy_from_slice(&m.floor.to_le_bytes());
         self.cell.queue.push_back((CellStep::Meter, msg));
         self.poll_cell();
     }

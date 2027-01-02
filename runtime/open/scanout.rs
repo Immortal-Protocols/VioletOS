@@ -1082,7 +1082,7 @@ fn answered(r: &Message) {
 
 /// Ask Display which surface to draw into next (SCREEN_BACK).
 pub fn ask() {
-    let r = services::call(Service::Display, Message::new(EXECUTE, SCREEN_BACK, 0));
+    let r = services::call(services::display::EXECUTE_SCREEN_BACK.of(0));
     super::trusted_ui::note_word(r.value);
     answered(&r);
 }
@@ -1111,13 +1111,13 @@ fn show_with_flags(gpu_dma: bool, page: u8) -> Option<u32> {
     // clean in Display either (the same word: its rows are in DRAM).
     #[cfg(fogona_beam)]
     let gpu_dma = gpu_dma || unclean().is_clean(buf);
-    let mut m = Message::new(EXECUTE, SCREEN_SHOW, a.x0 | a.y0 << 16);
-    m.arg = a.x1 | a.y1 << 16;
-    m.data[0] = buf as u8;
-    m.data[1] = gpu_dma as u8;
-    [m.data[2], m.data[4]] = top().as_ref().map_or(if unsafe { TOP_RUNS } { super::toplayer::BAND_REST } else { 0 }, |t| t.band).to_le_bytes();
-    m.data[3] = page;
-    let r = services::call(Service::Display, m);
+    let mut m = super::services::display::EXECUTE_SCREEN_SHOW.of(a.x0 | a.y0 << 16);
+    m.set_arg(a.x1 | a.y1 << 16);
+    m.data_mut()[0] = buf as u8;
+    m.data_mut()[1] = gpu_dma as u8;
+    [m.data_mut()[2], m.data_mut()[4]] = top().as_ref().map_or(if unsafe { TOP_RUNS } { super::toplayer::BAND_REST } else { 0 }, |t| t.band).to_le_bytes();
+    m.data_mut()[3] = page;
+    let r = services::call(m);
     super::trusted_ui::note_word(r.value);
     answered(&r);
     (r.op == OK).then_some(r.arg)

@@ -839,7 +839,7 @@ mod imp {
                             }
                             self.focused = false;
                             device::fill(0, 0, device::WIDTH, device::HEIGHT, 0xff00_0000);
-                            let _ = request(EXECUTE, POWER, if cmd.arg0 == 4 { 3 } else { 2 });
+                            let _ = request(super::super::services::rt::EXECUTE_POWER, if cmd.arg0 == 4 { 3 } else { 2 });
                         }
                         _ => return (-22, 0, 0, format_err_json("invalid power op")),
                     }
@@ -882,7 +882,7 @@ mod imp {
                     self.set_foreground(None);
                     self.shell.dirty = true;
                 }
-                request(EXECUTE, OPEN, LAUNCHER);
+                request(super::super::services::rt::EXECUTE_OPEN, LAUNCHER);
             }
             let pid = self.home.and_then(|h| self.apps[h].as_ref()).map_or(0, |a| a.pid);
             let resp = alloc::format!(

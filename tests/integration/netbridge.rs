@@ -26,6 +26,8 @@ pub mod net;
 pub mod proto;
 #[path = "../../services/net/server.rs"]
 pub mod server;
+/// The requests netlink.rs may send: the shipped table (runtime/open/services.rs).
+pub use crate::open::services;
 /// The Open Runtime's side.
 #[path = "../../runtime/open/netlink.rs"]
 pub mod netlink;
@@ -43,7 +45,7 @@ pub struct Bridge {
 }
 struct Wire(Rc<RefCell<Bridge>>);
 impl netlink::Link for Wire {
-    fn call(&mut self, m: Message) -> Message {
+    fn raw(&mut self, m: Message) -> Message {
         let mut b = self.0.borrow_mut();
         if std::mem::take(&mut b.fault_next) {
             b.server = server::Server::after_fault();
@@ -70,7 +72,7 @@ pub fn bridge(online: u32, slots: u32) -> Rc<RefCell<Bridge>> {
 
 /// A raw request, as an Open Runtime that ignores netlink.rs could send it.
 pub fn ask(op: u32, owner: u32, value: u32, arg: u32, w: &[u32]) -> Message {
-    netlink::host::with(|l| l.call(proto::request(op, owner, value, arg, w)))
+    netlink::host::with(|l| l.raw(proto::request(op, owner, value, arg, w)))
 }
 
 /// Radio's side of the pages: what lwIP (sockets.c) or the emulator's relay does.

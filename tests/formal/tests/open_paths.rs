@@ -756,3 +756,46 @@ fn known_failure_a_tmp_name_is_not_shared_unless_a_manifest_says_so() {
     let crosses = rt.change(a.i, path).is_ok() && rt.see(g.i, path).is_ok();
     assert!(!crosses, "alpha writes {path} and gamma reads it");
 }
+
+// Every text of at most 6 characters over "/.a" and the named paths of the
+// rule, for each origin, with and without a manifest, to read and to
+// change, asked of the Sentinel in memory. Covers: paths.rs `see` and `change`, the only makers of a
+// checked token, give one exactly when decide.rs `path_rule` says yes to
+// that owner, profile, path and direction, and the token is that same
+// string. Does not cover: `held`, `own` and `to_make`, which ask no rule.
+#[test]
+fn a_checked_token_is_the_rules_yes_about_that_path() {
+    use decide::Origin;
+    use violetos_formal::rules_paths::open::{paths, policy};
+    const TEXT: &str = "caps: net\ndata: a\ntmp: .a\n";
+    let mut all = texts(&['/', '.', 'a'], 6);
+    for p in ["/data/a", "/data/b", "/data/a/x", "/tmp/.a", "/tmp/x", "/apps/a", "/apps/b/bin", "/etc/hosts", "/dev/violet/sys"] {
+        all.push(String::from(p));
+    }
+    let (mut yes, mut no) = (0u32, 0u32);
+    for (origin, wire) in [(Origin::Image, policy::Origin::Image), (Origin::Installed, policy::Origin::Installed), (Origin::Other, policy::Origin::Other)] {
+        for text in ["", TEXT] {
+            let rule = decide::Profile::parse(text, origin);
+            let profile = policy::Profile::parse(text, wire);
+            for owner in ["a", "b"] {
+                for path in &all {
+                    let r = decide::path_rule(owner, &rule, path, false).is_ok();
+                    let w = decide::path_rule(owner, &rule, path, true).is_ok();
+                    let seen = paths::see(owner, &profile, path);
+                    let writ = paths::change(owner, &profile, path);
+                    assert_eq!(seen.is_ok(), r, "{origin:?} {owner} reads {path:?}");
+                    assert_eq!(writ.is_ok(), w, "{origin:?} {owner} changes {path:?}");
+                    if let Ok(t) = seen {
+                        assert!(core::ptr::eq(t.as_str(), path.as_str()));
+                    }
+                    if let Ok(t) = writ {
+                        assert!(core::ptr::eq(t.as_str(), path.as_str()));
+                    }
+                    yes += r as u32 + w as u32;
+                    no += !r as u32 + !w as u32;
+                }
+            }
+        }
+    }
+    assert!(yes > 100 && no > 1_000, "{yes} {no}");
+}

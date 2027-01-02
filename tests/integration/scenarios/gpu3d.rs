@@ -235,7 +235,7 @@ impl gpu::Link for FakeGpuLink {
         (r.op == OK).then_some(r.arg)
     }
 
-    fn call(&mut self, req: Message) -> Message {
+    fn raw(&mut self, req: Message) -> Message {
         let mut st = self.state.borrow_mut();
         match req.op {
             proto::OP_GET_PARAM => match req.key {

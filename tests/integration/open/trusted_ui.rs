@@ -67,11 +67,28 @@ pub fn reset() {
     with(|s| *s = fresh());
 }
 
+/// What `call` takes: a request by its name, as the shipped code makes it,
+/// or a message a test wrote by hand, which must be one services.rs lists.
+pub trait Asked {
+    fn asked(self) -> super::services::Call;
+}
+impl Asked for super::services::Call {
+    fn asked(self) -> super::services::Call {
+        self
+    }
+}
+impl Asked for Message {
+    fn asked(self) -> super::services::Call {
+        let r = super::services::named(super::services::Service::Display, &self);
+        r.expect("a request to Display that runtime/open/services.rs lists").over(self)
+    }
+}
 /// trusted_ui.rs `call`: a call to Display; its state word is kept.
-pub fn call(m: Message) -> Message {
-    let r = super::services::call(super::services::Service::Display, m);
+pub fn call(m: impl Asked) -> Message {
+    let m = m.asked();
+    let r = super::services::call(m);
     with(|s| s.word = r.value);
-    if m.key == SCREEN_SYNC && r.op == OK && r.arg & EV_PROMPT_GONE != 0 {
+    if m.req() == super::services::display::EXECUTE_SCREEN_SYNC && r.op == OK && r.arg & EV_PROMPT_GONE != 0 {
         let gone = u32::from_le_bytes(r.data[16..20].try_into().unwrap());
         if gone != 0 {
             with(|s| {
@@ -93,7 +110,7 @@ pub fn call(m: Message) -> Message {
 }
 /// trusted_ui.rs `boot`: Display reads the key block.
 pub fn boot() {
-    call(Message::new(EXECUTE, SCREEN_SYNC, 0));
+    call(super::services::display::EXECUTE_SCREEN_SYNC.of(0));
 }
 /// trusted_ui.rs `opened`.
 pub fn opened() -> bool {
@@ -119,7 +136,7 @@ pub fn screen_off() {
         s.system.closed(false);
         s.usb_asking = false;
     });
-    call(Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP));
+    call(super::services::display::EXECUTE_SCREEN_SYNC.of(SYNC_ASLEEP));
     crate::display::blank();
 }
 /// trusted_ui.rs `ask_system`, `system_ask`, `system_replaced` and `can_go_back`.
@@ -127,7 +144,7 @@ pub fn ask_system(by: &str, what: sysui::System) -> u32 {
     if with(|s| s.consent.prompt.is_some()) {
         return DENIED;
     }
-    let r = call(Message::new(EXECUTE, SCREEN_PROMPT, what.cap()).with_arg(sysui::SystemAsk::PID));
+    let r = call(super::services::display::EXECUTE_SCREEN_PROMPT.of(what.cap()).with_arg(sysui::SystemAsk::PID));
     if r.op == OK {
         with(|s| s.system.raised(by, what));
         crate::log!("trusted ui: system prompt");
@@ -150,7 +167,7 @@ fn ask_usb() -> &'static str {
     if with(|s| s.consent.prompt.is_some()) {
         return "error not now\n";
     }
-    match call(Message::new(EXECUTE, SCREEN_PROMPT, sysui::CAP_USB).with_arg(sysui::USB_PROMPT_PID)).op {
+    match call(super::services::display::EXECUTE_SCREEN_PROMPT.of(sysui::CAP_USB).with_arg(sysui::USB_PROMPT_PID)).op {
         OK => {
             with(|s| s.usb_asking = true);
             crate::log!("trusted ui: usb access prompt");
@@ -165,11 +182,11 @@ pub fn system_ask<R>(f: impl FnOnce(&mut sysui::SystemAsk) -> R) -> R {
 }
 pub fn system_replaced() {
     if with(|s| s.system.replaced()) {
-        call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(sysui::SystemAsk::PID));
+        call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(sysui::SystemAsk::PID));
     }
 }
 pub fn can_go_back() -> bool {
-    call(Message::new(EXECUTE, SCREEN_OS_BACK, 0)).arg == 1
+    call(super::services::display::EXECUTE_SCREEN_OS_BACK.of(0)).arg == 1
 }
 pub fn screen_share_active() -> Option<(u32, String, bool)> {
     with(|s| {
@@ -186,9 +203,9 @@ pub fn screen_share_revoke() {
         s.screen_prompt.take().map(|(pid, _, _)| pid)
     });
     if let Some(pid) = prompt_pid {
-        call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+        call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(pid));
     }
-    call(Message::new(EXECUTE, SCREEN_SHARE, SHARE_REVOKE));
+    call(super::services::display::EXECUTE_SCREEN_SHARE.of(SHARE_REVOKE));
 }
 pub fn screen_share_app_gone(pid: u32) -> bool {
     let (withdraw, revoke) = with(|s| {
@@ -210,10 +227,10 @@ pub fn screen_share_app_gone(pid: u32) -> bool {
         (w, r)
     });
     if withdraw {
-        call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+        call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(pid));
     }
     if revoke {
-        call(Message::new(EXECUTE, SCREEN_SHARE, SHARE_REVOKE));
+        call(super::services::display::EXECUTE_SCREEN_SHARE.of(SHARE_REVOKE));
     }
     withdraw || revoke
 }
@@ -226,7 +243,7 @@ pub fn screen_share_consume(pid: u32, owner: &str) -> Result<bool, &'static str>
     });
     match grant {
         Some((gp, gowner, one_shot)) if gp == pid && gowner == owner => {
-            let r = call(Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(pid));
+            let r = call(super::services::display::EXECUTE_SCREEN_SHARE.of(SHARE_CONSUME).with_arg(pid));
             if r.op == OK {
                 if one_shot {
                     with(|s| s.screen_share = None);
@@ -273,7 +290,7 @@ pub fn unlock(entropy: &mut super::entropy::Drbg) -> Option<sysui::Info> {
 
 /// trusted_ui.rs `bt_prompt`'s call: a prompt of `cap` over `pid` with this text.
 pub fn prompt(pid: u32, cap: u32, text: &[u8; 40]) -> Message {
-    let mut m = Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(pid);
+    let mut m = super::services::display::EXECUTE_SCREEN_PROMPT.of(cap).with_arg(pid);
     m.put_text(text);
     call(m)
 }
@@ -298,7 +315,7 @@ pub fn bt_prompt(bt: &mut super::bluetooth::Service) {
         }
         super::bluetooth::PromptAct::Withdraw { pid } => {
             with(|s| s.bt_up = None);
-            call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+            call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(pid));
         }
         super::bluetooth::PromptAct::Nothing => {}
     }
@@ -330,7 +347,7 @@ pub fn forget_consent(owner: &str) {
     with(|s| s.consent.forget(owner));
 }
 
-fn put_title(m: &mut Message, title: &str) {
+fn put_title(m: &mut super::services::Call, title: &str) {
     let mut t = [0u8; 40];
     for (d, b) in t.iter_mut().zip(title.bytes().take(sysui::TITLE)) {
         *d = b;
@@ -384,9 +401,9 @@ impl Runtime {
         }
         let (title, installed) = self.app_title(fg);
         let cap = if one_shot { sysui::CAP_SCREEN_ONCE } else { sysui::CAP_SCREEN_APP };
-        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(pid);
+        let mut m = super::services::display::EXECUTE_SCREEN_PROMPT.of(cap).with_arg(pid);
         put_title(&mut m, &title);
-        m.tail[0] = installed as u8;
+        m.tail_mut()[0] = installed as u8;
         if call(m).op == OK {
             with(|s| s.screen_prompt = Some((pid, owner, one_shot)));
             "consent_required"
@@ -434,14 +451,14 @@ impl Runtime {
         let image = i.map(|i| (i, self.profile(i))).filter(|(i, p)| p.origin == super::policy::Origin::Image && !self.apps[*i].as_ref().is_some_and(|a| a.new_hash));
         let (why, n) = image.as_ref().map_or(([0; sysui::WHY], 0), |(_, p)| sysui::manifest_why(p.text()));
         let name = image.and_then(|(i, _)| self.apps[i].as_ref().map(|a| a.owner.clone())).unwrap_or_default();
-        let mut m = Message::new(EXECUTE, SCREEN_PROMPT_WHY, 0).with_arg(pid);
-        for (d, b) in m.data.iter_mut().zip(name.bytes().take(sysui::PICTURE_NAME)) {
+        let mut m = super::services::display::EXECUTE_SCREEN_PROMPT_WHY.of(0).with_arg(pid);
+        for (d, b) in m.data_mut().iter_mut().zip(name.bytes().take(sysui::PICTURE_NAME)) {
             *d = b;
         }
         call(m);
         for (k, piece) in why[..n].chunks(32).enumerate() {
-            let mut m = Message::new(EXECUTE, SCREEN_PROMPT_WHY, k as u32 + 1).with_arg(pid);
-            m.data[..piece.len()].copy_from_slice(piece);
+            let mut m = super::services::display::EXECUTE_SCREEN_PROMPT_WHY.of(k as u32 + 1).with_arg(pid);
+            m.data_mut()[..piece.len()].copy_from_slice(piece);
             call(m);
         }
     }
@@ -463,7 +480,7 @@ impl Runtime {
                 if !self.entropy.fill(&mut salts) {
                     return String::from("error no entropy\n");
                 }
-                let mut m = Message::new(EXECUTE, SCREEN_PASSCODE, (what == "set") as u32);
+                let mut m = super::services::display::EXECUTE_SCREEN_PASSCODE.of((what == "set") as u32);
                 m.put_text(&salts);
                 let r = call(m);
                 if r.op == OK && what == "set" {
@@ -473,8 +490,8 @@ impl Runtime {
             }
             ("usb", None) => format!("on={} busy={} here=1 wait=0\n", usb_access() as u8, with(|s| s.usb_asking) as u8),
             ("usb", Some("on")) => String::from(ask_usb()),
-            ("usb", Some("off")) => String::from(if call(Message::new(EXECUTE, SCREEN_USB, 0)).op == OK { "ok\n" } else { "error not saved\n" }),
-            ("lock", _) => ok(call(Message::new(EXECUTE, SCREEN_LOCK, 0)).arg == 1),
+            ("usb", Some("off")) => String::from(if call(super::services::display::EXECUTE_SCREEN_USB.of(0)).op == OK { "ok\n" } else { "error not saved\n" }),
+            ("lock", _) => ok(call(super::services::display::EXECUTE_SCREEN_LOCK.of(0)).arg == 1),
             ("consent", Some(word)) => {
                 let Some(cap) = Cap::parse(word) else { return String::from("error usage: consent net|mic|camera|bluetooth|install-apps\n") };
                 String::from(match self.consent_verb(i, cap) {
@@ -498,7 +515,7 @@ impl Runtime {
     /// this process (it keeps those of system UI and the band), each to
     /// device.rs `touch`. Returns the app that got a touch, if any did.
     pub fn display_touch(&mut self) -> Option<usize> {
-        let r = call(Message::new(EXECUTE, SCREEN_TOUCH, TOUCH_SAMPLE));
+        let r = call(super::services::display::EXECUTE_SCREEN_TOUCH.of(TOUCH_SAMPLE));
         let t = r.text();
         let mut got = None;
         for k in 0..(r.arg as usize).min(TOUCH_REPORTS) {
@@ -555,7 +572,7 @@ impl Runtime {
         });
         if let Some(pid) = with(|s| s.screen_prompt.as_ref().map(|(p, _, _)| *p).filter(|&p| p != s.front)) {
             with(|s| s.screen_prompt = None);
-            call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+            call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(pid));
         }
         if with(|s| s.word & ST_SCREEN_SHARE == 0 && s.screen_share.is_some()) {
             with(|s| s.screen_share = None);
@@ -565,15 +582,15 @@ impl Runtime {
         let (want, asked) = with(|s| (s.consent.prompt.as_ref().map(|p| (p.pid, p.cap.display_word())), s.asked));
         if want != asked {
             if let Some((pid, _)) = with(|s| s.asked.take()) {
-                call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+                call(super::services::display::EXECUTE_SCREEN_PROMPT.of(0).with_arg(pid));
             }
             if let Some((pid, cap)) = want {
                 let i = self.index_of(pid);
                 let (title, installed) = i.map_or((String::new(), true), |i| self.app_title(i));
                 self.prompt_words(i, pid);
-                let mut m = Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(pid);
+                let mut m = super::services::display::EXECUTE_SCREEN_PROMPT.of(cap).with_arg(pid);
                 put_title(&mut m, &title);
-                m.tail[0] = installed as u8;
+                m.tail_mut()[0] = installed as u8;
                 if call(m).op == OK {
                     with(|s| s.asked = want);
                 } else {
@@ -587,11 +604,11 @@ impl Runtime {
         if app.is_some() {
             flags |= SYNC_APP | (installed as u32) * SYNC_INSTALLED;
         }
-        let mut m = Message::new(EXECUTE, SCREEN_SYNC, flags);
-        m.arg = with(|s| s.notes.list.len() as u32);
+        let mut m = super::services::display::EXECUTE_SCREEN_SYNC.of(flags);
+        m.set_arg(with(|s| s.notes.list.len() as u32));
         put_title(&mut m, &title);
         // The app in front, which a pairing prompt is shown over (Display's rule).
-        m.tail[..4].copy_from_slice(&front.to_le_bytes());
+        m.tail_mut()[..4].copy_from_slice(&front.to_le_bytes());
         let r = call(m);
         if r.op == OK {
             self.ui_events(r.arg, u32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]));

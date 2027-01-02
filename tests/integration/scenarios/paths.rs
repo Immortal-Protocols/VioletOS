@@ -82,8 +82,11 @@ fn a_checked_path_is_made_only_where_the_question_is_asked() {
     // The policy's answer about a path leaves manifest.rs only as a Seen or
     // a Writ (or as a yes or no about one of /tmp's reserved names).
     assert_eq!(written_in(&["path_allowed("]), ["manifest.rs"]);
-    assert_eq!(written_in(&["open_allowed("]), ["manifest.rs"]);
-    assert_eq!(written_in(&["Seen::checked(", "Writ::checked("]), ["manifest.rs", "paths.rs"]);
+    // A checked one is made where the rule is asked, in paths.rs, and no
+    // constructor for one is left for another file to call.
+    assert_eq!(written_in(&["paths::see(", "paths::change("]), ["manifest.rs"]);
+    assert_eq!(written_in(&["path_rule("]), ["paths.rs", "policy.rs"]);
+    assert_eq!(written_in(&["Seen::checked(", "Writ::checked("]), Vec::<String>::new());
     // A path nobody asked about: an open file's own, and the runtime's.
     assert_eq!(written_in(&["Seen::held(", "Writ::held("]), ["device.rs", "paths.rs", "syscall.rs"]);
     assert_eq!(written_in(&["Seen::own(", "Writ::own("]), ["mod.rs", "paths.rs", "shm.rs", "vfs.rs"]);

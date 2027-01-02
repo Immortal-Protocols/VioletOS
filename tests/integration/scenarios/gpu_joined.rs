@@ -291,7 +291,7 @@ impl gpu::Link for Wire {
     fn clear_edges(&mut self, surface: usize) {
         direct::clear_edges(surface);
     }
-    fn call(&mut self, mut m: Message) -> Message {
+    fn raw(&mut self, mut m: Message) -> Message {
         let mut s = self.0.borrow_mut();
         if s.synchronous && m.op == proto::OP_VK_PLAY {
             m.data[0] = 0;

@@ -38,7 +38,17 @@ pub const DIR: &str = "/data";
 /// How requests travel: the bridge's endpoint and the shared window on the
 /// phone, the bridge's own code in memory on a host (tests/integration).
 pub trait Link {
-    fn call(&mut self, m: Message) -> Message;
+    #[cfg(target_os = "none")]
+    fn call(&mut self, m: super::services::Call) -> Message;
+    /// On a host, a link takes the message itself (`raw`), and the tests that
+    /// play a runtime that ignores services.rs send through that.
+    #[cfg(not(target_os = "none"))]
+    fn call(&mut self, m: super::services::Call) -> Message {
+        self.raw(m.m())
+    }
+    #[cfg(not(target_os = "none"))]
+    fn raw(&mut self, m: Message) -> Message;
+
     fn window(&mut self) -> &mut [u8];
 }
 
@@ -50,8 +60,8 @@ mod wire {
     // The endpoint: services.rs. The window: sys.rs FILES_WINDOW.
     pub struct Wire;
     impl super::Link for Wire {
-        fn call(&mut self, m: Message) -> Message {
-            services::call(Service::Files, m)
+        fn call(&mut self, m: super::super::services::Call) -> Message {
+            services::call(m)
         }
         fn window(&mut self) -> &mut [u8] {
             unsafe { core::slice::from_raw_parts_mut(super::super::sys::FILES_WINDOW as *mut u8, WINDOW) }
@@ -115,7 +125,12 @@ fn state() -> &'static mut State {
 fn window<R>(f: impl FnOnce(&mut [u8]) -> R) -> R {
     with(|l| f(l.window()))
 }
-fn raw(m: Message) -> Message {
+use super::services::file as q;
+/// A request of this link, by its name in services.rs.
+fn request(r: super::services::Req, value: u32, arg: u32, w: &[u32]) -> super::services::Call {
+    r.over(proto::request(r.code(), value, arg, w))
+}
+fn raw(m: super::services::Call) -> Message {
     let r = with(|l| l.call(m));
     state().flags = r.key;
     r
@@ -125,11 +140,11 @@ fn raw(m: Message) -> Message {
 /// one it was serving, is EIO), /data is read into it again before anything
 /// else is asked: what was not yet written back when it faulted is lost,
 /// what fsync said was stored is not.
-fn call(m: Message) -> Message {
+fn call(m: super::services::Call) -> Message {
     let r = raw(m);
     // An error: what the bridge logged about it (it has no log page).
-    if r.op != 0 && m.op != NOTES {
-        let n = raw(request(NOTES, 0, 0, &[])).value as usize;
+    if r.op != 0 && m.req() != q::NOTES {
+        let n = raw(request(q::NOTES, 0, 0, &[])).value as usize;
         if n > 0 {
             window(|win| {
                 for line in String::from_utf8_lossy(&win[..n.min(win.len())]).lines() {
@@ -144,7 +159,7 @@ fn call(m: Message) -> Message {
         s.starts = r.arg;
         if !first {
             s.restarts = s.restarts.wrapping_add(1);
-            let again = if s.loaded { Some(raw(request(LOAD, 0, 0, &[]))) } else { None };
+            let again = if s.loaded { Some(raw(request(q::LOAD, 0, 0, &[]))) } else { None };
             note_restart(s.restarts, again.map(|a| (a.value, word(&a, 0) as i32)));
         }
     }
@@ -173,11 +188,11 @@ pub fn restarts() -> u32 {
 /// PROBE_FAULT). What that request got.
 #[cfg(any(files_fault_probe, not(target_os = "none")))]
 pub fn probe_fault() -> i32 {
-    call(request(PROBE_FAULT, 0, 0, &[])).op as i32
+    call(request(q::PROBE_FAULT, 0, 0, &[])).op as i32
 }
 
 /// A request about `path` (and `path2`) for `who`, with `data`.
-fn about(op: u32, who: &Who, path: &str, path2: &str, data: &[u8], value: u32, w: &[u32]) -> Message {
+fn about(op: super::services::Req, who: &Who, path: &str, path2: &str, data: &[u8], value: u32, w: &[u32]) -> Message {
     let p = Paths { owner: &who.owner, origin: who.origin, manifest: &who.manifest, path, path2 };
     match window(|win| put(win, &p, data)) {
         Some(n) => call(request(op, value, n as u32, w)),
@@ -199,7 +214,7 @@ fn wide(m: &Message, i: usize) -> u64 {
 /// The bridge answered that `path` does not exist (ENOENT), as opposed to
 /// any other failure (EIO after a fault in the bridge, say).
 pub fn absent(who: &Who, path: &str) -> bool {
-    about(STAT, who, path, "", &[], 0, &[]).op == ENOENT as u32
+    about(q::STAT, who, path, "", &[], 0, &[]).op == ENOENT as u32
 }
 pub fn stat(who: &Who, path: &str) -> Option<Stat> {
     look(who, path).ok()
@@ -207,7 +222,7 @@ pub fn stat(who: &Who, path: &str) -> Option<Stat> {
 /// `stat` with its error: ENOENT only if there is no such file, EIO if that
 /// could not be found out.
 pub fn look(who: &Who, path: &str) -> Result<Stat, i32> {
-    let r = about(STAT, who, path, "", &[], 0, &[]);
+    let r = about(q::STAT, who, path, "", &[], 0, &[]);
     if r.op == 0 { Ok(stat_words(&r, 0)) } else { Err(r.op as i32) }
 }
 /// At most `len` bytes from `offset`: None if it is not a file the app may read.
@@ -216,7 +231,7 @@ pub fn read_at(who: &Who, path: &str, offset: u64, len: usize) -> Option<Vec<u8>
     loop {
         let want = (len - out.len()).min(DATA_MAX);
         let at = offset.saturating_add(out.len() as u64);
-        let r = about(READ, who, path, "", &[], 0, &[lo(at), hi(at)]);
+        let r = about(q::READ, who, path, "", &[], 0, &[lo(at), hi(at)]);
         let r = about_read(r, want, &mut out)?;
         if r == 0 || out.len() >= len {
             return Some(out);
@@ -234,7 +249,7 @@ fn about_read(r: Message, want: usize, out: &mut Vec<u8>) -> Option<usize> {
 /// A runtime record whose absence has a meaning distinct from a failed read.
 /// Use the original STAT reply: a second lookup after a fault could hide the error.
 pub fn read_record(path: &str, limit: u64) -> Result<Option<Vec<u8>>, ()> {
-    let r = about(STAT, &Who::RUNTIME, path, "", &[], 0, &[]);
+    let r = about(q::STAT, &Who::RUNTIME, path, "", &[], 0, &[]);
     // The bridge may have restarted without managing to reload all of /data.
     if r.key & KEPT == 0 {
         return Err(());
@@ -261,7 +276,7 @@ pub fn read(who: &Who, path: &str) -> Option<Vec<u8>> {
     read_at(who, path, 0, usize::try_from(size).ok()?)
 }
 pub fn create(who: &Who, path: &str, create: bool, truncate: bool, now: u32) -> bool {
-    about(CREATE, who, path, "", &[], create as u32 | (truncate as u32) << 1, &[now]).op == 0
+    about(q::CREATE, who, path, "", &[], create as u32 | (truncate as u32) << 1, &[now]).op == 0
 }
 pub fn write_at(who: &Who, path: &str, at: u64, append: bool, data: &[u8], now: u32) -> Result<Written, i32> {
     let mut written = Written { count: 0, end: at };
@@ -269,7 +284,7 @@ pub fn write_at(who: &Who, path: &str, at: u64, append: bool, data: &[u8], now: 
     loop {
         let piece = &data[written.count..data.len().min(written.count + DATA_MAX)];
         let appending = append && written.count == 0;
-        let r = about(WRITE, who, path, "", piece, 0, &[lo(written.end), hi(written.end), now, appending as u32]);
+        let r = about(q::WRITE, who, path, "", piece, 0, &[lo(written.end), hi(written.end), now, appending as u32]);
         let count = word(&r, 1) as usize;
         if r.op != 0 || count > piece.len() || (count == 0 && !piece.is_empty()) {
             return if written.count > 0 { Ok(written) } else { Err(if r.op == 0 { EIO } else { r.op as i32 }) };
@@ -295,7 +310,7 @@ fn stat_words(r: &Message, at: usize) -> Stat {
 }
 /// open() of a path under /data for `who` (`bits`: proto.rs OPEN_*).
 pub fn open(who: &Who, path: &str, bits: u32, now: u32) -> Result<Opened, i32> {
-    let r = about(OPEN, who, path, "", &[], bits, &[now]);
+    let r = about(q::OPEN, who, path, "", &[], bits, &[now]);
     match r.op {
         0 if r.value == 0 => Ok(Opened::Here),
         0 => Ok(Opened::Stored(wide(&r, 0), stat_words(&r, 2))),
@@ -308,7 +323,7 @@ pub fn hread(h: u64, offset: u64, len: usize) -> Result<Vec<u8>, i32> {
     loop {
         let want = (len - out.len()).min(DATA_MAX);
         let at = offset.saturating_add(out.len() as u64);
-        let r = call(request(HREAD, 0, 0, &[lo(h), hi(h), lo(at), hi(at), want as u32]));
+        let r = call(request(q::HREAD, 0, 0, &[lo(h), hi(h), lo(at), hi(at), want as u32]));
         match about_read(r, want, &mut out) {
             None if out.is_empty() => return Err(r.op as i32),
             Some(n) if n > 0 && out.len() < len => {}
@@ -325,7 +340,7 @@ pub fn hwrite(h: u64, at: u64, append: bool, data: &[u8], now: u32) -> Result<Wr
         // Appended pieces follow one another: only the first asks for the end.
         let appending = append && written.count == 0;
         window(|win| win[..piece.len()].copy_from_slice(piece));
-        let r = call(request(HWRITE, 0, piece.len() as u32, &[lo(h), hi(h), lo(written.end), hi(written.end), now, appending as u32]));
+        let r = call(request(q::HWRITE, 0, piece.len() as u32, &[lo(h), hi(h), lo(written.end), hi(written.end), now, appending as u32]));
         let count = r.value as usize;
         if r.op != 0 || count > piece.len() || (count == 0 && !piece.is_empty()) {
             return if written.count > 0 { Ok(written) } else { Err(if r.op == 0 { EIO } else { r.op as i32 }) };
@@ -338,15 +353,15 @@ pub fn hwrite(h: u64, at: u64, append: bool, data: &[u8], now: u32) -> Result<Wr
     }
 }
 pub fn hresize(h: u64, len: u64, now: u32) -> Result<(), i32> {
-    result(&call(request(HRESIZE, 0, 0, &[lo(h), hi(h), lo(len), hi(len), now]))).map(|_| ())
+    result(&call(request(q::HRESIZE, 0, 0, &[lo(h), hi(h), lo(len), hi(len), now]))).map(|_| ())
 }
 pub fn hstat(h: u64) -> Option<Stat> {
-    let r = call(request(HSTAT, 0, 0, &[lo(h), hi(h)]));
+    let r = call(request(q::HSTAT, 0, 0, &[lo(h), hi(h)]));
     (r.op == 0).then(|| stat_words(&r, 0))
 }
 /// The description is gone: Storage frees the file if it has no name left.
 pub fn hclose(h: u64) {
-    call(request(HCLOSE, 0, 0, &[lo(h), hi(h)]));
+    call(request(q::HCLOSE, 0, 0, &[lo(h), hi(h)]));
 }
 
 // ---- reads and writes the caller's thread waits for (mod.rs Wait::File) ----
@@ -395,7 +410,7 @@ pub fn files_busy() -> bool {
 pub fn files_tick(alive: impl Fn(u32) -> bool) {
     state().jobs.retain(|e| e.sent || alive(e.pid));
     if let Some(k) = state().jobs.iter().position(|e| e.sent) {
-        let r = call(request(HTAKE, 0, 0, &[]));
+        let r = call(request(q::HTAKE, 0, 0, &[]));
         if r.op == 0 && r.value == 0 {
             return; // Storage works on it
         }
@@ -437,13 +452,13 @@ pub fn files_tick(alive: impl Fn(u32) -> bool) {
     let r = match &state().jobs[k].job {
         Job::Read { h, at, len, out } => {
             let (at, want) = (at.saturating_add(out.len() as u64), (*len - out.len()).min(DATA_MAX));
-            call(request(HSEND, HREAD, 0, &[lo(*h), hi(*h), lo(at), hi(at), want as u32]))
+            call(request(q::HSEND, HREAD, 0, &[lo(*h), hi(*h), lo(at), hi(at), want as u32]))
         }
         Job::Write { h, at, append, data, done, end, now } => {
             let piece = &data[*done..data.len().min(*done + DATA_MAX)];
             window(|win| win[..piece.len()].copy_from_slice(piece));
             let at = if *done == 0 { *at } else { *end };
-            call(request(HSEND, HWRITE, piece.len() as u32, &[lo(*h), hi(*h), lo(at), hi(at), *now, (*append && *done == 0) as u32]))
+            call(request(q::HSEND, HWRITE, piece.len() as u32, &[lo(*h), hi(*h), lo(at), hi(at), *now, (*append && *done == 0) as u32]))
         }
     };
     let e = &mut state().jobs[k];
@@ -464,7 +479,7 @@ pub fn replace(who: &Who, path: &str, bytes: &[u8], now: u32) -> Result<(), i32>
     let mut offset = 0;
     loop {
         let end = (offset + DATA_MAX).min(bytes.len());
-        result(&about(REPLACE, who, path, "", &bytes[offset..end], total, &[offset as u32, now]))?;
+        result(&about(q::REPLACE, who, path, "", &bytes[offset..end], total, &[offset as u32, now]))?;
         if end == bytes.len() {
             return Ok(());
         }
@@ -473,29 +488,29 @@ pub fn replace(who: &Who, path: &str, bytes: &[u8], now: u32) -> Result<(), i32>
 }
 
 pub fn resize(who: &Who, path: &str, len: u64, now: u32) -> Result<(), i32> {
-    result(&about(RESIZE, who, path, "", &[], 0, &[lo(len), hi(len), now])).map(|_| ())
+    result(&about(q::RESIZE, who, path, "", &[], 0, &[lo(len), hi(len), now])).map(|_| ())
 }
 /// What the app may still store in /data, for statfs().
 pub fn statfs(who: &Who) -> Result<super::fs::Space, i32> {
-    let r = about(STATFS, who, DIR, "", &[], 0, &[]);
+    let r = about(q::STATFS, who, DIR, "", &[], 0, &[]);
     result(&r)?;
     Ok(super::fs::Space { blocks: word(&r, 0), free: word(&r, 1), files: word(&r, 2), files_free: word(&r, 3) })
 }
 pub fn mkdir(who: &Who, path: &str) -> Result<(), i32> {
-    result(&about(MKDIR, who, path, "", &[], 0, &[])).map(|_| ())
+    result(&about(q::MKDIR, who, path, "", &[], 0, &[])).map(|_| ())
 }
 pub fn unlink(who: &Who, path: &str, dir: bool) -> Result<(), i32> {
-    result(&about(UNLINK, who, path, "", &[], dir as u32, &[])).map(|_| ())
+    result(&about(q::UNLINK, who, path, "", &[], dir as u32, &[])).map(|_| ())
 }
 pub fn rename(who: &Who, from: &str, to: &str) -> Result<(), i32> {
-    result(&about(RENAME, who, from, to, &[], 0, &[])).map(|_| ())
+    result(&about(q::RENAME, who, from, to, &[], 0, &[])).map(|_| ())
 }
 /// The names in a folder the app may see (none if it may not see the folder).
 pub fn list(who: &Who, path: &str) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     let mut from = 0;
     loop {
-        let r = about(LIST, who, path, "", &[], from, &[]);
+        let r = about(q::LIST, who, path, "", &[], from, &[]);
         if r.op != 0 {
             return out;
         }
@@ -513,7 +528,7 @@ pub fn list_checked(who: &Who, path: &str) -> Option<Vec<(String, bool)>> {
     let mut out = Vec::new();
     let mut from = 0;
     loop {
-        let r = about(LIST, who, path, "", &[], from, &[]);
+        let r = about(q::LIST, who, path, "", &[], from, &[]);
         if r.op != 0 { return None; }
         let n = word(&r, 0) as usize;
         if n > DATA_MAX { return None; }
@@ -540,7 +555,7 @@ pub fn list_checked(who: &Who, path: &str) -> Option<Vec<(String, bool)>> {
 
 /// Does the volume hold exactly `data` for the runtime's own file `path`?
 pub fn stored(path: &str, data: &[u8]) -> bool {
-    data.len() <= DATA_MAX && about(STORED, &Who::RUNTIME, path, "", data, 0, &[]).value == 1
+    data.len() <= DATA_MAX && about(q::STORED, &Who::RUNTIME, path, "", data, 0, &[]).value == 1
 }
 
 // ---- the write-back: data.rs's names ----
@@ -550,7 +565,7 @@ pub fn stored(path: &str, data: &[u8]) -> bool {
 /// is not stored, which the passcode depends on (trusted_ui.rs `boot`).
 pub fn load(_fs: &mut Files) -> bool {
     // (1: this process starts; no descriptor of an earlier run is left.)
-    let r = call(request(LOAD, 1, 0, &[]));
+    let r = call(request(q::LOAD, 1, 0, &[]));
     let status = if r.op == 0 { word(&r, 0) as i32 } else { r.op as i32 };
     state().loaded = true;
     crate::log!("/data: {} saved files, status {}", r.value, status);
@@ -559,7 +574,7 @@ pub fn load(_fs: &mut Files) -> bool {
 /// Write back every changed file now, however long it takes (the runtime's
 /// own saves). True if all of them are on the volume and committed.
 pub fn sync(_fs: &mut Files) -> bool {
-    call(request(SYNC, 0, 0, &[])).value == 1
+    call(request(q::SYNC, 0, 0, &[])).value == 1
 }
 pub enum Sync {
     Now(i32),
@@ -571,7 +586,7 @@ pub fn fsync(_fs: &mut Files, who: &Who, scope: Option<&str>, app: usize, now_ns
     if scope.is_some_and(|s| s != DIR && !s.starts_with("/data/")) {
         return Sync::Now(0); // nothing outside /data is ever stored (as data.rs)
     }
-    let r = about(FSYNC, who, scope.unwrap_or(""), "", &[], 0, &[lo(now_ns), hi(now_ns), app as u32]);
+    let r = about(q::FSYNC, who, scope.unwrap_or(""), "", &[], 0, &[lo(now_ns), hi(now_ns), app as u32]);
     match r.op {
         0 if r.value == 1 => Sync::Later(word(&r, 0)),
         0 => Sync::Now(word(&r, 0) as i32),
@@ -580,7 +595,7 @@ pub fn fsync(_fs: &mut Files, who: &Who, scope: Option<&str>, app: usize, now_ns
 }
 /// The answer to the sync `id` of app slot `app`, once the write-back has it.
 pub fn answer(id: u32, app: usize) -> Option<i32> {
-    let r = call(request(ANSWER, id, app as u32, &[]));
+    let r = call(request(q::ANSWER, id, app as u32, &[]));
     match r.op {
         0 if r.value == 1 => Some(word(&r, 0) as i32),
         0 => None,
@@ -602,7 +617,7 @@ pub fn waiting() -> bool {
 /// One pass of the background write-back, in the bridge: one request handed
 /// to Runtime's Storage lane there, or one answer heard (data.rs `flush`).
 pub fn flush(_fs: &mut Files) {
-    call(request(PASS, 0, 0, &[]));
+    call(request(q::PASS, 0, 0, &[]));
 }
 /// Nothing to wait for here: the bridge waits for its own write-back's
 /// request before it uses Storage's window for anything else.
@@ -620,7 +635,7 @@ impl writeback::Port for Storage {
     fn call(&mut self, r: &Req, path: &[u8], data: &[u8]) -> Reply {
         self.0 = 0;
         let n = window(|win| unsafe { encode_raw(win.as_mut_ptr(), r, path, data) });
-        let a = call(request(RELAY, 0, n as u32, &[]));
+        let a = call(request(q::RELAY, 0, n as u32, &[]));
         if a.op != 0 {
             return Reply { status: a.op as i32, epoch: 0, value: 0, more: false };
         }
@@ -638,7 +653,7 @@ const WINDOW_BYTES: usize = proto::WINDOW;
 /// extent; never the inactive boot slot), which the bridge makes, with the
 /// sectors through the window both ways: Runtime's answer.
 pub fn app_call(op: u32, first: u32, count: u32) -> Message {
-    let r = call(request(SECTORS, first, count, &[op]));
+    let r = call(request(q::SECTORS, first, count, &[op]));
     if r.op != 0 {
         return Message::error(crate::protocol::OFFLINE);
     }
@@ -652,14 +667,14 @@ pub fn app_call(op: u32, first: u32, count: u32) -> Message {
 /// request and returns; runtime/open/pagein.rs): `app_take` has them. False
 /// while an earlier one is not taken, or if the bridge refused.
 pub fn app_send(first: u32, count: u32) -> bool {
-    let r = call(request(SECTORS_SEND, first, count, &[]));
+    let r = call(request(q::SECTORS_SEND, first, count, &[]));
     r.op == 0 && r.value == 1
 }
 /// The answer to `app_send` (SECTORS_TAKE): None while Storage reads;
 /// Some(true) with the sectors in `out`; Some(false) if the read failed,
 /// none was asked, or the bridge started again since.
 pub fn app_take(out: &mut Vec<u8>) -> Option<bool> {
-    let r = call(request(SECTORS_TAKE, 0, 0, &[]));
+    let r = call(request(q::SECTORS_TAKE, 0, 0, &[]));
     match (r.op, r.value) {
         (0, 0) => None,
         (0, 1) => {
@@ -678,7 +693,7 @@ pub fn app_take(out: &mut Vec<u8>) -> Option<bool> {
 /// with the bridge's refusal (ENOENT: nothing staged; EINVAL: a bad piece
 /// or number).
 pub fn update(step: u32, path: &str, w: &[u32]) -> Result<(Message, u32), i32> {
-    let r = about(UPDATE, &Who::RUNTIME, path, "", &[], step, w);
+    let r = about(q::UPDATE, &Who::RUNTIME, path, "", &[], step, w);
     if r.op != 0 {
         return Err(r.op as i32);
     }

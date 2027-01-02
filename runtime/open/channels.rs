@@ -79,6 +79,15 @@ pub struct Party<'a> {
     pub pid: u32,
 }
 
+/// Whether the asking process is a core app now (Home, Settings, the
+/// Agent: shield.rs ROLE_CORE). A core app that runs another app's program
+/// itself is the one party a signal and an exit status cross owners for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Core {
+    No,
+    Yes,
+}
+
 /// That a gate allowed a crossing. Only a gate makes one, and it has no size.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Permit(());
@@ -105,20 +114,22 @@ pub fn agent_model(_from: Party, _to: Party, to_is_image_agent: bool) -> Option<
     to_is_image_agent.then_some(Permit(()))
 }
 
-/// A signal from process `from` to process `to` (signal.rs `may_signal`).
-/// `chain` is `to`'s ancestry, parent first. The rule is about descent
-/// alone, so it takes the two pids and no owner need be looked up.
+/// A signal from process `from` to process `to`. `chain` is `to`'s
+/// ancestry, parent first. A process signals itself and its descendants
+/// (signal.rs `may_signal`), and a descendant that is another owner's app
+/// only if the sender is a core app.
 #[inline]
-pub fn signal(from: u32, to: u32, chain: &[u32]) -> Option<Permit> {
-    signal::may_signal(from, to, chain).then_some(Permit(()))
+pub fn signal(from: Party, core: Core, to: Party, chain: &[u32]) -> Option<Permit> {
+    (signal::may_signal(from.pid, to.pid, chain) && (from.owner == to.owner || core == Core::Yes)).then_some(Permit(()))
 }
 
 /// The child whose wait status `parent` may take for wait4's argument
 /// `pid` (signal.rs `wait_pick`, and its answers): only one in `children`,
-/// the list of the processes `parent` itself forked.
+/// the list of the processes `parent` itself forked, and one that ended as
+/// another owner's app only if the parent is a core app.
 #[inline]
-pub fn child_status(parent: Party, children: &[signal::Child], pid: i32) -> Result<Option<(usize, Permit)>, ()> {
-    signal::wait_pick(children, pid, parent.pid).map(|k| k.map(|k| (k, Permit(()))))
+pub fn child_status(parent: Party, core: Core, children: &[signal::Child], pid: i32) -> Result<Option<(usize, Permit)>, ()> {
+    signal::wait_pick(children, pid, parent.pid, core == Core::Yes).map(|k| k.map(|k| (k, Permit(()))))
 }
 
 /// A path the Sentinel was asked about: its answer, errno and all.
@@ -222,16 +233,21 @@ mod tests {
         for sender in 0..5u32 {
             for target in 0..5u32 {
                 for chain in chains {
-                    assert_eq!(signal(sender, target, chain).is_some(), signal::may_signal(sender, target, chain), "{sender} {target} {chain:?}");
+                    let descent = signal::may_signal(sender, target, chain);
+                    // Inside one app, and from a core app: descent alone. From any other app to another owner: never.
+                    assert_eq!(signal(party("notes", sender), Core::No, party("notes", target), chain).is_some(), descent, "{sender} {target} {chain:?}");
+                    assert_eq!(signal(party("home", sender), Core::Yes, party("notes", target), chain).is_some(), descent, "{sender} {target} {chain:?}");
+                    assert!(signal(party("maps", sender), Core::No, party("notes", target), chain).is_none(), "{sender} {target} {chain:?}");
                 }
             }
         }
-        let child = |pid, status| signal::Child { pid, status, exit_signal: signal::SIGCHLD };
+        let child = |pid, status| signal::Child { pid, status, exit_signal: signal::SIGCHLD, other: false };
         let lists: [&[signal::Child]; 4] = [&[], &[child(4, None)], &[child(4, None), child(5, Some(0x100))], &[child(4, Some(9)), child(5, Some(0))]];
         for children in lists {
             for pid in [-7, -3, -1, 0, 4, 5, 6] {
-                let rule = signal::wait_pick(children, pid, 3);
-                assert_eq!(child_status(party("notes", 3), children, pid).map(|k| k.map(|(k, _)| k)), rule, "{children:?} {pid}");
+                let rule = signal::wait_pick(children, pid, 3, false);
+                assert_eq!(child_status(party("notes", 3), Core::No, children, pid).map(|k| k.map(|(k, _)| k)), rule, "{children:?} {pid}");
+                assert_eq!(child_status(party("home", 3), Core::Yes, children, pid).map(|k| k.map(|(k, _)| k)), rule, "{children:?} {pid}");
             }
         }
     }
