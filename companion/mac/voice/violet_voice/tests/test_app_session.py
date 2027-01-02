@@ -211,6 +211,9 @@ class FakeBridgeClient:
                 for word in step[1].split(" "):
                     self._event(session, event="delta", turnId=turn, delta=word + " ")
                 i += 1
+            elif step[0] == "raw":  # one delta exactly as given (a message with no space after it)
+                self._event(session, event="delta", turnId=turn, delta=step[1])
+                i += 1
             elif step[0] == "wait":
                 with self.result_seen:
                     self.result_seen.wait_for(lambda: session in self.interrupted, timeout=10)
@@ -557,6 +560,13 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("You were cut off", holder["client"].submitted()[2])
         self.assertTrue(holder["client"].submitted()[2].endswith("make it eight"))  # not merged: it was heard
         self.assertIn(("coach", "Your next set is ten squats at sixty kilos."), h.live.history)
+
+    def test_a_reply_in_two_messages_gets_a_space_between_them(self):
+        backend, holder = bridge([[("raw", "We can build your profile together."), ("raw", "Let's start."), ("raw", " It is 3."), ("raw", "5 kilos.")]])
+        h = Harness(self, backend).started(self)
+        self.assertTrue(h.wait(lambda: any("together. Let's start." in t for t in h.coach_finals())))
+        self.assertFalse(any("together.Let" in t for t in h.coach_finals()))
+        self.assertTrue(any("3.5 kilos" in t for t in h.coach_finals()), "a decimal point is left alone")
 
     def test_talking_over_silence_never_leaves_the_player_paused(self):
         # The barge ducks and pauses the player even when nothing plays. The next reply would queue behind a

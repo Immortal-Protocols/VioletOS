@@ -1292,6 +1292,10 @@ class AppSessionConductor:
                 turn.utterance = self.speaker.utterance(turn.rid, turn.speech_end or turn.submitted, origin="app",
                                                         **kwargs)
             u = turn.utterance
+            # A reply the model sends as several messages: the next one starts with no space
+            # ("…together." + "Let's…"); the captions and the speech get one.
+            if turn.text[-1:] in (".", "!", "?") and text[:1].isupper():
+                text = " " + text
             turn.text += text
         if u is not None:
             u.add(text)
