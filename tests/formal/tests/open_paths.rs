@@ -333,7 +333,8 @@ fn rule_keeps_data_from_another_owner_on_every_ascii_name() {
 // the 16 texts the rule compares a path with, and then every ASCII text of
 // at most 2 bytes and every text of at most 4 characters over "/.ast". The
 // asker is "a" or "agent", from each origin, with no capability bit or all
-// of them, one shared /data name "s" and one reserved /tmp name ".t".
+// of them, one shared /data name "s", one reserved /tmp name ".t", and the
+// own /tmp of "a", of "agent" and of a third app.
 // `path_rule` called directly.
 // Covers: findings.md, 'Writ::seen() assumes write-allowed implies
 // read-allowed', in the rule itself. Where it allows the write it allows
@@ -341,9 +342,9 @@ fn rule_keeps_data_from_another_owner_on_every_ascii_name() {
 #[test]
 fn rule_write_allowed_is_read_allowed_on_every_short_tail() {
     use decide::{Origin, Profile};
-    const HEADS: [&str; 16] = [
-        "", "/", "/dev", "/dev/dri", "/dev/null", "/dev/violet", "/tmp", "/tmp/.t", "/data", "/data/a", "/data/s", "/data/.publish-code",
-        "/data/.publish-key", "/apps/.agent-install", "/proc", "/apps",
+    const HEADS: [&str; 20] = [
+        "", "/", "/dev", "/dev/dri", "/dev/null", "/dev/violet", "/tmp", "/tmp/.t", "/tmp/.own", "/tmp/.own/a", "/tmp/.own/agent", "/tmp/.own/b", "/data", "/data/a",
+        "/data/s", "/data/.publish-code", "/data/.publish-key", "/apps/.agent-install", "/proc", "/apps",
     ];
     let mut tails = ascii_texts(2);
     tails.extend(texts(&['/', '.', 'a', 's', 't'], 4));
@@ -814,19 +815,28 @@ fn rule_gives_program_files_to_their_owner_a_shared_package_and_core_apps() {
     assert!(yes > 1_000 && no > 1_000, "{yes} {no}");
 }
 
-// KNOWN FAILURE: GAP: a /tmp name without a leading dot is open to every app (findings.md step8).
-// The property G1 needs: a file one app may write is read by another app
-// only where a manifest declares it. In /tmp nothing is asked for a name
-// that does not start with a dot (decide.rs `path_rule`).
+// The property G1 needs, which failed until decision 5b: a /tmp file one
+// app may write is read by another app only where a manifest declares it.
+// No name in /tmp is every app's now. An app's own /tmp (`OWN_TMP`/owner,
+// which paths.rs `resolve_for` makes of the "/tmp" it names) is its owner's
+// alone, whatever the origin or the manifest of the one who asks.
 #[test]
-#[should_panic(expected = "alpha writes /tmp/notes-draft and gamma reads it")]
-fn known_failure_a_tmp_name_is_not_shared_unless_a_manifest_says_so() {
+fn a_tmp_name_is_not_shared_unless_a_manifest_says_so() {
     let (rt, who, _) = world();
-    let a = who.iter().find(|w| w.owner == "alpha" && w.kind == Kind::Installed).unwrap();
-    let g = who.iter().find(|w| w.owner == "gamma").unwrap();
-    let path = "/tmp/notes-draft";
-    let crosses = rt.change(a.i, path).is_ok() && rt.see(g.i, path).is_ok();
-    assert!(!crosses, "alpha writes {path} and gamma reads it");
+    for a in &who {
+        assert!(rt.change(a.i, "/tmp/notes-draft").is_err() && rt.see(a.i, "/tmp/notes-draft").is_err(), "{} reaches a plain /tmp name", a.owner);
+        for tail in ["notes-draft", "d/notes-draft", ".hidden"] {
+            let path = format!("/tmp/.own/{}/{tail}", a.owner);
+            for b in &who {
+                let (see, change) = (rt.see(b.i, &path).is_ok(), rt.change(b.i, &path).is_ok());
+                assert_eq!((see, change), (a.owner == b.owner, a.owner == b.owner), "{} asks about {path}", b.owner);
+            }
+        }
+        // The folder itself is the runtime's to make and remove.
+        let dir = format!("/tmp/.own/{}", a.owner);
+        assert!(rt.see(a.i, &dir).is_ok() && rt.change(a.i, &dir).is_err(), "{dir}");
+        assert!(rt.see(a.i, "/tmp/.own").is_err());
+    }
 }
 
 // Every text of at most 6 characters over "/.a" and the named paths of the

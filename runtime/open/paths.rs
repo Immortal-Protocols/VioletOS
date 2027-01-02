@@ -232,6 +232,52 @@ mod tests {
         assert_eq!(p.into_string(), "/tmp/a");
     }
 
+    /// Decision 5b: /tmp and the names in it are the app's own; reserved
+    /// dot names are not moved; the folder's real name cannot be said.
+    #[test]
+    fn tmp_as_an_app_names_it_is_its_own_folder() {
+        let none = |_: &str| false;
+        let at = |owner: &str, base: &str, named: &str| resolve_for(owner, base, named, none).map(Resolved::into_string);
+        assert_eq!(at("notes", "/", "/tmp").as_deref(), Ok("/tmp/.own/notes"));
+        assert_eq!(at("notes", "/", "/tmp/a/b").as_deref(), Ok("/tmp/.own/notes/a/b"));
+        assert_eq!(at("notes", "/data", "../tmp/./a").as_deref(), Ok("/tmp/.own/notes/a"));
+        assert_eq!(at("spy", "/", "/tmp/a").as_deref(), Ok("/tmp/.own/spy/a"));
+        // From a base the runtime kept (a working directory, an open folder).
+        assert_eq!(at("notes", "/tmp/.own/notes", "a").as_deref(), Ok("/tmp/.own/notes/a"));
+        assert_eq!(at("notes", "/tmp/.own/notes/d", "..").as_deref(), Ok("/tmp/.own/notes"));
+        assert_eq!(at("notes", "/tmp/.own/notes", "..").as_deref(), Ok("/"));
+        assert_eq!(at("notes", "/tmp/.own/notes", "../data/x").as_deref(), Ok("/data/x"));
+        // Reserved names are every app's one file, by the rule.
+        assert_eq!(at("notes", "/", "/tmp/.clip").as_deref(), Ok("/tmp/.clip"));
+        assert_eq!(at("notes", "/tmp/.own/notes", ".locomo.1/a").as_deref(), Ok("/tmp/.locomo.1/a"));
+        // The folder's own name is not there, its own or another's.
+        for named in ["/tmp/.own", "/tmp/.own/notes", "/tmp/.own/spy/a", "/tmp/x/../.own/spy/a"] {
+            assert_eq!(at("notes", "/", named), Err(ENOENT), "{named}");
+        }
+        assert_eq!(at("notes", "/tmp/.own/notes", ".own/spy/a"), Err(ENOENT));
+        // Not /tmp.
+        assert_eq!(at("notes", "/", "/tmpx/a").as_deref(), Ok("/tmpx/a"));
+        assert_eq!(at("notes", "/", "/data/tmp/a").as_deref(), Ok("/data/tmp/a"));
+        // What was private before is private still, by the name the app sees.
+        assert_eq!(resolve_for("notes", "/tmp/.own/notes", "../data/.lock", |p| p == "/data/.lock").err(), Some(ENOENT));
+    }
+
+    #[test]
+    fn a_kept_path_is_shown_as_the_app_named_it() {
+        assert_eq!(shown("notes", "/tmp/.own/notes"), "/tmp");
+        assert_eq!(shown("notes", "/tmp/.own/notes/a/b"), "/tmp/a/b");
+        // Another app's folder, a longer owner and any other path are themselves, not copied.
+        for kept in ["/tmp/.own/notes2/a", "/tmp/.own/note", "/tmp/.own", "/tmp/.clip", "/data/notes", "/"] {
+            assert!(matches!(shown("notes", kept), alloc::borrow::Cow::Borrowed(p) if core::ptr::eq(p, kept)), "{kept}");
+        }
+        // Every path `resolve_for` keeps is shown as it was named.
+        for named in ["/tmp", "/tmp/a", "/tmp/a/b", "/tmp/.clip", "/data/x", "/"] {
+            let kept = resolve_for("notes", "/", named, |_| false).unwrap().into_string();
+            assert_eq!(shown("notes", &kept), named);
+        }
+        assert_eq!(own_tmp("notes"), "/tmp/.own/notes");
+    }
+
     #[test]
     fn a_checked_path_is_the_string_it_was_made_from_and_no_larger() {
         let path = "/data/notes";

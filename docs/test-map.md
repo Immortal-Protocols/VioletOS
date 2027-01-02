@@ -21,7 +21,7 @@ What the host does run unchanged: policy.rs, manifest.rs, fs.rs, shield.rs, scor
 | Another app's files, Settings' and the runtime's dot files are ENOENT to read and stat | Host, same test; QEMU (probe, `/data/.lock` included). `/data/.lock` on the host: stand-in only (front.rs `at` with the stand-in's own `LOCK_FILE`; the shipped `trusted_ui::private_path` is checked by the QEMU probe) |
 | Writing, making, removing or renaming into another app's name is refused | Host, same test; QEMU (probe) |
 | An `O_CREAT` open does not tell an existing hidden file from a missing one | Host `policy::an_o_creat_open_does_not_tell_whether_a_hidden_file_exists`; QEMU (probe) |
-| `/tmp` is shared; its dot names only for the image apps that name them | Host `policy::tmp_is_shared_but_its_dot_names_are_not`; QEMU (probe) |
+| Each app has its own `/tmp`, deleted with its last process; dot names only for the image apps that name them | Host `policy::each_app_has_its_own_tmp_and_its_dot_names_are_for_the_apps_named`, `policy::an_apps_tmp_ends_with_its_last_process`, `glue::phone::an_app_has_its_own_tmp_until_it_ends`; QEMU (probe) |
 | `..` does not climb out of an app's folder | Host `policy::an_app_reaches_only_its_own_data`; QEMU (probe) |
 | Listing `/data` shows only the app's own names | Host `policy::listing_data_shows_only_the_apps_own_names`; QEMU (probe) |
 | `/apps`, `/bin`, `/lib` and `/` are read-only; programs can be read | Host `policy::the_images_trees_are_read_only`; QEMU (probe) |

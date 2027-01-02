@@ -73,7 +73,7 @@ for there, missing in [("/data/victim", "/data/victimq"), ("/data/.grants", "/da
     if a != b or a == 0:
         failures.append(f"existence of {there}")
         print(f"policy: FAIL O_CREAT open tells {there} ({a}) from {missing} ({b})", flush=True)
-# /tmp is shared, but its dot names are only for the image apps that name them.
+# /tmp is the app's own; its dot names are only for the image apps that name them.
 expect("write a /tmp file", 0, lambda: write("/tmp/probe-scratch"))
 for path in ["/tmp/.ota-chunk", "/tmp/.locomo.make"]:
     expect(f"write {path}", errno.ENOENT, lambda p=path: write(p))

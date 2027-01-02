@@ -22,7 +22,9 @@ use super::{loopback, signal};
 #[repr(u8)]
 pub enum Channel {
     // File names. The Sentinel decides each (system/sentinel/decide.rs `path_rule`).
-    /// A name in /tmp that does not start with a dot: every app's.
+    /// A name in /tmp that does not start with a dot. It was every
+    /// app's; since each app has its own /tmp (paths.rs `resolve_for`) the
+    /// rule gives it to nobody, and the variant stays as the row that says so.
     TmpCommons,
     /// A dot name in /tmp, for the image apps whose manifests name it (`tmp:`).
     TmpReserved,

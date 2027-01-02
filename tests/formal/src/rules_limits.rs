@@ -98,7 +98,7 @@ pub const fn place(r: Res) -> usize {
 }
 
 /// Every `End`, likewise.
-pub const ALL_END: [End; 15] = [
+pub const ALL_END: [End; 16] = [
     End::SharedFiles,
     End::Gpu,
     End::AppApi,
@@ -114,6 +114,7 @@ pub const ALL_END: [End; 15] = [
     End::Threads,
     End::Objects,
     End::Surface,
+    End::Tmp,
 ];
 
 pub const fn end_place(e: End) -> usize {
@@ -133,6 +134,7 @@ pub const fn end_place(e: End) -> usize {
         End::Threads => 12,
         End::Objects => 13,
         End::Surface => 14,
+        End::Tmp => 15,
     }
 }
 
@@ -234,11 +236,11 @@ mod proofs {
         assert!(rows == 1);
     }
 
-    // Bound: none (15 steps, any two places). Covers: no step is in `END`
+    // Bound: none (16 steps, any two places). Covers: no step is in `END`
     // twice, every step there is, is in it, and a row released by a step
     // names one that is in it.
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(18)]
     fn kani_limits_end_has_no_duplicate_step() {
         let i: usize = kani::any();
         let j: usize = kani::any();
@@ -246,7 +248,7 @@ mod proofs {
         if i != j {
             assert!(END[i] != END[j]);
         }
-        // `End` has 15 variants (end_place has no `_` arm) and END has 15
+        // `End` has 16 variants (end_place has no `_` arm) and END has 16
         // different ones, so each is there. Said outright too:
         assert!(END[super::end_place(ALL_END[i])] == ALL_END[i]);
         let res = any_res();
@@ -267,9 +269,9 @@ mod proofs {
     // written with are run. Covers: they call the steps of `END`, each
     // once, in END's order, the first END_IN_SLOT by the first macro.
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(18)]
     fn kani_limits_end_walk_is_end() {
-        let mut walked = [None; 15];
+        let mut walked = [None; 16];
         let mut n = 0;
         limits::end_in_slot!(|e| {
             walked[n] = Some(e);
