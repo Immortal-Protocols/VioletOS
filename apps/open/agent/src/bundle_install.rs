@@ -76,6 +76,7 @@ pub enum Finish { Committed, Pending }
 
 pub struct Transfer {
     pub spec: Spec,
+    pub offer_id: Option<String>,
     next: u32,
     touched: Instant,
     reported: Instant,
@@ -86,6 +87,7 @@ impl Transfer {
     pub fn new(spec: Spec, now: Instant) -> Self {
         Self {
             spec,
+            offer_id: None,
             next: 0,
             touched: now,
             reported: now,

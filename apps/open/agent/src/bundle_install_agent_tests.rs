@@ -298,3 +298,135 @@ fn pending_review_keeps_the_exact_upload_until_a_terminal_answer() {
         }
     }
 }
+
+fn begin_for_offer(raw: &[u8], request: &str, offer_id: &str) -> Value {
+    let mut msg = begin(raw, request);
+    msg["offer_id"] = json!(offer_id);
+    msg
+}
+fn send_rest(a: &mut Agent, raw: &[u8], start: usize) {
+    for (i, part) in raw[start..].chunks(4096).enumerate() {
+        a.on_record(&wire(start + i * 4096, part));
+    }
+}
+
+#[test]
+fn dismiss_staged_offer_aborts_matching_bundle_install() {
+    let (mut a, rx, mut mac, _, _, _) = connected_agent();
+    let disk = fake(&mut a, false);
+    let raw = bundle(4096);
+    a.on_json(json!({
+        "t": "staged_offer",
+        "offer_id": "offer-1",
+        "kind": "app",
+        "target_name": "game",
+        "title": "Game"
+    }));
+    a.handle_agent_cmd("offer_accept");
+    a.on_json(begin_for_offer(&raw, "req-delivery-1", "offer-1"));
+    a.on_record(&wire(0, &raw[..512]));
+    assert!(a.bundle_install.is_some());
+
+    a.dismiss_staged_offer();
+    assert!(a.bundle_install.is_none());
+    assert!(a.staged_offer.is_none());
+    {
+        let disk = disk.lock().unwrap();
+        assert_eq!(disk.aborts, 1);
+        assert!(disk.staged.is_empty());
+        assert_eq!(disk.installed, b"prior-installed");
+    }
+
+    a.on_json(end("req-delivery-1"));
+    assert_eq!(disk.lock().unwrap().installed, b"prior-installed");
+    let msgs = drain_json(&rx, &mut mac);
+    assert!(msgs
+        .iter()
+        .any(|m| m["t"] == "dismiss_offer" && m["offer_id"] == "offer-1"));
+    assert!(!msgs
+        .iter()
+        .any(|m| m["t"] == "installed" && m["ok"] == true));
+}
+
+#[test]
+fn explicit_offer_id_completes_clears_card_and_preserves_unrelated_installs() {
+    let raw = bundle(4096);
+
+    // 1. Successful delivery with distinct offer_id and request clears the staged offer card.
+    let (mut a, rx, mut mac, _, _, _) = connected_agent();
+    let disk = fake(&mut a, false);
+    a.on_json(json!({
+        "t": "staged_offer",
+        "offer_id": "offer-ok",
+        "kind": "app",
+        "target_name": "game",
+        "title": "Game"
+    }));
+    a.handle_agent_cmd("offer_accept");
+    a.on_json(begin_for_offer(&raw, "req-delivery-ok", "offer-ok"));
+    a.on_record(&wire(0, &raw[..512]));
+    send_rest(&mut a, &raw, 512);
+    a.on_json(end("req-delivery-ok"));
+    assert!(a.staged_offer.is_none());
+    assert_eq!(disk.lock().unwrap().installed, raw);
+    let msgs = drain_json(&rx, &mut mac);
+    assert!(msgs
+        .iter()
+        .any(|m| m["t"] == "offer_status" && m["offer_id"] == "offer-ok" && m["state"] == "installed"));
+
+    // 2. A different offer for the same app does not abort an earlier offer's active transfer.
+    let (mut a, rx, mut mac, _, _, _) = connected_agent();
+    let disk = fake(&mut a, false);
+    a.on_json(json!({
+        "t": "staged_offer",
+        "offer_id": "offer-1",
+        "kind": "app",
+        "target_name": "game",
+        "title": "Game"
+    }));
+    a.handle_agent_cmd("offer_accept");
+    a.on_json(begin_for_offer(&raw, "req-delivery-1", "offer-1"));
+    a.on_record(&wire(0, &raw[..512]));
+    a.on_json(json!({
+        "t": "staged_offer",
+        "offer_id": "offer-2",
+        "kind": "app",
+        "target_name": "game",
+        "title": "Game"
+    }));
+    a.dismiss_staged_offer();
+    assert!(a.bundle_install.is_some());
+    assert_eq!(disk.lock().unwrap().aborts, 0);
+    send_rest(&mut a, &raw, 512);
+    a.on_json(end("req-delivery-1"));
+    assert_eq!(disk.lock().unwrap().installed, raw);
+    let msgs = drain_json(&rx, &mut mac);
+    assert!(msgs
+        .iter()
+        .any(|m| m["t"] == "installed" && m["request"] == "req-delivery-1" && m["ok"] == true));
+
+    // 3. Dismissing an accepted building offer does not abort an independent manual install of the same app.
+    let (mut a, rx, mut mac, _, _, _) = connected_agent();
+    let disk = fake(&mut a, true);
+    a.on_json(json!({
+        "t": "staged_offer",
+        "offer_id": "offer-3",
+        "kind": "app",
+        "state": "building",
+        "target_name": "game",
+        "title": "Game"
+    }));
+    a.handle_agent_cmd("offer_accept");
+    a.on_json(begin(&raw, "req-manual"));
+    a.on_record(&wire(0, &raw[..512]));
+    a.dismiss_staged_offer();
+    assert!(a.bundle_install.is_some());
+    assert_eq!(disk.lock().unwrap().aborts, 0);
+    send_rest(&mut a, &raw, 512);
+    a.on_json(end("req-manual"));
+    assert_eq!(disk.lock().unwrap().installed, raw);
+    let msgs = drain_json(&rx, &mut mac);
+    assert!(msgs
+        .iter()
+        .any(|m| m["t"] == "installed" && m["request"] == "req-manual" && m["ok"] == true));
+}

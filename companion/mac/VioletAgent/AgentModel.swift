@@ -3291,7 +3291,8 @@ final class AgentModel: ObservableObject {
 
     /// Explicitly install an already-built app file (e.g. built and tested in the emulator) onto this phone.
     /// Used only when the user explicitly chooses "Send to Violet".
-    func installBuiltFile(name: String, title: String, fileURL: URL, _ done: @escaping (Bool, String) -> Void) {
+    func installBuiltFile(name: String, title: String, fileURL: URL, offerID: String? = nil, _ done: @escaping (Bool, String) -> Void) {
+        let explicitOfferID = offerID ?? PromotionService.acceptedOffer?.id
         Task { @MainActor in
             let isEmulator = phone?.isEmulator == true
             if !isEmulator {
@@ -3323,7 +3324,8 @@ final class AgentModel: ObservableObject {
                     binaryURL: staged.url,
                     sourceDirectory: nil,
                     launch: true,
-                    fromBuilder: false
+                    fromBuilder: false,
+                    offerID: explicitOfferID
                 ),
                 on: self
             ) { ok, text in
@@ -6028,6 +6030,7 @@ final class AgentModel: ObservableObject {
         launchOnSuccess: Bool = false,
         sourceBuild: PreviewToolBuild? = nil,
         builderID: UUID? = nil,
+        offerID: String? = nil,
         completion done: @escaping (Bool, String) -> Void
     ) {
         installArtifact(
@@ -6039,6 +6042,7 @@ final class AgentModel: ObservableObject {
             launchOnSuccess: launchOnSuccess,
             sourceBuild: sourceBuild,
             builderID: builderID,
+            offerID: offerID,
             done
         )
     }
@@ -6051,6 +6055,7 @@ final class AgentModel: ObservableObject {
                                  origin: HandsetInstallOrigin? = HandsetInstallOrigin.current,
                                  sourceBuild: PreviewToolBuild? = nil,
                                  builderID: UUID? = nil,
+                                 offerID: String? = nil,
                                  _ done: @escaping (Bool, String) -> Void) {
         guard delivery == nil || missionDelivery?.token == delivery else { return }
         guard VoiceAppEdit.canTransfer(builderID, active: building?.id, cancelled: building?.cancelled) else {
@@ -6067,7 +6072,7 @@ final class AgentModel: ObservableObject {
             retry["_wait_until"] = deadline
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
                 self?.installArtifact(artifact, data: data, args: retry, fromBuilder: fromBuilder, delivery: delivery, launchOnSuccess: launchOnSuccess, origin: origin,
-                                      sourceBuild: sourceBuild, builderID: builderID, done)
+                                      sourceBuild: sourceBuild, builderID: builderID, offerID: offerID, done)
             }
             return
         }
@@ -6173,7 +6178,7 @@ final class AgentModel: ObservableObject {
                 return done(false, "The selected phone changed before installation.")
             }
             self.send(name: name, title: title, data: data, timeout: 90, request: delivery, origin: origin, draft: previewDraft,
-                      verifiedDeviceBuild: deviceProof, bundleProgram: true, builderID: builderID) { ok, error in
+                      verifiedDeviceBuild: deviceProof, bundleProgram: true, builderID: builderID, offerID: offerID) { ok, error in
                 finish(ok, ok && afterRestart ? "Installed \(title) on the phone, but Python on the phone is new: ask the user to restart the phone (hold the power button) before opening \(title)." : error)
             }
         }
@@ -6187,7 +6192,7 @@ final class AgentModel: ObservableObject {
                 answered = true
                 if let python { self.phonePython = python }
                 if self.phonePython == nil { self.phonePython = false }
-                self.installArtifact(artifact, data: data, args: args, fromBuilder: fromBuilder, delivery: delivery, launchOnSuccess: launchOnSuccess, origin: origin, sourceBuild: sourceBuild, builderID: builderID, done)
+                self.installArtifact(artifact, data: data, args: args, fromBuilder: fromBuilder, delivery: delivery, launchOnSuccess: launchOnSuccess, origin: origin, sourceBuild: sourceBuild, builderID: builderID, offerID: offerID, done)
             }
             let pythonProbe = appLists.append(peer: installPeer) { o in
                 if let https = o["python_https"] as? Bool { self.phonePythonHTTPS = https }
@@ -6338,7 +6343,7 @@ final class AgentModel: ObservableObject {
     private func send(name: String, title: String, data: Data, timeout: Double, request delivery: UUID? = nil,
                       origin: HandsetInstallOrigin? = nil, draft: PromotionService.AppInstallConfirmation? = nil,
                       verifiedDeviceBuild: AppBundleDelivery.VerifiedDeviceBuild? = nil, bundleProgram: Bool = false,
-                      builderID: UUID? = nil, _ done: @escaping (Bool, String) -> Void) {
+                      builderID: UUID? = nil, offerID: String? = nil, _ done: @escaping (Bool, String) -> Void) {
         let peerKey = phone?.key
         let job = UUID()
         installQueue.submit(job) { [weak self] in
@@ -6356,7 +6361,7 @@ final class AgentModel: ObservableObject {
             }
             self.sendQueued(name: name, title: title, data: data, timeout: timeout, request: delivery,
                             origin: origin, draft: draft, verifiedDeviceBuild: verifiedDeviceBuild,
-                            bundleProgram: bundleProgram, finish)
+                            bundleProgram: bundleProgram, offerID: offerID, finish)
         }
     }
 
@@ -6365,7 +6370,7 @@ final class AgentModel: ObservableObject {
     private func sendQueued(name: String, title: String, data: Data, timeout: Double, request delivery: UUID?,
                             origin: HandsetInstallOrigin?, draft: PromotionService.AppInstallConfirmation?,
                             verifiedDeviceBuild: AppBundleDelivery.VerifiedDeviceBuild?, bundleProgram: Bool,
-                            _ done: @escaping (Bool, String) -> Void) {
+                            offerID: String?, _ done: @escaping (Bool, String) -> Void) {
         guard installs[name] == nil else { return done(false, "an install for this app is already in progress") }
         let peerKey = phone?.key
         if let origin, origin.phoneKey != peerKey || origin.name != name {
@@ -6410,8 +6415,10 @@ final class AgentModel: ObservableObject {
         if let bundle, let peerKey {
             bundleTransfers[name] = .init(name: name, request: request, phone: peerKey, stream: bundle)
         }
-        link.send(["t": "install", "name": name, "request": request.uuidString, "title": title, "size": wire.count, "bytes": transferData.count,
-                   "encoding": bundle != nil ? "vbdl1" : (deflated ? "deflate" : "none"), "sha256": sha256(transferData).hex], bulk: true)
+        var installMessage: [String: Any] = ["t": "install", "name": name, "request": request.uuidString, "title": title, "size": wire.count, "bytes": transferData.count,
+                                             "encoding": bundle != nil ? "vbdl1" : (deflated ? "deflate" : "none"), "sha256": sha256(transferData).hex]
+        if let offerID, !offerID.isEmpty { installMessage["offer_id"] = offerID }
+        link.send(installMessage, bulk: true)
         var offset = bundle == nil ? 0 : wire.count
         while offset < wire.count {
             var body = Data()

@@ -1406,10 +1406,10 @@ impl Agent {
             "offer_status" => self.receive_offer_status(&v),
             "clear_offer" | "staged_offer_clear" => {
                 if !self.os_restart_waits() {
-                    let cancels_bundle = self.bundle_install.as_ref().is_some_and(|transfer|
-                        self.staged_offer.as_ref().is_some_and(|offer|
-                            offer.matches_app_install(&transfer.spec.name, &transfer.spec.title, Some(&transfer.spec.request))
-                            && v["offer_id"].as_str().is_none_or(|id| id == offer.offer_id)));
+                    let cancels_bundle = self.staged_offer.as_ref().is_some_and(|offer| {
+                        self.bundle_matches_offer(offer)
+                            && v["offer_id"].as_str().is_none_or(|id| id == offer.offer_id)
+                    });
                     if cancels_bundle { self.abort_bundle_install("cancelled", true); }
                     self.cancel_os_install(false);
                     self.clear_staged_offer();
@@ -1639,8 +1639,20 @@ impl Agent {
             Ok(spec) => spec,
             Err(error) => { self.send_json(json!({"t":"installed", "name":name, "request":request, "ok":false, "error":error})); return; }
         };
-        let approved = self.session.is_some() && (self.read_auto_apps() || self.staged_offer.as_ref().is_some_and(|offer|
-            offer.is_ordinary_app() && offer.accepted && offer.matches_app_install(name, title, Some(request))));
+        let explicit_offer_id = v["offer_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let approved = self.session.is_some()
+            && (self.read_auto_apps()
+                || self.staged_offer.as_ref().is_some_and(|offer| {
+                    offer.is_ordinary_app()
+                        && offer.accepted
+                        && explicit_offer_id.map_or_else(
+                            || offer.matches_app_install(name, title, Some(request)),
+                            |id| id == offer.offer_id && offer.matches_app_install(name, title, Some(id)),
+                        )
+                }));
         if !approved {
             self.send_json(json!({"t":"installed", "name":name, "request":request, "ok":false, "error":"app install approval is required"}));
             return;
@@ -1650,10 +1662,24 @@ impl Agent {
         self.install = None;
         self.status = format!("Installing {}…", spec.title);
         self.activity = Activity::Building;
-        if let Some(offer) = self.staged_offer.as_mut().filter(|o| o.matches_app_install(&spec.name, &spec.title, Some(&spec.request))) {
-            offer.state = "installing".into(); offer.pct = 20; offer.persist(); self.offer_pub = Some(offer.compact_setting());
-        }
-        self.bundle_install = Some(bundle_install::Transfer::new(spec.clone(), Instant::now()));
+        let offer_id = self
+            .staged_offer
+            .as_mut()
+            .filter(|o| {
+                o.is_ordinary_app()
+                    && (explicit_offer_id == Some(o.offer_id.as_str())
+                        || (explicit_offer_id.is_none() && spec.request == o.offer_id))
+            })
+            .map(|offer| {
+                offer.state = "installing".into();
+                offer.pct = 20;
+                offer.persist();
+                self.offer_pub = Some(offer.compact_setting());
+                offer.offer_id.clone()
+            });
+        let mut transfer = bundle_install::Transfer::new(spec.clone(), Instant::now());
+        transfer.offer_id = offer_id;
+        self.bundle_install = Some(transfer);
         self.send_json(json!({"t":"install_progress", "name":spec.name, "request":spec.request, "offset":0, "stream":true}));
     }
 
@@ -1668,7 +1694,7 @@ impl Agent {
                 self.send_json(json!({"t":"install_progress", "name":transfer.spec.name, "request":transfer.spec.request, "offset":next, "stream":true}));
                 self.bundle_install = Some(transfer);
             }
-            Err(error) => self.bundle_install_result(transfer.spec, Err(error)),
+            Err(error) => self.bundle_install_result(transfer.spec, transfer.offer_id.as_deref(), Err(error)),
         }
     }
 
@@ -1689,8 +1715,10 @@ impl Agent {
                 self.status = format!("Waiting for approval of {}", transfer.spec.title);
                 self.bundle_install = Some(transfer);
             }
-            Ok(bundle_install::Finish::Committed) => self.bundle_install_result(transfer.spec, Ok(())),
-            Err(error) => self.bundle_install_result(transfer.spec, Err(error)),
+            Ok(bundle_install::Finish::Committed) => {
+                self.bundle_install_result(transfer.spec, transfer.offer_id.as_deref(), Ok(()))
+            }
+            Err(error) => self.bundle_install_result(transfer.spec, transfer.offer_id.as_deref(), Err(error)),
         }
     }
 
@@ -1698,7 +1726,7 @@ impl Agent {
         if let Some(mut transfer) = self.bundle_install.take() {
             self.activity = Activity::Listening;
             transfer.abort(&mut RuntimeBundle { stage: &self.bundle_stage_path, sys: &mut *self.sys_hook });
-            if notify { self.bundle_install_result(transfer.spec, Err(error.into())); }
+            if notify { self.bundle_install_result(transfer.spec, transfer.offer_id.as_deref(), Err(error.into())); }
         }
     }
 
@@ -1720,7 +1748,7 @@ impl Agent {
         }
     }
 
-    fn bundle_install_result(&mut self, spec: bundle_install::Spec, result: Result<(), String>) {
+    fn bundle_install_result(&mut self, spec: bundle_install::Spec, offer_id: Option<&str>, result: Result<(), String>) {
         let ok = result.is_ok();
         let error = result.err().unwrap_or_default();
         self.status = if ok { format!("{} is installed", spec.title) } else { format!("Could not install {}", spec.title) };
@@ -1732,7 +1760,7 @@ impl Agent {
         self.send_json_sure(json!({"t":"installed", "name":spec.name, "request":spec.request, "ok":ok, "error":error,
             "restart":false, "stream":true, "bytes":spec.size, "sha256":spec.sha256}));
         if ok { self.poll_twin(true); }
-        if let Some(offer) = self.staged_offer.clone().filter(|o| o.matches_app_install(&spec.name, &spec.title, Some(&spec.request))) {
+        if let Some(offer) = self.staged_offer.clone().filter(|o| offer_id == Some(o.offer_id.as_str())) {
             if ok {
                 self.send_json(json!({"t":"offer_status", "offer_id":offer.offer_id, "state":"installed", "pct":100}));
                 self.clear_staged_offer();
@@ -2329,6 +2357,8 @@ impl Agent {
         if offer.kind == "os" {
             self.abort_overlay_install();
             self.cancel_os_install(true);
+        } else if self.bundle_matches_offer(&offer) {
+            self.abort_bundle_install("cancelled", true);
         }
         self.clear_staged_offer();
         println!("agent: dismiss_offer {}", offer.offer_id);
@@ -2338,6 +2368,12 @@ impl Agent {
             "kind": offer.raw_kind,
             "target_name": offer.target_name
         }));
+    }
+
+    fn bundle_matches_offer(&self, offer: &StagedOffer) -> bool {
+        self.bundle_install
+            .as_ref()
+            .is_some_and(|transfer| transfer.offer_id.as_deref() == Some(offer.offer_id.as_str()))
     }
 
     /// Settings → Agent `revert_custom_os`: unshadow any active overlay, clear custom OS metadata, and notify Mac.
