@@ -328,6 +328,21 @@ Not file by file. The seven files share one `Runtime` and cannot join the test c
 - **What is tested this way so far.** The boot, decision 5a (`openat`), decision 1's gate (`kill`) and decision 3 (`bind`, `listen`, `connect` on loopback).
 - **What is left.** The stand-in (`tests/integration/open/front.rs` and its `World`) and the tests on it stay. They move to the shipped dispatch as stages 4 and 5 touch what they cover, and the stand-in is deleted when none is left. No app code runs: a test plays the app.
 
+### What stage 5 did, and what it left
+
+Done, with no change in what any app can do:
+
+- **A permit is used once.** `channels::Permit` cannot be copied, and the function that does the crossing takes it. A loopback connection waits on a listener only through `channels::offer`. A loopback datagram is queued by `deliver` in `sockets.rs`. `raise` takes a `Cause`: the runtime's own (a timer, a child that ended) or an app's, with the permit `channels::signal` gave for that one target. `wait_result` takes the child together with the permit `channels::child_status` chose it with. Before this the glue asked each gate and dropped the answer, so nothing tied the act to the asking.
+- **An app's standing is a rule.** `loopback::standing` says whose program an app is (the image's, or a package the image pins) in one tested line. `serves` in `sockets.rs` only reads the facts.
+
+Left, and why:
+
+- **The decide and do split of `kill`, `execve` and `open`.** Which processes a `kill` names is read from the runtime's own tables (threads, vfork children, a process that swapped identity). A pure function needs those tables as plain values first, which is the state machine work below. `execve` and `open` are the same: their decisions that are rules are asked already (`exec_inherit`, the path rule), and the rest is reading the tables.
+- **The state machines** (step 9): owners as small numbers, the lock and the cover as arguments in place of the 61 calls of `trusted_ui::covers()`. Not started.
+- **Path tokens.** `Seen::held` and `Writ::held` (a path an open descriptor already holds) and `own` (the runtime's own files) are still made by the glue without asking, at 17 places. Each is right by its reason today; no type says so.
+- **Two crossings with no rule**: a descriptor passed over a socket and a shared mapping (`passed_descriptor_unchecked`, `shared_mapping_unchecked`). Decision 2 closes what a passed descriptor could carry across a launch; the passing itself is still allowed between any two apps that share a socket, and sockets between apps are closed by decision 3.
+- **The stand-in** (`tests/integration/open/front.rs`) and its tests are still there.
+
 ### What stage 0 found
 
 Read on `main` at 9829d072 on January 1, 2027, by three surveys. Nothing was built or run for them, and the file and line claims were spot-checked, not all re-read. Store apps' own repositories were not read.
