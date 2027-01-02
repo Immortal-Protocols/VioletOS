@@ -115,7 +115,12 @@ impl Kernel {
 }
 
 pub fn page_va(index: u32) -> usize {
-    super::sys::fixed(pool_base() + (index as usize) * PAGE, PAGE)
+    let at = pool_base() + (index as usize) * PAGE;
+    // The whole runtime on a host (sys.rs `fixed`); the process manager and
+    // the unit tests build this file against a `sys` of their own.
+    #[cfg(runtime_host)]
+    let at = super::sys::fixed(at, PAGE);
+    at
 }
 
 impl Pool {
