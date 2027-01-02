@@ -60,8 +60,12 @@ pub mod display;
 #[path = "../../system/supervisor/m4u.rs"]
 pub mod m4u;
 pub mod kernel;
-// The whole Open Runtime as the phone builds it, over the fake kernel.
+// The whole Open Runtime as the phone builds it, over the fake kernel. The
+// library is the 4 KiB form, the one shipped, so the 64 KiB build of the
+// tests (whose servers would count pages another way) leaves it out.
+#[cfg(not(page64))]
 extern crate open_runtime;
+#[cfg(not(page64))]
 #[macro_use]
 pub mod glue;
 /// The network bridge (component 28) and the Open Runtime's side of it.

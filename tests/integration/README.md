@@ -56,9 +56,26 @@ Every fake is a `thread_local!`. The test runner gives each test its own thread,
 
 A restart (`w.reboot()`, `w.shutdown()`) is a clean shutdown: it keeps what the write-back sends (`writeback::key`). A power cut, and whether a file was committed by `fsync`, is not modelled here; Storage's `tests/writeback_tests.rs` covers it.
 
+## The shipped runtime, whole
+
+[glue/](glue/mod.rs) builds the whole Open Runtime (`runtime/open/mod.rs` and everything under it) as a host library and boots it: `Phone::boot(image)` runs the shipped cold start, `p.pass()` one pass of the shipped serve loop, and `p.call(app, nr, args)` sends an AArch64 system call as the kernel's fault message and returns what the shipped dispatch answers. The services behind it are the shipped servers.
+
+```rust
+crate::own_process!(an_app_signals_no_other_app, {
+    let mut p = Phone::boot(Image::new().app("notes", "").app("spy", ""));
+    let (notes, spy) = (p.start("/apps/notes"), p.start("/apps/spy"));
+    let theirs = p.pid(notes) as u64;
+    assert_eq!(p.call(spy, nr::KILL, [theirs, 9, 0, 0, 0, 0]), Some(EPERM));
+});
+```
+
+The runtime keeps statics, so each of these tests runs in a process of its own: write it with `own_process!`, not `#[test]`. `VIOLET_GLUE_SHOW=1` prints the child's output. A phone here has 64 MiB for apps and runs Home and two more at once. Fixed addresses the runtime reaches go through `sys::fixed`; one that does not yet stops the test with the address (docs/open-runtime-provable.md lists which).
+
+Put a new test of a system call here. The stand-in below is older and still carries most tests.
+
 ## What they are not
 
-Six files of the Open Runtime are **not** built here: `mod.rs`, `syscall.rs`, `device.rs`, `sockets.rs`, `trusted_ui.rs` and `guard.rs`. (`data.rs` and `net.rs` are built for the bridges that run them, not as the Open Runtime's own `data` and `net`; the Open Runtime's `data` here is a stand-in, the app store's window and calls, `AppWindow`, among it.) `state.rs` and `file.rs`, the types those six share, are not built here yet either: their fields name types of the six. They reach memory at fixed 32-bit addresses (the pool at `0x2000_0000`, the framebuffer, the shared pages) or seL4 directly, and a 64-bit host cannot map those addresses (macOS reserves everything below 4 GiB).
+In the tests outside `glue/`, six files of the Open Runtime are **not** built: `mod.rs`, `syscall.rs`, `device.rs`, `sockets.rs`, `trusted_ui.rs` and `guard.rs`. (`data.rs` and `net.rs` are built for the bridges that run them, not as the Open Runtime's own `data` and `net`; the Open Runtime's `data` here is a stand-in, the app store's window and calls, `AppWindow`, among it.) `state.rs` and `file.rs`, the types those six share, are not built here yet either: their fields name types of the six. They reach memory at fixed 32-bit addresses (the pool at `0x2000_0000`, the framebuffer, the shared pages) or seL4 directly, and a 64-bit host cannot map those addresses (macOS reserves everything below 4 GiB).
 
 Stand-ins take their place: the same decisions called in the same order, each function naming the one it follows. Some of them are copies of shipped glue, not just calls (guard.rs `subject`, `gate_open`, `fd_write_error`; syscall.rs `fault_signal`'s classification; trusted_ui.rs `caller`, `ui_tick` with its SYNC, prompt and events, `bt_prompt` and its EV_ANSWER branch (the gate itself is bluetooth.rs `prompt_gate`, shipped), `ui_sys`, and data.rs's boot `unlock`; mod.rs's touch poll in `display_touch`), so a change to the shipped copy is not seen here. docs/test-map.md lists each property that rests on one.
 
@@ -66,9 +83,9 @@ Stand-ins take their place: the same decisions called in the same order, each fu
 - [open/front.rs](open/front.rs): the system call dispatch. A scripted app issues real Linux ARM call numbers with pointers into its own memory (a real `procmgr::Space`).
 - [open/trusted_ui.rs](open/trusted_ui.rs) and [open/life.rs](open/life.rs): the Open Runtime's side of the trusted UI, calling the shipped Display (each phone has a Storage on a 1 MiB disk that a reboot keeps; `/data`'s files are kept beside it, `Persisted`, and held back until the passcode opens the volume); `lifecycle.rs` applied to running apps. The band, the lock screen, the pad, the prompts and the touch routing are the shipped Display's, not a stand-in.
 
-So a host test proves the decisions and how they combine. It cannot prove that `syscall.rs` calls them. That is what the one QEMU test is for: [targets/qemu/test_system.py](../../targets/qemu/test_system.py) (`make test-system32` on the 32-bit system; `make test-system` on AArch64) runs the real dispatch, real page tables, real signal delivery and one real slot switch across a reboot.
+So a host test on the stand-in proves the decisions and how they combine. It cannot prove that `syscall.rs` calls them; a `glue/` test can. Real page tables, real signal delivery and app code are what the one QEMU test is for: [targets/qemu/test_system.py](../../targets/qemu/test_system.py) (`make test-system32` on the 32-bit system; `make test-system` on AArch64) runs the real dispatch, real page tables, real signal delivery and one real slot switch across a reboot.
 
-When a file leaves that list (its fixed addresses go behind a function), add it to `shipped!` in `open/mod.rs` and delete its stand-in.
+The stand-in goes when its tests have moved to `glue/`.
 
 ## Screen privacy
 
