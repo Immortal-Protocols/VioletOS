@@ -26,7 +26,20 @@ impl rt::memory::Link for ManagerWire {
             BOOT => with_words(crate::protocol::Message::new(0, 0, rt::MAX_APPS as u32), &[0, POOL_PAGES as u64, POOL_PAGES as u64]),
             IMAGE => answer(Err(crate::open::errno::ENOMEM)),
             SEAL => answer(Ok(())),
-            _ => server.handle(crate::open::server::SYSTEM, &m, window),
+            op => {
+                // The kernel empties the runtime's slots for an ended app's
+                // threads when the manager destroys them; the runtime uses
+                // a slot again only after that.
+                if op == crate::open::proto::THREAD {
+                    let w = crate::open::proto::words(&m);
+                    kernel::sys::HW.with(|h| {
+                        let mut h = h.borrow_mut();
+                        h.runtime_caps.remove(&(crate::open::server::SYSTEM, w[0] as u32));
+                        h.runtime_caps.remove(&(crate::open::server::SYSTEM, w[1] as u32));
+                    });
+                }
+                server.handle(crate::open::server::SYSTEM, &m, window)
+            }
         };
         server.status(status);
         to_rt(r)
@@ -91,11 +104,16 @@ pub mod nr {
     pub const WRITE: u64 = 64;
     pub const KILL: u64 = 129;
     pub const GETPID: u64 = 172;
+    pub const SOCKET: u64 = 198;
+    pub const BIND: u64 = 200;
+    pub const LISTEN: u64 = 201;
+    pub const CONNECT: u64 = 203;
     pub const MMAP: u64 = 222;
 }
 pub const AT_FDCWD: u64 = -100i64 as u64;
 pub const ENOENT: i64 = -2;
 pub const EPERM: i64 = -1;
+pub const ECONNREFUSED: i64 = -111;
 
 /// Pool pages of a host phone: 64 MiB.
 const POOL_PAGES: usize = kernel::pool::MOST;
@@ -216,6 +234,25 @@ impl Phone {
         self.poke(i, at, format!("{path}\0").as_bytes());
         self.call(i, nr::OPENAT, [AT_FDCWD, at, flags, 0, 0, 0]).expect("openat answers")
     }
+    pub fn pid(&mut self, i: usize) -> i64 {
+        self.call(i, nr::GETPID, [0; 6]).expect("getpid answers")
+    }
+    /// A TCP socket of app `i`, and the call `nr` (bind or connect) on it
+    /// with 127.0.0.1 and `port`.
+    pub fn tcp(&mut self, i: usize) -> u64 {
+        let fd = self.call(i, nr::SOCKET, [2, 1, 0, 0, 0, 0]).expect("socket answers");
+        assert!(fd >= 0, "socket: {fd}\n{}", self.log());
+        fd as u64
+    }
+    pub fn at_loopback(&mut self, i: usize, nr: u64, fd: u64, port: u16) -> i64 {
+        let at = self.scratch(i);
+        let mut name = [0u8; 16];
+        name[0] = 2;
+        name[2..4].copy_from_slice(&port.to_be_bytes());
+        name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        self.poke(i, at, &name);
+        self.call(i, nr, [fd, at, 16, 0, 0, 0]).expect("the call answers")
+    }
     /// A fault for the runtime's endpoint: served on the next pass.
     pub fn fault(&mut self, f: Fault) {
         sel4(|s| s.faults.push_back(f));
@@ -250,4 +287,52 @@ crate::own_process!(an_app_opens_its_own_program_and_no_other_apps, {
     assert_eq!(p.open(spy, "/apps/home", 0), ENOENT);
     let home = p.rt.home.expect("Home runs");
     assert!(p.open(home, "/apps/notes", 0) >= 0, "Home reads every app's program\n{}", p.log());
+});
+
+// Decision 1's gate, in the shipped kill: an app signals itself and what
+// it started, and no other app.
+crate::own_process!(an_app_signals_no_other_app, {
+    let mut p = Phone::boot(Image::new().app("notes", "").app("spy", ""));
+    for _ in 0..4 {
+        p.pass();
+    }
+    let (notes, spy) = (p.start("/apps/notes"), p.start("/apps/spy"));
+    let (theirs, mine) = (p.pid(notes) as u64, p.pid(spy) as u64);
+    assert_ne!(theirs, mine);
+    assert_eq!(p.call(spy, nr::KILL, [mine, 0, 0, 0, 0, 0]), Some(0));
+    assert_eq!(p.call(spy, nr::KILL, [theirs, 9, 0, 0, 0, 0]), Some(EPERM));
+    assert_eq!(p.call(spy, nr::KILL, [100, 9, 0, 0, 0, 0]), Some(EPERM), "Home");
+    assert_eq!(p.pid(notes) as u64, theirs, "it still runs");
+});
+
+// Decision 3, in the shipped sockets: an app's loopback listener takes its
+// own connections and no other app's, unless its manifest serves apps.
+// (A phone this small runs Home and two more apps at once.)
+fn listens(p: &mut Phone, app: usize, port: u16) {
+    let fd = p.tcp(app);
+    assert_eq!(p.at_loopback(app, nr::BIND, fd, port), 0, "{}", p.log());
+    assert_eq!(p.call(app, nr::LISTEN, [fd, 4, 0, 0, 0, 0]), Some(0));
+}
+fn connects(p: &mut Phone, app: usize, port: u16) -> i64 {
+    let fd = p.tcp(app);
+    p.at_loopback(app, nr::CONNECT, fd, port)
+}
+crate::own_process!(loopback_stays_inside_an_app, {
+    let mut p = Phone::boot(Image::new().app("notes", "caps: net\n").app("spy", "caps: net\n"));
+    for _ in 0..4 {
+        p.pass();
+    }
+    let (notes, spy) = (p.start("/apps/notes"), p.start("/apps/spy"));
+    listens(&mut p, notes, 8080);
+    assert_eq!(connects(&mut p, spy, 8080), ECONNREFUSED);
+    assert_eq!(connects(&mut p, notes, 8080), 0, "its own listener\n{}", p.log());
+});
+crate::own_process!(loopback_reaches_a_system_app_that_serves_apps, {
+    let mut p = Phone::boot(Image::new().app("hub", "caps: net\nserve: apps\n").app("spy", "caps: net\n"));
+    for _ in 0..4 {
+        p.pass();
+    }
+    let (hub, spy) = (p.start("/apps/hub"), p.start("/apps/spy"));
+    listens(&mut p, hub, 8081);
+    assert_eq!(connects(&mut p, spy, 8081), 0, "{}", p.log());
 });
