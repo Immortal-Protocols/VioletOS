@@ -135,18 +135,21 @@ impl Runtime {
     pub(super) fn party(&self, i: usize) -> Party<'_> {
         Party { owner: self.owner_of(i), pid: self.apps[i].as_ref().map_or(0, |a| a.pid) }
     }
-    /// What app `i`'s manifest lets it serve (loopback::serve_words): the
+    /// What app `i` serves (loopback::Serves): the words of the
     /// manifest it runs under (manifest.rs `profile`), none for a program
     /// that runs under none.
-    fn serves(&self, i: usize) -> u8 {
+    fn serves(&self, i: usize) -> loopback::Serves {
         use super::policy::{self, Origin};
-        let Some(app) = self.apps[i].as_ref() else { return 0 };
-        let text = match self.profile(i).origin {
-            Origin::Image => self.fs.image_contents(super::manifest::MANIFESTS).and_then(|d| core::str::from_utf8(d).ok()).and_then(|t| policy::image_manifest(t, &app.owner)),
-            Origin::Installed => self.store.entry_for_owner(&app.owner).map(|e| e.manifest.as_str()),
-            Origin::Other => None,
+        use loopback::Standing;
+        let Some(app) = self.apps[i].as_ref() else { return loopback::Serves::NONE };
+        let (text, standing) = match self.profile(i).origin {
+            Origin::Image => (self.fs.image_contents(super::manifest::MANIFESTS).and_then(|d| core::str::from_utf8(d).ok()).and_then(|t| policy::image_manifest(t, &app.owner)), Standing::System),
+            // A support package the image pins by hash is the system's; any
+            // other installed app serves no other app, whatever it says.
+            Origin::Installed => (self.store.entry_for_owner(&app.owner).map(|e| e.manifest.as_str()), if self.store.pinned_support(&app.owner) { Standing::System } else { Standing::Public }),
+            Origin::Other => (None, Standing::Public),
         };
-        text.map_or(0, loopback::serve_words)
+        loopback::Serves::of(text.map_or(0, loopback::serve_words), standing)
     }
     /// Is app `i` the Ladybird browser itself (loopback::ladybird)?
     fn is_ladybird(&self, i: usize) -> bool {
@@ -165,11 +168,11 @@ impl Runtime {
     /// May app `i` reach a socket that app `j` holds?
     fn reaches(&self, i: usize, j: usize) -> bool {
         let same = self.owner_of(i) == self.owner_of(j);
-        channels::loopback_datagram(self.party(i), self.party(j), if same { 0 } else { self.serves(j) }).is_some()
+        channels::loopback_datagram(self.party(i), self.party(j), if same { loopback::Serves::NONE } else { self.serves(j) }).is_some()
     }
     /// May app `i` offer a socket on the wildcard to the network now?
     fn offers_lan(&mut self, i: usize) -> Result<bool, i32> {
-        if self.serves(i) & loopback::SERVE_LAN == 0 {
+        if !self.serves(i).lan() {
             return Ok(false);
         }
         if self.quarantined(i) {

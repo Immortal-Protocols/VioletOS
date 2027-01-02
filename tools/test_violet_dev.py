@@ -253,6 +253,13 @@ class TestManifestWarningsAndPackaging(unittest.TestCase):
         self.assertFalse(info.has_tmp_dotfiles)
         self.assertEqual(vd.manifest_image_only_warnings("demo", info), [])
 
+    def test_serving_other_apps_warns_and_serving_the_network_does_not(self) -> None:
+        self.assertEqual(vd.manifest_image_only_warnings("srv", vd.parse_manifest_text("caps: net\nserve: lan\n")), [])
+        warnings = vd.manifest_image_only_warnings("srv", vd.parse_manifest_text("caps: net\nserve: apps lan ladybird\n"))
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("serve: apps, ladybird", warnings[0])
+        self.assertIn("ignored", warnings[0])
+
     def test_image_only_data_and_privileged_caps_warn(self) -> None:
         info = vd.parse_manifest_text(
             "caps: net system wifi-admin\n"

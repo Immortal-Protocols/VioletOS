@@ -105,6 +105,11 @@ fn answer_word(d: Decision) -> &'static str {
     }
 }
 
+/// The folder NAME of /apps/NAME or /apps/NAME/..., when it is not `owner`'s own.
+fn other_folder<'a>(owner: &str, path: &'a str) -> Option<&'a str> {
+    path.strip_prefix("/apps/")?.split('/').next().filter(|n| !n.is_empty() && *n != owner)
+}
+
 impl Runtime {
     /// The manifest app `i` runs under.
     pub fn profile(&self, i: usize) -> Profile {
@@ -221,9 +226,17 @@ impl Runtime {
     /// rule is to read.
     fn asker(&self, i: usize, path: &str) -> Result<(&str, Profile), i32> {
         let Some(app) = self.apps[i].as_ref() else { return Err(policy::EACCES) };
-        // Only /data's shared files, /tmp's reserved names and the staging file depend on the manifest.
-        let needs = path.starts_with("/data/") || path.starts_with("/tmp/.") || path == policy::STAGED;
+        // Only /data's shared files, /tmp's reserved names, the staging file
+        // and another app's program files (which the image's Home, Settings
+        // and Agent read) depend on the manifest.
+        let needs = path.starts_with("/data/") || path.starts_with("/tmp/.") || path == policy::STAGED || other_folder(&app.owner, path).is_some();
         Ok((&app.owner, if needs { self.profile(i) } else { Profile::minimal(Origin::Other) }))
+    }
+
+    /// Is `path`, asked about by `owner`, inside a package this image pins
+    /// by hash and shares with every app? The store says, never a manifest.
+    fn shared(&self, owner: &str, path: &str) -> bool {
+        other_folder(owner, path).is_some_and(|name| self.store.shared_package(name))
     }
 
     /// open(), after the path's own answer: a device node by its capability.
@@ -240,7 +253,7 @@ impl Runtime {
     #[inline]
     pub fn see<'a>(&self, i: usize, path: &'a str) -> Result<Seen<'a>, i32> {
         let (owner, profile) = self.asker(i, path)?;
-        super::paths::see(owner, &profile, path)
+        super::paths::see(owner, &profile, path, self.shared(owner, path))
     }
 
     /// `path` to change, if app `i` may: the rule's answer (paths.rs

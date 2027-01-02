@@ -25,13 +25,13 @@ The counts are taken from the files as they stand. A number in brackets is how m
 | `kani_bundle.rs` | `runtime/open/bundle.rs`, and `bundle_sealed.rs` in the plain tests only | 5 | `open_bundle.rs` | 19 |
 | `rules_commands.rs` | `runtime/open/sysui.rs` (`Command::parse`, `may`), `policy.rs` `sys_cap_of` | 5 | `open_commands.rs` | 17 |
 | `rules_services.rs` | `runtime/open/services.rs` | 8 | `open_services.rs` | 12 |
-| `rules_paths.rs` | `runtime/open/manifest.rs`, `paths.rs`, `policy.rs`, `fs.rs` `normalize`, the Sentinel's `decide.rs` | 2 | `open_paths.rs` | 17 (2) |
+| `rules_paths.rs` | `runtime/open/manifest.rs`, `paths.rs`, `policy.rs`, `fs.rs` `normalize`, the Sentinel's `decide.rs` | 2 | `open_paths.rs` | 18 (1) |
 | `rules_channels.rs` | `runtime/open/channels.rs`, `loopback.rs`, `signal.rs` | 9 (1) | `open_channels.rs` | 9 |
 | `rules_states.rs` | `runtime/open/mic_policy.rs`, `sysui.rs` (`Consent`, `SystemAsk`), `lock.rs`, and `Pass`, `Ui` and `Taps` of `system/compositor/trusted.rs` | 6 | `open_states.rs` | 16 |
 | `rules_limits.rs` | `runtime/open/limits.rs`, `tmpquota.rs`, `signal.rs`, with `fs.rs` and `fileops.rs` under the quota walk | 7 | `open_limits.rs` | 22 (2) |
-| **Total** | | **147 (3)** | | **184 (6)** |
+| **Total** | | **147 (3)** | | **185 (5)** |
 
-Cargo reports 204 plain tests, not 184: `open_decode.rs` and `open_bundle.rs` include `decode.rs` and `bundle.rs` by `#[path]`, so the 16 and 4 unit tests of those two shipped files run too.
+Cargo reports 205 plain tests, not 185: `open_decode.rs` and `open_bundle.rs` include `decode.rs` and `bundle.rs` by `#[path]`, so the 16 and 4 unit tests of those two shipped files run too.
 
 What each area covers, and for which guarantee:
 
@@ -45,7 +45,7 @@ What each area covers, and for which guarantee:
   - `bundle`: the header, `chunk_of` and the guard of `check_chunk`. The index walk and all of `bundle_sealed.rs` are in the plain tests only.
 - **Commands (G2).** `may` for every listed verb against every installed caller and the plain image app, and that an unlisted verb is refused. Kani takes fixed command words with a free caller.
 - **Service calls (G2).** The table of `services.rs` against a plain scan of it, for every tier; that a named request sends its own row whatever payload it is given; and the slot numbers against `supervisor.c`. That only a named request can be sent is the compiler's: the type has private fields and only `services.rs` makes one.
-- **Paths (G1, G8).** No owner gets a token over another owner's `/data` name, no path leaves its root by `..`, a repeated slash or a trailing dot, and no app changes a program file. `Runtime`, `App` and `Store` are stand-ins written in `rules_paths.rs`: the rule files are shipped, the values handed to them are the test's.
+- **Paths (G1, G8).** No app but the image's Home, Settings and Agent gets a token to read another app's program files. No owner gets a token over another owner's `/data` name, no path leaves its root by `..`, a repeated slash or a trailing dot, and no app changes a program file. `Runtime`, `App` and `Store` are stand-ins written in `rules_paths.rs`: the rule files are shipped, the values handed to them are the test's.
 - **Channels (G1).** What each gate of `channels.rs` asks. The two loopback gates allow a crossing only with the receiver's manifest entry. `kill` and `wait4` are judged on a model of four processes written in the proof file.
 - **State machines (G5, G6, G7).** Every state and event of `Consent` and `SystemAsk`, the lock and passcode machine `Pass` against a model of Storage's key block, every sequence of `Ui` events up to a depth, and the single-step rules of the microphone, the power key and the tap timer.
 - **Limits and cleanup (G3, G9).** `limits::take` against the table, the order of the steps that end an app, and the `/tmp` quota walked over the shipped `Quota` and `Fs`. Some of the tests are scans of `syscall.rs` and `sockets.rs` as text, because those files do not build here.

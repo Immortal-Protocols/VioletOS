@@ -93,16 +93,17 @@ pub enum Core {
 pub struct Permit(());
 
 /// A TCP connection from `from` to a listener of `to` on `port`
-/// (loopback.rs `may_reach_tcp`). `serves`: what `to`'s manifest lets it
-/// serve; `ladybird`: `from` is the browser.
+/// (loopback.rs `may_reach_tcp`). `serves`: what `to` serves, which is its
+/// manifest's words only if it is the system's own app (loopback.rs
+/// `Serves`); `ladybird`: `from` is the browser.
 #[inline]
-pub fn loopback_stream(from: Party, to: Party, serves: u8, port: u16, ladybird: bool) -> Option<Permit> {
+pub fn loopback_stream(from: Party, to: Party, serves: loopback::Serves, port: u16, ladybird: bool) -> Option<Permit> {
     loopback::may_reach_tcp(from.owner == to.owner, serves, port, ladybird).then_some(Permit(()))
 }
 
 /// A datagram from `from` to a socket of `to` (loopback.rs `may_reach`).
 #[inline]
-pub fn loopback_datagram(from: Party, to: Party, serves: u8) -> Option<Permit> {
+pub fn loopback_datagram(from: Party, to: Party, serves: loopback::Serves) -> Option<Permit> {
     loopback::may_reach(from.owner == to.owner, serves).then_some(Permit(()))
 }
 
@@ -206,19 +207,24 @@ mod tests {
             for to in OWNERS {
                 // An app that is not there has the empty owner, and two of those are the same.
                 let same = from == to;
-                for serves in 0..8u8 {
-                    assert_eq!(loopback_datagram(party(from, 7), party(to, 8), serves).is_some(), loopback::may_reach(same, serves), "{from} {to} {serves}");
+                for (words, standing) in (0..8u8).flat_map(|w| [(w, loopback::Standing::System), (w, loopback::Standing::Public)]) {
+                    let serves = loopback::Serves::of(words, standing);
+                    // An installed app's words let no other app in.
+                    if standing == loopback::Standing::Public && !same {
+                        assert!(loopback_datagram(party(from, 7), party(to, 8), serves).is_none());
+                    }
+                    assert_eq!(loopback_datagram(party(from, 7), party(to, 8), serves).is_some(), loopback::may_reach(same, serves), "{from} {to} {serves:?}");
                     for port in PORTS {
                         for ladybird in [false, true] {
                             let rule = loopback::may_reach_tcp(same, serves, port, ladybird);
-                            assert_eq!(loopback_stream(party(from, 7), party(to, 8), serves, port, ladybird).is_some(), rule, "{from} {to} {serves} {port} {ladybird}");
+                            assert_eq!(loopback_stream(party(from, 7), party(to, 8), serves, port, ladybird).is_some(), rule, "{from} {to} {serves:?} {port} {ladybird}");
                         }
                     }
                 }
             }
         }
         // The model port is closed to connect() even inside one app.
-        assert_eq!(loopback_stream(party("agent", 1), party("agent", 1), loopback::SERVE_APPS, loopback::AGENT_PORT, true), None);
+        assert_eq!(loopback_stream(party("agent", 1), party("agent", 1), loopback::Serves::of(loopback::SERVE_APPS, loopback::Standing::System), loopback::AGENT_PORT, true), None);
     }
 
     #[test]

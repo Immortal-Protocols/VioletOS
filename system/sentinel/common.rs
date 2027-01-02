@@ -277,8 +277,12 @@ pub const SEAL_MAX: usize = 3500;
 
 /// May `owner` use capability `b`? a: origin; fields: owner, manifest.
 pub const OP_ASK: u8 = 1;
-/// May `owner` reach a path? a: origin, b: 1 to write; fields: owner, manifest, path.
+/// May `owner` reach a path? a: origin, b: PATH_WRITE to write, with
+/// PATH_SHARED if the runtime says the path is in a package the image
+/// shares with every app; fields: owner, manifest, path.
 pub const OP_PATH: u8 = 2;
+pub const PATH_WRITE: u8 = 1;
+pub const PATH_SHARED: u8 = 2;
 /// The capability a /dev/violet node needs. field: path.
 pub const OP_DEVICE: u8 = 3;
 /// The capability a /dev/violet/sys command needs. fields: its first word

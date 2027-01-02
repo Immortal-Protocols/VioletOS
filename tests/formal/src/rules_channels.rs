@@ -25,8 +25,8 @@
 //!
 //! | gate | different owners get a Permit only if |
 //! |---|---|
-//! | loopback_stream | the port is not AGENT_PORT, and the receiver's manifest says `serve: apps`, or says `serve: ladybird` and the sender is the browser |
-//! | loopback_datagram | the receiver's manifest says `serve: apps` |
+//! | loopback_stream | the port is not AGENT_PORT, and the receiver is the system's own app whose manifest says `serve: apps`, or says `serve: ladybird` and the sender is the browser |
+//! | loopback_datagram | the receiver is the system's own app and its manifest says `serve: apps` |
 //! | agent_model | the listener is the image's Agent. The gate does not see the caller's `llm` capability |
 //! | signal | the sender is a core app, and is in the target's ancestry |
 //! | child_status | the parent is a core app, and the child is in its own list, has ended and matches wait4's pid |
@@ -81,7 +81,13 @@ impl Granted for Option<channels::Permit> {
 #[cfg(kani)]
 mod proofs {
     use super::channels::{self, Channel, Core, Party};
-    use super::loopback::{AGENT_PORT, SERVE_APPS, SERVE_LADYBIRD};
+    use super::loopback::{Serves, Standing, AGENT_PORT, SERVE_APPS, SERVE_LADYBIRD};
+
+    /// Any words of a manifest, under either standing.
+    fn any_serves() -> (u8, bool, Serves) {
+        let (words, system): (u8, bool) = (kani::any(), kani::any());
+        (words, system, Serves::of(words, if system { Standing::System } else { Standing::Public }))
+    }
     use super::signal::Child;
     use super::Granted;
 
@@ -123,24 +129,28 @@ mod proofs {
 
     // ---- the rule of each gate, as the code has it ----
 
-    // Bound: owners of up to 4 ASCII bytes. Every pid, every `serves`
-    // byte, every port, both values of `ladybird`.
+    // Bound: owners of up to 4 ASCII bytes. Every pid, every byte of
+    // manifest words under either standing, every port, both values of
+    // `ladybird`.
     // Two apps with different owners get no Permit unless the port is not
-    // the model port and the receiver serves apps, or serves the browser
-    // and the sender is the browser.
+    // the model port and the receiver is the system's own app whose
+    // manifest says it serves apps, or serves the browser and the sender is
+    // the browser. An installed app's words open nothing (decision 3).
     #[kani::proof]
     #[kani::unwind(6)]
     fn kani_channels_loopback_stream_rule() {
         let (a, b) = (Name::any(), Name::any());
         let from = Party { owner: a.as_str(), pid: kani::any() };
         let to = Party { owner: b.as_str(), pid: kani::any() };
-        let (serves, port, ladybird): (u8, u16, bool) = (kani::any(), kani::any(), kani::any());
+        let (words, system, serves) = any_serves();
+        let (port, ladybird): (u16, bool) = (kani::any(), kani::any());
         let permit = channels::loopback_stream(from, to, serves, port, ladybird).is_some();
-        let declared = serves & SERVE_APPS != 0 || (ladybird && serves & SERVE_LADYBIRD != 0);
+        let declared = system && (words & SERVE_APPS != 0 || (ladybird && words & SERVE_LADYBIRD != 0));
         assert_eq!(permit, port != AGENT_PORT && (a.same(&b) || declared));
-        // G1: another owner's listener is reached only as its manifest says.
+        // G1: another owner's listener is reached only as the manifest of
+        // one of the system's own apps says.
         if permit && !a.same(&b) {
-            assert!(declared);
+            assert!(declared && system);
         }
         // The model port is closed to every connect, inside one app too.
         if port == AGENT_PORT {
@@ -148,20 +158,25 @@ mod proofs {
         }
     }
 
-    // Bound: owners of up to 4 ASCII bytes. Every pid and `serves` byte.
-    // Two apps with different owners get no Permit unless the receiver
-    // serves apps.
+    // Bound: owners of up to 4 ASCII bytes. Every pid, every byte of
+    // manifest words under either standing.
+    // Two apps with different owners get no Permit unless the receiver is
+    // the system's own app and its manifest says it serves apps.
     #[kani::proof]
     #[kani::unwind(6)]
     fn kani_channels_loopback_datagram_rule() {
         let (a, b) = (Name::any(), Name::any());
         let from = Party { owner: a.as_str(), pid: kani::any() };
         let to = Party { owner: b.as_str(), pid: kani::any() };
-        let serves: u8 = kani::any();
+        let (words, system, serves) = any_serves();
         let permit = channels::loopback_datagram(from, to, serves).is_some();
-        assert_eq!(permit, a.same(&b) || serves & SERVE_APPS != 0);
+        assert_eq!(permit, a.same(&b) || (system && words & SERVE_APPS != 0));
         if permit && !a.same(&b) {
-            assert!(serves & SERVE_APPS != 0);
+            assert!(system && words & SERVE_APPS != 0);
+        }
+        // What an installed app serves is the network word and no other.
+        if !system {
+            assert!(!serves.apps() && !serves.ladybird() && serves.lan() == (words & super::loopback::SERVE_LAN != 0));
         }
     }
 

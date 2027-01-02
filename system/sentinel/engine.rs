@@ -116,9 +116,10 @@ impl Engine {
             }
             OP_PATH => {
                 fields(3)?;
-                let (origin, write) = (Origin::from_wire(req.a)?, flag(req.b)?);
+                let origin = Origin::from_wire(req.a)?;
+                let (write, shared) = (req.b & !(PATH_WRITE | PATH_SHARED) == 0).then_some((req.b & PATH_WRITE != 0, req.b & PATH_SHARED != 0))?;
                 let (owner, manifest, path) = (req.text(0, OWNER_MAX)?, req.text(1, MANIFEST_MAX)?, req.text(2, PATH_MAX)?);
-                match decide::path_rule(owner, &Profile::parse(manifest, origin), path, write) {
+                match decide::path_rule_in(owner, &Profile::parse(manifest, origin), path, write, shared) {
                     Ok(()) => (V_ALLOW, 0),
                     Err(errno) => (V_DENY, errno as u32),
                 }

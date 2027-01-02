@@ -123,8 +123,14 @@ pub mod open {
     #[derive(Default)]
     pub struct Store {
         pub entries: Vec<Entry>,
+        /// The packages this image pins and shares with every app
+        /// (appstore.rs `shared_package`: there the image's pins say).
+        pub shared: Vec<String>,
     }
     impl Store {
+        pub fn shared_package(&self, name: &str) -> bool {
+            self.shared.iter().any(|s| s == name)
+        }
         pub fn entry_for_owner(&self, owner: &str) -> Option<&Entry> {
             self.entries.iter().find(|e| e.name == owner && !e.package)
         }

@@ -10,7 +10,7 @@
 //! whether it is the image's file, which is all the path checks read.
 //!
 //! A test marked KNOWN FAILURE states the property G1 needs and fails on
-//! the shipped code. Both here are of the class GAP: the shipped rule
+//! the shipped code. The one here is of the class GAP: the shipped rule
 //! allows it on purpose, and whether G1 forbids it is still to be decided.
 //! Each is kept, with `should_panic`, until then.
 
@@ -727,19 +727,91 @@ fn no_app_changes_a_program_file() {
     }
 }
 
-// KNOWN FAILURE: GAP: any app reads any other app's program files (findings.md step8, ProgramFiles).
-// The property G1 needs: an app that is not Home, Settings or the Agent
-// gets no token to read under /apps/B for another app B, since no prompt
-// consents to it and no manifest declares it. The Sentinel's rule allows
-// every read outside /data, /tmp and /dev (decide.rs `path_rule`, last line).
+// Every running program of the world against every app folder there is
+// (the image's, the two installed, one that is not there), its program, a
+// file inside it and the folder itself; then the same with `beta` named a
+// shared package by the store.
+// Covers (G1, decision 5a): a program gets a token to read under /apps/B
+// only if B is its own owner, or the store says B is a shared package, or
+// it is the image's own Home, Settings or Agent. An installed app, a
+// program with no folder of its own and an image app written over since
+// boot read no other app's files, whatever their manifest says. Everyone
+// reads the two catalogues and lists /apps, and the listing shows each
+// only what it may read.
 #[test]
-#[should_panic(expected = "alpha may read /apps/notes/main.py")]
-fn known_failure_an_app_does_not_read_another_apps_program_files() {
-    let (rt, who, _) = world();
-    let a = who.iter().find(|w| w.owner == "alpha" && w.kind == Kind::Installed).unwrap();
-    for path in ["/apps/notes/main.py", "/apps/notes", "/apps/beta", "/apps/settings/libexec/helper"] {
-        assert!(rt.see(a.i, path).is_err(), "alpha may read {path}");
+fn only_a_core_app_reads_another_apps_program_files() {
+    let (mut rt, who, apps) = world();
+    let mut folders: Vec<String> = apps.iter().map(|a| a.name.clone()).collect();
+    folders.extend(["alpha", "beta", "nothere"].map(String::from));
+    let (mut yes, mut no) = (0u32, 0u32);
+    for shared in [false, true] {
+        rt.store.shared = if shared { vec![String::from("beta")] } else { Vec::new() };
+        for a in &who {
+            let core = matches!(a.kind, Kind::Image(_)) && ["home", "settings", "agent"].contains(&a.owner.as_str());
+            for b in &folders {
+                let may = *b == a.owner || core || (shared && b == "beta");
+                for path in [format!("/apps/{b}"), format!("/apps/{b}/main.py"), format!("/apps/{b}/libexec/helper")] {
+                    assert_eq!(rt.see(a.i, &path).is_ok(), may, "{} ({:?}) reads {path}, shared {shared}", a.owner, a.kind);
+                    if !may {
+                        assert_eq!(rt.see(a.i, &path).err(), Some(ENOENT), "{} {path}", a.owner);
+                    }
+                    assert_eq!(rt.change(a.i, &path).err(), Some(EROFS), "{} changes {path}", a.owner);
+                    yes += may as u32;
+                    no += !may as u32;
+                }
+            }
+            for path in ["/apps", "/apps/.home", "/apps/.manifests", "/bin/python3", "/lib/libc.so", "/etc/hosts", "/"] {
+                assert!(rt.see(a.i, path).is_ok(), "{} reads {path}", a.owner);
+            }
+            let listed = rt.visible(a.i, "/apps", folders.iter().map(|f| (f.clone(), true)).chain([(String::from(".manifests"), false)]).collect());
+            for (name, _) in &listed {
+                assert!(name == ".manifests" || *name == a.owner || core || (shared && name == "beta"), "{} is shown {name}", a.owner);
+            }
+            assert!(listed.iter().any(|(n, _)| n == ".manifests"));
+        }
     }
+    assert!(yes > 100 && no > 1_000, "{yes} {no}");
+}
+
+// The Sentinel's rule itself (decide.rs `path_rule_in`), called directly:
+// owner and folder over every text of at most 2 characters of "ab." and
+// the three core names, each origin, with a greedy manifest and none, with
+// the shared flag and without, the folder and a file in it.
+// Covers: a read under /apps/NAME is allowed exactly when NAME is the
+// owner, or the flag is set, or NAME is one of the two catalogues and the
+// path is it, or the asker is the image's Home, Settings or Agent. No
+// manifest word changes it, and a write is refused whatever the flag.
+#[test]
+fn rule_gives_program_files_to_their_owner_a_shared_package_and_core_apps() {
+    use decide::{Origin, Profile};
+    let mut names = texts(&['a', 'b', '.'], 2);
+    names.retain(|n| !n.is_empty() && n != "." && n != "..");
+    names.extend(["home", "settings", "agent", ".home", ".manifests"].map(String::from));
+    let (mut yes, mut no) = (0u32, 0u32);
+    for origin in [Origin::Image, Origin::Installed, Origin::Other] {
+        for profile in [Profile::minimal(origin), Profile::parse(GREEDY, origin)] {
+            for owner in &names {
+                let core = origin == Origin::Image && ["home", "settings", "agent"].contains(&owner.as_str());
+                for name in &names {
+                    for shared in [false, true] {
+                        for (path, catalogue) in [(format!("/apps/{name}"), name == ".home" || name == ".manifests"), (format!("/apps/{name}/x"), false)] {
+                            let may = name == owner || shared || catalogue || core;
+                            let got = decide::path_rule_in(owner, &profile, &path, false, shared);
+                            assert_eq!(got.is_ok(), may, "{origin:?} {owner} reads {path} shared {shared}: {got:?}");
+                            assert!(may || got == Err(ENOENT));
+                            assert_eq!(decide::path_rule_in(owner, &profile, &path, true, shared), Err(EROFS), "{owner} changes {path}");
+                            if !shared {
+                                assert_eq!(decide::path_rule(owner, &profile, &path, false), got);
+                            }
+                            yes += may as u32;
+                            no += !may as u32;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(yes > 1_000 && no > 1_000, "{yes} {no}");
 }
 
 // KNOWN FAILURE: GAP: a /tmp name without a leading dot is open to every app (findings.md step8).
@@ -760,8 +832,8 @@ fn known_failure_a_tmp_name_is_not_shared_unless_a_manifest_says_so() {
 // Every text of at most 6 characters over "/.a" and the named paths of the
 // rule, for each origin, with and without a manifest, to read and to
 // change, asked of the Sentinel in memory. Covers: paths.rs `see` and `change`, the only makers of a
-// checked token, give one exactly when decide.rs `path_rule` says yes to
-// that owner, profile, path and direction, and the token is that same
+// checked token, give one exactly when decide.rs `path_rule_in` says yes to
+// that owner, profile, path, direction and shared flag, and the token is that same
 // string. Does not cover: `held`, `own` and `to_make`, which ask no rule.
 #[test]
 fn a_checked_token_is_the_rules_yes_about_that_path() {
@@ -779,9 +851,11 @@ fn a_checked_token_is_the_rules_yes_about_that_path() {
             let profile = policy::Profile::parse(text, wire);
             for owner in ["a", "b"] {
                 for path in &all {
-                    let r = decide::path_rule(owner, &rule, path, false).is_ok();
+                    // The shared flag follows the path here, so both values are asked.
+                    let shared = path.len() % 2 == 1;
+                    let r = decide::path_rule_in(owner, &rule, path, false, shared).is_ok();
                     let w = decide::path_rule(owner, &rule, path, true).is_ok();
-                    let seen = paths::see(owner, &profile, path);
+                    let seen = paths::see(owner, &profile, path, shared);
                     let writ = paths::change(owner, &profile, path);
                     assert_eq!(seen.is_ok(), r, "{origin:?} {owner} reads {path:?}");
                     assert_eq!(writ.is_ok(), w, "{origin:?} {owner} changes {path:?}");

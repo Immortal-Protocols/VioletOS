@@ -295,12 +295,20 @@ pub fn exec_crosses(caller: &str, core: bool, path: &str) -> bool {
 
 /// May app `owner` (with `profile`) reach `path`, for writing or not? Err is
 /// the errno the Sentinel chose (ENOENT, EROFS or EACCES); EACCES with no answer.
+/// For a path in no shared package (`path_rule_in`).
 pub fn path_rule(owner: &str, profile: &Profile, path: &str, write: bool) -> Result<(), i32> {
+    path_rule_in(owner, profile, path, write, false)
+}
+
+/// `path_rule`, with `shared`: the path is inside a package this image pins
+/// and shares with every app (appstore.rs `shared_package`).
+pub fn path_rule_in(owner: &str, profile: &Profile, path: &str, write: bool, shared: bool) -> Result<(), i32> {
     // Longer than the Sentinel takes: refused without asking.
     if path.len() > PATH_MAX {
         return Err(EACCES);
     }
-    match call(OP_PATH, profile.origin as u8, write as u8, &[owner.as_bytes(), profile.manifest.as_bytes(), path.as_bytes()]) {
+    let b = if write { PATH_WRITE } else { 0 } | if shared { PATH_SHARED } else { 0 };
+    match call(OP_PATH, profile.origin as u8, b, &[owner.as_bytes(), profile.manifest.as_bytes(), path.as_bytes()]) {
         Some((V_ALLOW, _)) => Ok(()),
         Some((V_DENY, errno)) if errno as i32 == ENOENT || errno as i32 == EROFS => Err(errno as i32),
         _ => Err(EACCES),

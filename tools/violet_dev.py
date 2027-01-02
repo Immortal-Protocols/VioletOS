@@ -341,7 +341,8 @@ def manifest_image_only_warnings(app_name: str, manifest: Optional[ManifestInfo]
 
     Sentinel (`system/sentinel/decide.rs`) strips `tmp:` dot-files, `data:` shared
     files, and privileged capabilities (`system`, `wifi-admin`, `install-apps`, `hci`)
-    whenever an app runs with `Origin::Installed` (USB hot-push).
+    whenever an app runs with `Origin::Installed` (USB hot-push), and the runtime
+    ignores such an app's `serve: apps` and `serve: ladybird`.
     """
     if manifest is None:
         return []
@@ -365,6 +366,15 @@ def manifest_image_only_warnings(app_name: str, manifest: Optional[ManifestInfo]
         warnings.append(
             f"WARNING: '{app_name}' declares image-only capabilities ({priv}) in manifest.txt, "
             "which Sentinel strips for USB-pushed Origin::Installed apps."
+        )
+    between = [w for w in manifest.serve if w in ("apps", "ladybird")]
+    if between:
+        words = ", ".join(between)
+        warnings.append(
+            f"WARNING: '{app_name}' declares serve: {words} in manifest.txt. "
+            "Only apps built into boot.img serve other apps or the browser "
+            "(runtime/open/loopback.rs `Serves`); for a USB-pushed or Store app the word is ignored, "
+            "and its sockets are reached by its own processes only. `serve: lan` is unaffected."
         )
     return warnings
 

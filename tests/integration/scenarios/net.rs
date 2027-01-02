@@ -6,7 +6,7 @@
 //! is `make test-open` (pynet, gonet).
 use crate::kernel::clock;
 use crate::open::channels::{self, Party};
-use crate::open::loopback::{self, Budget, Listener, SERVE_APPS, SERVE_LAN};
+use crate::open::loopback::{self, Budget, Listener, Serves, Standing, SERVE_APPS, SERVE_LAN};
 use crate::open::names::{self, Lookup};
 use crate::open::{slots, sockaddr};
 use crate::world::*;
@@ -232,13 +232,16 @@ fn one_app_holds_its_share_of_the_slots_and_no_more() {
 /// a connect that goes through sockaddr.rs and loopback.rs's rules.
 struct Lo {
     budget: Budget,
-    listeners: Vec<(String, u16, u8, Listener)>,
+    listeners: Vec<(String, u16, Serves, Listener)>,
+    /// Owners that are installed apps (sockets.rs `serves` gives them `Standing::Public`); the rest are the image's.
+    installed: Vec<&'static str>,
 }
 impl Lo {
     fn listen(&mut self, owner: &str, manifest: &str, port: u16, system: bool) -> Result<u16, i32> {
         loopback::may_bind(port, system)?;
         let port = if port == 0 { loopback::ephemeral(0, &mut |p| self.listeners.iter().any(|l| l.1 == p)).unwrap() } else { port };
-        self.listeners.push((owner.to_string(), port, loopback::serve_words(manifest), Listener::new(8)));
+        let standing = if self.installed.contains(&owner) { Standing::Public } else { Standing::System };
+        self.listeners.push((owner.to_string(), port, Serves::of(loopback::serve_words(manifest), standing), Listener::new(8)));
         Ok(port)
     }
     /// connect(): Ok(the client's end), or the errno.
@@ -257,7 +260,7 @@ impl Lo {
 
 #[test]
 fn ordinary_app_tcp_does_not_enter_the_private_model_listener() {
-    let mut lo = Lo { budget: Budget::new(), listeners: Vec::new() };
+    let mut lo = Lo { budget: Budget::new(), listeners: Vec::new(), installed: vec!["storeapp"] };
     lo.listen("agent", "serve: apps\n", loopback::AGENT_PORT, true).unwrap();
     for owner in ["notes", "agent"] {
         assert_eq!(lo.connect(owner, &v4([127, 0, 0, 1], loopback::AGENT_PORT), false, 57344).err(), Some(ECONNREFUSED));
@@ -265,15 +268,22 @@ fn ordinary_app_tcp_does_not_enter_the_private_model_listener() {
     assert_eq!(lo.listeners[0].3.waiting(), 0);
     let ordinary = lo.listen("helper", "serve: apps\n", 8080, false).unwrap();
     assert!(lo.connect("notes", &v4([127, 0, 0, 1], ordinary), false, 57344).is_ok());
+    // Decision 3: the same words in an installed app's manifest open nothing to another app, the browser included.
+    let installed = lo.listen("storeapp", "serve: apps ladybird lan\n", 8081, false).unwrap();
+    for owner in ["notes", "ladybird", "home", "agent"] {
+        assert_eq!(lo.connect(owner, &v4([127, 0, 0, 1], installed), false, 57344).err(), Some(ECONNREFUSED), "{owner}");
+    }
+    assert!(lo.connect("storeapp", &v4([127, 0, 0, 1], installed), false, 57344).is_ok(), "its own processes");
+    assert!(lo.listeners.last().unwrap().2.lan(), "and the network word is still its own");
 }
 
 /// The Agent's page service (apps/open/agent/src/glass.rs, port 7842), under the manifest it ships with.
 #[test]
 fn the_agents_page_service_answers_ladybird_alone() {
     let manifest = include_str!("../../../apps/open/agent/manifest.txt");
-    let serves = loopback::serve_words(manifest);
-    assert_eq!(serves, loopback::SERVE_LADYBIRD, "not every app, and not the network");
-    let mut lo = Lo { budget: Budget::new(), listeners: Vec::new() };
+    assert_eq!(loopback::serve_words(manifest), loopback::SERVE_LADYBIRD, "not every app, and not the network");
+    let serves = Serves::of(loopback::serve_words(manifest), Standing::System);
+    let mut lo = Lo { budget: Budget::new(), listeners: Vec::new(), installed: vec!["storeapp"] };
     lo.listen("agent", manifest, 7842, false).unwrap();
     for owner in ["notes", "browser", "ladybird2", "home", ""] {
         assert_eq!(lo.connect(owner, &v4([127, 0, 0, 1], 7842), false, 57344).err(), Some(ECONNREFUSED), "{owner}: looks closed");
@@ -305,7 +315,7 @@ fn the_sign_in_callback_is_reserved_and_the_browser_must_match() {
 fn an_app_serves_on_loopback_over_ipv4_and_ipv6() {
     // netserve: a server on the phone's loopback, reached at 127.0.0.1, ::1
     // and ::ffff:127.0.0.1; a refused port; ENETUNREACH for a real IPv6 address.
-    let mut lo = Lo { budget: Budget::new(), listeners: Vec::new() };
+    let mut lo = Lo { budget: Budget::new(), listeners: Vec::new(), installed: vec!["storeapp"] };
     let port = lo.listen("netserve", "caps: net\nserve: apps\n", 8080, false).unwrap();
     for (addr, six) in [(v4([127, 0, 0, 1], port), false), (v6(LOCALHOST6, port), true), (v6(mapped([127, 0, 0, 1]), port), true), (v4([127, 0, 0, 1], port), true)] {
         let client = lo.connect("netserve", &addr, six, 57344).expect("connects");
@@ -332,7 +342,7 @@ fn an_app_serves_on_loopback_over_ipv4_and_ipv6() {
 
 #[test]
 fn another_app_reaches_a_loopback_server_only_if_its_manifest_serves_apps() {
-    let mut lo = Lo { budget: Budget::new(), listeners: Vec::new() };
+    let mut lo = Lo { budget: Budget::new(), listeners: Vec::new(), installed: vec!["storeapp"] };
     let private = lo.listen("notes", "caps: net\n", 9000, false).unwrap();
     let public = lo.listen("netserve", "caps: net\nserve: apps\n", 9001, false).unwrap();
     let lan_only = lo.listen("printer", "caps: net\nserve: lan\n", 9002, false).unwrap();
