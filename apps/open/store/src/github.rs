@@ -1707,8 +1707,9 @@ fn install_or_update_from_github(
             return failed(e);
         }
     }
-    let release_id = match asset.as_ref().map(|a| versions::verify_release(&repo, origin, a)).transpose() {
-        Ok(id) => id,
+    let (release_id, signed) = match asset.as_ref().map(|a| versions::verify_release(&repo, origin, a)).transpose() {
+        Ok(Some((id, signed))) => (Some(id), signed),
+        Ok(None) => (None, String::new()),
         Err(e) => return failed(e),
     };
     let fresh_only = install_policy == versions::InstallPolicy::FreshOnly;
@@ -1748,7 +1749,7 @@ fn install_or_update_from_github(
                 Err(e) => return failed(network::error(e)),
             };
             if status != 200 { return failed(format!("Download returned HTTP {status}")); }
-            install_stream(&mut job, &mut stream, content_len, Some(asset), origin, None, protected.as_deref(), &pkg_id, &title, replace, &progress, &before_commit)
+            install_stream(&mut job, &mut stream, content_len, Some(asset), origin, None, protected.as_deref(), &signed, &pkg_id, &title, replace, &progress, &before_commit)
         }
         _ => {
             let payload = match asset {
@@ -1776,7 +1777,7 @@ fn install_or_update_from_github(
             };
             progress(InstallStage::Installing);
             if asset.is_none() && versions::publisher(&repo) != Ok(origin) { return failed("Source repository changed".into()); }
-            install_payload(&mut job, origin, &pkg_id, &title, &payload, replace, fresh_only, &before_commit)
+            install_payload(&mut job, origin, &pkg_id, &title, &payload, &signed, replace, fresh_only, &before_commit)
         }
     };
     match outcome {
@@ -1794,7 +1795,7 @@ fn install_or_update_from_github(
 
 // Native bundles and wrapped downloads use the same staging and commit path.
 fn install_stream(job: &mut queue::Job<'_>, reader: &mut impl Read, size: Option<u64>, asset: Option<&ReleaseAsset>,
-                  origin: versions::Publisher, original: Option<&str>, protected: Option<&str>, pkg_id: &str, title: &str, replace: bool,
+                  origin: versions::Publisher, original: Option<&str>, protected: Option<&str>, signed: &str, pkg_id: &str, title: &str, replace: bool,
                   progress: &impl Fn(InstallStage), before_commit: &impl Fn() -> Result<(), String>) -> Result<(String, u64), String> {
     let result = stream_vbdl_with_ops(
         reader, size, asset, origin, original, protected, pkg_id, title, replace,
@@ -1804,7 +1805,7 @@ fn install_stream(job: &mut queue::Job<'_>, reader: &mut impl Read, size: Option
             job.begin_write(queue::WAIT)?;
             fs::write(BUNDLE_CHUNK_FILE, chunk).map_err(|e| format!("Chunk staging failed: {e}"))
         },
-        &mut |cmd| violet::sys(cmd),
+        &mut |cmd| violet::sys(&with_signature(cmd, signed)),
         &mut |stage| match stage {
             ReceiptStage::BeforeCommit => before_commit(),
             ReceiptStage::RestorePrevious => versions::restore_previous_receipt(pkg_id),
@@ -1817,12 +1818,22 @@ fn install_stream(job: &mut queue::Job<'_>, reader: &mut impl Read, size: Option
     result
 }
 
-fn install_payload(job: &mut queue::Job<'_>, origin: versions::Publisher, pkg_id: &str, title: &str, payload: &[u8], replace: bool, fresh_only: bool, before_commit: &impl Fn() -> Result<(), String>) -> Result<(String, u64), String> {
+/// The developer signature goes only on the commands that end a GitHub
+/// install; the Runtime checks it against the repository and file digest.
+fn with_signature(cmd: &str, signed: &str) -> String {
+    if cmd.starts_with("install-app .github-end ") || cmd.starts_with("install-app .protected-end ") {
+        format!("{cmd}{signed}")
+    } else {
+        cmd.to_string()
+    }
+}
+
+fn install_payload(job: &mut queue::Job<'_>, origin: versions::Publisher, pkg_id: &str, title: &str, payload: &[u8], signed: &str, replace: bool, fresh_only: bool, before_commit: &impl Fn() -> Result<(), String>) -> Result<(String, u64), String> {
     ensure_install_consent()?;
     if fresh_only { versions::persist_update_guard(pkg_id)?; }
     let digest = sha256_hex(payload);
     let (mut bundle, size) = single_app::stream(pkg_id, payload)?;
-    let result = install_stream(job, &mut bundle, Some(size), None, origin, Some(&digest), None, pkg_id, title, replace, &|_| {}, before_commit);
+    let result = install_stream(job, &mut bundle, Some(size), None, origin, Some(&digest), None, signed, pkg_id, title, replace, &|_| {}, before_commit);
     // The receipt identifies the original download, not its local container.
     result.map(|_| (digest, payload.len() as u64))
 }
@@ -1941,6 +1952,18 @@ mod tests {
     use super::*;
 
     const TEST_PUBLISHER: versions::Publisher = versions::Publisher { owner: 101, repo: 202 };
+
+    #[test]
+    fn the_developer_signature_rides_only_on_the_commands_that_finish_an_install() {
+        let signed = " signed 04ab 3006";
+        for cmd in ["install-app .github-end demo 9 aa 1 2 bb new", "install-app .protected-end demo 9 aa 1 2 3 1.0.0 c a"] {
+            assert_eq!(with_signature(cmd, signed), format!("{cmd}{signed}"));
+        }
+        for cmd in ["install-app .bundle-chunk demo 0 Demo", "install-app .bundle-abort demo", "install-app .protected-confirm demo"] {
+            assert_eq!(with_signature(cmd, signed), cmd);
+        }
+        assert_eq!(with_signature("install-app .github-end demo 9 aa 1 2 bb", ""), "install-app .github-end demo 9 aa 1 2 bb");
+    }
 
     fn fake_elf(class: u8, machine: u16, extra: &[u8]) -> Vec<u8> {
         let mut buf = vec![0u8; 64 + extra.len()];
