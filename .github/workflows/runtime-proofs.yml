@@ -123,7 +123,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [parsers, rules]
+        # parsers-c takes every src/kani_*.rs file the other two do not name.
+        part: [parsers-a, parsers-b, parsers-c, rules]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

@@ -148,23 +148,27 @@ mod proofs {
         }
     }
 
-    // Bound: any service, badge, op and key. Covers: a service admits a
-    // request only from a runtime's badge, and then exactly what that
-    // runtime's tier may send; each badge is one tier.
+    // Bound: any badge, op and key, for each of the eight services. Covers: a
+    // service admits a request only from a runtime's badge, and then exactly
+    // what that runtime's tier may send; each badge is one tier.
+    // One service after another, and not a symbolic one: a service scans its
+    // own rows, and a symbolic choice among eight row tables took the solver
+    // over six minutes.
     #[kani::proof]
     #[kani::unwind(260)]
     fn kani_services_admits_by_badge_and_tier() {
-        let s = any_service();
         let badge: u32 = kani::any();
         let m = Message::new(kani::any(), kani::any(), kani::any());
-        match Tier::of_badge(s, badge) {
-            None => assert!(!admits(s, badge, &m)),
-            Some(t) => {
-                assert_eq!(admits(s, badge, &m), allows(t, Op::of(s, &m)));
-                match s {
-                    Service::Runtime => assert!(badge == 9 && matches!(t, Tier::Sys)),
-                    Service::Display => assert!(badge == 24 || badge == 32 || badge == 33),
-                    _ => assert!(badge == 9 || badge == 10 || badge == 11),
+        for s in SERVICES {
+            match Tier::of_badge(s, badge) {
+                None => assert!(!admits(s, badge, &m)),
+                Some(t) => {
+                    assert_eq!(admits(s, badge, &m), allows(t, Op::of(s, &m)));
+                    match s {
+                        Service::Runtime => assert!(badge == 9 && matches!(t, Tier::Sys)),
+                        Service::Display => assert!(badge == 24 || badge == 32 || badge == 33),
+                        _ => assert!(badge == 9 || badge == 10 || badge == 11),
+                    }
                 }
             }
         }

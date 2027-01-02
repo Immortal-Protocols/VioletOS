@@ -4,17 +4,29 @@
 # block says `// KNOWN FAILURE: ...`, and then it must fail. So a fault that
 # gets fixed without its mark being removed is reported too.
 #
-# Usage: run.sh [all|parsers|rules]   (KANI_JOBS=N for N proofs at a time, default 1)
+# Usage: run.sh [all|parsers|parsers-a|parsers-b|parsers-c|rules]
+# parsers-a, -b and -c are `parsers` in three parts that take about equally
+# long, for CI; what the first two do not name is in the third.
+# KANI_JOBS=N runs N proofs at a time (default 1).
 set -uo pipefail
 cd "$(dirname "$0")"
 
 PART="${1:-all}"
 JOBS="${KANI_JOBS:-1}"
+PART_A=(src/kani_inflate.rs src/kani_shm_ring.rs)
+PART_B=(src/kani_cmsg.rs src/kani_decode.rs src/kani_bundle.rs)
 case "$PART" in
   parsers) FILES=(src/kani_*.rs) ;;
+  parsers-a) FILES=("${PART_A[@]}") ;;
+  parsers-b) FILES=("${PART_B[@]}") ;;
+  parsers-c)
+    FILES=()
+    for f in src/kani_*.rs; do
+      case " ${PART_A[*]} ${PART_B[*]} " in *" $f "*) ;; *) FILES+=("$f") ;; esac
+    done ;;
   rules)   FILES=(src/rules_*.rs) ;;
   all)     FILES=(src/kani_*.rs src/rules_*.rs) ;;
-  *) echo "usage: run.sh [all|parsers|rules]" >&2; exit 2 ;;
+  *) echo "usage: run.sh [all|parsers|parsers-a|parsers-b|parsers-c|rules]" >&2; exit 2 ;;
 esac
 
 # Harness names of the chosen files, and those marked as known failures.
