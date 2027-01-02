@@ -195,7 +195,7 @@ static void park_monitor(unsigned fid, unsigned x1, unsigned x2, unsigned x3, un
   }
 }
 
-static int invoke(unsigned label, unsigned length, unsigned a, unsigned b, unsigned reply[4]) {
+static int invoke(word_t label, word_t length, word_t a, word_t b, unsigned reply[4]) {
   current = (tcb_t){{a, b, 0, 0, 0, 0}, 0};
   current_syscall_error.type = 0;
   if (ellisPowerInvocation(label, length, 1) != EXCEPTION_NONE) {
@@ -240,6 +240,11 @@ int main(void) {
   // A sleep is refused while the other cores run.
   fresh();
   assert(invoke(ELLIS_POWER_SLEEP, 1, 5, 0, r) == -1);
+  if (sizeof(word_t) > 4) {
+    word_t high = (word_t)1 << (sizeof(word_t) > 4 ? 32 : 0);
+    assert(invoke(high | ELLIS_POWER_SLEEP, 1, 5, 0, r) == -1);
+    assert(invoke(ELLIS_POWER_SLEEP, 1, high | 5, 0, r) == -1);
+  }
   // A park: every other core off; then the sleep goes ahead.
   assert(invoke(ELLIS_POWER_PARK, 1, 0, 0, r) == 4 && remote_calls == 1);
   assert(r[ELLIS_PARK_REPLY_PARKED] == others && !r[ELLIS_PARK_REPLY_BUSY] && !r[ELLIS_PARK_REPLY_STUCK] &&
@@ -265,6 +270,7 @@ int main(void) {
   assert(invoke(ELLIS_POWER_PARK, 1, 0, 0, r) == 4);
   assert(r[ELLIS_PARK_REPLY_BUSY] == (BIT(3) | 0x80000000u) && !r[ELLIS_PARK_REPLY_STUCK] &&
          !r[ELLIS_PARK_REPLY_PARKED] && !r[ELLIS_PARK_REPLY_LOST] && cpu_on_calls == 6);
+  assert(powered_down_clusters == 0);
   cores_as_configured(others & ~BIT(3));
   assert(affinity[3] == 0 && ellis_park_state[3] == ELLIS_PARK_DECLINED);
   assert(invoke(ELLIS_POWER_SLEEP, 1, 5, 0, r) == -1);

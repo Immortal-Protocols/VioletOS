@@ -484,11 +484,6 @@ static bool_t ellis_park(unsigned reply[4])
             }
         }
     }
-    for (unsigned c = 0; c < 4; ++c) {
-        if (cluster_parked[c] && !cluster_online[c]) {
-            ellis_psci(ELLIS_SIP_POWER_DOWN_CLUSTER, c, 0, 0);
-        }
-    }
     ellis_crumb_word(8, (uint32_t)ellis_parked | (uint32_t)busy << 8 | (uint32_t)stuck << 16);
     ellis_crumb_word(11, 0x50410000u); // "PA": parked, no unpark yet
     for (unsigned k = 9; k < 11; ++k) ellis_crumb_word(k, 0);
@@ -496,7 +491,14 @@ static bool_t ellis_park(unsigned reply[4])
     reply[ELLIS_PARK_REPLY_STUCK] = (unsigned)stuck;
     reply[ELLIS_PARK_REPLY_PARKED] = (unsigned)ellis_parked;
     reply[ELLIS_PARK_REPLY_LOST] = 0;
-    if (!busy && !stuck) return true;
+    if (!busy && !stuck) {
+        for (unsigned c = 0; c < 4; ++c) {
+            if (cluster_parked[c] && !cluster_online[c]) {
+                ellis_psci(ELLIS_SIP_POWER_DOWN_CLUSTER, c, 0, 0);
+            }
+        }
+        return true;
+    }
     unsigned again[4];
     ellis_unpark(again);
     ellis_lost |= silent;
@@ -514,8 +516,15 @@ static bool_t ellis_all_parked(void)
 static exception_t ellisPowerInvocation(word_t label, word_t length, bool_t call)
 {
     tcb_t *thread = NODE_STATE(ksCurThread);
-    unsigned a = getSyscallArg(0, NULL), b = length > 1 ? getSyscallArg(1, NULL) : 0, reply[4] = {0, 0, 0, 0};
+    word_t raw_a = getSyscallArg(0, NULL), raw_b = length > 1 ? getSyscallArg(1, NULL) : 0;
+    unsigned reply[4] = {0, 0, 0, 0};
     struct ellis_call c[ELLIS_POWER_CALLS];
+    if (label != (word_t)(unsigned)label || length != (word_t)(unsigned)length
+            || raw_a != (word_t)(unsigned)raw_a || raw_b != (word_t)(unsigned)raw_b) {
+        current_syscall_error.type = seL4_IllegalOperation;
+        return EXCEPTION_SYSCALL_ERROR;
+    }
+    unsigned a = (unsigned)raw_a, b = (unsigned)raw_b;
     if (call && (label == ELLIS_POWER_PARK || label == ELLIS_POWER_UNPARK) && length == 1 && a == 0) {
         // On a kernel built for one core there is nothing to park.
 #if defined(CONFIG_MAX_NUM_NODES) && CONFIG_MAX_NUM_NODES > 1

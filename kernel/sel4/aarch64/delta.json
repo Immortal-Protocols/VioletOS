@@ -227,7 +227,7 @@
     "platform/sel4/board/wifi/table.h": "shared",
     "kernel/sel4/aarch64/ellis-timer.patch": "0600b277fd245c44c15259f7bf46a3ff405be67ce60e1ac9abd8e68ca7795358",
     "kernel/sel4/aarch64/ellis_timer.h": "610e579765c072164aa08edee1ec602507b6325a0d578071c62f7ff63d964358",
-    "kernel/sel4/aarch64/power_invoke.h": "ed963b8bea5dc75687e4cb662711abf59a5b66a22f49f8136df949a74caf49c8",
+    "kernel/sel4/aarch64/power_invoke.h": "b1573fa0501ab2f54c1e3c8b88a2079d265dc8eac836d0b239b76e91eb67482e",
     "platform/sel4/board/wifi/power.h": "8fb8bbca56cfcaf6dfcdde7d71d7e7082474fb68ed3b5815083fbf0ea8a68085",
     "kernel/sel4/aarch64/ellis-park.patch": "e9756990d1af1335f8b17d8f418d88134bc72b773a33a5a2711e2b825d45d011",
     "platform/sel4/board/moto64-memory.dts": "59379871753b29f885f072027b690e57ffe6315a308b150d7ad0489d86bab6ed",
