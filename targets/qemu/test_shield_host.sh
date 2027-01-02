@@ -14,6 +14,7 @@ out=build/tests/shield; mkdir -p "$out"
 mods='extern crate alloc;
 #[path = "../../../runtime/open/policy.rs"] mod policy;
 #[path = "../../../runtime/open/shield.rs"] mod shield;
+#[path = "../../../runtime/open/shield_scrub.rs"] mod shield_scrub;
 #[path = "../../../runtime/open/scorer_model.rs"] mod scorer_model;
 #[path = "../../../runtime/open/scorer.rs"] mod scorer;
 #[path = "../../../runtime/open/scorer_replay.rs"] mod scorer_replay;'

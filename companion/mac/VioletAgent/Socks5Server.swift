@@ -37,10 +37,11 @@ struct RelayFlowSnapshot: Codable {
         let up: UInt64
         let down: UInt64
         let endedMsAgo: Int?
-        // TelemetryEvent stores the first 40 UTF-8 bytes of the host.
+        // TelemetryEvent stores the first 40 UTF-8 bytes of the host; a scrubbing
+        // phone then reports it reduced (ShieldWindows.swift `shieldReportedTarget`).
         var kernelTarget: String {
-            guard let colon = target.lastIndex(of: ":") else { return target }
-            return String(decoding: target[..<colon].utf8.prefix(40), as: UTF8.self) + target[colon...]
+            guard let colon = target.lastIndex(of: ":") else { return shieldReportedTarget(target) }
+            return shieldReportedTarget(String(decoding: target[..<colon].utf8.prefix(40), as: UTF8.self) + target[colon...])
         }
     }
     let source: String
@@ -51,7 +52,8 @@ struct RelayFlowSnapshot: Codable {
         // Allow for the SOCKS handshake and the bounded snapshot round trip.
         let grace: Int64 = 2000
         guard eventMs >= sessionMs, eventMs >= sampleMs - 175_000, eventMs <= sampleMs + grace else { return nil }
-        for flow in flows where flow.kernelTarget == target.lowercased() {
+        let target = shieldReportedTarget(target)
+        for flow in flows where flow.kernelTarget == target {
             let started = sampleMs - Int64(flow.ageMs)
             if started > eventMs + grace { continue }
             if let ended = flow.endedMsAgo, sampleMs - Int64(ended) + grace < eventMs { continue }

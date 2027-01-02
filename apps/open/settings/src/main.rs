@@ -124,6 +124,7 @@ fn status(mut history: battery::History) -> Status {
         shield_known: sh.contains_key("linked"),
         shield_on: sh.get("on").is_some_and(|v| v == "1"),
         shield_linked: sh.get("linked").is_some_and(|v| v == "1"),
+        shield_raw: sh.get("scrub").is_some_and(|v| v == "0"),
         shield_rules: sh.get("rules").and_then(|v| v.parse().ok()).unwrap_or(0),
         frozen: sh.get("frozen").filter(|v| *v != "-").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default(),
         battery,
@@ -587,6 +588,13 @@ impl App {
                     "ok saved" => {}
                     "ok unsaved" => self.menu.tell("Could not save", "this lasts until a restart"),
                     _ => self.menu.tell("Could not change Violet Shield", ""),
+                }
+                self.refresh();
+            }
+            Action::ShieldScrub(on) => {
+                let answer = violet::sys(if on { "shield-link scrub" } else { "shield-link raw" });
+                if answer != "ok saved" {
+                    self.menu.tell(if answer == "ok unsaved" { "Could not save" } else { "Could not change this" }, if answer == "ok unsaved" { "this lasts until a restart" } else { "" });
                 }
                 self.refresh();
             }

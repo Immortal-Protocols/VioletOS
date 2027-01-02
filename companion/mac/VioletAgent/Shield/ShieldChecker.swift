@@ -484,10 +484,10 @@ final class Shield {
         case "EXIT": t.exited = true
         case "SOCK_CONN":
             if agentSession != nil && !r.udp {
-                proxyReports.append((r.target.lowercased(), r.tMs))
+                proxyReports.append((shieldReportedTarget(r.target), r.tMs))
                 if proxyReports.count > 4096 { proxyReports.removeFirst(1024) }
             }
-            lock.lock(); reported[r.target.lowercased()] = r.arrived; lock.unlock()
+            lock.lock(); reported[shieldReportedTarget(r.target)] = r.arrived; lock.unlock()
             t.dirtySince = t.dirtySince ?? Date()
         default:
             if ShieldSchema.windowKinds.contains(r.kind) { t.dirtySince = t.dirtySince ?? Date() }
@@ -520,7 +520,7 @@ final class Shield {
         // Direct Sentinel sessions use this Mac relay. Agent sessions supply a proxy snapshot.
         guard agentSession == nil else { return nil }
         lock.lock(); defer { lock.unlock() }
-        return Set(flows.values.filter { now.timeIntervalSince($0.started) < 180 }.map(\.target))
+        return Set(flows.values.filter { now.timeIntervalSince($0.started) < 180 }.map { shieldReportedTarget($0.target) })
     }
 
     private func evaluate(_ t: AppTrack) {
@@ -529,7 +529,7 @@ final class Shield {
         let window = t.window(unreported: []) { r in
             guard !r.udp, let host = r.target.split(separator: ":").dropLast().last,
                   !["agent-relay.violet", "agent-pair.violet"].contains(host) else { return nil }
-            if self.agentSession == nil { return local?.contains(r.target.lowercased()) }
+            if self.agentSession == nil { return local?.contains(shieldReportedTarget(r.target)) }
             guard now.timeIntervalSince(self.proxyReceived) < 5 else { return nil }
             return self.proxySnapshot?.observation(for: r.target, eventMs: r.tMs,
                                                    sessionMs: self.proxyStartMs, sampleMs: self.proxySampleMs)
@@ -653,7 +653,7 @@ final class Shield {
         var unreported: [FlowEntry] = []
         for f in candidates {
             flaggedFlows.insert(f.id)
-            if let r = reported[f.target], abs(r.timeIntervalSince(f.started)) < 15 { continue }
+            if let r = reported[shieldReportedTarget(f.target)], abs(r.timeIntervalSince(f.started)) < 15 { continue }
             unreported.append(f)
         }
         lock.unlock()

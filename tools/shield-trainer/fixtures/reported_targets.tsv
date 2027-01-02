@@ -1,0 +1,28 @@
+# input<TAB>what a scrubbing phone reports (runtime/open/shield_scrub.rs `reported_target`).
+# Read by the Rust, Python and Swift copies' tests so the three stay the same.
+alice.dropbox.example.com:443	example.com:443
+drop.c2-exfil.test:4444	c2-exfil.test:4444
+News.BBC.co.uk:443	bbc.co.uk:443
+bbc.co.uk	bbc.co.uk
+a.b.example.co.uk:1	example.co.uk:1
+x.y.z:5	y.z:5
+example.com:443	example.com:443
+localhost:80	localhost:80
+sentinel.violet:7000	sentinel.violet:7000
+agent-relay.violet:443	agent-relay.violet:443
+time.violet	time.violet
+74.125.250.129:19302	74.125.0.0:19302
+192.168.1.20:8080	lan:8080
+10.0.0.5:22	lan:22
+172.20.1.1:1	lan:1
+169.254.3.3:5	lan:5
+100.70.0.1:9	lan:9
+172.32.0.1:9	172.32.0.0:9
+127.0.0.1:631	127.0.0.1:631
+[fe80::1]:443	ip6:443
+fe80::1	ip6
+fe80::1:7	ip6
+lan:3	lan:3
+ip6:6	ip6:6
+256.1.1.1:80	1.1:80
+:443	:443

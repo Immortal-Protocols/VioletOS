@@ -61,6 +61,8 @@ pub enum Action {
     PreviewWarmth(u8),
     /// Violet Shield's link to the Mac, on or off.
     Shield(bool),
+    /// Scrub personal details from Shield records before they leave the phone.
+    ShieldScrub(bool),
     ScreenAccess(bool),
     /// USB access: on asks (the system's own question), off is at once.
     Usb(bool),
@@ -242,6 +244,8 @@ enum Act {
     Ask,
     /// A switch: Violet Shield.
     Shield(bool),
+    /// A switch: hide personal details in what the Shield sends the Mac.
+    ShieldScrub(bool),
     ScreenAccess(bool),
     Usb(bool),
     Cellular(bool),
@@ -1026,6 +1030,12 @@ fn link(st: &Status) -> Vec<Part> {
             let row = Row::new(format!("Release {name}")).caption("It runs again until your Mac says otherwise").icon("unlock");
             shield.push((row, Act::Release(name.clone()), Lamp::None));
         }
+        // What leaves the phone: scrubbed unless the owner chose full records (shield_scrub.rs).
+        let scrub = !st.shield_raw;
+        let row = Row::new("Hide personal details")
+            .caption(if scrub { "File names, sites and commands are hidden from your Mac" } else { "Your Mac gets full records, for debugging" })
+            .trail(Trail::Switch(if scrub { 1.0 } else { 0.0 }));
+        shield.push((row, Act::ShieldScrub(!scrub), Lamp::None));
     }
     // the pairing itself is the agent's own screen
     shield.push((Row::new("Pair with your Mac").icon("qr").trail(Trail::Chevron), Act::OpenAgent, Lamp::None));
@@ -2428,6 +2438,7 @@ impl Menu {
         let s = &fp::look().settings;
         match act {
             Act::Shield(to) => r.clone().trail(Trail::Switch(self.seg_at("shield", !*to as usize))),
+            Act::ShieldScrub(to) => r.clone().trail(Trail::Switch(self.seg_at("shieldScrub", !*to as usize))),
             Act::Switch { key, on, .. } => r.clone().trail(Trail::Switch(self.seg_at(key, s.is(key, on) as usize))),
             Act::ScreenAccess(to) => r.clone().trail(Trail::Switch(self.seg_at("screenAccess", !*to as usize))),
             Act::Usb(to) => r.clone().trail(Trail::Switch(self.seg_at("usbAccess", !*to as usize))),
@@ -2890,7 +2901,7 @@ impl Menu {
                 if self.switch_row(st, n, i) {
                     return Some(Touch::Knob(n, i));
                 }
-                let choice = matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Cellular(_) | Act::Meter(_) | Act::May(..) | Act::Choose(..) | Act::Grant(..) | Act::Roaming);
+                let choice = matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ShieldScrub(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Cellular(_) | Act::Meter(_) | Act::May(..) | Act::Choose(..) | Act::Grant(..) | Act::Roaming);
                 // a strong or accent key is felt as its press shows (fp-button)
                 let felt = matches!(self.parts(st).get(n), Some(Part::Key { tone: Tone::Strong | Tone::Accent, .. }));
                 (!choice).then_some(Touch::Row(n, i, felt))
@@ -3148,6 +3159,7 @@ impl Menu {
                 None
             }
             Act::Shield(on) => Some(Action::Shield(on)),
+            Act::ShieldScrub(on) => Some(Action::ShieldScrub(on)),
             Act::AutoInternet(on) => Some(Action::AutoInternet(on)),
             Act::Meter(on) => Some(Action::Meter(on)),
             Act::Cellular(on) => Some(Action::Cellular(on)),
@@ -3228,7 +3240,7 @@ impl Menu {
     /// handing words to the agent presses.
     fn tap_feel(&self, st: &Status, n: usize, i: usize, act: &Act) -> Option<&'static str> {
         match act {
-            Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Cellular(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
+            Act::Shield(_) | Act::ShieldScrub(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Cellular(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
             Act::Retest => Some("tick"),
             Act::Grant(..) => Some("commit"),
             Act::Ask => Some("press"),
@@ -4148,6 +4160,11 @@ mod tests {
         let Part::Rows { rows, lamps, .. } = &parts[0] else { panic!() };
         assert_eq!(rows[0].1, Act::Shield(false));
         assert_eq!((rows[1].0.label.as_str(), lamps[1]), ("Linked to your Mac", Lamp::On));
+        // Scrubbing is on unless the owner chose full records; the switch turns it off.
+        assert_eq!((rows[2].0.label.as_str(), &rows[2].1), ("Hide personal details", &Act::ShieldScrub(false)));
+        let raw = Status { shield_raw: true, ..st.clone() };
+        let Part::Rows { rows, .. } = &page(Page::Link, &raw)[0] else { panic!() };
+        assert_eq!(rows[2].1, Act::ShieldScrub(true));
         assert_eq!(parts.len(), 1, "the shield alone: no pairing code");
     }
 
@@ -4488,7 +4505,7 @@ mod tests {
         look::wear(Settings::default());
         let st = Status { shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3, shield_mode: Some(1), frozen: vec!["Maps".into(), "Chess".into()], ..Status::default() };
         let parts = page(Page::Link, &st);
-        assert_eq!(row_labels(&parts[0]), ["Violet Shield", "Froze Maps, Chess", "Release Maps", "Release Chess", "Pair with your Mac"]);
+        assert_eq!(row_labels(&parts[0]), ["Violet Shield", "Froze Maps, Chess", "Release Maps", "Release Chess", "Hide personal details", "Pair with your Mac"]);
         let Part::Rows { rows, .. } = &parts[0] else { panic!() };
         assert_eq!(rows[2].0.caption.as_deref(), Some("It runs again until your Mac says otherwise"));
         assert_eq!(rows[3].1, Act::Release("Chess".into()));

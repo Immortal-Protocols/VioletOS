@@ -4059,6 +4059,7 @@ impl Runtime {
             ("on=", self.shield.link as u64),
             (" linked=", self.sentinel.online() as u64),
             (" rules=", self.shield.active() as u64),
+            (" scrub=", self.sentinel.scrub as u64),
         ]);
         s.push_str(" frozen=");
         let mut any = false;

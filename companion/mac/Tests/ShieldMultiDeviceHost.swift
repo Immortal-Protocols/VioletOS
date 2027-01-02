@@ -39,6 +39,13 @@ enum ShieldMultiDeviceHost {
     }
 
     static func main() throws {
+        // The relay saw cdn.example.test; the phone said example.test. Still the same connection.
+        let relay = RelayFlowSnapshot.Flow(id: 1, target: "cdn.Example.test:443", ageMs: 1000, up: 1, down: 1, endedMsAgo: nil)
+        precondition(relay.kernelTarget == "example.test:443")
+        let snapshot = RelayFlowSnapshot(source: "Mac", complete: true, flows: [relay])
+        precondition(snapshot.observation(for: "example.test:443", eventMs: 9_500, sessionMs: 0, sampleMs: 10_000) == true)
+        precondition(snapshot.observation(for: "cdn.example.test:443", eventMs: 9_500, sessionMs: 0, sampleMs: 10_000) == true)
+        precondition(snapshot.observation(for: "other.test:443", eventMs: 5_000, sessionMs: 0, sampleMs: 10_000) == false)
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)

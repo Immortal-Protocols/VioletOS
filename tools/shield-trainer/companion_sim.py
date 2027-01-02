@@ -27,7 +27,7 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import vsh1  # noqa: E402
 from schema import ACTIONS, THREAT_TAGS, VERDICTS  # noqa: E402
-from windows import WINDOW_KINDS, AppTrack, Record, add_record, window_for  # noqa: E402
+from windows import WINDOW_KINDS, AppTrack, Record, add_record, reported_target, window_for  # noqa: E402
 
 
 class Companion:
@@ -184,7 +184,7 @@ class Companion:
                     self.tracks[r.pid] = t
                     add_record(t, r)
                     if r.kind == "SOCK_CONN":
-                        self.reported[r.target.lower()] = time.time()
+                        self.reported[reported_target(r.target)] = time.time()
                     if r.kind in WINDOW_KINDS:
                         self.dirty.setdefault(r.pid, time.time())
                     if r.kind == "EXIT":
@@ -278,7 +278,7 @@ class Companion:
             if f["flagged"] or f["started"] < self.link_up_since + 2 or now - f["started"] < 3:
                 continue
             f["flagged"] = True
-            r = self.reported.get(f["target"])
+            r = self.reported.get(reported_target(f["target"]))
             if r and abs(r - f["started"]) < 15:
                 continue
             self.decisions.insert(0, {"time": now, "pid": 0, "app": "unattributed", "tier": "relay", "verdict": "exfil_or_c2", "p_malicious": 1.0,

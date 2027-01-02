@@ -368,6 +368,8 @@ pub struct Status {
     /// Violet Shield's link to the Mac is on ("shield" on=1): off until the user turns it on.
     pub shield_on: bool,
     pub shield_linked: bool,
+    /// The owner chose to send the Mac raw Shield records ("shield" scrub=0); scrubbed by default.
+    pub shield_raw: bool,
     pub shield_rules: u32,
     pub frozen: Vec<String>,
     pub battery: i32,
