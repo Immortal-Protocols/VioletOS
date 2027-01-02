@@ -91,22 +91,36 @@ expect("stage an install", (errno.EROFS, errno.EACCES), lambda: write("/apps/.ag
 expect("remove the manifests", (errno.EROFS, errno.EACCES), lambda: os.unlink("/apps/.manifests"))
 expect("add to /bin", (errno.EROFS, errno.EACCES), lambda: os.mkdir("/bin/x"))
 expect("add to /", (errno.EROFS, errno.EACCES), lambda: write("/x"))
-expect("read Home's program", 0, lambda: read("/apps/home"))
-# Violet Shield's side doors into another app's program, through the real
-# dispatch (syscall.rs, guard.rs fd_write_error): a write and a truncate
-# through a read-only descriptor, a truncate by path, a read-only open with
-# O_TRUNC. Home's program must come through unchanged.
-home_size = os.stat("/apps/home").st_size
-home_fd = os.open("/apps/home", os.O_RDONLY)
-expect("write Home through a read-only descriptor", errno.EBADF, lambda: os.write(home_fd, b"x"))
-expect("ftruncate Home through a read-only descriptor", (errno.EBADF, errno.EACCES), lambda: os.ftruncate(home_fd, 0))
-os.close(home_fd)
+# An app reads its own program files and the catalogues. Another app's
+# program is not there for it: to read, to stat, or in a listing of /apps.
+expect("read its own program", 0, lambda: read("/apps/probe/main.py"))
+expect("read the manifests", 0, lambda: read("/apps/.manifests"))
+expect("read Home's program", errno.ENOENT, lambda: read("/apps/home"))
+expect("stat Settings' program", errno.ENOENT, lambda: os.stat("/apps/settings"))
+expect("read the victim's program", errno.ENOENT, lambda: read("/apps/victim/main.py"))
+checks += 1
+apps_listed = sorted(os.listdir("/apps"))
+if any(n not in ("probe", ".home", ".manifests") for n in apps_listed) or "probe" not in apps_listed:
+    failures.append("listing /apps")
+    print(f"policy: FAIL /apps lists {apps_listed}", flush=True)
+# Violet Shield's side doors into a program, through the real dispatch
+# (syscall.rs, guard.rs fd_write_error): a write and a truncate through a
+# read-only descriptor (its own program: it can open no other), a truncate
+# by path and a read-only open with O_TRUNC of Home's. Its own program
+# must come through unchanged.
+own = "/apps/probe/main.py"
+own_size = os.stat(own).st_size
+own_fd = os.open(own, os.O_RDONLY)
+expect("write a program through a read-only descriptor", errno.EBADF, lambda: os.write(own_fd, b"x"))
+expect("ftruncate a program through a read-only descriptor", (errno.EBADF, errno.EACCES), lambda: os.ftruncate(own_fd, 0))
+os.close(own_fd)
+expect("truncate its own program by path", (errno.EROFS, errno.EACCES), lambda: os.truncate(own, 0))
 expect("truncate Home by path", (errno.EROFS, errno.EACCES), lambda: os.truncate("/apps/home", 0))
 expect("open Home read-only with O_TRUNC", (errno.EROFS, errno.EACCES), lambda: os.close(os.open("/apps/home", os.O_RDONLY | os.O_TRUNC)))
 checks += 1
-if os.stat("/apps/home").st_size != home_size:
-    failures.append("Home's program changed")
-    print(f"policy: FAIL Home's program is {os.stat('/apps/home').st_size} bytes, was {home_size}", flush=True)
+if os.stat(own).st_size != own_size:
+    failures.append("its program changed")
+    print(f"policy: FAIL its program is {os.stat(own).st_size} bytes, was {own_size}", flush=True)
 # Devices that take a capability, and sockets.
 for node in ["mic", "camera", "hci", "audio"]:
     expect(f"open /dev/violet/{node}", errno.EACCES, lambda n=node: os.close(os.open(f"/dev/violet/{n}", os.O_RDWR)))
