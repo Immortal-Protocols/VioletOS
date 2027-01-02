@@ -706,13 +706,16 @@ print(json.dumps({"ok": True, "path": str(out_path), "bytes": len(data), "arch":
                         )
                         try PromotionService.validatePhysicalArtifact(url: releaseURL, profile: "release")
                         await MainActor.run {
-                            host.sendAppToPhysicalViolet(
-                                name: promotion.targetName,
-                                title: promotion.title,
-                                fileURL: releaseURL,
-                                fromWorkspace: workspaceURL,
-                                done: done
-                            )
+                            PromotionService.$acceptedOffer.withValue(promotion) {
+                                host.sendAppToPhysicalViolet(
+                                    name: promotion.targetName,
+                                    title: promotion.title,
+                                    fileURL: releaseURL,
+                                    fromWorkspace: workspaceURL,
+                                    offerID: promotion.id,
+                                    done: done
+                                )
+                            }
                         }
                     } catch {
                         await MainActor.run { done(false, error.localizedDescription) }
@@ -736,6 +739,7 @@ print(json.dumps({"ok": True, "path": str(out_path), "bytes": len(data), "arch":
                             title: promotion.title,
                             fileURL: fileURL,
                             fromWorkspace: workspaceURL,
+                            offerID: promotion.id,
                             done: done
                         )
                     }

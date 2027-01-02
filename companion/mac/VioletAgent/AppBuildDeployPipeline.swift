@@ -23,6 +23,7 @@ enum AppBuildDeployPipeline {
         let deliveryToken: UUID?
         let sourceBuild: PreviewToolBuild?
         let builderID: UUID?
+        let offerID: String?
 
         init(
             name: String,
@@ -36,7 +37,8 @@ enum AppBuildDeployPipeline {
             deployedBackendURL: String? = nil,
             deliveryToken: UUID? = nil,
             sourceBuild: PreviewToolBuild? = nil,
-            builderID: UUID? = nil
+            builderID: UUID? = nil,
+            offerID: String? = nil
         ) {
             self.name = name
             self.title = title
@@ -50,6 +52,7 @@ enum AppBuildDeployPipeline {
             self.deliveryToken = deliveryToken
             self.sourceBuild = sourceBuild
             self.builderID = builderID
+            self.offerID = offerID
         }
     }
 
@@ -457,6 +460,7 @@ enum AppBuildDeployPipeline {
                     launchOnSuccess: request.launch,
                     sourceBuild: request.sourceBuild,
                     builderID: request.builderID,
+                    offerID: request.offerID,
                     completion: completion
                 )
             }
@@ -586,6 +590,7 @@ enum AppBuildDeployPipeline {
                 delivery: request.deliveryToken,
                 launchOnSuccess: request.launch,
                 sourceBuild: request.sourceBuild,
+                offerID: request.offerID,
                 completion: completion
             )
         }

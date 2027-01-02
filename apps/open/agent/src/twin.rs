@@ -64,7 +64,7 @@ fn sys_read_bytes(cmd: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn sys_read_all(cmd: &str) -> String {
+pub(crate) fn sys_read_all(cmd: &str) -> String {
     let Ok(bytes) = sys_read_bytes(cmd, MAX_SYS_READ_BYTES) else {
         return String::new();
     };

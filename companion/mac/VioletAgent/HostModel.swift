@@ -1595,6 +1595,7 @@ final class HostModel: ObservableObject {
         title: String,
         fileURL: URL? = nil,
         fromWorkspace workspace: URL? = nil,
+        offerID: String? = nil,
         done: @escaping (Bool, String) -> Void
     ) {
         guard let physical = DeviceCoexistence.explicitSendToVioletTarget(phones: saved.phones),
@@ -1637,7 +1638,13 @@ final class HostModel: ObservableObject {
             done(false, error.localizedDescription)
             return
         }
-        tenant.installBuiltFile(name: name, title: title, fileURL: deliveryFile, done)
+        tenant.installBuiltFile(
+            name: name,
+            title: title,
+            fileURL: deliveryFile,
+            offerID: offerID ?? PromotionService.acceptedOffer?.id,
+            done
+        )
     }
 
     // MARK: handing a checked app to Preview (BuildHandOff)

@@ -67,7 +67,7 @@ pub fn run(action: &str, args: &Value, shot: &mut u64, pairing: Option<&str>, co
         }
         // Semantic UI Tree (`violet.ui_tree.v1`) parity across Physical Device & Emulator.
         "ui_tree" => {
-            let r = violet::sys("ui-tree");
+            let r = crate::twin::sys_read_all("ui-tree");
             let trimmed = r.trim();
             if trimmed.starts_with('{') {
                 serde_json::from_str(trimmed)
