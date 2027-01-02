@@ -941,6 +941,15 @@ def find_fastboot(
 # ---------------------------------------------------------------------------
 
 
+def font_features() -> str:
+    """Cargo features for the font profile: VIOLET_FONT_PROFILE=ja adds the
+    Japanese fallback font, as in tools/build_initfs.py; default en."""
+    profile = os.environ.get("VIOLET_FONT_PROFILE") or "en"
+    if profile not in ("en", "ja"):
+        raise DevToolError(f"VIOLET_FONT_PROFILE={profile!r}: expected en or ja")
+    return "violet/image-fonts" + (",violet/ja-font" if profile == "ja" else "")
+
+
 def build_mac_preview_plan(
     repo_root: Path,
     app_arg: str,
@@ -963,9 +972,12 @@ def build_mac_preview_plan(
         str(manifest_path),
         "-p",
         app.package,
-        "--target-dir",
-        str(tdir),
     ]
+    # The Mac preview embeds its fonts; only the Japanese profile adds a
+    # feature, the default build is unchanged.
+    if font_features().endswith("violet/ja-font"):
+        cmd.extend(["--features", "violet/ja-font"])
+    cmd.extend(["--target-dir", str(tdir)])
     if release:
         cmd.append("--release")
     if extra_args:
@@ -1293,7 +1305,7 @@ def build_push_plan(
         "--target",
         AARCH64_MUSL_TARGET,
         "--features",
-        "violet/image-fonts",
+        font_features(),
         "-p",
         app.package,
     ]

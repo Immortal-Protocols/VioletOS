@@ -252,6 +252,7 @@ fn lay(fonts: &Typography, style: Style, text: &str, width: f32) -> Vec<(usize, 
     let mut lines = Vec::new();
     let mut base = 0;
     for para in text.split('\n') {
+        let para_lines = lines.len();
         let (mut start, mut at) = (0, 0);
         while at < para.len() {
             let rest = &para[at..];
@@ -274,12 +275,29 @@ fn lay(fonts: &Typography, style: Style, text: &str, width: f32) -> Vec<(usize, 
                 if cut >= end {
                     break;
                 }
+                // Kinsoku: a closing punctuation or small kana does not start the
+                // next line; it hangs on this one instead.
+                for _ in 0..4 {
+                    let next = para[cut..].chars().next();
+                    if !matches!(next, Some('、' | '。' | '，' | '．' | '・' | '？' | '！'
+                        | '）' | '」' | '』' | '】' | 'ー' | '々' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ'
+                        | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ'
+                        | 'ッ' | 'ャ' | 'ュ' | 'ョ')) || cut >= end {
+                        break;
+                    }
+                    cut += next.unwrap().len_utf8();
+                }
                 lines.push((base + start, base + cut));
                 start = cut;
             }
             at = end + spaces;
         }
-        lines.push((base + start, base + para.len()));
+        // The wrapping above may already have pushed the paragraph's last line
+        // (kinsoku hanging punctuation on it); do not add an empty one after it.
+        // An empty paragraph (a blank line the writer typed) still gets its line.
+        if start < para.len() || lines.len() == para_lines {
+            lines.push((base + start, base + para.len()));
+        }
         base += para.len() + 1;
     }
     lines
@@ -1908,6 +1926,24 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let base = dir.join("notes").to_string_lossy().into_owned();
         Fresh(Notes::new(Book::load(&base).unwrap(), &base), dir)
+    }
+
+    #[test]
+    fn no_extra_blank_line_after_punctuation() {
+        let _look = dressed(&[]);
+        let fonts = Typography::load();
+        let style = note_style();
+        // Kinsoku hangs the punctuation on the line; no empty line follows.
+        let text = "あいうえお。";
+        let width = fonts.width(style, "あいう");
+        let lines = lay(&fonts, style, text, width);
+        assert!(lines.len() > 1, "{lines:?}");
+        assert!(lines.iter().all(|&(a, b)| a < b), "empty line in {lines:?}");
+        assert_eq!(lines.last().unwrap().1, text.len());
+        // A blank line the writer typed stays.
+        let lines = lay(&fonts, style, "a.\n\nb", 400.0);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[1].0, lines[1].1);
     }
 
     #[test]

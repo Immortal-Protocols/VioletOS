@@ -24,6 +24,7 @@ image-fonts = []
 # (benchmarks/local-companion/suite/judge_rs.py); a phone build with it fails.
 fake-http = []
 store-index = ["dep:serde", "dep:serde_json"]
+ja-font = []
 
 [dependencies.serde]
 version = "1"

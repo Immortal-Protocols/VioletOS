@@ -323,6 +323,16 @@ class TestDryRunPlans(unittest.TestCase):
         self.assertIn("cargo run --manifest-path", text)
         self.assertIn("-p missions", text)
 
+    def test_mac_preview_honours_japanese_font_profile(self) -> None:
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"VIOLET_FONT_PROFILE": "ja"}), redirect_stdout(out):
+            rc = vd.main(["mac", "missions", "--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertIn("--features violet/ja-font", out.getvalue())
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VIOLET_FONT_PROFILE", None)
+            self.assertEqual(vd.font_features(), "violet/image-fonts")
+
     def test_push_dry_run_warns_on_tmp_and_shows_zero_reboot_plan(self) -> None:
         dev = vd.UsbDeviceInfo("VioletOS Fogona", "4-1", 0x04100000, bus=4)
         out = io.StringIO()

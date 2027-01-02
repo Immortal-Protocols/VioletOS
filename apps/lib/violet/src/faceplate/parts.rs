@@ -14,16 +14,104 @@ pub const TOP: f32 = HANDSET.safe_top;
 /// A part that spans the screen: the margin at either side.
 pub const FULL: f32 = W - 2.0 * layout::MARGIN;
 
+/// Characters a line may break after without a space: Japanese kana, kanji and
+/// fullwidth forms. Other text keeps the word-at-a-time wrapping it always had.
+fn breakable(c: char) -> bool {
+    matches!(c, '\u{3000}'..='\u{303f}' | '\u{3040}'..='\u{309f}' | '\u{30a0}'..='\u{30ff}'
+        | '\u{31f0}'..='\u{31ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
+        | '\u{f900}'..='\u{faff}' | '\u{ff01}'..='\u{ff60}' | '\u{ff61}'..='\u{ff9f}'
+        | '\u{ffe0}'..='\u{ffe6}')
+}
+
+/// Kinsoku: characters that must not start a line (closing punctuation, small kana,
+/// the long-vowel mark, iteration marks) or end one (opening brackets).
+fn no_line_start(s: &str) -> bool {
+    matches!(s.chars().next(), Some(
+        '、' | '。' | '，' | '．' | ',' | '.' | '：' | '；' | ':' | ';' | '・' | '？' | '！'
+        | '?' | '!' | '）' | '］' | '｝' | '〉' | '》' | '」' | '』' | '】' | '〕' | '〗' | '〙'
+        | '〛' | '”' | '’' | ')' | ']' | '}' | 'ー' | 'ｰ' | '々' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ'
+        | '〻' | '\u{3000}' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ'
+        | 'ゕ' | 'ゖ' | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ッ' | 'ャ' | 'ュ' | 'ョ' | 'ヮ' | 'ヵ'
+        | 'ヶ' | 'ｧ' | 'ｨ' | 'ｩ' | 'ｪ' | 'ｫ' | 'ｯ' | 'ｬ' | 'ｭ' | 'ｮ'))
+}
+
+fn no_line_end(s: &str) -> bool {
+    matches!(s.chars().last(), Some(
+        '（' | '［' | '｛' | '〈' | '《' | '「' | '『' | '【' | '〔' | '〖' | '〘' | '〚' | '“'
+        | '‘' | '(' | '[' | '{'))
+}
+
 /// Break a text into lines no wider than `width`.
 pub fn wrap(f: &Typography, style: Style, text: &str, width: f32) -> Vec<String> {
     let mut lines = Vec::new();
     for paragraph in text.split('\n') {
+        // Tokens: words as before, one cluster at a time where Japanese allows a
+        // break; the flag says a space stood before the token.
+        let mut raw: Vec<(String, bool)> = Vec::new();
+        let mut word = String::new();
+        let mut word_space = false;
+        let mut pending_space = false;
+        let mut start = 0;
+        for end in crate::text::cluster_ends(paragraph) {
+            let cluster = &paragraph[start..end];
+            start = end;
+            // Wide spaces (ideographic, em/en and friends) break like ordinary
+            // spaces, so they wrap instead of overflowing even without a
+            // Japanese font to measure them in. No-break spaces do not.
+            if cluster.chars().all(|c| c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}')) {
+                if !word.is_empty() {
+                    raw.push((std::mem::take(&mut word), word_space));
+                }
+                if !raw.is_empty() {
+                    pending_space = true;
+                }
+            } else if cluster.chars().next().is_some_and(breakable) {
+                if !word.is_empty() {
+                    raw.push((std::mem::take(&mut word), word_space));
+                }
+                raw.push((cluster.to_string(), pending_space));
+                pending_space = false;
+            } else {
+                if word.is_empty() {
+                    word_space = pending_space;
+                    pending_space = false;
+                }
+                word.push_str(cluster);
+            }
+        }
+        if !word.is_empty() {
+            raw.push((word, word_space));
+        }
+        // Kinsoku: glue a token that must not start a line (or follows one that must
+        // not end a line) onto its predecessor, a bounded run so a line of closing
+        // punctuation cannot overflow without limit.
+        const MAX_KINSOKU_RUN: usize = 4;
+        let mut units: Vec<(String, bool)> = Vec::new();
+        let mut run = 0;
+        for (token, space_before) in raw {
+            let attach = !space_before && !units.is_empty()
+                && (units.last().is_some_and(|(prev, _)| no_line_end(prev))
+                    || (no_line_start(&token) && run < MAX_KINSOKU_RUN));
+            if attach {
+                units.last_mut().unwrap().0.push_str(&token);
+                run += 1;
+            } else {
+                units.push((token, space_before));
+                run = 0;
+            }
+        }
         let mut line = String::new();
-        for word in paragraph.split_whitespace() {
-            let trial = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+        for (token, space_before) in units {
+            let trial = if line.is_empty() {
+                token.clone()
+            } else if space_before {
+                format!("{line} {token}")
+            } else {
+                format!("{line}{token}")
+            };
             if !line.is_empty() && f.width(style, &trial) > width {
                 lines.push(std::mem::take(&mut line));
-                line = word.to_string();
+                line = token;
             } else {
                 line = trial;
             }
@@ -1560,6 +1648,43 @@ pub fn lamp(cv: &mut Canvas, cx: f32, cy: f32, side: f32, tone: Color) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn japanese_wraps_by_character_with_kinsoku() {
+        use super::wrap;
+        use crate::faceplate::{t, Typography};
+        let f = Typography::load();
+        let style = t().body;
+        let text = "これは日本語の文章です。空白がなくても折り返されます。";
+        let lines = wrap(&f, style, text, 120.0);
+        assert!(lines.len() > 1, "{lines:?}");
+        assert_eq!(lines.concat(), text);
+        for line in &lines[1..] {
+            assert!(!super::no_line_start(line), "line starts with kinsoku: {line}");
+        }
+        // English still wraps by word.
+        let lines = wrap(&f, style, "the quick brown fox jumps over", 80.0);
+        assert!(lines.len() > 1);
+        assert_eq!(lines.join(" "), "the quick brown fox jumps over");
+    }
+
+    #[test]
+    fn wide_spaces_wrap_instead_of_overflowing() {
+        use super::wrap;
+        use crate::faceplate::{t, Typography};
+        let f = Typography::load();
+        let style = t().body;
+        // Ideographic and em spaces break like ordinary spaces, with or
+        // without the Japanese font profile.
+        for text in ["hello\u{3000}world again", "one\u{2003}\u{2003}two three"] {
+            let lines = wrap(&f, style, text, 80.0);
+            assert!(lines.len() > 1, "{text:?} -> {lines:?}");
+            for line in &lines {
+                assert!(f.width(style, line) <= 80.0, "{line:?} overflows");
+                assert!(!line.starts_with(char::is_whitespace), "{line:?} starts with a space");
+            }
+        }
+    }
 
     /// A key goes down on the spring `press` and comes back on it, not in one frame.
     #[test]

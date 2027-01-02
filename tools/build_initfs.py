@@ -309,6 +309,19 @@ def cargo_build_env(arch, fold=True):
     return cargo, env
 
 
+def font_profile():
+    """VIOLET_FONT_PROFILE: "en" (default) or "ja" (Japanese fallback fonts ship and the
+    violet crate is built with its ja-font feature)."""
+    profile = os.environ.get("VIOLET_FONT_PROFILE", "en")
+    if profile not in ("en", "ja"):
+        raise SystemExit(f"VIOLET_FONT_PROFILE={profile!r}: expected en or ja")
+    return profile
+
+
+def violet_features():
+    return "violet/image-fonts" + (",violet/ja-font" if font_profile() == "ja" else "")
+
+
 def cargo_package(folder):
     """Resolve a build target even if its desktop fixture shares the app ID."""
     manifest = (folder / "Cargo.toml").read_text()
@@ -338,7 +351,7 @@ def build_cargo(work, arch="aarch32", board=None, skip=(), *, compact=False):
     listed = re.search(r"members\s*=\s*\[(.*?)\]", (ROOT / "apps/Cargo.toml").read_text(), re.S).group(1)
     members = [ROOT / "apps" / m for m in re.findall(r'"([^"]+)"', listed)]
     chosen = [arg for folder in members if folder.name not in skip for arg in ("-p", cargo_package(folder))] if skip else ["--workspace"]
-    features = ["violet/image-fonts"]
+    features = violet_features().split(",")
     if speaker_aec_enabled(arch, board, skip):
         features.append("agent/speaker-aec")
     from agent_support import enabled
@@ -1018,21 +1031,23 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     # each font with the outlines no system text reaches emptied (tools/font_trim.py): every
     # application parses the outlines of the fonts it draws with when it starts
     sys.path.insert(0, str(ROOT / "tools"))
-    from font_trim import trim as trim_font
+    from font_trim import PROFILES, trim as trim_font
+    profile = font_profile()
     font_trim_sha = cas.sha256_file(ROOT / "tools/font_trim.py")
     glyphs_h_sha = cas.sha256_file(ROOT / "src/glyphs.h") if (ROOT / "src/glyphs.h").is_file() else ""
-    font_assets = [asset for asset in sorted(fonts.rglob("*")) if asset.is_file()]
+    font_assets = [asset for asset in sorted(fonts.rglob("*")) if asset.is_file()
+                   and (profile == "ja" or not asset.name.startswith("MPLUS1p"))]
 
     def _load_asset(asset):
         data = asset.read_bytes()
         if asset.suffix == ".ttf":
-            fkey = hashlib.sha256(f"{font_trim_sha}\0{glyphs_h_sha}\0{cas.sha256_bytes(data)}".encode()).hexdigest()[:16]
+            fkey = hashlib.sha256(f"{font_trim_sha}\0{profile}\0{glyphs_h_sha}\0{cas.sha256_bytes(data)}".encode()).hexdigest()[:16]
             cas_initfs = cas.cas_dir(ROOT, "initfs")
             cf = cas_initfs / f"font-{fkey}.ttf"
             if cf.is_file():
                 data = cf.read_bytes()
             else:
-                data = trim_font(data)
+                data = trim_font(data, PROFILES[profile])
                 if cas.cas_writable(cas_initfs):
                     tmp = cf.with_name(f".{cf.name}.{os.getpid()}.{threading.get_ident()}.tmp")
                     try:
@@ -1070,7 +1085,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             target = ARCHES[arch]["target"]
             subprocess.run([cargo, "build", "--release", "--locked", "--target", target,
                             "--manifest-path", str(app / "Cargo.toml"), "--bin", "wireguard",
-                            "--features", "violet/image-fonts"], cwd=app, env=env, check=True)
+                            "--features", violet_features()], cwd=app, env=env, check=True)
             binary = Path(env["CARGO_TARGET_DIR"]) / target / "release" / "wireguard"
             return ("bin", app.name, symbols.app_image(binary, arch), False)
         if app.name == "ladybird":
@@ -1171,7 +1186,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         target = ARCHES[arch]["target"]
         subprocess.run([cargo, "build", "--release", "--locked", "--target", target,
                         "--manifest-path", str(Path(meter).resolve() / "Cargo.toml"),
-                        "--features", "violet/image-fonts"], env=env, check=True)
+                        "--features", violet_features()], env=env, check=True)
         binary = Path(env["CARGO_TARGET_DIR"]) / target / "release" / "meter"
         files["apps/meter"] = (symbols.app_image(binary, arch), 0o100755)
         files["etc/cell-meter"] = (b"1", 0o100444)
