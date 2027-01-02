@@ -104,6 +104,11 @@ fn holds_port(kind: &Kind, udp: bool) -> u16 {
 }
 
 /// A new socket file.
+/// The act `reaches` allows: a datagram from `from` waits on a UDP socket.
+#[inline]
+fn deliver(_: channels::Permit, replies: &mut alloc::collections::VecDeque<((u32, u16), Vec<u8>)>, from: (u32, u16), data: &[u8]) {
+    replies.push_back((from, data.to_vec()));
+}
 fn tcp(local: (u32, u16), v6: bool, slot: Option<usize>, peer: (u32, u16), lo: Option<Lo>) -> Kind {
     Kind::Tcp { slot, peer, local, v6, lo }
 }
@@ -140,14 +145,11 @@ impl Runtime {
     /// that runs under none.
     fn serves(&self, i: usize) -> loopback::Serves {
         use super::policy::{self, Origin};
-        use loopback::Standing;
         let Some(app) = self.apps[i].as_ref() else { return loopback::Serves::NONE };
         let (text, standing) = match self.profile(i).origin {
-            Origin::Image => (self.fs.image_contents(super::manifest::MANIFESTS).and_then(|d| core::str::from_utf8(d).ok()).and_then(|t| policy::image_manifest(t, &app.owner)), Standing::System),
-            // A support package the image pins by hash is the system's; any
-            // other installed app serves no other app, whatever it says.
-            Origin::Installed => (self.store.entry_for_owner(&app.owner).map(|e| e.manifest.as_str()), if self.store.pinned_support(&app.owner) { Standing::System } else { Standing::Public }),
-            Origin::Other => (None, Standing::Public),
+            Origin::Image => (self.fs.image_contents(super::manifest::MANIFESTS).and_then(|d| core::str::from_utf8(d).ok()).and_then(|t| policy::image_manifest(t, &app.owner)), loopback::standing(true, false)),
+            Origin::Installed => (self.store.entry_for_owner(&app.owner).map(|e| e.manifest.as_str()), loopback::standing(false, self.store.pinned_support(&app.owner))),
+            Origin::Other => (None, loopback::standing(false, false)),
         };
         loopback::Serves::of(text.map_or(0, loopback::serve_words), standing)
     }
@@ -166,9 +168,9 @@ impl Runtime {
         loopback::ladybird(owner, image, repo)
     }
     /// May app `i` reach a socket that app `j` holds?
-    fn reaches(&self, i: usize, j: usize) -> bool {
+    fn reaches(&self, i: usize, j: usize) -> Option<channels::Permit> {
         let same = self.owner_of(i) == self.owner_of(j);
-        channels::loopback_datagram(self.party(i), self.party(j), if same { loopback::Serves::NONE } else { self.serves(j) }).is_some()
+        channels::loopback_datagram(self.party(i), self.party(j), if same { loopback::Serves::NONE } else { self.serves(j) })
     }
     /// May app `i` offer a socket on the wildcard to the network now?
     fn offers_lan(&mut self, i: usize) -> Result<bool, i32> {
@@ -679,9 +681,7 @@ impl Runtime {
         let Some((j, g)) = listener else { return (self.net.online() != 3).then_some(ECONNREFUSED) };
         // The private model listener accepts only agent_channel, which supplies
         // consent-checked caller identity. Other TCP listeners follow serve:.
-        if channels::loopback_stream(self.party(i), self.party(j), self.serves(j), port, self.is_ladybird(i)).is_none() {
-            return Some(ECONNREFUSED);
-        }
+        let Some(permit) = channels::loopback_stream(self.party(i), self.party(j), self.serves(j), port, self.is_ladybird(i)) else { return Some(ECONNREFUSED) };
         // The port it was bound to, if it was.
         let bound = match f.borrow().kind {
             Kind::Tcp { local, .. } => local.1,
@@ -693,7 +693,7 @@ impl Runtime {
             Err(e) => return Some(e),
         };
         if let Kind::Tcp { lo: Some(Lo::Listen(l)), .. } = &mut g.borrow_mut().kind {
-            if let Err(e) = l.offer(theirs, (ip, me), super::sys::now_ns()) {
+            if let Err(e) = channels::offer(permit, l, theirs, (ip, me), super::sys::now_ns()) {
                 return Some(e);
             }
         }
@@ -721,15 +721,13 @@ impl Runtime {
         });
         let Some((j, g)) = listener else { return Err(ECONNREFUSED) };
         // Only the Agent from the boot image can hold the port (bind), but say it again here.
-        if channels::agent_model(self.party(i), self.party(j), self.apps[j].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER && !a.new_hash)).is_none() {
-            return Err(ECONNREFUSED);
-        }
+        let permit = channels::agent_model(self.party(i), self.party(j), self.apps[j].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER && !a.new_hash)).ok_or(ECONNREFUSED)?;
         let me = self.ephemeral(false).ok_or(EADDRNOTAVAIL)?;
         let (mine, theirs) = self.open_pipe(i)?;
         let hello = loopback::agent_hello(self.owner_of(i));
         mine.write(&hello, super::sys::now_ns())?;
         if let Kind::Tcp { lo: Some(Lo::Listen(l)), .. } = &mut g.borrow_mut().kind {
-            l.offer(theirs, (LOOPBACK, me), super::sys::now_ns())?;
+            channels::offer(permit, l, theirs, (LOOPBACK, me), super::sys::now_ns())?;
         }
         Ok(tcp((LOOPBACK, me), false, None, (LOOPBACK, loopback::AGENT_PORT), Some(Lo::Conn(mine))))
     }
@@ -904,13 +902,11 @@ impl Runtime {
         });
         let Some((j, g)) = target else { return (self.net.online() != 3).then_some(data.len() as i32) };
         // Another app's socket: dropped, as by a firewall, unless its manifest serves apps.
-        if !self.reaches(i, j) {
-            return Some(data.len() as i32);
-        }
+        let Some(permit) = self.reaches(i, j) else { return Some(data.len() as i32) };
         if let Kind::Udp { replies, .. } = &mut g.borrow_mut().kind {
             // A full queue drops the datagram, as a full socket buffer would.
             if queued < LOOP_DATAGRAMS && replies.len() < MAX_REPLIES && replies.try_reserve(1).is_ok() {
-                replies.push_back((from, data.to_vec()));
+                deliver(permit, replies, from, data);
             }
         }
         Some(data.len() as i32)

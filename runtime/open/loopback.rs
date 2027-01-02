@@ -109,6 +109,14 @@ pub enum Standing {
     Public,
 }
 
+/// The standing of an app: `image`, its program is the boot image's own
+/// file; `pinned`, it is an installed support package the image pins by
+/// its hash. Any other installed app is public, whatever its manifest says.
+#[inline]
+pub const fn standing(image: bool, pinned: bool) -> Standing {
+    if image || pinned { Standing::System } else { Standing::Public }
+}
+
 /// What a receiving app serves. Made only by `Serves::of`, so the gates
 /// (channels.rs) never see a manifest's words without the app's standing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -599,6 +607,13 @@ mod tests {
                 assert!(!may_reach_tcp(false, public, port, true) && !may_reach_tcp(false, public, port, false));
             }
         }
+    }
+
+    #[test]
+    fn only_the_image_and_what_it_pins_are_the_systems() {
+        assert_eq!(standing(true, false), Standing::System);
+        assert_eq!(standing(false, true), Standing::System);
+        assert_eq!(standing(false, false), Standing::Public);
     }
 
     #[test]

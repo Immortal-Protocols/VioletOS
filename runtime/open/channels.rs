@@ -91,8 +91,24 @@ pub enum Core {
 }
 
 /// That a gate allowed a crossing. Only a gate makes one, and it has no size.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// It cannot be copied: the function that does the crossing takes it, so one
+/// answer from a gate allows one act.
+#[derive(PartialEq, Eq, Debug)]
 pub struct Permit(());
+
+/// Why a signal is raised: by the runtime itself (a timer, a child that
+/// ended), or for an app that `signal` allowed.
+pub enum Cause {
+    Runtime,
+    App(Permit),
+}
+
+/// The act `loopback_stream` and `agent_model` allow: the connection `end`
+/// from `peer` waits on the listener.
+#[inline]
+pub fn offer(_: Permit, listener: &mut loopback::Listener, end: loopback::End, peer: (u32, u16), now: u64) -> Result<(), i32> {
+    listener.offer(end, peer, now)
+}
 
 /// A TCP connection from `from` to a listener of `to` on `port`
 /// (loopback.rs `may_reach_tcp`). `serves`: what `to` serves, which is its
