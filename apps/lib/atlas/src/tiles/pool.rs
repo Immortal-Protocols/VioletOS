@@ -1,8 +1,9 @@
-//! Worker-owned pixel storage. Reuse complete cells, release excess storage only at rest.
-use super::{Canvas, Tile, Work, MARGIN, SIDE};
+//! Reuse grid cells and the opening frame. Only the worker trims idle storage.
+use super::{corner, map, Camera, Canvas, Ground, Layer, Mask, Rect, Tile, Tones, Work, MARGIN, SIDE};
 use std::sync::{
     atomic::{AtomicBool, Ordering::Relaxed},
     mpsc::{Receiver, RecvTimeoutError},
+    Arc, Mutex,
 };
 use std::time::Duration;
 use violet::device;
@@ -17,10 +18,58 @@ const GRID: usize = span(device::W) * span(device::H);
 const DELAY: Duration = Duration::from_secs(2);
 const STEP: Duration = Duration::from_millis(100);
 
+/// One screen-sized image and its coverage mask. The UI takes ownership
+/// for painting. Only the worker frees idle storage, outside the lock.
+#[derive(Clone, Default)]
+pub(super) struct Opening(Arc<Mutex<Scratch>>);
+
+#[derive(Default)]
+struct Scratch {
+    image: Option<Canvas>,
+    mask: Option<Mask>,
+}
+
+impl Opening {
+    pub fn paint(&self, ground: &Ground, tones: &Tones, cam: &Camera, image: Option<Canvas>) -> Layer {
+        let (x, y) = corner(cam, cam.z);
+        let area = map().offset(x.round() as i32, y.round() as i32);
+        let (image, mask) = {
+            let mut spare = self.0.lock().unwrap();
+            (image.or_else(|| spare.image.take()), spare.mask.take())
+        };
+        let mut mask = mask.unwrap_or_else(|| Mask::new(Rect::new(0, 0, area.width(), area.height())));
+        let tile = Tile::paint_with(area, cam.z, ground, tones, &mut mask, image);
+        self.0.lock().unwrap().mask = Some(mask);
+        Layer { z: cam.z, area, tiles: vec![tile] }
+    }
+
+    fn keep_image(&self, image: Canvas) {
+        let previous = self.0.lock().unwrap().image.replace(image);
+        drop(previous);
+    }
+
+    fn occupied(&self) -> bool {
+        let spare = self.0.lock().unwrap();
+        spare.image.is_some() || spare.mask.is_some()
+    }
+
+    fn trim(&self) -> bool {
+        let mut spare = self.0.lock().unwrap();
+        if let Some(image) = spare.image.take() {
+            drop(spare);
+            drop(image);
+            return true;
+        }
+        let mask = spare.mask.take();
+        drop(spare);
+        mask.is_some()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Pool {
     cells: Vec<Canvas>,
-    opening: Option<Canvas>,
+    pub opening: Opening,
 }
 
 impl Pool {
@@ -33,15 +82,14 @@ impl Pool {
             if tile.at.width() == SIDE && tile.at.height() == SIDE {
                 self.cells.push(tile.image);
             } else {
-                debug_assert!(self.opening.is_none());
-                self.opening = Some(tile.image);
+                self.opening.keep_image(tile.image);
             }
         }
         debug_assert!(self.cells.len() <= 2 * GRID);
     }
 
     fn has_excess(&self) -> bool {
-        self.opening.is_some() || self.cells.len() > GRID
+        self.opening.occupied() || self.cells.len() > GRID
     }
 
     fn trim_one(&mut self, recent: &AtomicBool) -> bool {
@@ -50,7 +98,7 @@ impl Pool {
         if recent.swap(false, Relaxed) {
             return false;
         }
-        if self.opening.take().is_none() {
+        if !self.opening.trim() {
             if self.cells.len() <= GRID {
                 return false;
             }
@@ -80,7 +128,6 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use violet::Rect;
     fn cell(side: i32) -> Tile {
         Tile {
             at: Rect::new(0, 0, side, SIDE),
@@ -110,6 +157,27 @@ mod tests {
         }
         assert!(!pool.has_excess());
         assert!(!pool.trim_one(&recent));
+    }
+
+    #[test]
+    fn opening_storage_is_reused_then_trimmed_one_buffer_at_a_time() {
+        let _look = crate::worn();
+        let mut pool = Pool::default();
+        let opening = pool.opening.clone();
+        let recent = AtomicBool::new(true);
+        let cam = Camera { x: 0., y: 0., z: 0.5 };
+        let paint = || opening.paint(&Ground::default(), &Tones::now(), &cam, None);
+        let first = paint();
+        let pixels = first.tiles[0].image.px.as_ptr();
+        pool.recycle(first.tiles);
+        let next = paint();
+        assert_eq!(next.tiles[0].image.px.as_ptr(), pixels);
+        pool.recycle(next.tiles);
+        assert!(!pool.trim_one(&recent));
+        assert!(pool.trim_one(&recent));
+        assert!(pool.has_excess());
+        assert!(pool.trim_one(&recent));
+        assert!(!pool.has_excess());
     }
 
     #[test]

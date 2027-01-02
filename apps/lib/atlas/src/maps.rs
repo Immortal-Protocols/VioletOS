@@ -726,7 +726,10 @@ impl Maps {
                 let before = online.status;
                 if let Some(ground) = online.update(origin, cam, now) {
                     self.ground = Arc::new(ground);
-                    self.tiles = None;
+                    match (&mut self.tiles, &self.loaded) {
+                        (Some(cache), Some(local)) => cache.refresh(&self.ground, &cam, local.region),
+                        _ => self.tiles = None,
+                    }
                     moving = true;
                 }
                 moving |= online.status != before;

@@ -61,6 +61,25 @@ decision delays all provider requests. Denial leaves installed maps usable.
 Sentinel applies this rule to built-in apps that declare both capabilities.
 Compass declares no network capability.
 
+## Reusing the raster cache across online views
+
+Once the first online view has opened, each new result repaints a sharp
+frame with the current geometry. Atlas reuses the worker, grid buffers
+and opening image and mask. Every reused image is painted from opaque
+land up. The overview is cleared as soon as the ground changes.
+
+Only one grid job runs at a time. If a view arrives during a paint,
+the cache keeps the newest request and sends the obsolete reply back
+to the worker for recycling. A partial margin never enters the new
+grid. Changing the style or source, leaving Maps or losing the location
+fix still drops the cache.
+
+The worker holds at most two grids of cells. One screen-sized image
+and its mask can also be reused across updates. After two seconds of
+inactivity the worker trims spare buffers one at a time. The UI and
+worker exchange ownership under a short lock. Both painting and
+freeing memory happen outside it.
+
 ## From OpenFreeMap to Atlas
 
 The client reads the planet metadata and accepts only a revision under
