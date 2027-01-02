@@ -453,6 +453,7 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
 
 /// Any method with an optional body and a caller-specified response body byte limit
 /// (enforced on both compressed transfer and gzip-decompressed output).
+/// A successful response exceeding this limit returns FileTooLarge.
 pub fn request_with_limit(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<Response> {
     request_inner(method, url, headers, body, max_body, matches!(method, "GET" | "HEAD"), None, None)
 }
@@ -480,7 +481,7 @@ fn fake_reply(fixture: String, max_body: usize) -> io::Result<Response> {
     }
     let body = fixture.into_bytes();
     if body.len() > max_body {
-        return Err(io::Error::other("response is too large"));
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "response is too large"));
     }
     Ok(Response { status: 200, headers: Vec::new(), body })
 }
@@ -534,7 +535,8 @@ fn request_inner(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8],
                 }
                 return Ok(response);
             }
-            Err(e) if fresh => return Err(e),
+            // A new connection cannot make the same response fit.
+            Err(e) if fresh || e.kind() == io::ErrorKind::FileTooLarge => return Err(e),
             Err(_) => continue,
         }
     }
@@ -609,6 +611,14 @@ fn exchange<S: Read + Write>(conn: &mut BufReader<S>, method: &str, host: &str, 
     let close = find("connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
     let mut body = Vec::new();
     let reusable;
+    // A large error page says nothing about the size of the requested data.
+    let too_large = || {
+        if (200..300).contains(&status) {
+            io::Error::new(io::ErrorKind::FileTooLarge, "response is too large")
+        } else {
+            io::Error::other("response is too large")
+        }
+    };
     // A HEAD response, or 204/304, has no body whatever its headers say.
     if method == "HEAD" || status == 204 || status == 304 {
         return Ok((Response { status, headers, body }, !close));
@@ -629,7 +639,7 @@ fn exchange<S: Read + Write>(conn: &mut BufReader<S>, method: &str, host: &str, 
                 break;
             }
             if size > max_body.saturating_sub(body.len()) {
-                return Err(io::Error::other("response is too large"));
+                return Err(too_large());
             }
             let at = body.len();
             body.resize(at + size, 0);
@@ -643,7 +653,7 @@ fn exchange<S: Read + Write>(conn: &mut BufReader<S>, method: &str, host: &str, 
             .parse::<usize>()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid content-length"))?;
         if n > max_body {
-            return Err(io::Error::other(format!("response of {n} bytes is too large")));
+            return Err(too_large());
         }
         body.resize(n, 0);
         conn.read_exact(&mut body)?;
@@ -657,12 +667,14 @@ fn exchange<S: Read + Write>(conn: &mut BufReader<S>, method: &str, host: &str, 
             _ => e,
         })?;
         if body.len() > max_body {
-            return Err(io::Error::other("response is too large"));
+            return Err(too_large());
         }
         reusable = false;
     }
     if !body.is_empty() && find("content-encoding").as_deref().is_some_and(is_gzip_encoding) {
-        body = gunzip_with_limit(&body, max_body)?;
+        body = gunzip_with_limit(&body, max_body).map_err(|e| {
+            if e.kind() == io::ErrorKind::FileTooLarge { too_large() } else { e }
+        })?;
     }
     Ok((Response { status, headers, body }, reusable))
 }
@@ -745,12 +757,11 @@ pub fn gunzip_with_limit(src: &[u8], limit: usize) -> io::Result<Vec<u8>> {
         pos += 2;
     }
     let out = miniz_oxide::inflate::decompress_to_vec_with_limit(&src[pos..end], limit).map_err(|e| {
-        let msg = if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
-            format!("gzip response exceeds {limit} byte limit")
+        if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
+            io::Error::new(io::ErrorKind::FileTooLarge, format!("gzip response exceeds {limit} byte limit"))
         } else {
-            format!("gzip inflate failed: {:?}", e.status)
-        };
-        io::Error::new(io::ErrorKind::InvalidData, msg)
+            io::Error::new(io::ErrorKind::InvalidData, format!("gzip inflate failed: {:?}", e.status))
+        }
     })?;
     let expected_crc = u32::from_le_bytes([src[end], src[end + 1], src[end + 2], src[end + 3]]);
     let expected_isize = u32::from_le_bytes([src[end + 4], src[end + 5], src[end + 6], src[end + 7]]);
@@ -864,7 +875,7 @@ mod tests {
         let r = fake_reply("{\"ok\":true}".into(), 64).unwrap();
         assert_eq!((r.status, r.text().as_str()), (200, "{\"ok\":true}"));
         assert_eq!(fake_reply("ERR".into(), 64).err().unwrap().kind(), io::ErrorKind::NotConnected);
-        assert!(fake_reply("too long".into(), 4).is_err());
+        assert_eq!(fake_reply("too long".into(), 4).err().unwrap().kind(), io::ErrorKind::FileTooLarge);
     }
 
     #[test]
@@ -950,7 +961,7 @@ mod tests {
         let mut bad_crc = make_gzip(b"hello", None, None, None, false);
         let len = bad_crc.len();
         bad_crc[len - 8] ^= 0xff;
-        assert!(gunzip(&bad_crc).is_err());
+        assert_eq!(gunzip(&bad_crc).unwrap_err().kind(), io::ErrorKind::InvalidData);
 
         let mut bad_isize = make_gzip(b"hello", None, None, None, false);
         let len = bad_isize.len();
@@ -964,6 +975,7 @@ mod tests {
         let gz = make_gzip(&bomb, None, None, None, false);
         assert!(gz.len() < 1024);
         let gz_err = gunzip_with_limit(&gz, 4096).unwrap_err();
+        assert_eq!(gz_err.kind(), io::ErrorKind::FileTooLarge);
         assert!(gz_err.to_string().len() < 128, "error string must stay short, got {} bytes", gz_err.to_string().len());
         assert!(gz_err.to_string().contains("exceeds 4096 byte limit"));
         assert_eq!(gunzip_with_limit(&gz, 64 * 1024).unwrap().len(), 64 * 1024);
@@ -1029,6 +1041,27 @@ mod tests {
         // Nor does the end of the headers alone pass for an empty page.
         assert!(answer(b"HTTP/1.1 200 OK\r\n\r\n", false, 64).is_err());
         assert_eq!(answer(b"HTTP/1.1 200 OK\r\n\r\n", true, 64).unwrap(), b"");
+    }
+
+    #[test]
+    fn body_limits_are_distinct_from_broken_transfers() {
+        for reply in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"[..],
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n\r\nhello",
+        ] {
+            assert_eq!(answer(reply, true, 4).unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+            assert_eq!(answer(reply, true, 5).unwrap(), b"hello");
+        }
+        let gz = make_gzip(&[0; 4096], None, None, None, false);
+        let mut reply = format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", gz.len()).into_bytes();
+        reply.extend(gz);
+        assert!(reply.len() < 1024);
+        assert_eq!(answer(&reply, true, 1024).unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+        let busy = b"HTTP/1.1 503 Busy\r\nContent-Length: 5\r\n\r\nlater";
+        assert_ne!(answer(busy, true, 4).unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+        let cut = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel";
+        assert_eq!(answer(cut, true, 5).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
