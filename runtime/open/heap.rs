@@ -11,7 +11,8 @@ pub struct Heap {
     head: core::cell::UnsafeCell<*mut Free>,
 }
 unsafe impl Sync for Heap {}
-#[global_allocator]
+// (A host test has its own allocator: tests/integration.)
+#[cfg_attr(target_os = "none", global_allocator)]
 pub static HEAP: Heap = Heap { head: core::cell::UnsafeCell::new(null_mut()) };
 
 /// Bytes handed to the heap in all, for the `memory` report.

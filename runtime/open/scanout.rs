@@ -659,7 +659,7 @@ pub fn surface(n: usize) -> usize {
         2 => sys::FRAMEBUFFER2,
         _ => sys::FRAMEBUFFER,
     };
-    mapped + sys::SURFACE_START
+    sys::fixed(mapped + sys::SURFACE_START, super::device::BUFFER_BYTES)
 }
 
 /// The surface with the latest frame handed over (screenshots).

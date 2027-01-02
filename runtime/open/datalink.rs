@@ -703,8 +703,11 @@ pub fn update(step: u32, path: &str, w: &[u32]) -> Result<(Message, u32), i32> {
     Ok((m, r.value))
 }
 
+// (Not where a host test builds this file alone, for the bridge: only in the runtime.)
+#[cfg(any(target_os = "none", runtime_host))]
 #[path = "volume.rs"]
 mod volume;
+#[cfg(any(target_os = "none", runtime_host))]
 pub use volume::{log_rate, room, unlock, AppWindow};
 
 pub fn wipe_credential_window() { window(|win| { for b in win { unsafe { core::ptr::write_volatile(b,0) } } }); }
