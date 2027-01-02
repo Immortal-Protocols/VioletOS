@@ -400,6 +400,8 @@ One run differs from the next by 2 to 3 percent, so stage 1 and `main` are not t
 
 **Stage 3 on the phone.** Six runs read 5,768 round trips a second (median of 30 windows, 5,708 to 5,800), then stage 2 booted again read 5,764 (5,629 to 5,887). `open.elf` is 296 bytes larger than stage 2. On the phone `start` and `pass` are inlined back into `run`, and `fixed` is the address it is given.
 
+**Stage 4 on the phone.** Six runs read 5,870 round trips a second (median of 30 windows, 5,808 to 5,929), then stage 3 booted again read 5,848 (5,498 to 5,926). `open.elf` is 7,520 bytes larger than stage 3. Nothing stage 4 added runs for a message; a call that takes a path pays two prefix tests more.
+
 ## How this fits the runtime split
 
 - **Step 3 before the split's step 2.** The split adds badge checks and three placements to the same glue. Its step 4 wants host tests for "each cell that says no". Those tests should run the shipped dispatch, not a wider `front.rs`.
