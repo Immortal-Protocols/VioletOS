@@ -143,6 +143,7 @@ final class Antigravity: CloudAgentSession {
             var env = login.environment
             if let architecture = self.architecture { env["VIOLET_ARCH"] = architecture }
             p.environment = env
+            AgentJail.confine(p, policy: nil, keeping: AgentJail.antigravityKeys)
             let inPipe = Pipe(), outPipe = Pipe()
             _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
             p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = FileHandle.nullDevice
@@ -411,9 +412,12 @@ final class Antigravity: CloudAgentSession {
             } else {
                 permittedArguments = false
             }
-        } else {
+        } else if CloudPathSandbox.antigravityCommandTools.contains(toolName) {
             permittedArguments = canUseWorkspace && !CloudPathSandbox.argumentsEscapeAuthorizedRoots(args, workspace: workspace,
                 additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories, allowSystemBinaries: isBuilder)
+        } else {
+            // Not reviewed for Violet: refused rather than allowed because its arguments name no path.
+            permittedArguments = false
         }
         let allowed = !isAppAnswerer && (isVioletMcp || permittedArguments)
         let chosen = allowed

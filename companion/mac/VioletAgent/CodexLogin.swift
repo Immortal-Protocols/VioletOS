@@ -41,7 +41,7 @@ struct CodexLogin {
         environment["CODEX_HOME"] = home.path
         environment.removeValue(forKey: "CODEX_SQLITE_HOME")
         environment["PATH"] = [Self.path, environment["PATH"]].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ":")
-        return environment
+        return AgentJail.scrubbed(environment, keeping: AgentJail.codexKeys)
     }
 
     func prepare() throws {

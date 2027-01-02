@@ -248,6 +248,9 @@ final class Codex: CloudAgentSession {
         if let lock { env = lock.applied(to: env) }
         if let architecture { env["VIOLET_ARCH"] = architecture }
         p.environment = env
+        // Codex boxes the commands it runs in its own Seatbelt profile; the jail adds that neither it nor they
+        // are Violet Agent's TCC responsibility.
+        AgentJail.confine(p, policy: nil, keeping: AgentJail.codexKeys)
         let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe

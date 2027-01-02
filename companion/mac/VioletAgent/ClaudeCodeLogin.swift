@@ -13,7 +13,7 @@ struct ClaudeCodeLogin: Equatable {
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = [Self.extraPath, env["PATH"]].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ":")
         for key in ["SSH_CLIENT", "SSH_TTY", "SSH_CONNECTION", "BROWSER"] { env.removeValue(forKey: key) }
-        return env
+        return AgentJail.scrubbed(env, keeping: AgentJail.claudeKeys)
     }
 
     static func binary(

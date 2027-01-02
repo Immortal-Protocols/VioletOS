@@ -13,7 +13,7 @@ struct AntigravityLogin: Equatable {
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = [Self.extraPath, env["PATH"]].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ":")
         for key in ["SSH_CLIENT", "SSH_TTY", "SSH_CONNECTION", "BROWSER"] { env.removeValue(forKey: key) }
-        return env
+        return AgentJail.scrubbed(env, keeping: AgentJail.antigravityKeys)
     }
 
     static func binary(
@@ -44,7 +44,8 @@ struct AntigravityLogin: Equatable {
         let pid = process.processIdentifier
         process.terminate()
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + graceSeconds) {
-            if process.isRunning, pid > 0 { _ = kill(pid, SIGKILL) }
+            // a session started through violet-jail leads a process group: stop the CLI with it
+            if process.isRunning, pid > 0, killpg(pid, SIGKILL) != 0 { _ = kill(pid, SIGKILL) }
         }
     }
 

@@ -5,6 +5,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import { createInterface } from 'node:readline';
+import { agentEnv } from './agent-env.mjs';
 
 const MAX_MCP_BODY = 8 * 1024 * 1024;
 const refuse = (code, msg) => Object.assign(Error(msg), { code });
@@ -166,10 +167,11 @@ export class Claude extends EventEmitter {
       '--model', this.selectedModel,
     ];
     if (this.runtime.developerInstructions) args.push('--system-prompt', this.runtime.developerInstructions);
-    const extra = process.env.VIOLET_CLAUDE_ARGS ? process.env.VIOLET_CLAUDE_ARGS.split(' ').filter(Boolean) : [];
-    args.push(...extra);
-
-    this.child = spawn(this.binary(), args, { cwd: this.root, stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
+    // No extra arguments from the environment: one could lift --tools '' or the permission mode.
+    this.child = spawn(this.binary(), args, {
+      cwd: this.root, stdio: ['pipe', 'pipe', 'pipe'],
+      env: agentEnv(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN']),
+    });
     this.child.stderr.on('data', () => {});
     this.child.stdin.on('error', () => {});
     this.child.on('error', () => this.emit('failure', 'Claude Code process failed to start'));

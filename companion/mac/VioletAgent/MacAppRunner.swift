@@ -139,7 +139,7 @@ final class MacAppRunner: ObservableObject {
                     usleep(10_000)
                 }
                 if p.isRunning {
-                    kill(p.processIdentifier, SIGKILL)
+                    AgentJail.forceStop(p)
                 }
             }
             process = nil
@@ -292,26 +292,19 @@ final class MacAppRunner: ObservableObject {
         return newest
     }
 
-    /// Cargo build scripts and native/Python previews run on the Mac. Confine them
-    /// to this phone's data when accessing the companion's private directories.
-    private func restrictToPhone(_ process: Process, session: URL? = nil) {
-        let profile = """
-        (version 1)
-        (allow default)
-        (deny file-read* file-write* (subpath (param "PHONES")) (subpath (param "SESSIONS")))
-        (allow file-read* file-write* (subpath (param "TENANT")) (subpath (param "SESSION")))
-        (allow file-read-metadata (literal (param "PHONES")) (literal (param "SESSIONS")))
-        (deny file-read* file-write* (subpath (param "CODEX")) (subpath (param "LEGACY")))
-        """
-        let executable = process.executableURL!.path
-        let arguments = process.arguments ?? []
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-        process.arguments = ["-D", "PHONES=" + support.deletingLastPathComponent().resolvingSymlinksInPath().path,
-                             "-D", "TENANT=" + support.resolvingSymlinksInPath().path,
-                             "-D", "SESSIONS=" + sessions.path, "-D", "SESSION=" + (session ?? support).path,
-                             "-D", "CODEX=" + codexHome.resolvingSymlinksInPath().path,
-                             "-D", "LEGACY=" + repo.appendingPathComponent("build/agent-workspace").resolvingSymlinksInPath().path,
-                             "-p", profile, executable] + arguments
+    /// Cargo build scripts and native/Python previews run on the Mac, inside `AgentJail`: not Violet Agent's TCC
+    /// grants, nothing of the person's beyond the roots named here, no other phone's data. A build has no network;
+    /// a preview may reach its backend.
+    private func confine(_ process: Process, writable: [URL], readable: [URL], network: AgentJail.Network) {
+        let toolchain = HermeticToolchain.shared.buildEnvironment(support: support)["VIOLET_TOOLCHAIN_DIR"]
+        var policy = AgentJail.buildPolicy(
+            workspace: writable[0], writable: Array(writable.dropFirst()), repo: repo,
+            toolchain: toolchain.map { URL(fileURLWithPath: $0) },
+            readable: readable + [workspace, Bundle.main.bundleURL]
+                + [findPython(), findCargo()].compactMap { $0.map { AgentJail.installRoot($0.path) } },
+            closed: [codexHome, FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".chariot")])
+        policy.network = network
+        AgentJail.confine(process, policy: policy)
     }
 
     private func resolvedBackendURL(for name: String, appDir: URL) -> String? {
@@ -419,8 +412,18 @@ final class MacAppRunner: ObservableObject {
             } else {
                 env["RUSTFLAGS"] = extraFlags
             }
+            let scratch = targetDir.appendingPathComponent("tmp", isDirectory: true)
+            try? fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+            env["TMPDIR"] = scratch.path
             p.environment = AgentSetupTool.withoutChariot(env)
-            restrictToPhone(p)
+            // Cargo writes its target folder, the package's Cargo.lock, and (with no workspace CARGO_HOME) only the
+            // locks and unpacked sources of the person's ~/.cargo.
+            let cargoHome = env["CARGO_HOME"].map { URL(fileURLWithPath: $0) }
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cargo")
+            let cargoWrites = env["CARGO_HOME"] != nil ? [cargoHome]
+                : [".package-cache", ".package-cache-mutate", ".global-cache", "registry/src", "registry/index", "git/checkouts"]
+                    .map { cargoHome.appendingPathComponent($0) }
+            confine(p, writable: [targetDir, pkgDir] + cargoWrites, readable: [manifest.deletingLastPathComponent()], network: .none)
 
             let errPipe = Pipe()
             p.standardOutput = FileHandle.nullDevice
@@ -545,8 +548,11 @@ final class MacAppRunner: ObservableObject {
                 child.executableURL = executable
                 child.currentDirectoryURL = dir
             }
+            env["TMPDIR"] = dir.appendingPathComponent("tmp").path
             child.environment = AgentSetupTool.withoutChariot(env)
-            restrictToPhone(child, session: dir)
+            confine(child, writable: [dir, dataRoot],
+                    readable: [support.appendingPathComponent("host-apps"), executable.deletingLastPathComponent()],
+                    network: .outbound)
 
             let out = Pipe()
             child.standardOutput = out

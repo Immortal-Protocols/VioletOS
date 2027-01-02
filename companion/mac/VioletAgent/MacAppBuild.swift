@@ -21,9 +21,9 @@ enum MacAppBuild {
             ?? Emulator.python(in: AppDelegate.shared.effectiveLocalRepo ?? AppDelegate.shared.repo)
     }
 
-    /// Build `name` inside `folder`, off the main thread.
-    /// Prefers running `<localRepo>/tools/agent_build.py build <name> <folder>` directly via `Emulator.python(in:)`,
-    /// falling back to `/bin/sh <folder>/build <name>` only after `CapabilityPathValidator.validateWorkspacePath`.
+    /// Build `name` inside `folder`, off the main thread: `<localRepo>/tools/agent_build.py build <name> <folder>`,
+    /// confined by `AgentJail` (the folder read-write, the checkout and toolchains read-only, no network, not
+    /// Violet Agent's TCC grants). The workspace's own `build` script is never run: a writer can change it.
     static func run(
         _ name: String,
         in folder: URL,
@@ -64,39 +64,45 @@ enum MacAppBuild {
             let executable: URL
             let arguments: [String]
             let resolvedPython = HermeticToolchain.shared.pythonExecutable ?? pythonPath
-            let buildScript = validatedFolder.appendingPathComponent("build")
-            let scriptText = (try? String(contentsOf: buildScript, encoding: .utf8)) ?? ""
-            if let buildRepo, let resolvedPython,
-               !fm.fileExists(atPath: buildScript.path) || scriptText.contains("tools/agent_build.py") {
-                let script = buildRepo.appendingPathComponent("tools/agent_build.py")
-                executable = URL(fileURLWithPath: resolvedPython)
-                arguments = [script.path, "build", cleanName, validatedFolder.path]
-            } else {
-                executable = URL(fileURLWithPath: "/bin/sh")
-                arguments = [buildScript.path, cleanName]
+            guard let buildRepo, let resolvedPython else {
+                return Result(ok: false, path: nil, seconds: 0, check: "",
+                              error: "The build tools are missing: no VioletOS checkout with tools/agent_build.py, or no Python 3.",
+                              couldNotRun: true)
             }
+            executable = URL(fileURLWithPath: resolvedPython)
+            arguments = [buildRepo.appendingPathComponent("tools/agent_build.py").path, "build", cleanName, validatedFolder.path]
             var env = HermeticToolchain.shared.buildEnvironment(
                 base: ProcessInfo.processInfo.environment,
                 workspace: validatedFolder,
                 support: supportDir
             )
             if BuildCardSource.resolved(package: cleanName, in: validatedFolder)?.layout == .west3d {
-                guard let buildRepo, let root = env["VIOLET_TOOLCHAIN_DIR"] else {
+                guard let root = env["VIOLET_TOOLCHAIN_DIR"] else {
                     throw BuildCardHistory.Failure.missingSource
                 }
                 try West3DPhoneBuild.verifyRecipe(in: buildRepo)
                 env["VIOLET_TOOLCHAIN_DIR"] = try HermeticToolchain.compilerDataRoot(
                     URL(fileURLWithPath: root), bundle: Bundle.main.bundleURL).path
             }
-            if let resolvedPython { env["VIOLET_HOST_PYTHON"] = resolvedPython }
+            env["VIOLET_HOST_PYTHON"] = resolvedPython
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             let parts = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init)
             let extras = ["/opt/homebrew/bin", "/usr/local/bin"].filter { !parts.contains($0) }
             if !extras.isEmpty {
                 env["PATH"] = ((env["VIOLET_TOOLCHAIN_DIR"] ?? "").isEmpty ? extras + parts : parts + extras).joined(separator: ":")
             }
-            let result = try await Emulator.runSubprocess(executableURL: executable, arguments: arguments,
-                currentDirectoryURL: validatedFolder, environment: env, mergeDiagnostics: !chatGPT)
+            // A private temp folder and build cache: the shared cache would let one build plant objects in another's.
+            let scratch = validatedFolder.appendingPathComponent("target/tmp", isDirectory: true)
+            try? fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+            env["TMPDIR"] = scratch.path
+            env["VIOLET_CAS_DIR"] = validatedFolder.appendingPathComponent("target/cas").path
+            let policy = AgentJail.buildPolicy(
+                workspace: validatedFolder, repo: buildRepo,
+                toolchain: env["VIOLET_TOOLCHAIN_DIR"].map { URL(fileURLWithPath: $0) },
+                readable: [Bundle.main.bundleURL, AgentJail.installRoot(resolvedPython)])
+            let (jailed, jailArguments) = AgentJail.command(executable, arguments, policy: policy, helper: AgentJail.helper())
+            let result = try await Emulator.runSubprocess(executableURL: jailed, arguments: jailArguments,
+                currentDirectoryURL: validatedFolder, environment: AgentJail.scrubbed(env), mergeDiagnostics: !chatGPT)
             let json: [String: Any]?
             if chatGPT {
                 json = BuildCardSource.compilerResult(stdout: result.stdout, exitCode: result.exitCode)?.fields

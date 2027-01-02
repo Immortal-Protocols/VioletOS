@@ -188,6 +188,18 @@ Builds run in arrival order and install over the requesting phone’s encrypted 
 
 **Logs and timings** for each phone are in its own directory in `phones/`, including `agent.log`, `voice.log`, `status.json` and `timings.jsonl`. Shared model and setup diagnostics are in the parent support directory.
 
+## What builds and agents can reach on this Mac
+
+Code an agent wrote, and the agents themselves, start through `AgentJail` ([AgentJail.swift](VioletAgent/AgentJail.swift)); Invariant 4 of the agent security RFC (PR #602), part of M6 in PR #561.
+
+- **Not Violet Agent's TCC grants.** `Contents/Helpers/violet-jail` ([AgentJail/main.c](AgentJail/main.c)) spawns every job with TCC responsibility disclaimed, so the microphone, camera, screen recording, Accessibility, Automation and folder grants given to the app do not reach it. It stops the job when the app exits, and refuses to start it on a macOS that cannot disclaim.
+- **Seatbelt for builds, previews and the local builder** (`MacAppBuild`, `MacAppRunner`, `LocalInklingBuilder`): nothing under `/Users`, `/Volumes` or shared temp folders except the job's own workspace (read-write) and the checkout, app and toolchains (read-only); never `~/.ssh`, Keychains, Mail, Messages or key files; no other phone's workspace or other worktrees; no Apple events, pasteboard, Keychain, TCC or LaunchServices; no `open`, `osascript`, `launchctl` or `security`. A build has no network, the local builder reaches 127.0.0.1 only, a preview may reach its backend. Each job gets its own temp folder and build cache.
+- **Codex, Claude Code and Antigravity** box the commands they run in their own Seatbelt profile (Codex permission profiles, Claude Code's `sandbox` settings, `agy --sandbox`); macOS lets a process apply only one, so the CLIs themselves get the responsibility and environment layers. Antigravity's tools are an explicit list (`CloudPathSandbox.antigravityCommandTools` and the file tools); any other tool is refused.
+- **No credentials in the environment.** `AgentJail.scrubbed` removes the SSH agent socket, API tokens and other secrets; each CLI keeps only its own sign-in. The voice bridges do the same ([agent-env.mjs](voice/codex-bridge/agent-env.mjs)).
+- A workspace's own `build` script is never run: `MacAppBuild` always runs the checkout's `tools/agent_build.py`.
+
+`Tests/AgentJailHost.swift` runs real jobs under the profile and the helper.
+
 ## Testing without a person
 
 Phone-specific command-line actions target the key in `--pair CODE` the phone that scans `--show-code`, or the sole saved phone. Use a separate `VIOLET_AGENT_PROFILE` for tests.

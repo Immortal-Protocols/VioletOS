@@ -458,6 +458,9 @@ enum AntigravityHost {
         checkPermission(builder, name: "write_file", args: ["Path": repoNote, "Content": "// nope"], expected: "deny", label: "builder cannot write into read-only reference repo")
         checkPermission(builder, name: "write_file", args: ["Path": mcpSchema, "Content": "{}"], expected: "deny", label: "builder cannot write into ~/.gemini/antigravity-cli/mcp")
         checkPermission(builder, name: "run_command", args: ["CommandLine": "cat \"\(repoNote)\""], expected: "deny", label: "builder shell cannot escape into read-only roots")
+        checkPermission(builder, name: "browser_navigate", args: ["Url": "https://example.com"], expected: "deny", label: "builder cannot use a tool Violet has not reviewed")
+        checkPermission(builder, name: "read_url_content", args: ["Url": "https://example.com/x"], expected: "deny", label: "builder cannot fetch the web through an unlisted tool")
+        checkPermission(builder, name: "call_mcp_tool", args: ["ServerName": "other", "ToolName": "x"], expected: "deny", label: "builder cannot call another MCP server")
         builder.stop()
 
         let roChat = Antigravity("chat", workspace: workspace, instructions: "", tools: [
