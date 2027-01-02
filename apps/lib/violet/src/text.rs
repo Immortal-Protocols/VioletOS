@@ -38,22 +38,43 @@ pub fn cluster_ends(text: &str) -> impl Iterator<Item = usize> + '_ {
 /// One font file, parsed when text in it is first drawn (parsing every outline took most of
 /// an application's start: `start:` in the log), and its rasterized glyphs.
 pub(crate) struct Family {
-    load: Box<dyn Fn() -> std::borrow::Cow<'static, [u8]>>,
-    parsed: std::cell::OnceCell<fontdue::Font>,
+    name: &'static str,
+    load: Box<dyn Fn() -> Option<std::borrow::Cow<'static, [u8]>>>,
+    /// A fallback family may be absent or unreadable (a Japanese-enabled build on an image
+    /// without the Japanese font): it then simply has no glyphs, and text
+    /// falls back to the primary face, as with the emoji atlas. A required
+    /// family missing or unreadable is an image inconsistency and panics.
+    optional: bool,
+    parsed: std::cell::OnceCell<Option<fontdue::Font>>,
     cache: RefCell<HashMap<(char, u32), Rc<Glyph>>>,
     advances: RefCell<HashMap<(char, u32), f32>>,
 }
 
 impl Family {
     fn has_glyph(&self, ch: char) -> bool {
-        self.font().has_glyph(ch)
+        self.try_font().map_or(false, |font| font.has_glyph(ch))
+    }
+
+    /// The parsed font, or None for an absent optional family. Loading is
+    /// attempted once; a font installed later is picked up on restart.
+    fn try_font(&self) -> Option<&fontdue::Font> {
+        self.parsed
+            .get_or_init(|| {
+                let parsed = (self.load)().and_then(|bytes| {
+                    fontdue::Font::from_bytes(&*bytes, fontdue::FontSettings::default()).ok()
+                });
+                if parsed.is_none() && !self.optional {
+                    panic!("missing or unreadable font {}", self.name);
+                }
+                parsed
+            })
+            .as_ref()
     }
 
     fn font(&self) -> &fontdue::Font {
-        self.parsed.get_or_init(|| {
-            let bytes = (self.load)();
-            fontdue::Font::from_bytes(&*bytes, fontdue::FontSettings::default()).expect("font")
-        })
+        // Only reached for a required family, or one has_glyph vouched for.
+        self.try_font()
+            .unwrap_or_else(|| panic!("optional font {} accessed without has_glyph", self.name))
     }
 }
 
@@ -84,16 +105,31 @@ pub(crate) fn clear_sizes() {
 /// The family of a named font file, one for the whole application (the Faceplate faces and the
 /// keyboard's fonts are the same files: they were parsed twice), parsed on first use.
 pub(crate) fn family_named(key: &'static str, load: impl Fn() -> std::borrow::Cow<'static, [u8]> + 'static) -> Rc<Family> {
+    family_named_with(key, false, move || Some(load()))
+}
+
+/// A family that may be absent or unreadable; see `Family::optional`.
+fn family_named_optional(key: &'static str, load: impl Fn() -> Option<std::borrow::Cow<'static, [u8]>> + 'static) -> Rc<Family> {
+    family_named_with(key, true, load)
+}
+
+fn family_named_with(key: &'static str, optional: bool, load: impl Fn() -> Option<std::borrow::Cow<'static, [u8]>> + 'static) -> Rc<Family> {
     FAMILIES.with(|all| {
-        all.borrow_mut()
-            .entry(key)
-            .or_insert_with(|| Rc::new(Family {
-                load: Box::new(load),
-                parsed: Default::default(),
-                cache: RefCell::new(HashMap::new()),
-                advances: RefCell::new(HashMap::new()),
-            }))
-            .clone()
+        let mut all = all.borrow_mut();
+        if let Some(family) = all.get(key) {
+            debug_assert_eq!(family.optional, optional, "font {key} registered as both required and optional");
+            return family.clone();
+        }
+        let family = Rc::new(Family {
+            name: key,
+            load: Box::new(load),
+            optional,
+            parsed: Default::default(),
+            cache: RefCell::new(HashMap::new()),
+            advances: RefCell::new(HashMap::new()),
+        });
+        all.insert(key, family.clone());
+        family
     })
 }
 
@@ -110,14 +146,29 @@ macro_rules! family_file {
     }};
 }
 
+/// Like `family_file!`, for a fallback font an image may not ship.
+macro_rules! family_file_optional {
+    ($name:literal) => {{
+        #[cfg(feature = "image-fonts")]
+        let loaded = family_named_optional(concat!("/etc/fonts/", $name), || {
+            std::fs::read(concat!("/etc/fonts/", $name)).ok().map(std::borrow::Cow::Owned)
+        });
+        #[cfg(not(feature = "image-fonts"))]
+        let loaded = family_named_optional(concat!("/etc/fonts/", $name), || {
+            Some(std::borrow::Cow::Borrowed(&include_bytes!(concat!("../fonts/", $name))[..]))
+        });
+        loaded
+    }};
+}
+
 /// The fallback families for characters the primary faces lack: with the ja-font
 /// feature, M PLUS 1p (OFL 1.1, fonts/MPLUS1p-OFL.txt); otherwise none, and text
 /// rendering never looks beyond the primary face.
 fn default_fallbacks() -> (Rc<[Rc<Family>]>, Rc<[Rc<Family>]>) {
     #[cfg(feature = "ja-font")]
     {
-        let regular = family_file!("MPLUS1p-Regular.ttf");
-        let bold = family_file!("MPLUS1p-Bold.ttf");
+        let regular = family_file_optional!("MPLUS1p-Regular.ttf");
+        let bold = family_file_optional!("MPLUS1p-Bold.ttf");
         (Rc::from([regular]), Rc::from([bold]))
     }
     #[cfg(not(feature = "ja-font"))]
@@ -490,5 +541,56 @@ mod tests {
         assert_eq!(bold.width("あ"), 20);
         // A character no face carries resolves to U+FFFD, not a blank.
         assert_eq!(face.width("\u{10fffd}"), face.width("\u{fffd}"));
+    }
+
+    fn test_family(optional: bool, load: impl Fn() -> Option<std::borrow::Cow<'static, [u8]>> + 'static) -> Rc<Family> {
+        Rc::new(Family {
+            name: "test",
+            load: Box::new(load),
+            optional,
+            parsed: Default::default(),
+            cache: RefCell::new(HashMap::new()),
+            advances: RefCell::new(HashMap::new()),
+        })
+    }
+
+    #[test]
+    fn missing_or_unreadable_fallback_font_does_not_crash() {
+        // A Japanese-enabled build on an image without the Japanese font:
+        // measuring and drawing Japanese text uses the primary face
+        // (U+FFFD, or its .notdef) instead of panicking, for both weights.
+        for (bold, load) in [
+            (false, None),
+            (true, Some(std::borrow::Cow::Owned(b"not a font".to_vec()))),
+        ] {
+            let primary = if bold {
+                test_family(false, || {
+                    Some(std::borrow::Cow::Borrowed(&include_bytes!("../fonts/Go-Bold.ttf")[..]))
+                })
+            } else {
+                test_family(false, || {
+                    Some(std::borrow::Cow::Borrowed(&include_bytes!("../fonts/Go-Regular.ttf")[..]))
+                })
+            };
+            let loads = Rc::new(std::cell::Cell::new(0));
+            let counted = loads.clone();
+            let fallback = test_family(true, move || {
+                counted.set(counted.get() + 1);
+                load.clone()
+            });
+            let face = Face { family: primary, fallbacks: Rc::from([fallback]), size: 20.0 };
+            assert_eq!(face.width("あ"), face.width("\u{fffd}"));
+            assert_eq!(face.width("aあb"), face.width("a") + face.width("あ") + face.width("b"));
+            let mut canvas = Canvas::new(120, 40);
+            assert_eq!(face.draw(&mut canvas, "aあb", 0, 30, 0xff00_0000), face.width("aあb"));
+            assert_eq!(loads.get(), 1, "an absent fallback is not retried per character");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "missing or unreadable font")]
+    fn missing_required_font_still_panics() {
+        let required = test_family(false, || None);
+        let _ = required.has_glyph('a');
     }
 }
