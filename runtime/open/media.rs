@@ -106,7 +106,7 @@ impl Relay {
     }
 }
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", runtime_host))]
 pub fn notify(rt: &mut super::super::Runtime, code: u16, value: u32) {
     use super::super::{abi, device::Kind, sys};
     // Only explicit media subscribers receive controls, including while

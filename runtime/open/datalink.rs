@@ -626,8 +626,9 @@ pub fn settle() {}
 // ---- what is still this process's, relayed to Storage (volume.rs) ----
 
 /// Where sectors and Storage's answers are: the window shared with the bridge.
-#[cfg(target_os = "none")]
-pub const WINDOW: *mut u8 = super::sys::FILES_WINDOW as *mut u8;
+pub fn window_at() -> *mut u8 {
+    with(|l| l.window().as_mut_ptr())
+}
 
 /// Storage's answer to a request the bridge relays (proto.rs RELAY).
 pub struct Storage(pub usize);
@@ -702,10 +703,11 @@ pub fn update(step: u32, path: &str, w: &[u32]) -> Result<(Message, u32), i32> {
     Ok((m, r.value))
 }
 
-#[cfg(target_os = "none")]
+// (Not where a host test builds this file alone, for the bridge: only in the runtime.)
+#[cfg(any(target_os = "none", runtime_host))]
 #[path = "volume.rs"]
 mod volume;
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", runtime_host))]
 pub use volume::{log_rate, room, unlock, AppWindow};
 
 pub fn wipe_credential_window() { window(|win| { for b in win { unsafe { core::ptr::write_volatile(b,0) } } }); }

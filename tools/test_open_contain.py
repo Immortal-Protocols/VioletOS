@@ -69,7 +69,11 @@ run = body(mod, "pub fn run() -> ! {")
 # the stack does not stay under the event loop), which run() calls only after
 # it has asked which start this is.
 boot = body(mod, "fn boot() -> &'static mut Runtime {")
-check(before(run, "contain::STATE.enter()", "boot()"), "mod.rs run(): contain::STATE.enter() must come before boot()")
+# run() reaches boot() through start(), the cold start a host test calls too
+# (tests/integration/glue); start() is inlined into run() on the phone.
+start = body(mod, "pub fn start() -> &'static mut Runtime {")
+check("#[inline(always)]\npub fn start()" in mod and before(start, "let rt = boot();", "rt."), "mod.rs start(): inlined into run(), and boot() is the first thing it does")
+check(before(run, "contain::STATE.enter()", "start()"), "mod.rs run(): contain::STATE.enter() must come before start()")
 for made in ["Log::init()", "heap::HEAP.add", "Runtime::new()"]:
     check(made in boot and made not in run, f"mod.rs: {made} belongs in boot(), after run() has entered")
 check("#[inline(never)]\nfn boot()" in mod, "mod.rs boot(): never inlined into run(), whose frame stays for good")
@@ -77,7 +81,7 @@ check("contain::Entry::Boot => halt()" in run, "mod.rs run(): a fault during boo
 halt = body(mod, "fn halt() -> ! {")
 check("sys::tcb_suspend(sys::SLOT_AUTHORITY)" in halt, "mod.rs halt(): suspends the runtime's own thread (not a yield spin)")
 check(boot.rstrip().endswith("Box::leak(alloc::boxed::Box::new(rt))\n}"), "mod.rs boot(): the runtime is leaked onto the heap")
-check(run.count("contain::STATE.settle(") == 1 and before(run, "boot()", "contain::STATE.settle("),
+check(run.count("contain::STATE.settle(") == 1 and before(run, "start()", "contain::STATE.settle("),
       "mod.rs run(): the runtime is leaked onto the heap, then settled")
 check(run.rstrip().endswith("rt.run()\n}"), "mod.rs run(): ends in the event loop")
 

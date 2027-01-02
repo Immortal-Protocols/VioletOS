@@ -91,6 +91,11 @@ mod edge {
     /// The 64 KiB window shared with Storage (also appstore.rs's and update.rs's;
     /// one at a time): the Open Runtime's on AArch32, the file bridge's on AArch64.
     pub const WINDOW: *mut u8 = super::super::sys::STORAGE_WINDOW as *mut u8;
+    /// The same, under the name volume.rs asks for (datalink.rs has it too).
+    #[inline(always)]
+    pub fn window_at() -> *mut u8 {
+        WINDOW
+    }
 
     /// The background write-back's request on its way to Storage (its
     /// Runtime ticket: Runtime's Storage lane makes the call while this

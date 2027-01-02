@@ -309,12 +309,24 @@ The end is not a proved glue. It is rules that are proved, glue that cannot skip
 | 0 | **Look and measure.** The check named for each decision above. A speed baseline on a phone (`tools/loop_bench.py`, frame times), which none of this work has had | Each decision changes something an app may rely on, and what relies on it is not known. Every later stage is held to the baseline |
 | 1 | **Fences that change no behaviour.** The service table at build time (decision 4). Private permit constructors for paths, commands and channels. The signal and status gates take the owners, with today's rule written down (decision 1) | Cheap, at compile time, and the later stages are built on these modules. Decision 4 also finds every request the table missed |
 | 2 | **Decisions that live in rule modules already built on the host.** Who may serve other apps (decision 3, `loopback.rs`). Program files (decision 5a, the Sentinel's `decide.rs`) | The rule is proved and host-tested as shipped code today, so these need not wait for stage 3. They close the two ways a public app reaches another's data now |
-| 3 | **The glue on the host.** The seven files, one pull request each, no behaviour change | The decisions left are in `syscall.rs` and `mod.rs`. Built before this, each would be written twice, in the phone's code and in the stand-in, and tested only in the copy |
+| 3 | **The glue on the host.** The whole runtime as one host library, no behaviour change (built this way, not file by file: see below) | The decisions left are in `syscall.rs` and `mod.rs`. Built before this, each would be written twice, in the phone's code and in the stand-in, and tested only in the copy |
 | 4 | **Decisions that live in the glue.** Descriptors at a launch (decision 2). An app's own `/tmp` and its end (decisions 5b and 6a, together) | Now tested as the shipped code. 5b first makes 6a simple |
 | 5 | **Thin the glue.** The decide and do split for the security calls, and the state machines | Last because it rewrites handlers, which is where behaviour is most likely to change. By now the host tests run the real handlers and would catch it |
 | later | The runtime heap (decision 6b, not decided). The runtime split (#569), which needs stage 1's table. The Agent's own verification | |
 
 Each stage lands as the three pull requests did: refactor, then proofs with what fails kept, then fixes. A known failure whose decision is built loses its mark in that stage.
+
+### How stage 3 was built
+
+Not file by file. The seven files share one `Runtime` and cannot join the test crate's stand-in one at a time without a second copy of each type they share. So the whole shipped runtime is built for the host as a library of its own (`tests/integration/glue/runtime.rs`, crate `open_runtime`, `--cfg runtime_host`), and the test binary links it.
+
+- **The edge.** The library leaves the kernel's calls, the clock, the log and the two signature checks undefined; the test binary supplies them (`tests/integration/glue/mod.rs`). The services are the shipped servers the tests already build, joined through each module's host link. The Sentinel is the library's own.
+- **Fixed addresses.** `sys::fixed(addr, len)` is the identity on the phone, inlined. On a host it asks the test kernel for memory that stands at that address. The boot path, the pool, the log page, the image and the screen surfaces go through it. Not yet: the camera, microphone, fingerprint and PCM pages, `shm.rs`, hot swap, USB and resume. A test that reaches one of those stops with the address.
+- **One architecture.** The library is always the AArch64 form. An x86 host builds it with `--cfg 'target_arch="aarch64"'`, which rustc 1.91.1 allows with a lint turned off. That is a shortcut: a later rustc may refuse it, and the fix then is a cfg of the runtime's own in place of `target_arch`.
+- **One phone per process.** The runtime keeps statics, so each test runs in a process of its own (`own_process!`).
+- **What runs.** `start()` and `pass()` in `mod.rs` are `run()` cut in two, both inlined back into it on the phone. A test boots the runtime on an image, lets Home start, and sends an app's system call as the fault the kernel would send. The shipped dispatch answers.
+- **What is tested this way so far.** The boot, decision 5a (`openat`), decision 1's gate (`kill`) and decision 3 (`bind`, `listen`, `connect` on loopback).
+- **What is left.** The stand-in (`tests/integration/open/front.rs` and its `World`) and the tests on it stay. They move to the shipped dispatch as stages 4 and 5 touch what they cover, and the stand-in is deleted when none is left. No app code runs: a test plays the app.
 
 ### What stage 0 found
 
@@ -324,7 +336,7 @@ Read on `main` at 9829d072 on January 1, 2027, by three surveys. Nothing was bui
 
 **Decision 3.** The single caller is `serves()` in `sockets.rs`; the mask goes there, not where the manifest is parsed. An image app updated from the Store becomes an installed app, and so do the pinned support packages, so "image app" must be said in a way that keeps those. Open: whether an installed app's `serve: ladybird` is ignored too. Separately, ChatGPT sign-in on trial builds connects to the Agent on a loopback port and looks refused since #579 changed the Agent's manifest word. Read only, not confirmed, and not this work's to fix.
 
-- Built in stage 2: what an app serves is a `Serves` value (`loopback.rs`), made only from the manifest's words and the app's standing, and the gates take nothing else. "Image app" is said as: the image's own file, or a support package the image pins by hash (`violet-auth` is one, and says `serve: apps`). Any other app keeps `serve: lan` alone; its `serve: apps` and `serve: ladybird` are ignored. `sockets.rs` `serves` finds the standing; that function is glue and is read, not proved, until stage 3.
+- Built in stage 2: what an app serves is a `Serves` value (`loopback.rs`), made only from the manifest's words and the app's standing, and the gates take nothing else. "Image app" is said as: the image's own file, or a support package the image pins by hash (`violet-auth` is one, and says `serve: apps`). Any other app keeps `serve: lan` alone; its `serve: apps` and `serve: ladybird` are ignored. `sockets.rs` `serves` finds the standing; that function is glue and is read, not proved. Since stage 3 a host test runs it (`glue/phone.rs`).
 
 **Decision 4.** 194 rows; about 270 places build a request; no operation or selector reaches a service as a number from an app. Three places choose at run time, each among two or three constants (`memory.rs` page write, `wifi.rs` radio power, `wifi.rs` poll hint). What the survey adds:
 
@@ -379,6 +391,8 @@ One run differs from the next by 2 to 3 percent, so stage 1 and `main` are not t
 **What the phone found in stage 1.** The first form of the typed request read 3 to 4 percent lower (5,716 round trips a second), on every run. The runtime is built for size (`opt-level=z`), where a struct copy is a call to `memcpy` and a small function is not inlined unless told. A request to the process manager, 2.4 of them an event, had gained a rebuild of its message, a call of its own for the link, a slot lookup and two compares that were calls. Now a `Call` holds its message whole, a service's number is its slot, the link is inlined and the copy loop compares one word. Rule for the later stages: on the serve loop's path a new type must cost no copy and no call, and the disassembly of `open.elf` says whether it does; measure each stage on the phone before its PR.
 
 **Stage 2 on the phone.** Six runs read 5,776 round trips a second, then stage 1 booted again read 5,814, then stage 2 again 5,803. The phone had drifted about 1 percent since the stage 1 figures above, so compare a stage with the one before it in the same sitting. Nothing stage 2 changed runs for each message: two sockets of one app never ask what the app serves.
+
+**Stage 3 on the phone.** Six runs read 5,768 round trips a second (median of 30 windows, 5,708 to 5,800), then stage 2 booted again read 5,764 (5,629 to 5,887). `open.elf` is 296 bytes larger than stage 2. On the phone `start` and `pass` are inlined back into `run`, and `fixed` is the address it is given.
 
 ## How this fits the runtime split
 

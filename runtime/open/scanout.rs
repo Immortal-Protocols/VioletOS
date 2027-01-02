@@ -546,7 +546,8 @@ static mut OPEN_FLUSHED: [bool; SURFACES] = [false; SURFACES];
 /// Rows y0..y1 of surface `buf` cleaned to memory (whole rows), and with
 /// `invalidate` out of every cache too (Display's included: by address, the
 /// clean reaches every core).
-#[cfg(target_arch = "aarch64")]
+// (The cache is the phone's: a host has nothing to clean.)
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 fn maintain_rows(buf: usize, y0: u32, y1: u32, invalidate: bool) {
     let base = surface(buf);
     let (mut a, end) = (base + y0.min(LINES) as usize * 720 * 4, base + y1.min(LINES) as usize * 720 * 4);
@@ -569,13 +570,14 @@ fn maintain_rows(buf: usize, y0: u32, y1: u32, invalidate: bool) {
         core::arch::asm!("dsb sy");
     }
 }
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
 fn maintain_rows(_buf: usize, _y0: u32, _y1: u32, _invalidate: bool) {}
 
 fn clean_invalidate_surface(buf: usize) {
     clean_invalidate(surface(buf), surface(buf) + 720 * 1600 * 4);
 }
-#[cfg(target_arch = "aarch64")]
+// (The cache is the phone's: a host has nothing to clean.)
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 fn clean_invalidate(base: usize, end: usize) {
     unsafe {
         let ctr: u64;
@@ -589,7 +591,7 @@ fn clean_invalidate(base: usize, end: usize) {
         core::arch::asm!("dsb sy");
     }
 }
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
 fn clean_invalidate(_base: usize, _end: usize) {}
 
 /// Fogona: the rows of each surface the processor wrote that may not be in
@@ -659,7 +661,7 @@ pub fn surface(n: usize) -> usize {
         2 => sys::FRAMEBUFFER2,
         _ => sys::FRAMEBUFFER,
     };
-    mapped + sys::SURFACE_START
+    sys::fixed(mapped + sys::SURFACE_START, super::device::BUFFER_BYTES)
 }
 
 /// The surface with the latest frame handed over (screenshots).

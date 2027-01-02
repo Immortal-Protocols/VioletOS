@@ -313,7 +313,7 @@ pub fn chunk_digest(data: &[u8]) -> [u8; 32] {
 /// (`sha2_instructions`): the Moto G Play's SM6225 (Cortex-A73 and A53
 /// cores with the Cryptographic Extension, as Android reports `sha2`), and
 /// AArch64 hosts for the tests (Apple silicon has them).
-#[cfg(any(sha2_instructions, all(target_arch = "aarch64", not(target_os = "none"))))]
+#[cfg(any(sha2_instructions, all(target_arch = "aarch64", not(target_os = "none"), not(target_arch = "x86_64"))))]
 #[path = "bundle_sha2.rs"]
 pub mod sha2;
 
@@ -446,7 +446,7 @@ mod tests {
 
     /// The SHA-256 instructions give the portable code's digest at every
     /// length around the block and padding edges, and for a whole chunk.
-    #[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
+    #[cfg(all(target_arch = "aarch64", not(target_os = "none"), not(target_arch = "x86_64")))]
     #[test]
     fn sha2_instructions_match_the_portable_hash() {
         let data: Vec<u8> = (0..(1u32 << CHUNK_SHIFT) + 200).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();

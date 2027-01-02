@@ -693,13 +693,49 @@ pub fn yield_now() {
 }
 
 /// The generic timer, which user mode may read directly.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
 pub fn counter() -> u64 {
     super::arch::counter()
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
 pub fn counter_hz() -> u64 {
     super::arch::counter_frequency().max(1)
+}
+// On a host the test's kernel keeps the time, the memory the supervisor
+// would map at fixed addresses, and the log (tests/integration/glue).
+#[cfg(not(target_os = "none"))]
+extern "C" {
+    fn open_host_counter() -> u64;
+    fn open_host_counter_hz() -> u64;
+    fn open_host_fixed(addr: usize, len: usize) -> usize;
+    fn open_host_log(bytes: *const u8, len: usize);
+}
+#[cfg(not(target_os = "none"))]
+pub fn counter() -> u64 {
+    unsafe { open_host_counter() }
+}
+#[cfg(not(target_os = "none"))]
+pub fn counter_hz() -> u64 {
+    unsafe { open_host_counter_hz() }.max(1)
+}
+/// A line for the log, where a host keeps it.
+#[cfg(not(target_os = "none"))]
+pub fn host_log(bytes: &[u8]) {
+    unsafe { open_host_log(bytes.as_ptr(), bytes.len()) }
+}
+
+/// Where `len` bytes at `addr` of this process's fixed map (above) are.
+/// On the phone that is `addr`: the supervisor mapped them there, and this
+/// is no code at all. A host has no such map, so its test's kernel says
+/// where it keeps them. Every use of a fixed address goes through here.
+#[cfg(target_os = "none")]
+#[inline(always)]
+pub fn fixed(addr: usize, _len: usize) -> usize {
+    addr
+}
+#[cfg(not(target_os = "none"))]
+pub fn fixed(addr: usize, len: usize) -> usize {
+    unsafe { open_host_fixed(addr, len) }
 }
 #[cfg(target_arch = "arm")]
 pub fn counter() -> u64 {
@@ -742,7 +778,7 @@ pub fn entropy_collect(drbg: &mut super::entropy::Drbg) -> bool {
 /// The runtime's generator, seeded if `entropy_collect` could.
 pub fn entropy_boot() -> super::entropy::Drbg {
     let mut drbg = super::entropy::Drbg::new(super::sentinel::sha256);
-    if let Some(mut seed) = unsafe { hwseed::take(hwseed::OPEN) } {
+    if let Some(mut seed) = unsafe { hwseed::take(fixed(hwseed::OPEN as usize, 36) as *mut u32) } {
         drbg.mix_hardware(&seed);
         hwseed::wipe(&mut seed);
     }

@@ -211,7 +211,7 @@ const HEAP_PAGES: usize = sys::HEAP_PAGES; // 48 MiB: the runtime, pushed apps a
 pub struct Log;
 impl Log {
     fn page() -> *mut u32 {
-        sys::LOG_PAGE as *mut u32
+        sys::fixed(sys::LOG_PAGE, 4096) as *mut u32
     }
     pub fn init() {
         unsafe {
@@ -228,9 +228,12 @@ impl Log {
     /// Append to the ring: word 0 magic, word 1 bytes written in total, data from byte 8.
     pub fn write(bytes: &[u8]) {
         const SIZE: u32 = 4096 - 8;
+        // (A host keeps every line, not the last page of them.)
+        #[cfg(not(target_os = "none"))]
+        sys::host_log(bytes);
         unsafe {
             let head = Self::page().add(1).read_volatile();
-            let data = (sys::LOG_PAGE + 8) as *mut u8;
+            let data = (Self::page() as *mut u8).add(8);
             for (i, b) in bytes.iter().enumerate() {
                 data.add(((head + i as u32) % SIZE) as usize).write_volatile(*b);
             }
@@ -339,9 +342,9 @@ fn badge(app: usize, thread: usize) -> u32 {
 /// supervisors leave the words zero. No extra capabilities for Open.
 fn supervisor_word(i: usize) -> u32 {
     #[cfg(fogona_usb_status)]
-    let page = (0x09b1_0000 + 128 * 4) as *const u32;
+    let page = sys::fixed(0x09b1_0000 + 128 * 4, 64 * 4) as *const u32;
     #[cfg(not(fogona_usb_status))]
-    let page = (0x0917_0000 + 960 * 4) as *const u32;
+    let page = sys::fixed(0x0917_0000 + 960 * 4, 64 * 4) as *const u32;
     unsafe { page.add(i).read_volatile() }
 }
 
@@ -397,7 +400,7 @@ impl Runtime {
             return Err(-1);
         }
         let mut image: &'static [u8] =
-            unsafe { core::slice::from_raw_parts(sys::INITFS as *const u8, sys::INITFS_BYTES) };
+            unsafe { core::slice::from_raw_parts(sys::fixed(sys::INITFS, sys::INITFS_BYTES) as *const u8, sys::INITFS_BYTES) };
         // Only AArch64 Pure needs a dictionary spanning multiple executables.
         #[cfg(all(moto_board, target_arch = "aarch64"))]
         let expected_image = if image.starts_with(pure_initfs::MAGIC) {
@@ -3005,6 +3008,17 @@ impl Runtime {
         // Since when the loop has had calls to serve on every pass (cores.rs).
         let mut busy_since = 0u64;
         loop {
+            self.pass(&mut busy_since);
+        }
+    }
+
+    /// One pass of the serve loop: the calls that wait (up to a limit), then
+    /// everything that goes by time. `run` is only this, again and again; a
+    /// host test makes the passes itself (tests/integration/glue).
+    #[inline(always)]
+    pub fn pass(&mut self, busy_since: &mut u64) {
+        // (In a block of its own, so the lines are where they were in `run`.)
+        {
             let mut handled = 0;
             let mut queue_empty = false;
             loop {
@@ -3204,14 +3218,14 @@ impl Runtime {
             self.hotswap_poll(poll_now);
             self.overlay_poll(poll_now);
             if handled == 0 {
-                busy_since = 0;
+                *busy_since = 0;
                 self.idle(now);
-            } else if busy_since == 0 {
-                busy_since = now;
-            } else if cores::relief_due(sys::cores(), busy_since, now) {
+            } else if *busy_since == 0 {
+                *busy_since = now;
+            } else if cores::relief_due(sys::cores(), *busy_since, now) {
                 // An app on another core can keep this loop busy, above the
                 // services on their own core: let them run once.
-                busy_since = 0;
+                *busy_since = 0;
                 let t = sys::now_ns();
                 sys::relieve();
                 self.meter.reliefs += 1;
@@ -3743,14 +3757,22 @@ pub fn run() -> ! {
             rt.run()
         }
     }
+    let rt = start();
+    contain::STATE.settle(rt as *mut Runtime as usize);
+    rt.run()
+}
+
+/// A cold start, up to the serve loop. (A host test starts here and makes
+/// the loop's passes itself: tests/integration/glue.)
+#[inline(always)]
+pub fn start() -> &'static mut Runtime {
     let rt = boot();
     if trusted_ui::opened() {
         rt.overlay_load();
         rt.twin_load();
     }
     rt.hotswap_init_boot();
-    contain::STATE.settle(rt as *mut Runtime as usize);
-    rt.run()
+    rt
 }
 
 /// The runtime, made and moved to the heap for good, so a restart after a
